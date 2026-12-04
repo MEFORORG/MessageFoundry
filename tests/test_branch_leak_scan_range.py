@@ -15,16 +15,41 @@ out what to scan, never the scanner's detectors.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import subprocess
+import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
+import psutil
 import pytest
 from _bash_resolver import probe_env, require_bash
 
+from messagefoundry import proctree
+from tests._proc_tree import kill_all, tree_of, wait_until
 from tests._workflow_contexts import jobs_of, load_workflow
+
+#: A STALL IS NOT A HANG. Windows tooling job 144456176384 (2026-12-03) froze every xdist worker for
+#: about 112 s at once, in three different files, and the two whose spawns had no deadline passed at
+#: 112.8 s. Only this file failed, because a 60 s deadline on one ``git init`` sat inside that stall.
+_MEASURED_STALL_S = 112.0
+#: So a row's children share ONE deadline, sized to take such a stall plus the row's own work (under
+#: 5 s on that leg). A child still running when it is spent is a hang, and the row fails naming it.
+_ROW_BUDGET_S = 128.0
+#: How long a killed tree's pipes get to close. A process stuck in the kernel cannot die until the
+#: call returns, so this is bounded too, and a tree still holding them is reported, never waited on.
+_KILL_GRACE_S = 10.0
+#: The per-test watchdog. pytest-timeout's thread method ends the whole xdist worker, losing the
+#: row's captured output and restarting the worker, so the row's own failure must come first: the
+#: budget and grace, plus 7 s for the module's bash resolution, which the first row pays before its
+#: clock starts. It stays under the tooling step's ``faulthandler_timeout=150`` so the dump remains
+#: the last resort that ci.yml makes it. A first row whose bash resolution itself sat in a full stall
+#: can still reach it, which takes two stalls in one row.
+pytestmark = pytest.mark.timeout(145)
 
 _REPO = Path(__file__).resolve().parents[1]
 
@@ -94,11 +119,110 @@ def _body(name: str = _STEP) -> str:
     return body
 
 
-def _git(repo: Path, *args: str) -> str:
-    out = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, timeout=60
+_deadline = 0.0
+#: Set by the first row whose child outlived more time than a measured stall. Each later row then
+#: fails at its first spawn instead of spending its own budget, so a hang that catches every child
+#: costs one budget, not one per row. A child that only inherited the end of a spent budget fails its
+#: own row and leaves the rest alone.
+_hung: str | None = None
+
+
+@pytest.fixture(autouse=True)
+def _row_clock() -> None:
+    global _deadline
+    _deadline = time.monotonic() + _ROW_BUDGET_S
+
+
+def _tail(data: str | bytes | None) -> str:
+    text = data.decode("utf-8", "replace") if isinstance(data, bytes) else data or ""
+    return text[-2000:]
+
+
+def _left() -> float:
+    """What is left of the row's budget, failing the row when nothing is."""
+    left = _deadline - time.monotonic()
+    if left <= 0:
+        pytest.fail(f"the row's {_ROW_BUDGET_S:.0f} s budget ran out", pytrace=False)
+    return left
+
+
+def _kill_tree(proc: subprocess.Popen[Any], job: int | None) -> None:
+    """Kill ``proc`` and everything it started, by membership where the OS allows: a parent walk
+    cannot reach a child whose parent already exited, and that child is the one holding the pipes.
+    Once ``proc`` is reaped its pid may be another process's, so no walk from it runs then."""
+    if job is not None:
+        proctree.terminate_job(job)
+    reaped = proc.poll() is not None
+    if job is None and sys.platform != "win32":
+        if reaped:
+            proctree.kill_reaped_leader_group(proc.pid)
+        else:
+            proctree.kill_process_group(proc.pid, started_as_leader=True)
+    if not reaped:
+        kill_all(tree_of(proc.pid))
+
+
+def _bounded(
+    args: list[str], *, check: bool = False, input: bytes | None = None, **kwargs: Any
+) -> subprocess.CompletedProcess[Any]:
+    """``subprocess.run`` with output captured, under what is left of the row's deadline.
+
+    ``subprocess.run`` kills only the direct child on a timeout, and on Windows then waits for the
+    pipes with no bound at all, so a hang there outlives any timeout and ends at the watchdog. Here
+    the whole tree is killed and the wait for its pipes is bounded."""
+    global _hung
+    if _hung is not None:
+        pytest.fail(f"not started: an earlier row's child hung ({_hung})", pytrace=False)
+    _left()
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE if input is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=proctree.ADOPT_CREATIONFLAGS,
+        start_new_session=proctree.ADOPT_NEW_SESSION,
+        **kwargs,
     )
-    return out.stdout.strip()
+    job: int | None = None
+    try:
+        job = proctree.resume_into_job(proc.pid, who="branch-leak row")
+        # Charged again after the spawn: a stall lands in process creation as often as anywhere.
+        left = _left()
+        out, err = proc.communicate(input, timeout=left)
+    except subprocess.TimeoutExpired:
+        owned, job = job, None
+        _kill_tree(proc, owned)
+        try:
+            out, err = proc.communicate(timeout=_KILL_GRACE_S)
+            held = ""
+        except subprocess.TimeoutExpired as late:
+            out, err = late.output, late.stderr
+            held = (
+                f"; something it started still held its output {_KILL_GRACE_S:.0f} s after the "
+                "kill, so what it printed may be missing below"
+            )
+        what = f"{args!r} ran {left:.0f} s, past the row's {_ROW_BUDGET_S:.0f} s budget"
+        if left > _MEASURED_STALL_S:
+            _hung = what
+        pytest.fail(
+            f"{what}{held}\n--- stdout tail ---\n{_tail(out)}\n--- stderr tail ---\n{_tail(err)}",
+            pytrace=False,
+        )
+    except BaseException:
+        owned, job = job, None
+        _kill_tree(proc, owned)
+        raise
+    finally:
+        if job is not None:
+            proctree.release_job(job)
+    done = subprocess.CompletedProcess(args, proc.returncode, out, err)
+    if check:
+        done.check_returncode()
+    return done
+
+
+def _git(repo: Path, *args: str) -> str:
+    return _bounded(["git", "-C", str(repo), *args], text=True, check=True).stdout.strip()
 
 
 def _commit(repo: Path, message: str, files: dict[str, str | None]) -> str:
@@ -137,6 +261,73 @@ def bash(tmp_path_factory: pytest.TempPathFactory) -> str:
     return require_bash(tmp_path_factory.mktemp("bash-probe"))
 
 
+@pytest.mark.parametrize(
+    ("shape", "stall_s"),
+    [
+        pytest.param("echo > '{ready}'; sleep {marker}", 1.0, id="child-past-a-stall"),
+        pytest.param("sleep {marker} & echo > '{ready}'; exit 0", None, id="orphan-within-a-stall"),
+    ],
+)
+def test_a_hung_child_fails_its_row_by_name_and_leaves_nothing_running(
+    shape: str,
+    stall_s: float | None,
+    bash: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The orphan is a shell that exits while its own child holds the pipes, which a walk down from
+    the shell cannot reach once the shell is gone. A child that outran more than a measured stall
+    stops the module's later spawns; one that did not leaves them alone."""
+    this = sys.modules[__name__]
+    monkeypatch.setattr(this, "_hung", None)
+    if stall_s is not None:
+        monkeypatch.setattr(this, "_MEASURED_STALL_S", stall_s)
+    monkeypatch.setattr(this, "_deadline", time.monotonic() + 5.0)
+    started = time.time()
+    marker = f"300.{os.getpid() % 10000:04d}"
+    ready = tmp_path / "ready"
+    script = shape.format(marker=marker, ready=ready.as_posix())
+    with pytest.raises(pytest.fail.Exception) as failed:
+        _bounded([bash, "-c", script], text=True)
+    message = str(failed.value)
+    assert ready.exists(), f"the sleep never started, so nothing was tested: {message}"
+    assert "past the row's" in message and marker in message, message
+    assert "still held its output" not in message, message
+
+    def survivors() -> list[psutil.Process]:
+        found = []
+        for proc in psutil.process_iter(["create_time"]):
+            if (proc.info["create_time"] or 0) < started - 1:
+                continue
+            with contextlib.suppress(psutil.Error):
+                if marker in proc.cmdline():
+                    found.append(proc)
+        return found
+
+    assert wait_until(lambda: not survivors(), 10.0), "the sleep outlived the kill"
+    assert (this._hung is not None) == (stall_s is not None), this._hung
+
+
+def test_a_spent_budget_or_an_earlier_hang_starts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    this = sys.modules[__name__]
+    witness = tmp_path / "ran"
+    cmd = [sys.executable, "-c", f"open({str(witness)!r}, 'w').close()"]
+    monkeypatch.setattr(this, "_hung", None)
+    monkeypatch.setattr(this, "_deadline", time.monotonic() - 1.0)
+    with pytest.raises(pytest.fail.Exception, match="budget ran out"):
+        _bounded(cmd)
+    monkeypatch.setattr(this, "_deadline", time.monotonic() + 60.0)
+    monkeypatch.setattr(this, "_hung", "an earlier row's hang")
+    with pytest.raises(pytest.fail.Exception, match="not started: an earlier row's child hung"):
+        _bounded(cmd)
+    assert not witness.exists(), "a refused spawn ran"
+    monkeypatch.setattr(this, "_hung", None)
+    _bounded(cmd, check=True)
+    assert witness.exists(), "the control spawn did not run, so the refusals above prove nothing"
+
+
 def _run_steps(
     bash: str,
     repo: Path,
@@ -168,9 +359,7 @@ def _run_steps(
     env = probe_env(Path(bash), dict(os.environ))
     prefix = stub_dir.as_posix()
     if fail_revlist is not None:
-        real_git = subprocess.run(
-            [bash, "-c", "command -v git"], capture_output=True, text=True, timeout=60, env=env
-        ).stdout.strip()
+        real_git = _bounded([bash, "-c", "command -v git"], text=True, env=env).stdout.strip()
         assert real_git, "no git on the bash PATH"
         shim_dir = tmp_path / "gitshim"
         shim_dir.mkdir(exist_ok=True)
@@ -191,15 +380,11 @@ def _run_steps(
     )
     env.update(extra_env or {})
     if fail_revlist is not None:
-        which_git = subprocess.run(
-            [bash, "-c", "command -v git"], capture_output=True, text=True, timeout=60, env=env
-        ).stdout.strip()
+        which_git = _bounded([bash, "-c", "command -v git"], text=True, env=env).stdout.strip()
         assert "gitshim" in which_git.replace("\\", "/"), f"the git shim lost to {which_git!r}"
     # The stub must WIN, not merely be first on PATH: Git for Windows' bash can reorder PATH, and a
     # real python here would run a real scanner against nothing (BACKLOG #1216).
-    which = subprocess.run(
-        [bash, "-c", "command -v python"], capture_output=True, text=True, timeout=60, env=env
-    ).stdout.strip()
+    which = _bounded([bash, "-c", "command -v python"], text=True, env=env).stdout.strip()
     assert stub_dir.name in which.replace("\\", "/"), f"the python stub lost to {which!r}"
     rcs: list[int] = []
     out = ""
@@ -207,14 +392,7 @@ def _run_steps(
         script = tmp_path / f"step{i}.sh"
         body = _body(name)
         script.write_text(transform(body) if transform else body, encoding="utf-8", newline="\n")
-        proc = subprocess.run(
-            [bash, "-e", script.as_posix()],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            env=env,
-        )
+        proc = _bounded([bash, "-e", script.as_posix()], cwd=repo, text=True, env=env)
         rcs.append(proc.returncode)
         out += proc.stdout + proc.stderr
         if i == 0 and between is not None:
@@ -623,13 +801,7 @@ def test_an_unsafe_path_is_refused_and_the_walk_goes_on(
 
 def _plumb(repo: Path, *args: str, stdin: str) -> str:
     # Bytes, not text: text mode on Windows writes CRLF, and each name would gain a CR.
-    out = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        input=stdin.encode("utf-8"),
-        capture_output=True,
-        check=True,
-        timeout=60,
-    ).stdout
+    out = _bounded(["git", "-C", str(repo), *args], input=stdin.encode("utf-8"), check=True).stdout
     return out.decode("utf-8").strip()
 
 
