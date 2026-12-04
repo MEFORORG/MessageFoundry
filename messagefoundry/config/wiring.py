@@ -6082,6 +6082,40 @@ STATE_KEY_MAX_UNITS: Final = 256
 #: clustered primary key, whose key is capped at 900 bytes, two per code unit. Two full-width
 #: ``NVARCHAR(256)`` columns would be 1024 bytes, so this pair cap, not the column width, binds.
 STATE_KEY_MAX_PAIR_UNITS: Final = 450
+#: The deepest a :class:`SetState` ``value`` may nest lists and dicts; a top-level container is
+#: depth 1. A fixed cap, because how deep ``json.dumps`` here and the store's ``json.loads`` at
+#: cache load each reach depends on the interpreter, the platform and the stack, and the two need
+#: not agree: a 100,000-deep list passed ``json.dumps`` on the ubuntu 3.15.2 canary, and
+#: ``json.loads`` on 3.14.7 for Windows refused 50,000 with a ``RecursionError``. Without the cap
+#: a value this check took could fail later, after the Handler had returned.
+STATE_VALUE_MAX_DEPTH: Final = 256
+
+
+def _state_value_too_deep(value: object) -> bool:
+    """Whether ``value`` nests lists, tuples or dicts past :data:`STATE_VALUE_MAX_DEPTH`.
+
+    Iterative, so the check itself cannot overflow the stack. A container reached again is walked
+    again only at a greater depth than before, so a value that shares containers costs at most
+    the cap times its distinct containers, never the exponential expansion of the shared paths. A
+    circular reference keeps deepening until it passes the cap, so the walk ends there."""
+    deepest: dict[int, int] = {}
+    stack: list[tuple[object, int]] = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        children: Iterable[object]
+        if isinstance(node, dict):
+            children = node.values()
+        elif isinstance(node, (list, tuple)):
+            children = node
+        else:
+            continue
+        if depth > STATE_VALUE_MAX_DEPTH:
+            return True
+        if deepest.get(id(node), 0) >= depth:
+            continue
+        deepest[id(node)] = depth
+        stack.extend((child, depth + 1) for child in children)
+    return False
 
 
 @dataclass(frozen=True)
@@ -6155,13 +6189,22 @@ class SetState:
                 f"SetState namespace and key together are {units} UTF-16 code units; the limit is "
                 f"{STATE_KEY_MAX_PAIR_UNITS}"
             )
+        # Checked before json.dumps, so the cap, not the interpreter's stack, sets how deep a value
+        # may go. The message names the cause and the remedy, never the value or its keys.
+        if _state_value_too_deep(self.value):
+            raise WiringError(
+                f"SetState value nests lists and dicts more than {STATE_VALUE_MAX_DEPTH} levels "
+                "deep, or holds a circular reference; flatten the state to at most "
+                f"{STATE_VALUE_MAX_DEPTH} levels"
+            )
         import json
 
         try:
             json.dumps(self.value)
         except (TypeError, ValueError, RecursionError) as exc:
-            # RecursionError: a value nested past the interpreter's depth. Converted like the others
-            # so the Handler sees the documented WiringError, not a bare interpreter fault.
+            # RecursionError: a value nested past the interpreter's depth. The depth cap above
+            # should refuse such a value first; this arm stays as the backstop, so the Handler still
+            # sees the documented WiringError, not a bare interpreter fault.
             reason = str(exc)
         else:
             return

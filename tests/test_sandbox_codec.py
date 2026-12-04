@@ -1019,6 +1019,21 @@ def test_a_deeply_nested_value_is_not_a_mode_dependent_dead_letter() -> None:
         enc_value(runaway, _Blobs())
 
 
+@pytest.mark.parametrize("dicts", [False, True], ids=["lists", "dicts"])
+def test_a_setstate_value_at_its_depth_cap_crosses_the_wire(dicts: bool) -> None:
+    """``SetState`` refuses past ``STATE_VALUE_MAX_DEPTH``; anything it accepts, a scalar leaf at
+    the deepest container included, must cross the sandbox wire, or subprocess mode would
+    dead-letter what ``mode=off`` stores."""
+    from messagefoundry.config.wiring import STATE_VALUE_MAX_DEPTH
+
+    value: Any = "leaf"
+    for _ in range(STATE_VALUE_MAX_DEPTH):
+        value = {"k": value} if dicts else [value]
+    rebuilt = _rt_transform(SetState("ns", "deep", value))
+    assert isinstance(rebuilt, SetState)
+    assert rebuilt.value == value
+
+
 def test_a_forged_code_set_policy_fails_closed() -> None:
     """The boot frame is decoded under the same closed contract as everything else."""
     blobs = _Blobs()

@@ -707,6 +707,13 @@ def anonymize(msg):
   `SetState(namespace, key, value)` (the `value` must be JSON-serializable — validated at construction)
   is an **upsert by `(namespace, key)`** the engine applies **inside the routed→outbound handoff
   transaction**. `Send`-only Handlers are unchanged — fully **backward compatible**.
+- **Values are bounded in depth.** A `value` may nest lists and dicts at most 256 levels deep
+  (`STATE_VALUE_MAX_DEPTH`; a top-level list or dict is level 1). A deeper value, or one that holds
+  a circular reference, makes `SetState(...)` raise `WiringError` at construction, naming the
+  cause and the remedy, never the value or its keys. Flatten the state to fix it. Why a fixed cap:
+  how deep Python's JSON encoder and decoder each reach depends on the interpreter, the platform
+  and the stack, and the two need not agree, so without it a value accepted here could fail later,
+  when the store reads it back.
 - **Keys are exact, and bounded.** `namespace` and `key` must be non-empty strings that do not end
   in a space (U+0020) and contain no NUL (U+0000) and no surrogate code point (U+D800 to U+DFFF),
   whether lone or half of a pair held as two code points. Each is

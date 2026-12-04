@@ -146,8 +146,9 @@ _MAX_HEADER: Final = MAX_FRAME
 _MAX_BLOBS: Final = 65536
 #: Own nesting counter for the value grammar, independent of (and below) ``RecursionError``. Each level
 #: is TWO JSON levels (``{"l":[…]}``), so this must stay well under half the recursion limit — but it
-#: must also clear anything ``mode=off`` accepts, since ``SetState``'s own ``json.dumps`` validator
-#: tolerates deep values and a tighter cap here would be a mode-dependent dead-letter.
+#: must also clear anything ``mode=off`` accepts, or a ``SetState`` value would be a mode-dependent
+#: dead-letter. ``SetState`` caps its value at ``STATE_VALUE_MAX_DEPTH`` containers, and a value
+#: at that cap, scalar leaf included, encodes here within this cap.
 _MAX_DEPTH: Final = 256
 #: Encoder-side POLICY only — a ``str`` at least this long travels out of band. Every ``str`` slot
 #: decodes an inline string or a reference interchangeably, so the two ends cannot disagree.

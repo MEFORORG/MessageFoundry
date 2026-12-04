@@ -208,6 +208,58 @@ def test_setstate_converts_a_too_deep_value_to_a_wiring_error(
     assert not getattr(exc.value, "__notes__", None), exc.value.__notes__
 
 
+def _nested(depth: int, leaf: object, key: str | None = None) -> Any:
+    """``depth`` containers around ``leaf``: lists, or one-key dicts under ``key``."""
+    value: Any = leaf
+    for _ in range(depth):
+        value = [value] if key is None else {key: value}
+    return value
+
+
+@pytest.mark.parametrize("key", [None, "MRN-0001"], ids=["lists", "dicts"])
+def test_setstate_accepts_a_value_exactly_at_the_depth_cap(key: str | None) -> None:
+    """A fixed cap, not the interpreter's stack, sets the depth; at the cap the value constructs,
+    and what it serializes to reads back on this interpreter."""
+    cap = wiring_module.STATE_VALUE_MAX_DEPTH
+    value = _nested(cap, "leaf", key)
+    op = SetState("ns", "k", value)
+    assert json.loads(json.dumps(op.value)) == value
+
+
+@pytest.mark.parametrize("key", [None, "MRN-0001"], ids=["lists", "dicts"])
+def test_setstate_refuses_one_level_past_the_depth_cap_naming_no_value(key: str | None) -> None:
+    cap = wiring_module.STATE_VALUE_MAX_DEPTH
+    with pytest.raises(WiringError, match=f"more than {cap} levels deep.*flatten") as exc:
+        SetState("ns", "k", _nested(cap + 1, "PHI-LEAF", key))
+    assert not isinstance(exc.value, StateKeyError)  # a value fault, not a key fault
+    assert "PHI-LEAF" not in str(exc.value) and "MRN-0001" not in str(exc.value), exc.value
+    assert exc.value.__cause__ is None and exc.value.__context__ is None
+
+
+def test_setstate_refuses_a_circular_value_by_the_depth_cap() -> None:
+    """A cycle deepens on every lap, so the walk stops at the cap rather than looping."""
+    loop: list[Any] = []
+    loop.append(loop)
+    with pytest.raises(WiringError, match="circular reference"):
+        SetState("ns", "k", loop)
+
+
+def test_the_depth_walk_counts_a_shared_container_at_its_deepest_path() -> None:
+    """A container reached twice is judged at the deeper path, whichever the walk meets first, and
+    heavy sharing costs the distinct containers, not the paths through them."""
+    cap = wiring_module.STATE_VALUE_MAX_DEPTH
+    shared = _nested(cap - 2, 0)  # depth cap - 2; one more wrapper reaches cap - 1
+    deep = _nested(2, shared)  # puts `shared` at depth 4 under the root below
+    too_deep = wiring_module._state_value_too_deep
+    assert too_deep([shared, deep]) and too_deep([deep, shared])
+    assert not too_deep([shared, [shared]])
+    fan: Any = 0
+    for _ in range(cap - 1):  # 2**(cap - 1) paths through cap - 1 distinct lists
+        fan = [fan, fan]
+    assert not too_deep(fan)
+    assert too_deep([[fan]])
+
+
 # --- write side: applied in the handoff transaction --------------------------
 
 
