@@ -178,9 +178,9 @@ _APPROVED_TLS_MIN_VERSIONS = ("1.2", "1.3")
 #:
 #: * Three preference TUPLES, split by ``/``: the hybrids ``SecP384r1MLKEM1024`` (ML-KEM-1024 plus
 #:   P-384) and ``X25519MLKEM768`` (the hybrid browsers offer), then ``secp384r1``, then
-#:   ``secp256r1``. A server picks from the earliest tuple the client offers, even at the cost of a
-#:   HelloRetryRequest, so a hybrid wins whenever the client offers one, and a classical-only client
-#:   gets P-384 before P-256. Measured with ``openssl s_server`` 3.5.7, with and without server
+#:   ``secp256r1`` and ``secp521r1``. A server picks from the earliest tuple the client offers, even
+#:   at the cost of a HelloRetryRequest, so a hybrid wins whenever the client offers one, and a
+#:   classical-only client gets P-384 before P-256. Measured with ``openssl s_server`` 3.5.7, with and without server
 #:   preference: as one flat tuple, a client whose key share was ``secp384r1`` or ``secp256r1`` got
 #:   that classical group although it also offered a hybrid; with P-384 and P-256 in one tuple, a
 #:   ``secp256r1:secp384r1`` client got P-256. ``tests/test_tls_hybrid_kex.py`` asserts the tuple
@@ -189,9 +189,12 @@ _APPROVED_TLS_MIN_VERSIONS = ("1.2", "1.3")
 #: * A ``*`` marks each group whose share a client sends up front, the browser hybrid and P-384. Without it a
 #:   client sends only the first group's large share, and every peer lacking that group costs a
 #:   HelloRetryRequest (``openssl s_client`` 3.5.7: two ClientHellos unmarked, one marked).
-#: * NOT CNSA-compliant: ``secp256r1`` stays, last, because TLS 1.2 reuses the supported-groups list
-#:   to limit ECDSA certificate curves (RFC 8422), so dropping it would refuse every TLS 1.2 peer with
-#:   a P-256 certificate, the engine's own minted one included. Plain X25519 is left out.
+#: * NOT CNSA-compliant: ``secp256r1`` stays, in the last tuple, because TLS 1.2 reuses the
+#:   supported-groups list to limit ECDSA certificate curves (RFC 8422), so dropping it would refuse
+#:   every TLS 1.2 peer with a P-256 certificate, the pair earlier releases minted included. The same
+#:   rule is why ``secp521r1`` follows it: without it a TLS 1.2 peer with a P-521 certificate, which
+#:   some public CAs issue, is refused in both directions (``openssl`` 3.5.7). After ``secp256r1``
+#:   in that tuple, it leaves the P-384-then-P-256 preference unchanged. Plain X25519 is left out.
 #: * It reaches client contexts too (at least MLLP, DICOM, remote-file, SMTP, LDAPS, Vault and the
 #:   verify smoke client). The hybrid names, ``*`` and ``/`` need OpenSSL 3.5 or later;
 #:   :func:`harden_kex_groups` falls back where the linked OpenSSL refuses them.
@@ -199,7 +202,7 @@ _APPROVED_TLS_MIN_VERSIONS = ("1.2", "1.3")
 _KEX_PREFERENCE_TUPLES = (
     ("SecP384r1MLKEM1024", "*X25519MLKEM768"),
     ("*secp384r1",),
-    ("secp256r1",),
+    ("secp256r1", "secp521r1"),
 )
 APPROVED_KEX_GROUPS = "/".join(":".join(t) for t in _KEX_PREFERENCE_TUPLES)
 

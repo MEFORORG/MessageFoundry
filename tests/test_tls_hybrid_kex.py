@@ -33,7 +33,7 @@ from cryptography.x509.oid import NameOID
 
 from messagefoundry.api.tls import build_api_ssl_context
 from messagefoundry.config.settings import ApiSettings
-from messagefoundry.config.tls_policy import APPROVED_KEX_GROUPS
+from messagefoundry.config.tls_policy import APPROVED_KEX_GROUP_NAMES, APPROVED_KEX_GROUPS
 from tests._py315_tripwires import PY315_TLS_TRIPWIRE
 from tests.test_api_tls import _SERVER_GROUP_REFUSALS, _self_signed
 
@@ -125,16 +125,6 @@ def api_ctx(tmp_path: Path) -> ssl.SSLContext:
     return build_api_ssl_context(ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key)))
 
 
-@pytest.fixture
-def api_ctx_tls12(tmp_path: Path) -> ssl.SSLContext:
-    """The same context at the operator's ``"1.2"`` floor. The default floor is 1.3
-    (BACKLOG #8725), which refuses the TLS 1.2 hellos the certificate-curve tests below need."""
-    cert, key = _self_signed(tmp_path)
-    return build_api_ssl_context(
-        ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key), tls_min_version="1.2")
-    )
-
-
 @needs_mlkem
 def test_the_api_context_negotiates_the_browser_hybrid(api_ctx: ssl.SSLContext) -> None:
     """A client offering ONLY ``X25519MLKEM768`` gets it: post-quantum key exchange on the API hop.
@@ -194,17 +184,36 @@ def test_once_pinned_a_client_offering_only_x25519_is_refused(api_ctx: ssl.SSLCo
     assert isinstance(server_err, ssl.SSLError), f"X25519 was accepted: {out}"
 
 
-# --- TLS 1.2 with P-256 ECDSA certificates under the approved list ------------------------------
+# --- TLS 1.2 with P-256 and P-521 ECDSA certificates under the approved list --------------------
 #
 # TLS 1.2 reuses the supported-groups list to limit which ECDSA certificate curves a peer may use
-# (RFC 8422), so the approved list must keep secp256r1 or every TLS 1.2 peer with a P-256 certificate
-# is refused. Python 3.14 cannot put a group LIST on a context, so here the openssl CLI carries
-# APPROVED_KEX_GROUPS, parsed by OpenSSL's own group-list parser, as the pinned side, and the other
-# side is a Python context with a P-256 certificate. Each direction has a control: the same list
-# minus secp256r1 must be refused, or the test could not see the property at all.
+# (RFC 8422), so the approved list must keep secp256r1 and secp521r1 or every TLS 1.2 peer with a
+# P-256 or P-521 certificate is refused. Python 3.14 cannot put a group LIST on a context, so here
+# the openssl CLI carries APPROVED_KEX_GROUPS, parsed by OpenSSL's own group-list parser, as the
+# pinned side, and the other side is a Python context with a certificate on the curve under test.
+# Each direction has a control: the same list minus that curve's group must be refused, or the test
+# could not see the property at all.
 
-assert APPROVED_KEX_GROUPS.endswith("/secp256r1")
-_WITHOUT_P256 = APPROVED_KEX_GROUPS.removesuffix("/secp256r1")
+
+def _without(group: str) -> str:
+    """:data:`APPROVED_KEX_GROUPS` with ``group`` removed, its tuples and markers otherwise kept."""
+    assert group in APPROVED_KEX_GROUP_NAMES, group
+    tuples = (
+        ":".join(g for g in t.split(":") if g.lstrip("*") != group)
+        for t in APPROVED_KEX_GROUPS.split("/")
+    )
+    return "/".join(t for t in tuples if t)
+
+
+#: The certificate curves a TLS 1.2 peer may use under the approved list, by their group name.
+_TLS12_CERT_CURVES = {"secp256r1": ec.SECP256R1(), "secp521r1": ec.SECP521R1()}
+
+#: (group, groups the pinned side carries, accepted?) for each curve: the full list, then the control.
+_TLS12_CERT_ROWS = [
+    pytest.param(group, groups, accepted, id=f"{group}-{'approved' if accepted else 'control'}")
+    for group in _TLS12_CERT_CURVES
+    for groups, accepted in ((APPROVED_KEX_GROUPS, True), (_without(group), False))
+]
 
 
 def _ec_pair(tmp_path: Path, curve: ec.EllipticCurve, name: str) -> tuple[Path, Path]:
@@ -234,19 +243,22 @@ def _ec_pair(tmp_path: Path, curve: ec.EllipticCurve, name: str) -> tuple[Path, 
 
 
 @needs_mlkem
-@pytest.mark.parametrize(
-    ("groups", "accepted"), [(APPROVED_KEX_GROUPS, True), (_WITHOUT_P256, False)]
-)
-def test_a_pinned_tls12_client_reaches_a_p256_certificate_server(
-    api_ctx_tls12: ssl.SSLContext, groups: str, accepted: bool
+@pytest.mark.parametrize(("group", "groups", "accepted"), _TLS12_CERT_ROWS)
+def test_a_pinned_tls12_client_reaches_an_ecdsa_certificate_server(
+    tmp_path: Path, group: str, groups: str, accepted: bool
 ) -> None:
-    """The engine as CLIENT under the pin, to a server with a P-256 ECDSA certificate (the real API
-    context at the "1.2" floor, whose test certificate is P-256)."""
-    out, server_err = _dial(api_ctx_tls12, groups, version="-tls1_2")
+    """The engine as CLIENT under the pin, to a server with an ECDSA certificate on ``group``'s
+    curve: the real API context at the operator's ``"1.2"`` floor, since the default 1.3 floor
+    (BACKLOG #8725) refuses a TLS 1.2 hello."""
+    cert, key = _ec_pair(tmp_path, _TLS12_CERT_CURVES[group], "server")
+    server_ctx = build_api_ssl_context(
+        ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key), tls_min_version="1.2")
+    )
+    out, server_err = _dial(server_ctx, groups, version="-tls1_2")
     if accepted:
         assert server_err is None, f"refused at TLS 1.2: {server_err!r}\n{out}"
     else:
-        assert isinstance(server_err, ssl.SSLError), f"accepted without secp256r1: {out}"
+        assert isinstance(server_err, ssl.SSLError), f"accepted without {group}: {out}"
 
 
 @contextlib.contextmanager
@@ -307,16 +319,15 @@ def _s_server(groups: str, cert: Path, key: Path, *args: str) -> Iterator[int]:
 
 
 @needs_mlkem
-@pytest.mark.parametrize(
-    ("groups", "accepted"), [(APPROVED_KEX_GROUPS, True), (_WITHOUT_P256, False)]
-)
-def test_a_pinned_tls12_server_accepts_a_p256_client_certificate(
-    tmp_path: Path, groups: str, accepted: bool
+@pytest.mark.parametrize(("group", "groups", "accepted"), _TLS12_CERT_ROWS)
+def test_a_pinned_tls12_server_accepts_an_ecdsa_client_certificate(
+    tmp_path: Path, group: str, groups: str, accepted: bool
 ) -> None:
-    """The engine as SERVER under the pin, to a client presenting a P-256 ECDSA certificate. The
-    server's own certificate is P-384, so only the client certificate's curve is at stake."""
+    """The engine as SERVER under the pin, to a client presenting an ECDSA certificate on
+    ``group``'s curve. The server's own certificate is P-384, so only the client certificate's
+    curve is at stake."""
     server_cert, server_key = _ec_pair(tmp_path, ec.SECP384R1(), "server")
-    client_cert, client_key = _ec_pair(tmp_path, ec.SECP256R1(), "client")
+    client_cert, client_key = _ec_pair(tmp_path, _TLS12_CERT_CURVES[group], "client")
     client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     client.check_hostname = False
     client.verify_mode = ssl.CERT_NONE  # the server's identity is not what this test checks
@@ -335,9 +346,9 @@ def test_a_pinned_tls12_server_accepts_a_p256_client_certificate(
         except ssl.SSLError as exc:
             error = exc
     if accepted:
-        assert error is None, f"a P-256 client certificate was refused: {error!r}"
+        assert error is None, f"a {group} client certificate was refused: {error!r}"
     else:
-        assert error is not None, "a P-256 client certificate was accepted without secp256r1"
+        assert error is not None, f"a {group} client certificate was accepted without {group}"
 
 
 # --- The approved list as a SERVER preference order ----------------------------------------------
@@ -368,6 +379,9 @@ def _negotiated_group(out: str) -> str | None:
         (APPROVED_KEX_GROUPS, "secp256r1:X25519MLKEM768", "X25519MLKEM768"),
         (APPROVED_KEX_GROUPS, "secp256r1:secp384r1", "secp384r1"),
         (APPROVED_KEX_GROUPS, "secp256r1", "prime256v1"),
+        # secp521r1 is approved for TLS 1.2 certificate curves; it must not jump ahead of P-384.
+        (APPROVED_KEX_GROUPS, "secp521r1:secp384r1", "secp384r1"),
+        (APPROVED_KEX_GROUPS, "secp521r1", "secp521r1"),
         # Control: as one flat tuple, the client's classical key share wins over its hybrid.
         (_FLAT, "secp384r1:SecP384r1MLKEM1024", "secp384r1"),
     ],

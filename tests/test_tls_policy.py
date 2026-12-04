@@ -258,15 +258,17 @@ class _KnowsOnly:
     ("known", "syntax", "expected"),
     [
         # OpenSSL 3.0: no hybrid name and no `*` or `/`, so the bare classical names, in order.
-        ({"secp384r1", "secp256r1"}, False, "secp384r1:secp256r1"),
+        ({"secp384r1", "secp256r1", "secp521r1"}, False, "secp384r1:secp256r1:secp521r1"),
         # Knows the syntax but not the hybrids: the tuples and the P-384 key share survive.
-        ({"secp384r1", "secp256r1"}, True, "*secp384r1/secp256r1"),
+        ({"secp384r1", "secp256r1", "secp521r1"}, True, "*secp384r1/secp256r1:secp521r1"),
         # Lacks only the X25519 hybrid: the CNSA hybrid is kept, not dropped with it.
         (
-            {"SecP384r1MLKEM1024", "secp384r1", "secp256r1"},
+            {"SecP384r1MLKEM1024", "secp384r1", "secp256r1", "secp521r1"},
             True,
-            "SecP384r1MLKEM1024/*secp384r1/secp256r1",
+            "SecP384r1MLKEM1024/*secp384r1/secp256r1:secp521r1",
         ),
+        # Lacks one classical group: only that group is dropped from its tuple.
+        ({"secp384r1", "secp256r1"}, True, "*secp384r1/secp256r1"),
         # Only P-256 left: narrower than OpenSSL's default without being stronger, so nothing.
         ({"secp256r1"}, True, None),
     ],
@@ -276,7 +278,7 @@ def test_an_openssl_missing_a_group_gets_the_subset_it_knows(
 ) -> None:
     """One unknown name refuses the whole list. The helper works out the accepted subset on
     throwaway contexts, keeps tuples and markers where it can, and makes ONE call on the live
-    context, or none. Mutation: return ``None`` after the full list fails. Red: rows 1 to 3."""
+    context, or none. Mutation: return ``None`` after the full list fails. Red: rows 1 to 4."""
     ctx = _KnowsOnly(known, syntax=syntax)
     monkeypatch.setattr(tls_policy, "_openssl_accepts_groups", ctx.accepts)
     assert harden_kex_groups(ctx) == expected  # type: ignore[arg-type]
@@ -308,16 +310,21 @@ def test_a_refused_final_pin_leaves_the_default_and_says_so(
 
 def test_approved_groups_put_a_hybrid_ml_kem_group_first() -> None:
     """The hybrid ML-KEM groups share the first preference tuple (NSA PP-26-4956, action 2), then
-    P-384, then P-256, which stays for TLS 1.2 ECDSA certificates. Clients send key shares for the
-    browser hybrid and P-384. An edit that drops a hybrid, merges the tuples, or drops P-256 turns
-    this red."""
+    P-384, then P-256 and P-521, which stay for TLS 1.2 ECDSA certificates. Clients send key shares
+    for the browser hybrid and P-384. An edit that drops a hybrid, merges the tuples, or drops P-256
+    or P-521 turns this red."""
     tuples = [t.split(":") for t in APPROVED_KEX_GROUPS.split("/")]
-    assert tuples == [["SecP384r1MLKEM1024", "*X25519MLKEM768"], ["*secp384r1"], ["secp256r1"]]
+    assert tuples == [
+        ["SecP384r1MLKEM1024", "*X25519MLKEM768"],
+        ["*secp384r1"],
+        ["secp256r1", "secp521r1"],
+    ]
     assert APPROVED_KEX_GROUP_NAMES == (
         "SecP384r1MLKEM1024",
         "X25519MLKEM768",
         "secp384r1",
         "secp256r1",
+        "secp521r1",
     )
 
 

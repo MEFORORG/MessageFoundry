@@ -1692,7 +1692,7 @@ only the second of them actually takes effect on today's interpreters:
 
 - **Approved groups are *inherited*, not pinned — corrected 2026-07-29.** Built contexts call
   `harden_kex_groups`, which pins `APPROVED_KEX_GROUPS`: a hybrid ML-KEM group whenever the peer
-  offers one, as NSA advisory PP-26-4956 action 2 directs, else P-384, else P-256. It is not
+  offers one, as NSA advisory PP-26-4956 action 2 directs, else P-384, else P-256 or P-521. It is not
   CNSA-compliant; the constant's comment says why each group is there. Where the linked OpenSSL
   lacks a group it pins the subset it accepts, or nothing. The pin goes through
   `SSLContext.set_groups` — an API that lands in **Python 3.15**. This bullet previously said "≥ 3.13",
@@ -1702,8 +1702,9 @@ only the second of them actually takes effect on today's interpreters:
   approved list**. This is the one place the measured groups are stated. Measured on 2026-12-04 on
   OpenSSL 3.5.7 against the real API context, with TLS 1.3 handshakes offering one group each, it
   accepted at least `X25519`, `ffdhe2048` (a 2048-bit finite-field group; RFC 7919
-  estimates its symmetric-equivalent strength at 103 bits, below the 192 bits of P-384), `ffdhe3072`
-  and `secp521r1`, all outside the approved list. `tests/test_api_tls.py`,
+  estimates its symmetric-equivalent strength at 103 bits, below the 192 bits of P-384) and
+  `ffdhe3072`, all outside the approved list. It also accepted `secp521r1`, which the approved
+  list holds so that TLS 1.2 peers with P-521 certificates are not refused. `tests/test_api_tls.py`,
   `test_which_kex_groups_the_built_context_actually_accepts`, re-runs those probes but asserts only
   that at least one non-approved group gets in, so this list can go stale while it stays green. The
   context negotiates the hybrid `X25519MLKEM768` with a client that offers it, so post-quantum key
