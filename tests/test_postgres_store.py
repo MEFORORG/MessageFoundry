@@ -3120,14 +3120,15 @@ async def _nodes_table_exists(store) -> bool:
 async def _node_row(store, node_id: str):
     async with store._pool.acquire() as conn:
         return await conn.fetchrow(
-            "SELECT host, pid, started_at, last_seen, status FROM nodes WHERE node_id=$1", node_id
+            "SELECT host, pid, started_at, last_seen, status, is_leader FROM nodes WHERE node_id=$1",
+            node_id,
         )
 
 
 async def _drop_nodes(store) -> None:
     # Clear BOTH lazily-created coordinator tables for a clean slate. `leader_lease` is NOT in the
     # per-test TRUNCATE (_TABLES) — it is created on demand by a coordinator's start() — so without
-    # dropping it here a prior test's lease row (default TTL 30s, >> the 2s election window) survives
+    # dropping it here a prior test's lease row (default TTL 30s, > the 10s election wait) survives
     # into the next leader-election test and blocks acquisition, surfacing as "neither node is leader".
     # The next start() recreates both via _ensure_nodes_table, which runs under auto only (#305);
     # the CI leg sets MEFOR_STORE_SCHEMA_MANAGEMENT=auto.
@@ -3136,17 +3137,35 @@ async def _drop_nodes(store) -> None:
         await conn.execute("DROP TABLE IF EXISTS leader_lease")
 
 
-async def _wait_leader(coord, *, want: bool, timeout: float = 2.0) -> None:
+async def _until(pred, *, timeout: float, what: str, interval: float = 0.02) -> None:
+    """Poll the async predicate ``pred`` every ``interval`` until it returns true, and fail naming
+    ``what`` once ``timeout`` passes. The cluster tests wait on the coordinator's maintenance ticks,
+    which a slow runner overruns, so the budget is a ceiling on a real signal and never a sleep to
+    outlast. A predicate still running at the deadline is cancelled, and the failure chains that
+    cancellation; a read whose unwind waits in an unbounded pool release can still overrun it."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        try:
+            async with asyncio.timeout_at(deadline):
+                if await pred():
+                    return
+        except TimeoutError as exc:
+            if loop.time() < deadline:
+                raise  # the predicate's own timeout, not the budget's
+            raise AssertionError(f"{what} did not hold within {timeout}s") from exc
+        await asyncio.sleep(min(interval, max(0.0, deadline - loop.time())))
+    raise AssertionError(f"{what} did not hold within {timeout}s")
+
+
+async def _wait_leader(coord, *, want: bool, timeout: float = 10.0) -> None:
     """Poll the cheap cached is_leader() gate until it reaches ``want`` (election is acquired on the
     coordinator's maintenance tick, so it is eventually-consistent, not instant after start())."""
-    import asyncio
 
-    deadline = asyncio.get_event_loop().time() + timeout
-    while asyncio.get_event_loop().time() < deadline:
-        if coord.is_leader() is want:
-            return
-        await asyncio.sleep(0.02)
-    assert coord.is_leader() is want, f"is_leader did not become {want} within {timeout}s"
+    async def reached() -> bool:
+        return coord.is_leader() is want
+
+    await _until(reached, timeout=timeout, what=f"{coord.node_id} is_leader becoming {want}")
 
 
 async def test_db_coordinator_registers_heartbeats_and_deregisters(store) -> None:
@@ -3232,15 +3251,12 @@ async def test_db_coordinator_single_leader_and_failover(store) -> None:
     try:
         await a.start()
         await b.start()
-        # Give both a few ticks to contend; exactly one holds the lock (the winner is non-deterministic).
-        import asyncio
 
-        deadline = asyncio.get_event_loop().time() + 2.0
-        while asyncio.get_event_loop().time() < deadline:
-            if a.is_leader() ^ b.is_leader():  # exactly one leader
-                break
-            await asyncio.sleep(0.02)
-        assert a.is_leader() ^ b.is_leader(), "exactly one of the two nodes must be leader"
+        # Give both a few ticks to contend; exactly one holds the lock (the winner is non-deterministic).
+        async def one_leader() -> bool:
+            return a.is_leader() ^ b.is_leader()
+
+        await _until(one_leader, timeout=10.0, what="exactly one of the two nodes leading")
 
         leader, follower = (a, b) if a.is_leader() else (b, a)
         assert follower.is_leader() is False
@@ -3264,8 +3280,6 @@ async def test_db_coordinator_cluster_members_lists_both_and_derives_leader(stor
     """Track B Step 7: two coordinators on one DB → cluster_members() lists BOTH nodes, exactly one has
     is_leader=true (the advisory-lock holder, whose leadership the heartbeat folds into nodes.is_leader),
     and the derived leader matches. Mirrors the Step-4 two-node election harness + nodes-table cleanup."""
-    import asyncio
-
     from messagefoundry.pipeline.cluster import DbCoordinator
 
     await _drop_nodes(store)
@@ -3274,14 +3288,20 @@ async def test_db_coordinator_cluster_members_lists_both_and_derives_leader(stor
     try:
         await a.start()
         await b.start()
-        # Give both a few ticks to contend AND to fold their leadership into the heartbeat flag (the
-        # heartbeat runs before the election tick, so the flag lands the beat AFTER leadership is won).
-        deadline = asyncio.get_event_loop().time() + 2.0
-        while asyncio.get_event_loop().time() < deadline:
+
+        # Give both a few ticks to contend AND to fold their leadership into the heartbeat flag. The
+        # beat runs in its own lane beside the lease step, so the flag lands a beat AFTER the win, and
+        # later still when a beat that started before the win overruns its tick.
+        async def listed_and_folded() -> bool:
             members = await a.cluster_members()
-            if len(members) == 2 and sum(1 for m in members if m.is_leader) == 1:
-                break
-            await asyncio.sleep(0.05)
+            return len(members) == 2 and sum(1 for m in members if m.is_leader) == 1
+
+        await _until(
+            listed_and_folded,
+            timeout=10.0,
+            what="both nodes listed, one derived leader",
+            interval=0.05,
+        )
 
         members = await a.cluster_members()
         # BOTH nodes are listed (stable order by node_id), and the derived leader is the lock holder.
@@ -3343,44 +3363,62 @@ async def test_db_coordinator_cluster_members_failover_overlap_single_live_leade
     """Track B Step 7: the failover window. A just-crashed ex-leader's row is STILL fresh (recent but
     frozen last_seen) and still carries is_leader=true, while a newly-promoted node has already folded
     is_leader=true into its own (advancing) heartbeat. Both rows are fresh-and-flagged, so a
-    freshness-filter-only derivation would report TWO leaders — and could name the dead node if it sorts
-    first. cluster_members() must instead report EXACTLY ONE leader, the live (freshest) one."""
-    import asyncio
+    freshness-filter-only derivation would report TWO leaders, and a pick by row order could name a
+    dead node. cluster_members() must instead report EXACTLY ONE leader, the live (freshest) one."""
     import time as _time
 
     from messagefoundry.pipeline.cluster import DbCoordinator
 
     await _drop_nodes(store)
-    # Generous node_timeout so the injected ex-leader's slightly-old last_seen still counts as fresh
+    # Generous node_timeout so the injected ex-leaders' slightly-old last_seen still counts as fresh
     # (this is the overlap window, not the stale-discard case the previous test covers).
     coord = DbCoordinator(
         store._pool, "node-new", heartbeat_seconds=0.05, node_timeout_seconds=30.0
     )
     try:
         await coord.start()
-        await _wait_leader(coord, want=True)  # the live node wins the lock and folds the flag in
-        # Inject a crashed ex-leader whose flag is still set and whose last_seen is recent enough to be
-        # "fresh" but a little BEHIND the live node's still-advancing heartbeat. 'node-crashed' sorts
-        # before 'node-new', so a naive ORDER BY pick would wrongly name the dead node.
+        # The live node wins the lease. Its nodes.is_leader mirror, which the derivation reads, lags.
+        await _wait_leader(coord, want=True)
+        # Inject two crashed ex-leaders whose flag is still set and whose last_seen is recent enough
+        # to be "fresh" but BEHIND the live node's advancing heartbeat. One sorts before 'node-new'
+        # and one after, so at least a first-flagged or a last-flagged pick in node_id order fails.
+        injected_at = _time.time()
         async with store._pool.acquire() as conn:
-            await conn.execute(
-                "INSERT INTO nodes (node_id, host, pid, started_at, last_seen, status, is_leader) "
-                "VALUES ($1,$2,$3,$4,$5,$6,TRUE)",
-                "node-crashed",
-                "h",
-                999,
-                _time.time(),
-                _time.time() - 5.0,  # recent → still within the 30s freshness window
-                "active",
-            )
-        # Give the live node a couple of beats so its last_seen is unambiguously newer than the frozen
-        # ex-leader's, then derive membership.
-        await asyncio.sleep(0.2)
+            for node_id, age in (("node-crashed", 5.0), ("node-zombie", 4.0)):
+                await conn.execute(
+                    "INSERT INTO nodes (node_id, host, pid, started_at, last_seen, status, is_leader) "
+                    "VALUES ($1,$2,$3,$4,$5,$6,TRUE)",
+                    node_id,
+                    "h",
+                    999,
+                    injected_at,
+                    injected_at - age,  # recent, so still within the 30s freshness window
+                    "active",
+                )
+
+        # The overlap needs the live node's OWN row fresh-and-flagged too, from a beat issued after
+        # the injection, so its heartbeat is shown advancing. The heartbeat folds the flag in one beat
+        # after the win, and later still when a beat that started before the win overruns its tick.
+        # A fixed sleep here raced that fold on a slow runner, and the derivation then saw only the
+        # crashed rows flagged. Wait on the row itself.
+        async def folded_since_injection() -> bool:
+            assert coord.is_leader() is True, "node-new lost the lease while the flag folded in"
+            live = await _node_row(store, "node-new")
+            return live is not None and live["is_leader"] and live["last_seen"] > injected_at
+
+        await _until(
+            folded_since_injection,
+            timeout=10.0,
+            what="node-new folding is_leader=true into a beat issued after the injection",
+            interval=0.05,
+        )
         members = {m.node_id: m for m in await coord.cluster_members()}
-        assert set(members) == {"node-new", "node-crashed"}
+        assert set(members) == {"node-new", "node-crashed", "node-zombie"}
+        # Every row is still fresh-and-flagged, so this is the overlap and not the stale-discard case.
+        assert all(m.fresh for m in members.values())
         leaders = [n for n, m in members.items() if m.is_leader]
         assert leaders == ["node-new"], (
-            "exactly one derived leader, the live (freshest) node — not the still-fresh crashed ex-leader"
+            "exactly one derived leader, the live (freshest) node, not a still-fresh crashed ex-leader"
         )
     finally:
         await coord.stop()
