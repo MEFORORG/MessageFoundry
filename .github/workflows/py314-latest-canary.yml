@@ -163,7 +163,8 @@ jobs:
       # cause was never read. At least two fit, and this step now answers both:
       #   * Size. On merge-group run 41500538639 (2026-11-02) the required legs' `Tests (pytest)`
       #     steps took 36:12 (ubuntu), 41:47 (windows-2022) and 44:40 (windows-2025), and this
-      #     canary's ubuntu leg took 44:58 on run 41243486028. Hence 90 minutes.
+      #     canary's ubuntu leg took 44:58 on run 41243486028. Hence 90 minutes, raised for windows
+      #     below.
       #   * The xdist worker-restart hang. ci.yml's note beside its own `--max-worker-restart=0` is the
       #     source of record for it; the flag is copied here. Its cost, as there: one test past the
       #     120s per-test cap kills its worker and ends the whole smoke with a partial count.
