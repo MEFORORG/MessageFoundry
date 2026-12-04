@@ -426,13 +426,15 @@ _WINDOW_BUDGET = 40
 #: The absolute ceiling on one window's thread CPU, in seconds, held BESIDE :data:`_WINDOW_BUDGET`
 #: so a slowdown that hits both arms, which the relative bound moves with, still has a line (BACKLOG
 #: #4899). **It is asserted on the LEAST seconds per call over the first :data:`_CEILING_PASSES`
-#: passes** (``_Reading.top_least_of_first``), as the earlier wall-clock form of the window test asserted the same
-#: 0.5 s on the best of three wall-clock calls. The relative bound reads the median over the passes.
+#: passes** (``_Reading.top_least_of_first``), as the earlier wall-clock form of the window test
+#: asserted the same 0.5 s on the best of three wall-clock calls. A least that read 0 fails it.
+#: The relative bound reads the median over the passes.
 #:
 #: The newest hosted readings when this was written are of ``[json-deep]`` in CI run 46955964551
 #: (head 702d13f), from the junit property ``top_cpu_seconds``. **They are MEANS over the passes,
-#: not the least reading asserted here**; the least goes into the junit file as
-#: ``top_least_cpu_seconds``. The growth arm is the growth test's large arm on the same 64 KiB,
+#: not the least reading asserted here**; the least asserted goes into the junit file as
+#: ``ceiling_least_cpu_seconds``, and ``top_least_cpu_seconds`` is the least over every pass,
+#: which can read lower. The growth arm is the growth test's large arm on the same 64 KiB,
 #: which does not assert this ceiling:
 #:
 #: =============  ===========  ==========
@@ -622,7 +624,10 @@ def _cpu_ratio(
     passes go on until ``min_passes`` have run and each arm has spent
     :data:`tests._cpu_clock.CPU_SAMPLE_FLOOR_SECONDS`, as one call of it with that floor did.
     ``clock`` is the sampler's, for a test that pins the arithmetic. As that call did, it refuses
-    ``min_passes`` under 1 and raises past ``max_passes`` passes rather than spin."""
+    ``min_passes`` under 1 and raises rather than spin: each call of the sampler gets the passes
+    left of ``max_passes`` as its own cap, so an arm that reads no CPU raises after
+    ``max_passes`` passes in all, inside the sampler, and one that reads a little each pass
+    raises here after ``max_passes`` kept passes."""
     if min_passes < 1 or max_passes < min_passes:
         raise ValueError(
             f"min_passes {min_passes} must be positive, and max_passes {max_passes} at least it"
@@ -644,7 +649,13 @@ def _cpu_ratio(
                 f"{under()} still under {CPU_SAMPLE_FLOOR_SECONDS} CPU s after {max_passes} "
                 "passes: an arm that does its work off the calling thread reads as free here"
             )
-        one = lockstep_thread_cpu(arms, spans=spans, floor=1e-9, clock=clock)
+        one = lockstep_thread_cpu(
+            arms,
+            spans=spans,
+            floor=1e-9,
+            max_passes=max_passes - len(runs["top"]),
+            clock=clock,
+        )
         for name in arms:
             runs[name].append(one[name])
     top_cpu, bottom_cpu = statistics.fmean(runs["top"]), statistics.fmean(runs["bottom"])
@@ -730,8 +741,9 @@ def _record(
     ``_record_reading`` in ``tests/test_redaction.py``: ``margin`` is how many times the reading
     clears ``line``, and ``over`` marks a control held over its line. ``value`` is the figure the
     caller asserts on, and ``statistic`` names it, so a series over junit files can tell the
-    median ratio the bounds read now from the mean ratio they read before. Each arm's CPU seconds per call
-    (a mean), its least pass and its span are added, and the mean ratio as ``mean_ratio``."""
+    median ratio the bounds read now from the mean ratio they read before. Each arm's CPU
+    seconds per call (a mean), its least pass and its span are added, and the mean ratio as
+    ``mean_ratio``."""
     above, below = (value, line) if over else (line, value)
     record_property("reading", value)
     record_property("statistic", statistic)
@@ -793,8 +805,9 @@ def test_each_pass_grows_linearly_in_its_input(
     workstation while it was busy (BACKLOG #4899).** The old form, best of three of each size in
     turn on the wall clock, read over 24 on 22 of 178 readings, up to 102x. The mean ratio of three
     lockstep passes read at most 13.1 there, and at most 14.8 over 256 readings in a draft whose
-    runs were not sized. Those are readings of the mean, not of the median ratio asserted now. The reading goes into this test's junit properties on every run, pass or
-    fail, with the statistic it is, so a hosted leg records what it read.
+    runs were not sized. Those are readings of the mean, not of the median ratio asserted now.
+    The reading goes into this test's junit properties on every run, pass or fail, with the
+    statistic it is, so a hosted leg records what it read.
 
     **It asserts each arm's median pass, not the mean, because a burst lifted the mean.**
     windows-2025, CI run 47175028020, read ``[json-unterminated-keys]`` at 26.2x on the mean of
@@ -936,10 +949,24 @@ def test_a_burst_while_sizing_does_not_shorten_the_runs() -> None:
 
 
 def test_a_reading_refuses_a_bad_pass_count_and_stops_at_its_cap() -> None:
-    """:func:`_cpu_ratio` refuses ``min_passes`` under 1, and raises past ``max_passes`` for an arm
-    that accrues almost no CPU, here a microsecond a run, rather than spin."""
+    """:func:`_cpu_ratio` refuses ``min_passes`` under 1, and raises after ``max_passes`` passes
+    in all rather than spin: on a clock that never moves, so an arm that reads no CPU, after
+    exactly four calls of the arm; and on a clock that moves a microsecond a read, so an arm that
+    reads a little each pass."""
     with pytest.raises(ValueError, match="min_passes"):
         _cpu_ratio(lambda: None, lambda: None, top_span=1, bottom_span=1, min_passes=0)
+    calls: list[None] = []
+    with pytest.raises(RuntimeError, match="after 4 passes"):
+        _cpu_ratio(
+            lambda: calls.append(None),
+            lambda: None,
+            top_span=1,
+            bottom_span=1,
+            min_passes=1,
+            max_passes=4,
+            clock=lambda: 0.0,
+        )
+    assert len(calls) == 4, len(calls)
     with pytest.raises(RuntimeError, match="after 4 passes"):
         _cpu_ratio(
             lambda: None,
@@ -983,12 +1010,14 @@ def test_a_full_window_of_hostile_structure_stays_affordable(
 
     **The window must also cost less than :data:`_WINDOW_CPU_CEILING_SECONDS` of thread CPU on its
     least pass**, of its first :data:`_CEILING_PASSES`: an absolute line beside the relative one,
-    so neither bound is dropped. The walks above are a ratio of medians over the same passes. The newest hosted readings
-    of ``[json-deep]`` in this test when this was written are means too: 0.328 s on windows-2025,
+    so neither bound is dropped. A least that read 0 fails it (:func:`_under_the_cpu_ceiling`).
+    The walks above are a ratio of medians over the same passes. The newest hosted readings of
+    ``[json-deep]`` in this test when this was written are means: 0.328 s on windows-2025,
     0.173 s on ubuntu-latest and 0.219 s on windows-2022. The constant's comment gives their run,
     the growth arm's readings beside them, and what the clock's tick can hide. The junit file
-    records the mean as ``top_cpu_seconds``, the least as ``top_least_cpu_seconds``, and the
-    least's margin under the ceiling as ``cpu_margin``."""
+    records the mean as ``top_cpu_seconds``, the least asserted as ``ceiling_least_cpu_seconds``,
+    the least over every pass as ``top_least_cpu_seconds``, and the asserted least's margin under
+    the ceiling as ``cpu_margin``."""
     reading = _window_cost(redact, shape)
     _record(
         record_property,
@@ -1002,15 +1031,28 @@ def test_a_full_window_of_hostile_structure_stays_affordable(
     least = reading.top_least_of_first(_CEILING_PASSES)
     record_property("ceiling_least_cpu_seconds", least)
     record_property("cpu_ceiling_seconds", _WINDOW_CPU_CEILING_SECONDS)
-    # The least can read 0 where load sized a run shorter than a clock tick.
     record_property(
         "cpu_margin", _WINDOW_CPU_CEILING_SECONDS / least if least > 0 else float("nan")
     )
     walks = reading.median_ratio
     assert walks < _WINDOW_BUDGET, f"one window of {shape!r} cost {walks:.1f} yardstick walks"
-    assert least < _WINDOW_CPU_CEILING_SECONDS, (
-        f"one window of {shape!r} cost {least:.3f} s of thread CPU on its least pass"
+    assert _under_the_cpu_ceiling(least), (
+        f"one window of {shape!r} read {least:.3f} s of thread CPU on its least pass"
     )
+
+
+def _under_the_cpu_ceiling(least: float) -> bool:
+    """The window test's ceiling: ``least`` is over 0 and under :data:`_WINDOW_CPU_CEILING_SECONDS`.
+    A least of 0 is a run the clock did not charge, not a cheap window, so it fails."""
+    return 0 < least < _WINDOW_CPU_CEILING_SECONDS
+
+
+def test_the_window_cpu_ceiling_fails_a_zero_reading() -> None:
+    """A least that read 0 fails the window test's ceiling rather than passing it; a least between
+    0 and the line passes."""
+    assert not _under_the_cpu_ceiling(0.0)
+    assert _under_the_cpu_ceiling(_WINDOW_CPU_CEILING_SECONDS / 2)
+    assert not _under_the_cpu_ceiling(_WINDOW_CPU_CEILING_SECONDS)
 
 
 @pytest.mark.filterwarnings(_RECORD_PROPERTY_WARNING)
@@ -1069,7 +1111,8 @@ def test_the_window_cpu_ceiling_fails_a_subject_over_it(
     is in absolute
     seconds and the line can be crossed; :func:`test_a_reading_keeps_its_least_pass_and_its_mean`
     shows it is the least of several passes. It does not show how :func:`redact`'s own cost sits
-    against the line on a given runner; the shape arms record that as ``top_least_cpu_seconds``."""
+    against the line on a given runner; the shape arms record that as
+    ``ceiling_least_cpu_seconds``."""
     reading = _window_cost(_over_the_ceiling, _YARDSTICK_SHAPE, min_passes=1)
     record_property("top_cpu_seconds", reading.top)
     record_property("top_least_cpu_seconds", reading.top_least)
