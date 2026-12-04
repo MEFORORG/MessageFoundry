@@ -327,11 +327,13 @@ spec:
             # - { name: MEFOR_ALERTS_EMAIL_FROM, value: "REPLACE-mefor@example.org" }
             # - { name: MEFOR_ALERTS_EMAIL_TO, value: "REPLACE-mefor-ops@example.org" }
             # Off-box log forwarding: verified TLS to a collector that is not this host (ADR 0200),
-            # on the egress allowlist block_unlisted_outbound requires. Bake the CA and CRL into the
-            # config image under /config, root-owned like the config itself, because the engine
-            # refuses a CA another account could replace. Rebuild the image with a fresh CRL before
-            # the baked one's nextUpdate. Then read the overlay note in docker/README.md,
-            # "Residuals / gotchas".
+            # on the egress allowlist block_unlisted_outbound requires. Mount the CA and CRL from the
+            # mefor-pki Secret at /config/pki (the commented pki volume below, which hides any
+            # /config/pki the image holds), never baked into the image: a
+            # baked file sits on the container's overlay root, which the path check refuses at
+            # enforce for these by-path anchors, while a volume of its own can pass (BACKLOG
+            # #8509). Replace the CRL in the Secret before its nextUpdate. Read the overlay note in
+            # docker/README.md, "Residuals / gotchas".
             # - { name: MEFOR_LOGGING_FORWARD_HOST, value: "REPLACE-siem.example.org" }
             # - { name: MEFOR_LOGGING_FORWARD_PORT, value: "6514" }
             # - { name: MEFOR_LOGGING_FORWARD_PROTOCOL, value: "tls" }
@@ -346,9 +348,10 @@ spec:
             # - { name: MEFOR_SECURITY_ALLOW_KEEPING_TRANSFORM_STATE_INDEFINITELY, value: "true" }
             # The store hop checks revocation: under enforce, a verified Postgres hop with no CRL
             # refuses at store open. Postgres only: a SQL Server store refuses this setting at load.
-            # Every replica reads the same file, so a baked CRL expires on all three at once at its
-            # nextUpdate; replace it before then, with a coordinated rollout (docs/CLOUD-DEPLOYMENT.md
-            # section 4).
+            # Mount it from the same mefor-pki Secret, never baked into the image, as the forwarding
+            # CA above. Every replica reads the same file, so the CRL expires on all three at once at
+            # its nextUpdate; replace it before then, with a coordinated rollout
+            # (docs/CLOUD-DEPLOYMENT.md section 4).
             # - { name: MEFOR_STORE_SSL_CRL_FILE, value: "/config/pki/store-crl.pem" }
             # The log spool (ADR 0200): a writable directory for records the collector has not yet
             # taken. The root file system is read-only and these pods have no PVC, so it is the
@@ -365,6 +368,7 @@ spec:
             - { name: tls, mountPath: /etc/mefor/tls, readOnly: true }   # copy-tls's 0600 copies
             - { name: tmp, mountPath: /tmp }               # writable tmpfs for the read-only root fs
             - { name: log-spool, mountPath: /var/lib/mefor/log-spool }   # the forwarder's spool, above
+            # - { name: pki, mountPath: /config/pki, readOnly: true }   # the CAs and CRLs above
             # NOTE: NO store PVC here — durability is in the external Postgres, the pods are stateless.
           # /health is tokenless and always 200, but the API port opens only once serve's startup
           # (store open, engine.start) has finished: uvicorn runs the lifespan before it binds. So
@@ -406,6 +410,16 @@ spec:
         # full; with the cap above sizeLimit, the kubelet evicts the pod before that.
         - name: log-spool
           emptyDir: { sizeLimit: 1Gi }
+        # The forwarding CA and CRL and the store CRL, from a Secret you create (public material,
+        # so 0444). Not measured on a cluster.
+        # - name: pki
+        #   secret:
+        #     secretName: mefor-pki
+        #     defaultMode: 0444
+        #     items:
+        #       - { key: syslog-ca.pem, path: syslog-ca.pem }
+        #       - { key: syslog-crl.pem, path: syslog-crl.pem }
+        #       - { key: store-crl.pem, path: store-crl.pem }
 #
 # DO NOT add a HorizontalPodAutoscaler to this Deployment. HA replicas are for FAILOVER, not for spreading
 # one partner's inbound load: only the leader processes (active-passive), sticky long-lived MLLP senders
