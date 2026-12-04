@@ -63,8 +63,9 @@ class NodeHarness:
         self.path = path
         #: The arguments of the first run that outlived its bound, once one has.
         self.hung: str | None = None
-        #: The bound on the next run: the cold one until a launch has finished inside its bound.
-        self._bound = RUN_TIMEOUT_S if self._warm(warm_args) else COLD_START_TIMEOUT_S
+        #: True until a launch has finished inside its bound: the next run then gets the cold bound.
+        #: The bound itself is read at launch, so a test can patch either one between runs.
+        self._cold = not self._warm(warm_args)
 
     def _launch(self, args: tuple[str, ...], timeout: float) -> subprocess.CompletedProcess[str]:
         # Node writes UTF-8; the locale default on a Windows runner is cp1252, which cannot decode
@@ -119,7 +120,7 @@ class NodeHarness:
                 pytrace=False,
             )
         try:
-            proc = self._launch(args, self._bound)
+            proc = self._launch(args, COLD_START_TIMEOUT_S if self._cold else RUN_TIMEOUT_S)
         except subprocess.TimeoutExpired as exc:
             self.hung = " ".join(args)
             # Partial output can arrive undecoded, depending on where the timeout fired.
@@ -131,7 +132,7 @@ class NodeHarness:
                 f"app.js may hang, or node stalled. Its stderr so far:\n{stderr}",
                 pytrace=False,
             )
-        self._bound = RUN_TIMEOUT_S
+        self._cold = False
         if proc.returncode != 0:
             pytest.fail(f"node exited {proc.returncode}:\n{proc.stderr}", pytrace=False)
         lines = proc.stdout.strip().splitlines()
