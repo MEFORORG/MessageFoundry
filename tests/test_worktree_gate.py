@@ -15,7 +15,6 @@ on the deny/allow decision, so the contract under test is the one Claude Code ac
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import functools
 import json
@@ -1359,8 +1358,8 @@ def test_a_config_write_to_a_disarm_key_still_denies(
 GIT_TIMEOUT_S = 150
 
 
-def _git(where: Path, *args: str) -> None:
-    """Run ``git`` in ``where``; a stall or a non-zero exit fails with a message naming the call.
+def _git(where: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run ``git`` in ``where``; a stall, or with ``check`` a non-zero exit, fails naming the call.
 
     Popen rather than ``subprocess.run(timeout=)``: after its timeout, ``run`` kills only the direct
     child and then reads the pipes with NO bound, so on Windows a grandchild still holding them (the
@@ -1373,24 +1372,38 @@ def _git(where: Path, *args: str) -> None:
         ["git", *args], cwd=where, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
     try:
-        _, stderr = proc.communicate(timeout=GIT_TIMEOUT_S)
+        out, err = proc.communicate(timeout=GIT_TIMEOUT_S)
     except subprocess.TimeoutExpired as exc:
         if sys.platform == "win32":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=30
-            )
+            # Guarded as scripts/codex/bridge.py guards it: a taskkill that fails or stalls in the
+            # same runner-wide stall must not skip the kill below or replace the label.
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as kill_failure:
+                print(f"taskkill failed for {call}: {kill_failure!r}", file=sys.stderr)
         proc.kill()
-        # The label below is the point; a pipe a stray grandchild still holds is not.
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.communicate(timeout=10)
+        # Whatever git wrote before the kill names what it was blocked on (a lock, a prompt, a hook).
+        partial: bytes | str | None = exc.stderr
+        try:
+            partial = proc.communicate(timeout=10)[1] or partial
+        except subprocess.TimeoutExpired:
+            print(f"{call}: a descendant still holds its pipes after the kill", file=sys.stderr)
+        if isinstance(partial, bytes):
+            partial = partial.decode(errors="replace")
         raise AssertionError(
             f"GIT SPAWN STALLED: {call} did not return in {GIT_TIMEOUT_S}s. A git process that "
-            "never returned, NOT a gate verdict: no gate logic ran."
+            "never returned, NOT a gate verdict: no gate logic ran.\n"
+            f"GIT STDERR before the kill: {partial!r}"
         ) from exc
-    if proc.returncode != 0:
-        raise AssertionError(
-            f"{call} exited {proc.returncode}: {stderr.decode(errors='replace').strip()}"
-        )
+    stdout, stderr = out.decode(errors="replace"), err.decode(errors="replace")
+    if check and proc.returncode != 0:
+        raise AssertionError(f"{call} exited {proc.returncode}: {stderr.strip()}")
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
 
 def _committed_repo(where: Path) -> Callable[..., None]:
@@ -1453,13 +1466,14 @@ _HIJACK_NAMES = ("GateRepo", "GateRepo-mine", "GateRepo-victim")
 def _hijack_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The hijack layout built ONCE per module; ``hijack_repo`` copies it rather than rebuilding it.
 
-    Building it is ten ``git`` spawns, and 70 collected items use it. On the windows-2025 harness leg
+    Building it is eleven ``git`` spawns, and 70 collected items use it. On the windows-2025 harness leg
     the eight-spawn per-test build this replaced measured 18.24s for one test during a runner-wide
     stall (main run 47213267249), charged to the same 120s per-test budget as the two gate launches
     that followed, and the worker was killed. A copy plus one ``git worktree repair`` is one spawn.
 
     The same copy-then-repair shape, with the same admin-direction post-condition, is
-    ``tests/test_worktree_prune_merged.py``'s ``_clone``; it already runs on every CI leg's git.
+    ``tests/test_worktree_prune_merged.py``'s ``_clone``. That file is Windows-only, so the copy and
+    repair had never run on ubuntu's git before this fixture: the ubuntu harness leg is its first run.
     """
     root = tmp_path_factory.mktemp("hijack-template")
     primary, mine, victim = (root / name for name in _HIJACK_NAMES)
@@ -2356,9 +2370,7 @@ def test_a_double_dash_onto_a_branch_live_elsewhere_is_left_to_git(
     `new.ps1 -Branch main` that dies with "already checked out"."""
     cmd = f'git -C "{hijack_repo.victim}" {tail}'
     assert run_gate(bash(cmd, cwd=hijack_repo.mine), hijack_repos_file) is None
-    refused = subprocess.run(
-        ["git", "-C", str(hijack_repo.victim), *tail.split()], capture_output=True, text=True
-    )
+    refused = _git(hijack_repo.victim, *tail.split(), check=False)
     assert refused.returncode != 0 and "already" in refused.stderr, refused.stderr
 
 
@@ -2378,14 +2390,7 @@ def test_git_switch_reads_a_double_dash_as_ending_options(tmp_path: Path) -> Non
     git = _committed_repo(repo)
     git("branch", "free")
     git("switch", "-q", "--", "free")
-    head = subprocess.run(
-        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert head.stdout.strip() == "free"
+    assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "free"
 
 
 @_two_launch_budget
