@@ -306,9 +306,14 @@ _IIS_HEADING = "### IIS + Application Request Routing (ARR)"
 _SCHANNEL_FOREACH_RE = re.compile(
     r"foreach \(\$proto in (?P<protocols>[^)]*)\)\s*\{(?P<body>.*?)^\}", re.DOTALL | re.MULTILINE
 )
-#: The SChannel/CNG spelling of each OpenSSL group name in ``APPROVED_KEX_GROUPS``. The registry
-#: policy value takes CNG names, so the two lists can only be compared through this mapping.
-_CNG_GROUP_NAMES = {"X25519": "curve25519", "secp384r1": "NistP384", "secp256r1": "NistP256"}
+#: The SChannel/CNG spelling of each classical OpenSSL group name in ``APPROVED_KEX_GROUPS``. The
+#: registry policy value takes CNG names, so the two lists can only be compared through this mapping.
+_CNG_GROUP_NAMES = {"secp384r1": "NistP384", "secp256r1": "NistP256", "secp521r1": "NistP521"}
+#: Approved groups the IIS fence is NOT held to: the hybrid ML-KEM groups (BACKLOG #8724). The
+#: ``EccCurves`` policy value is a list of CNG curve names, and no CNG name for these hybrids is
+#: established here, so the fence pins the classical groups only, in the engine's order. A new
+#: approved group must be added to one of these two tables, or the IIS test fails naming it.
+_NO_CNG_NAME = frozenset({"SecP384r1MLKEM1024", "X25519MLKEM768"})
 #: The machine-global SSL policy key the key-exchange groups are written to. Absent on a host with no
 #: "SSL Cipher Suite Order" GPO — which is why the procedure has to create it before writing.
 _SSL_POLICY_KEY = r"HKLM:\SOFTWARE\Policies\Microsoft\Cryptography\Configuration\SSL\00010002"
@@ -482,14 +487,22 @@ def test_iis_kex_group_pinning_cannot_silently_no_op() -> None:
 
 
 def test_iis_section_pins_the_engines_approved_kex_groups() -> None:
-    """The CNG curve names must be exactly ``APPROVED_KEX_GROUPS``, in the engine's own order."""
-    from messagefoundry.config.tls_policy import APPROVED_KEX_GROUPS
+    """The CNG curve names must be exactly the classical groups of ``APPROVED_KEX_GROUPS``, in the
+    engine's own order. The list is read through ``APPROVED_KEX_GROUP_NAMES``: the constant itself
+    is an OpenSSL 3.5 group list with ``/`` tuples and ``*`` markers, not a ``:``-separated list."""
+    from messagefoundry.config.tls_policy import APPROVED_KEX_GROUP_NAMES, APPROVED_KEX_GROUPS
 
+    known = _CNG_GROUP_NAMES.keys() | _NO_CNG_NAME
+    unmapped = [g for g in APPROVED_KEX_GROUP_NAMES if g not in known]
+    assert not unmapped, (
+        f"approved group(s) {unmapped} have no entry in _CNG_GROUP_NAMES or _NO_CNG_NAME, so this "
+        f"test cannot say what the IIS fence should pin for them"
+    )
     section = _section(_IIS_HEADING)
     match = re.search(r"-Name 'EccCurves'.*?-Value @\((?P<groups>[^)]*)\)", section, re.DOTALL)
     assert match is not None, "the IIS/ARR section's EccCurves write names no -Value @(...) list"
     curves = re.findall(r"'([^']+)'", match.group("groups"))
-    expected = [_CNG_GROUP_NAMES[g] for g in APPROVED_KEX_GROUPS.split(":")]
+    expected = [_CNG_GROUP_NAMES[g] for g in APPROVED_KEX_GROUP_NAMES if g in _CNG_GROUP_NAMES]
     assert curves == expected, (
         f"the IIS/ARR fence pins key-exchange groups {curves} but the engine pins "
         f"{APPROVED_KEX_GROUPS!r} on its own contexts, which is {expected} in SChannel's CNG names "
