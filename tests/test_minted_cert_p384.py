@@ -89,8 +89,15 @@ def test_the_apiclient_handshakes_with_the_minted_p384_certificate(
     tmp_path: Path, version: ssl.TLSVersion, wanted: str
 ) -> None:
     served, cert_pem = _write_minted(tmp_path / "served")
+    # The API floor defaults to 1.3 (BACKLOG #8725), so the TLS 1.2 arm sets the operator's "1.2"
+    # floor explicitly; the 1.3 arm keeps the default.
+    floor = "1.2" if version is ssl.TLSVersion.TLSv1_2 else ApiSettings().tls_min_version
     engine = build_api_ssl_context(
-        ApiSettings(tls_cert_file=str(served / "cert.pem"), tls_key_file=str(served / "key.pem"))
+        ApiSettings(
+            tls_cert_file=str(served / "cert.pem"),
+            tls_key_file=str(served / "key.pem"),
+            tls_min_version=floor,
+        )
     )
     # The apiclient's own context, pinned to the minted certificate as `--cacert` pins it, with
     # its hostname check on: a verify failure or a refused signature scheme fails the handshake.

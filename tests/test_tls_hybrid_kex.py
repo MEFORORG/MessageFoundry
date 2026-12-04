@@ -125,6 +125,16 @@ def api_ctx(tmp_path: Path) -> ssl.SSLContext:
     return build_api_ssl_context(ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key)))
 
 
+@pytest.fixture
+def api_ctx_tls12(tmp_path: Path) -> ssl.SSLContext:
+    """The same context at the operator's ``"1.2"`` floor. The default floor is 1.3
+    (BACKLOG #8725), which refuses the TLS 1.2 hellos the certificate-curve tests below need."""
+    cert, key = _self_signed(tmp_path)
+    return build_api_ssl_context(
+        ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key), tls_min_version="1.2")
+    )
+
+
 @needs_mlkem
 def test_the_api_context_negotiates_the_browser_hybrid(api_ctx: ssl.SSLContext) -> None:
     """A client offering ONLY ``X25519MLKEM768`` gets it: post-quantum key exchange on the API hop.
@@ -228,11 +238,11 @@ def _ec_pair(tmp_path: Path, curve: ec.EllipticCurve, name: str) -> tuple[Path, 
     ("groups", "accepted"), [(APPROVED_KEX_GROUPS, True), (_WITHOUT_P256, False)]
 )
 def test_a_pinned_tls12_client_reaches_a_p256_certificate_server(
-    api_ctx: ssl.SSLContext, groups: str, accepted: bool
+    api_ctx_tls12: ssl.SSLContext, groups: str, accepted: bool
 ) -> None:
     """The engine as CLIENT under the pin, to a server with a P-256 ECDSA certificate (the real API
-    context, whose test certificate is P-256)."""
-    out, server_err = _dial(api_ctx, groups, version="-tls1_2")
+    context at the "1.2" floor, whose test certificate is P-256)."""
+    out, server_err = _dial(api_ctx_tls12, groups, version="-tls1_2")
     if accepted:
         assert server_err is None, f"refused at TLS 1.2: {server_err!r}\n{out}"
     else:
