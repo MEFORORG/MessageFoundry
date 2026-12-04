@@ -613,3 +613,45 @@ def test_an_exit_2_names_the_step_that_failed(
     assert step in err
     if broken != "runs":
         assert "runs query" not in err
+
+
+# --- the Lander's second hold on PR 3625 ------------------------------------------------------------
+
+
+def test_removals_with_no_merged_reason_at_all_are_incomplete() -> None:
+    """Hold 2 item 1. If GitHub renamed the 'merged' reason, every merge would read as an
+    ejection. A window that reads removals but not one 'merged' is named under UNREAD."""
+    source = FakeSource(
+        [_run(1, 100, "success")],
+        {100: [_removal("2026-11-21T10:30:00Z", "MERGED_INTO_BASE")]},
+    )
+    r = _report(source)
+    assert r.unread["merged reason"]
+    assert mod.main(["--since", "2026-11-20"], source=source, now=UNTIL) == 3
+
+
+def test_a_window_with_a_merged_removal_passes_the_floor() -> None:
+    """The asymmetry for hold 2 item 1: one 'merged' removal is enough, and no removals at all
+    is not this gap."""
+    merged = FakeSource(
+        [_run(1, 100, "success")], {100: [_removal("2026-11-21T10:30:00Z", "merged")]}
+    )
+    assert "merged reason" not in _report(merged).unread
+    assert "merged reason" not in _report(FakeSource([_run(1, 100, "success")], {100: []})).unread
+
+
+def test_a_run_whose_id_is_not_an_integer_is_unread_and_incomplete() -> None:
+    """Hold 2 item 2. A run with an id that is not an integer cannot be read for jobs, and two
+    such runs would collapse into one; it is named under UNREAD and the run exits INCOMPLETE."""
+    odd = _run(2, 100, "failure", "2026-11-21T10:00:00Z")
+    odd["id"] = "x-not-an-int"
+    source = FakeSource(
+        [_run(1, 101, "success"), odd],
+        {
+            100: [_removal("2026-11-21T10:30:00Z")],
+            101: [_removal("2026-11-21T10:30:00Z", "merged")],
+        },
+    )
+    r = _report(source)
+    assert r.unread["run id"]
+    assert mod.main(["--since", "2026-11-20"], source=source, now=UNTIL) == 3

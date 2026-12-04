@@ -47,8 +47,10 @@ the diff only when that row's own test file is in the diff; a ``[no test id]`` r
 NOTHING UNREAD IS DROPPED. Each thing it could not read is counted and named under UNREAD,
 including at least a truncated day, a queue ref that does not parse, a run with no readable time,
 a timeline, a jobs list, a failed run with no job to blame, a job log, a log whose pytest summary
-reported a failure that no entry parsed to a test id, a PR's file list, and a window in which no
-merge_group run was read at all. An ejection with no linked run is kept, listed with no run. Gaps
+reported a failure that no entry parsed to a test id, a PR's file list, a window in which no
+merge_group run was read at all, a run whose id is not an integer, and a window whose removals
+include not one with reason ``merged`` (the reason may have changed, which would make every merge
+read as an ejection). An ejection with no linked run is kept, listed with no run. Gaps
 it cannot see are not counted: see KNOWN LIMITS.
 
 KNOWN LIMITS. At least these:
@@ -71,8 +73,9 @@ WHICH GITHUB TEXT IS PRINTED ESCAPED. In the text report, the removal reason, th
 conclusion, job and step names, test ids and ranking keys pass through :func:`escape`: control
 characters, non-ASCII and backslashes become escapes, and long values are cut. ``--json`` output
 relies on ``json.dumps``' ASCII escaping. Not escaped: the UNREAD names, built by this script
-from the window's bounds and the run, job and PR ids the API returned, and the stderr
-diagnostics, which carry gh's own error text cut to 300 characters.
+from the window's bounds and the run, job and PR ids the API returned (a run id that is not an
+integer is the one value in them passed through :func:`escape`), and the stderr diagnostics,
+which carry gh's own error text cut to 300 characters.
 
 USAGE
     python scripts/ci/queue_ejections.py                 # last 14 days, gh's auth and repo
@@ -658,7 +661,12 @@ def count(source: Source, since: datetime, until: datetime) -> Report:
         if total > len(got):
             report.note("runs query truncated", f"{created} ({len(got)} of {total})")
         for run in got:
-            runs[run.get("id")] = run
+            run_id = run.get("id")
+            # A run with no integer id cannot be read for jobs, and two would share one key.
+            if not isinstance(run_id, int) or isinstance(run_id, bool):
+                report.note("run id", f"a run in {created} with id {escape(repr(run_id), 40)}")
+                continue
+            runs[run_id] = run
     if not runs:
         # Nothing was measured: never a clean "0 of 0".
         report.note(
@@ -712,6 +720,14 @@ def count(source: Source, since: datetime, until: datetime) -> Report:
             if not is_merge(removal.reason):
                 report.ejections.append(_eject(source, removal, by_pr[pr], previous, report))
             previous = at
+    if report.removals and not any(is_merge(r.reason) for r in report.removals):
+        # Every PR that merges through the queue leaves a 'merged' removal. None at all means
+        # the reason may have changed, and every merge would then read as an ejection.
+        report.note(
+            "merged reason",
+            f"{len(report.removals)} removal(s) in the window and none with reason "
+            f"'{MERGED_REASON}'",
+        )
     return report
 
 
