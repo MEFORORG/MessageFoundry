@@ -2,8 +2,9 @@
 
 Pass this file to the `code-review` skill with the diff. Name it as an instruction to read it, not
 as a bare path, or the skill reviews this file instead of the diff. Each rule is a judgement call
-that no linter, type checker, test or hook makes for you. Read each rule's source for the
-reasoning; this sheet does not repeat it.
+that no linter, type checker, test or hook makes for you. Each one says what a violation looks like
+in a diff and where its source of record is. Read each rule's source for the reasoning; this sheet
+does not repeat it.
 
 Cite the rule number in a finding, for example "R5: full body logged at INFO".
 
@@ -127,9 +128,7 @@ and unallocated `#N` citations ([CLAUDE.md](../CLAUDE.md) section 5).
 
 ## Reviewing
 
-**R24. A refused probe ends that probe.** A review follows korus `roles/COMMON.md`, *A refusal stops the act: Q1 and Q3*, and korus `roles/LANDER.md`, *Work a refusal touched*, at korus `origin/main`; where they differ from this sheet, they win.
-Flag any finding or QA line resting on output of a refused probe, a workaround, or an agent that met a refusal: none is proof of code review until a fresh review runs.
-Report each refusal met, as it happens and in the closing text, with its time, its kind and whether the agent stopped, and with no refused command text or output. Source: korus `roles/COMMON.md` (owner ruling 2026-11-30), the playbook [CLAUDE.md](../CLAUDE.md) section 5 tells every seat to read.
+**R24. Refusals during a review.** R24 governs the reviewer's own conduct and QA lines, not the diff. Apply korus `roles/COMMON.md`, *A refusal stops the act: Q1 and Q3*, and korus `roles/LANDER.md`, *Work a refusal touched*, in full, as they stand at korus `origin/main`; this rule does not restate them, and a brief or seat rule that stops work at any refusal wins over both. Report each refusal you or any agent you start meets, or say there were none. Source: korus `roles/COMMON.md` and `roles/LANDER.md`, the korus playbooks [CLAUDE.md](../CLAUDE.md) section 5 names.
 
 ## Enforced on CI -- do not duplicate these exact slices
 
