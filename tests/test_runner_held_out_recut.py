@@ -19,7 +19,10 @@ Deliberately ASCII-only: pytest echoes a failing body to a cp1252 console on Win
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -50,10 +53,13 @@ class _FailingSource:
 
     def __init__(self) -> None:
         self.fail = True
+        self.cancel = False
         self.calls = 0
 
     async def stop(self) -> None:
         self.calls += 1
+        if self.cancel:
+            raise asyncio.CancelledError
         if self.fail:
             raise OSError("port release failed")
 
@@ -200,6 +206,95 @@ async def test_a_failed_per_connection_stop_is_recorded_failed_through_a_reload(
         await runner.reload()
         assert not runner.inbound_running("IB")
         assert runner.inbound_failed("IB") is not None  # it still shows, after the reload
+    finally:
+        stuck.fail = False
+        await runner.stop()
+        await real.stop()
+
+
+async def test_a_passive_park_unbinds_the_rest_past_a_held_out_stop_that_keeps_failing(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Hold 2485ee2 item 1: a failed activation's park runs on a box that is passive again, so a
+    stop that fails there must not leave the later inbounds bound."""
+    runner = _runner(store, tmp_path, "IA", "IB")
+    stuck = await _start_with_held_out(runner, "IA")
+    assert runner.inbound_running("IB")
+    try:
+        with pytest.raises(OSError, match="port release failed"):
+            await runner.park_intake(Priority.CRITICAL, unbind_past_failure=True)
+        assert stuck.calls >= 2
+        assert not runner.inbound_running("IB")
+    finally:
+        stuck.fail = False
+        await runner.stop()
+
+
+async def _held_out_by_a_failed_stop(
+    runner: RegistryRunner,
+) -> tuple[_FailingSource, Any]:
+    await runner.start()
+    real = runner._sources["IB"]
+    stuck = _FailingSource()
+    runner._sources["IB"] = stuck  # type: ignore[assignment]
+    return stuck, real
+
+
+async def test_the_held_out_record_names_a_remedy_that_works(
+    store: MessageStore, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Hold 2485ee2 item 2: the record's line said 'reload or restart it', and a reload does
+    nothing for a held-out inbound."""
+    runner = _runner(store, tmp_path, "IB")
+    stuck, real = await _held_out_by_a_failed_stop(runner)
+    try:
+        with (
+            caplog.at_level(logging.ERROR, logger="messagefoundry.pipeline.wiring_runner"),
+            pytest.raises(OSError, match="port release failed"),
+        ):
+            await runner.stop_inbound("IB")
+        lines = [r.getMessage() for r in caplog.records if "'IB'" in r.getMessage()]
+        assert lines and not any("reload" in line for line in lines)
+        assert any("restart it" in line for line in lines)
+    finally:
+        stuck.fail = False
+        await runner.stop()
+        await real.stop()
+
+
+async def test_a_stop_cut_by_a_cancel_is_recorded_failed(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Hold 2485ee2 item 3: a cut stop was held out with no record, and the not-started and
+    not-deployed reload skips never recorded it."""
+    runner = _runner(store, tmp_path, "IB")
+    stuck, real = await _held_out_by_a_failed_stop(runner)
+    stuck.cancel = True
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await runner.stop_inbound("IB")
+        assert not runner.inbound_running("IB")
+        assert runner.inbound_failed("IB") is not None
+    finally:
+        stuck.cancel = False
+        stuck.fail = False
+        await runner.stop()
+        await real.stop()
+
+
+async def test_a_retried_stop_that_succeeds_clears_the_held_out_record(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Hold 2485ee2 item 4: the status kept reading failed after the retried stop went through."""
+    runner = _runner(store, tmp_path, "IB")
+    stuck, real = await _held_out_by_a_failed_stop(runner)
+    try:
+        with pytest.raises(OSError, match="port release failed"):
+            await runner.stop_inbound("IB")
+        assert runner.inbound_failed("IB") is not None
+        stuck.fail = False
+        await runner.stop_inbound("IB")
+        assert runner.inbound_failed("IB") is None
     finally:
         stuck.fail = False
         await runner.stop()

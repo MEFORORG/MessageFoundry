@@ -1567,12 +1567,14 @@ released, and logs it; the start failure is raised.
 per-connection stop or restart whose stop fails holds that inbound out and re-raises the stop's
 own error. It is recorded failed with its `connection_stopped` alert, once while the record
 stands, and a reload, which does not bind over it, keeps that record; a stop cut by a cancel is
-held out with no record until a reload, or a reload's rollback, records it. The #122 log-write
-halt, and the unbind at a start into an unwritable log, retry the stop of a held-out inbound with
-the rest. A DR release (`park_intake`) stops the held-out inbounds it parks along with the running
+held out and recorded the same way. Its line names the remedy that works, a stop or restart of
+that inbound, and a retried stop that succeeds clears the record. The #122 log-write halt, and
+the unbind at a start into an unwritable log, retry the stop of a held-out inbound with the
+rest. A DR release (`park_intake`) stops the held-out inbounds it parks along with the running
 ones and, as before, ends at the first stop that fails, with the parks written; a box that stays
-active keeps its later inbounds bound. A reload that fails or is cancelled does not rebind a
-held-out inbound in its rollback, so that inbound stays down until a retried stop of it succeeds,
+active keeps its later inbounds bound. A failed activation's park runs on a box that is passive
+again, so it goes on past a failed stop and raises the first failure once every stop is tried.
+A reload that fails or is cancelled does not rebind a held-out inbound in its rollback, so that inbound stays down until a retried stop of it succeeds,
 through a stop or a restart of that inbound; a restart then binds it. **The DEMOTE teardown still
 forgets one:** `_stop_sources_demote` logs a stop that fails and the teardown then clears the
 sources, so a re-promotion can bind over a listener whose demotion stop failed. A start of a

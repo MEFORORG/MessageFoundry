@@ -1435,7 +1435,7 @@ class Engine:
                 # attempt opened are closed too, as after a release. A second cancellation
                 # stops this, which is the caller insisting, as in the runner's reload rollback.
                 try:
-                    await rr.park_intake(standby, keep=listening)
+                    await rr.park_intake(standby, keep=listening, unbind_past_failure=True)
                 except Exception:
                     log.exception(
                         "DR activation failed, and unbinding the listeners it had bound failed "

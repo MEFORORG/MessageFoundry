@@ -4599,7 +4599,13 @@ class RegistryRunner:
                 return None
         return tuple(dirs)
 
-    async def park_intake(self, standby: Priority, *, keep: frozenset[str] = frozenset()) -> None:
+    async def park_intake(
+        self,
+        standby: Priority,
+        *,
+        keep: frozenset[str] = frozenset(),
+        unbind_past_failure: bool = False,
+    ) -> None:
         """Make this box a passive standby for intake and unbind every inbound, in one span of the
         reload lock, for ``POST /dr/release`` (vault BACKLOG #3140). The DR threshold is kept, so
         the outbounds the profile parks hold their rows through the drain. Run again after the
@@ -4611,19 +4617,33 @@ class RegistryRunner:
         of them against the profile.
 
         ``keep`` names inbounds to leave bound. A failed activation passes the ones that were
-        listening before it began, which an operator had started (vault BACKLOG #3263)."""
+        listening before it began, which an operator had started (vault BACKLOG #3263).
+
+        A stop that fails ends a release there, as before: the box then stays active, so the later
+        inbounds stay bound rather than refuse all intake. ``unbind_past_failure`` is for a box
+        that is passive again, as after a failed activation, which must answer on nothing: the
+        stops go on past a failure, and the first failure is raised once all are tried (BACKLOG
+        #4684)."""
         async with self._reload_lock:
             self.set_dr_threshold(self._dr_threshold, standby=standby)
             # A held-out source (BACKLOG #4684) may still be live, so it is stopped and marked too.
             stopping = frozenset(self._sources).union(self._held_out_sources) - keep
-            # A stop that fails ends the release there, as before: the box then stays active, so
-            # the later inbounds stay bound rather than refuse all intake.
+            failed: Exception | None = None
             try:
                 for name in list(self.registry.inbound):
-                    if name not in keep:
+                    if name in keep:
+                        continue
+                    try:
                         await self._stop_inbound_unsafe(name)
+                    except Exception as exc:
+                        if not unbind_past_failure:
+                            raise
+                        if failed is None:
+                            failed = exc
             finally:
                 self._rewrite_inbound_parks(stopping)
+            if failed is not None:
+                raise failed
 
     def _dr_filters_out(self, name: str, declared: Priority | None, *, kind: Direction) -> bool:
         """Whether the DR run-profile parks this connection (its resolved tier is below the threshold).
@@ -6656,21 +6676,23 @@ class RegistryRunner:
         A stop that fails holds the source out (BACKLOG #4684) rather than forget it, since its
         listener or poller may still be live, and re-raises the stop's own error. It is recorded
         failed (ADR 0031) with its ``connection_stopped`` alert, once while the record stands, so
-        its status shows it and a reload, which does not bind over it, keeps that record. A held-out
-        source has its stop retried here, and is released only once that stop succeeds. A cut stop
-        is held out too, with no record, and the cancel goes on unchanged."""
+        its status shows it and a reload, which does not bind over it, keeps that record. A stop cut
+        by a cancel is held out and recorded the same way, and the cancel goes on unchanged. A
+        held-out source has its stop retried here, and is released only once that stop succeeds,
+        which clears its failed record."""
         source = self._sources.pop(name, None)
+        held = source is None
         if source is None:
             source = self._held_out_sources.get(name)
             if source is None:
                 return
         try:
             await source.stop()
-        except Exception:
+        except BaseException:
             self._held_out_sources[name] = source
             if ("inbound", name) not in self._failed:
                 # The text, not the stop's own error, which may quote a partner's file name; the
-                # caller gets that error.
+                # caller gets that error, or the cancel.
                 self._record_failed(
                     name,
                     RuntimeError(
@@ -6680,10 +6702,9 @@ class RegistryRunner:
                     kind="inbound",
                 )
             raise
-        except BaseException:
-            self._held_out_sources[name] = source
-            raise
         self._held_out_sources.pop(name, None)
+        if held:
+            self._failed.pop(("inbound", name), None)
 
     def _record_failed(
         self, name: str, exc: BaseException, *, kind: Direction, store_fault: bool | None = None
@@ -6711,12 +6732,13 @@ class RegistryRunner:
             self._anchor_refused.pop((kind, name), None)
         # Stored before the alert fires, so a sink reads it.
         self._failed[(kind, name)] = FailedLine(reason, store_fault)
+        if kind == "inbound" and name in self._held_out_sources:
+            # A reload does not bind over a held-out source (BACKLOG #4684), so it is no remedy.
+            recovery = "stop or restart it, which retries its stop"
+        else:
+            recovery = "reload or restart it" if kind == "inbound" else "reload"
         self._log_and_alert_start_failure(
-            f"{kind} connection {name!r}",
-            name,
-            "reload or restart it" if kind == "inbound" else "reload",
-            reason,
-            exc,
+            f"{kind} connection {name!r}", name, recovery, reason, exc
         )
 
     def _log_and_alert_start_failure(
