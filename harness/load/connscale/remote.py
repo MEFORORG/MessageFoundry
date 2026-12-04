@@ -367,7 +367,7 @@ async def run_connscale_remote(
             _sample_loop(poller, _POLL_INTERVAL_S, sampler_stop, samples)
         )
         loop = asyncio.get_running_loop()
-        hold_begin = await poller.sample_once()
+        hold_begin = await poller.read_once()  # not queued behind the sampler
         hold_started = loop.time()
         hold_start_iso = _now_iso()
         hold_tasks = [
@@ -382,7 +382,7 @@ async def run_connscale_remote(
             for driver in drivers
         ]
         await asyncio.gather(*hold_tasks)
-        hold_end = await poller.sample_once()
+        hold_end = await poller.read_once()  # not queued behind the sampler
         hold_elapsed_s = loop.time() - hold_started
 
         sampler_stop.set()

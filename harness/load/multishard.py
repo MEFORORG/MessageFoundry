@@ -586,7 +586,7 @@ async def _run_one_step(
         # the hold — the WS-B N=8 record printed 857/s for a ~230-240/s steady state because the
         # numerator's window was 341s against a 60s divisor (WS_B_REPORT.md, REVISED 2026-07-02).
         loop = asyncio.get_running_loop()
-        hold_begin = await poller.sample_once()
+        hold_begin = await poller.read_once()  # not queued behind the sampler
         hold_started = loop.time()
         hold_start_iso = _now_iso()
         hold_tasks = [
@@ -601,7 +601,7 @@ async def _run_one_step(
             for driver in drivers
         ]
         await asyncio.gather(*hold_tasks)
-        hold_end = await poller.sample_once()
+        hold_end = await poller.read_once()  # not queued behind the sampler
         hold_elapsed_s = loop.time() - hold_started
 
         # Stop offering everywhere; then drain the aggregate pipeline; final reconcile.

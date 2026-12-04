@@ -97,6 +97,9 @@ def _install_remote_fakes(monkeypatch: pytest.MonkeyPatch) -> types.SimpleNamesp
         async def sample_once(self) -> Any:
             return None
 
+        async def read_once(self) -> Any:
+            return None
+
         async def await_drain(self, *, timeout: float, interval: float) -> float | None:
             return None  # skips sample_until_reconciled; final = sample_once() = None
 

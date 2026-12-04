@@ -933,10 +933,11 @@ def _counter_reset(poller: EnginePoller) -> str | None:
     reads shrinks both alike. A fake sample without those stamps falls back to the stamp gap.
 
     At least these are still missed or misread: a restart that drew its old id again with an
-    uptime past that window, or straddling two samples whose reads overlapped; a restart of one
-    engine shard that drew its old id again while the summed counters and max uptime kept rising;
-    a clock step that lands inside a ``/status`` request and is larger than the engine's age; and
-    any step on a remote engine's own host larger than its age."""
+    uptime past that window; one that drew its old id again in the pair after a sample read 0.0
+    (the uptime test skips that pair); a restart of one engine shard that drew its old id again
+    while the summed counters and max uptime kept rising; a clock step that lands inside a
+    ``/status`` request and is larger than the engine's age; and any step on a remote engine's
+    own host larger than its age."""
     for prev, cur in pairwise(poller.samples):
         if prev.pids and cur.pids and prev.pids != cur.pids:
             return (

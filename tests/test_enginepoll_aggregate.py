@@ -407,7 +407,7 @@ def test_overlapping_sample_requests_are_stored_in_request_order() -> None:
         second = asyncio.create_task(poller.sample_once())
         # Unserialised, the second read starts and is stored now; serialised, it cannot start
         # until the first is done, so this wait runs out instead.
-        await loop.run_in_executor(None, second_entered.wait, 0.5)
+        await loop.run_in_executor(None, second_entered.wait, 0.15)
         await asyncio.sleep(0.05)
         release_first.set()
         await asyncio.gather(first, second)
@@ -416,6 +416,54 @@ def test_overlapping_sample_requests_are_stored_in_request_order() -> None:
 
     assert [s.read for s in poller.samples] == [1, 2]
     assert _counter_reset(poller) is None
+
+
+def test_a_hold_end_bracket_is_not_queued_behind_a_slow_sampler_read() -> None:
+    """connscale/remote.py and multishard.py read a hold's end bracket while their sampler task
+    may have a read in flight. Forced here: the sampler's read is held for 0.3 s after the hold
+    ends. ``read_once`` takes the bracket at once. The control arm is the bracket as c6a25e72
+    took it, through ``sample_once``: it queued behind the slow read, so the counters were read
+    after the hold and the idle wait sat inside the rate window. Mutation: take the bracket
+    through ``sample_once``. Red: the bracket waits about 0.3 s."""
+    import threading
+
+    poller = EnginePoller(["http://shard-a"], None, origin=time.perf_counter())
+    # The reads arrive as: sampler (slow), bracket, sampler (slow), bracket.
+    slow_reads = iter([0, None, 1, None])
+    gates = [threading.Event(), threading.Event()]
+    entered = [threading.Event(), threading.Event()]
+    reads_lock = threading.Lock()
+
+    def fake_sample_sync() -> EngineSample:
+        with reads_lock:
+            slow = next(slow_reads)
+        if slow is not None:
+            entered[slow].set()
+            gates[slow].wait(timeout=5.0)
+        return replace(_ZERO_SAMPLE, uptime_s=100.0, pids=(7,))
+
+    poller._sample_sync = fake_sample_sync  # type: ignore[method-assign]
+
+    async def bracket_wait(slow: int, take: Any) -> float:
+        loop = asyncio.get_running_loop()
+        sampler = asyncio.create_task(poller.sample_once())
+        assert await loop.run_in_executor(None, entered[slow].wait, 5.0)
+        loop.call_later(0.3, gates[slow].set)
+        started = loop.time()
+        await take()  # the caller's end bracket, then its hold_elapsed_s stamp
+        waited = loop.time() - started
+        await sampler
+        return waited
+
+    async def run() -> tuple[float, float]:
+        fixed = await bracket_wait(0, poller.read_once)
+        queued = await bracket_wait(1, poller.sample_once)
+        return fixed, queued
+
+    fixed, queued = asyncio.run(run())
+
+    assert queued >= 0.25, f"control: the queued bracket should wait out the slow read ({queued})"
+    assert fixed < 0.15, f"the end bracket waited {fixed:.3f}s behind the sampler's read"
 
 
 def test_one_unreachable_shard_skips_the_whole_sample(monkeypatch: pytest.MonkeyPatch) -> None:

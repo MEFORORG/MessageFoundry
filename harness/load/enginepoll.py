@@ -971,6 +971,16 @@ class EnginePoller:
                 self._samples.append(sample)
         return sample
 
+    async def read_once(self) -> EngineSample | None:
+        """Take one sample NOW, without storing it and without waiting for a sample in flight.
+
+        For a reading that must be taken at a given instant, such as the begin and end of a
+        hold. Queued behind :meth:`sample_once`, a hold's end bracket waited out the sampler's
+        read in flight, so it read the counters after the hold had ended, and the idle wait fell
+        inside the rate window and pulled the rate down. Not stored, so :attr:`samples` stays in
+        request order for the restart detector."""
+        return await asyncio.get_running_loop().run_in_executor(None, self._sample_sync)
+
     def _sample_lock_for(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
         # One lock per event loop: a poller can outlive the loop that first used it (a test that
         # calls asyncio.run twice), and an asyncio.Lock stays bound to the loop it first waited on.
