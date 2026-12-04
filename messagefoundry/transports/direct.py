@@ -532,10 +532,11 @@ def _address_binding_problem(
     # A cert with no subjectAltName names nothing. Never stand in an empty SubjectAlternativeName:
     # cryptography 51 refuses to construct one, which replaced this refusal with its own text.
     names = _extension(cert, x509.SubjectAlternativeName, setting)
-    mailboxes = (
-        {_split_address(v) for v in names.get_values_for_type(x509.RFC822Name)} if names else set()
-    )
-    dns_names = {v.lower() for v in names.get_values_for_type(x509.DNSName)} if names else set()
+    mailboxes: set[tuple[str, str]] = set()
+    dns_names: set[str] = set()
+    if names is not None:
+        mailboxes = {_split_address(v) for v in names.get_values_for_type(x509.RFC822Name)}
+        dns_names = {v.lower() for v in names.get_values_for_type(x509.DNSName)}
     domains = set() if mailboxes else dns_names
     for position, address in enumerate(recipients, start=1):
         local, domain = _split_address(address)

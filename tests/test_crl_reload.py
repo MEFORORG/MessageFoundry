@@ -40,7 +40,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
-import cryptography
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -70,6 +69,7 @@ from messagefoundry.config.tls_policy import (
     judge_crl_bytes,
     relax_verify_expiry,
 )
+from messagefoundry.keywrap import read_der_tlv
 from messagefoundry.pipeline import crl_reload
 from messagefoundry.pipeline.cert_expiry import MonitoredCert, _ca_file_crl_refusal
 from messagefoundry.pipeline.crl_reload import (
@@ -100,14 +100,10 @@ from tests.test_trust_anchor_byte_binding import _handshake
 _NOW = datetime.datetime.now(datetime.UTC)
 _DAY = datetime.timedelta(days=1)
 
-#: ``cryptography`` 51 and later refuse to sign or parse a name whose NumericString holds other
-#: than digits and spaces, or whose IA5String holds other than ASCII. A partner's CRL file can still
-#: carry one, and OpenSSL still loads it, so the tests write those bytes themselves
-#: (:func:`_crl_pem`) and expect the engine to refuse such a CRL as one it cannot judge.
-_REFUSES_NONCONFORMING_STRINGS = int(cryptography.__version__.split(".")[0]) >= 51
-
-#: The ASN.1 string types ``cryptography`` 51 checks, each with a test of a conforming value and the
-#: one-byte character a stand-in of the same length is made of.
+#: The ASN.1 string types ``cryptography`` 51 refuses to sign or parse a nonconforming value in,
+#: each with a test of a conforming value and the one-byte character a stand-in is made of. A
+#: partner's CRL file can still carry such a value, and OpenSSL still loads it, so :func:`_crl_pem`
+#: writes those bytes itself.
 _CHECKED_STRINGS: dict[_ASN1Type, tuple[Callable[[str], bool], str]] = {
     _ASN1Type.NumericString: (lambda v: all(c in "0123456789 " for c in v), "0"),
     _ASN1Type.IA5String: (str.isascii, "a"),
@@ -122,36 +118,25 @@ def _nonconforming(attribute: x509.NameAttribute[str | bytes]) -> bool:
     )
 
 
-def _unjudgeable(name: x509.Name) -> bool:
-    """Whether the ``cryptography`` in use refuses to parse a CRL from ``name``."""
-    return _REFUSES_NONCONFORMING_STRINGS and any(_nonconforming(a) for a in name)
-
-
 def _der_length(n: int) -> bytes:
+    """A minimal DER length. ``tests/test_crl_signature_at_start.py`` has its twin, but it imports
+    this module, so importing it back would be circular."""
     if n < 0x80:
         return bytes([n])
     body = n.to_bytes((n.bit_length() + 7) // 8, "big")
     return bytes([0x80 | len(body)]) + body
 
 
-def _der_content(der: bytes, at: int) -> tuple[int, int]:
-    """Where the content of the DER element at ``at`` starts, and its length."""
-    first = der[at + 1]
-    if first < 0x80:
-        return at + 2, first
-    count = first & 0x7F
-    return at + 2 + count, int.from_bytes(der[at + 2 : at + 2 + count], "big")
-
-
-def _crl_pem(
+def _crl_der(
     builder: x509.CertificateRevocationListBuilder,
     issuer: x509.Name,
     signer: CertificateIssuerPrivateKeyTypes,
 ) -> bytes:
-    """``builder`` signed by ``signer`` with ``issuer`` as its issuer, as PEM, with each value of
-    ``issuer`` written as the UTF-8 bytes in its string type even where ``cryptography`` refuses
-    them. Such a name is signed with a conforming stand-in of the same length, whose bytes are then
-    swapped for the real ones in the signed part, which is signed again by hand."""
+    """``builder`` signed by ``signer`` with ``issuer`` as its issuer, as DER. A NumericString or an
+    IA5String value its type does not allow is written as its UTF-8 bytes, as ``cryptography`` 50
+    writes it and 51 refuses to: the name is signed with a conforming stand-in of the same length,
+    whose bytes are then swapped for the real ones in the signed part, which is signed again by
+    hand. Every other value keeps ``cryptography``'s own encoding."""
     stand_ins: list[x509.NameAttribute[str | bytes]] = []
     swaps: list[tuple[bytes, bytes]] = []
     for attribute in issuer:
@@ -172,32 +157,59 @@ def _crl_pem(
         .sign(signer, hashes.SHA256())
         .public_bytes(serialization.Encoding.DER)
     )
-    if swaps:
-        assert isinstance(signer, ec.EllipticCurvePrivateKey), signer
-        start, _ = _der_content(der, 0)
-        tbs_at, tbs_length = _der_content(der, start)
-        algorithm_at, algorithm_length = _der_content(der, tbs_at + tbs_length)
-        tbs = der[start : tbs_at + tbs_length]
-        algorithm = der[tbs_at + tbs_length : algorithm_at + algorithm_length]
-        for stand_in_bytes, raw_bytes in swaps:
-            assert tbs.count(stand_in_bytes) == 1, stand_in_bytes
-            tbs = tbs.replace(stand_in_bytes, raw_bytes)
-        signature = b"\x00" + signer.sign(tbs, ec.ECDSA(hashes.SHA256()))
-        body = tbs + algorithm + b"\x03" + _der_length(len(signature)) + signature
-        der = b"\x30" + _der_length(len(body)) + body
-    text = base64.b64encode(der)
+    if not swaps:
+        return der
+    assert isinstance(signer, ec.EllipticCurvePrivateKey), signer
+    outer = read_der_tlv(der, 0, len(der))
+    tbs_tlv = read_der_tlv(der, outer.start, outer.end)
+    algorithm = read_der_tlv(der, tbs_tlv.end, outer.end)
+    tbs = der[outer.start : tbs_tlv.end]
+    for stand_in_bytes, raw_bytes in swaps:
+        assert tbs.count(stand_in_bytes) == 1, stand_in_bytes
+        tbs = tbs.replace(stand_in_bytes, raw_bytes)
+    signature = b"\x00" + signer.sign(tbs, ec.ECDSA(hashes.SHA256()))
+    body = (
+        tbs + der[tbs_tlv.end : algorithm.end] + b"\x03" + _der_length(len(signature)) + signature
+    )
+    return b"\x30" + _der_length(len(body)) + body
+
+
+def _crl_pem(
+    builder: x509.CertificateRevocationListBuilder,
+    issuer: x509.Name,
+    signer: CertificateIssuerPrivateKeyTypes,
+) -> bytes:
+    """:func:`_crl_der`, as PEM, encoded here: ``cryptography`` 51 cannot load such a CRL to
+    encode it."""
+    text = base64.b64encode(_crl_der(builder, issuer, signer))
     lines = b"\n".join(text[i : i + 64] for i in range(0, len(text), 64))
     return b"-----BEGIN X509 CRL-----\n" + lines + b"\n-----END X509 CRL-----\n"
 
 
+def _minimal_crl(issuer: x509.Name) -> bytes:
+    """A CRL from ``issuer`` with no extensions, in effect for a day either side of now, as PEM."""
+    builder = x509.CertificateRevocationListBuilder().last_update(_NOW - _DAY)
+    key = ec.generate_private_key(ec.SECP256R1())
+    return _crl_pem(builder.next_update(_NOW + _DAY), issuer, key)
+
+
+def _unjudgeable(name: x509.Name) -> bool:
+    """Whether the ``cryptography`` in use refuses to parse a CRL from ``name``: 51 refuses a
+    nonconforming value in a type :data:`_CHECKED_STRINGS` names, and 50 takes it. Measured by
+    parsing, so the answer follows the library rather than its version number."""
+    if not any(_nonconforming(a) for a in name):
+        return False
+    try:
+        x509.load_pem_x509_crl(_minimal_crl(name)).issuer  # noqa: B018 - the parse is the probe
+    except ValueError:
+        return True
+    return False
+
+
 def _assert_unjudgeable(issuer: x509.Name) -> None:
     """The engine refuses a CRL from ``issuer`` as one it cannot judge."""
-    builder = x509.CertificateRevocationListBuilder().last_update(_NOW - _DAY)
-    pem = _crl_pem(
-        builder.next_update(_NOW + _DAY), issuer, ec.generate_private_key(ec.SECP256R1())
-    )
     with pytest.raises(ValueError, match="cannot be judged"):
-        judge_every_crl(pem, now=time.time())
+        judge_every_crl(_minimal_crl(issuer), now=time.time())
 
 
 @dataclass
@@ -612,11 +624,7 @@ def _judged(issuer: x509.Name) -> CrlBlock:
     test block groups by the issuer key the engine computes, not one this file guesses. Not
     cached: ``x509.Name`` equality ignores the string type, so a cache would hand a NumericString
     name the block of a UTF8String one."""
-    builder = x509.CertificateRevocationListBuilder().last_update(_NOW - _DAY)
-    pem = _crl_pem(
-        builder.next_update(_NOW + _DAY), issuer, ec.generate_private_key(ec.SECP256R1())
-    )
-    ((_, block),) = judge_every_crl(pem, now=time.time())
+    ((_, block),) = judge_every_crl(_minimal_crl(issuer), now=time.time())
     return block
 
 
@@ -661,15 +669,17 @@ def _cn(value: str, kind: _ASN1Type) -> x509.Name:
     return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, value, kind)])
 
 
-def _neither_judged(*issuers: str | x509.Name) -> bool:
-    """True, once asserted, when the ``cryptography`` in use refuses to parse a CRL from every one
-    of ``issuers``: the engine refuses each as a CRL it cannot judge, so it never groups them with
-    any issuer. False when it parses them all; a mix is not a case these tests hold."""
-    names = [x509.Name.from_rfc4514_string(i) if isinstance(i, str) else i for i in issuers]
+def _neither_judged(first: str | x509.Name, second: str | x509.Name, same: bool) -> bool:
+    """True, once asserted, when the ``cryptography`` in use refuses to parse a CRL from either
+    name: the engine refuses each as a CRL it cannot judge, so it never groups them, which is right
+    only for a pair OpenSSL keeps apart. False when it parses both; a mix is not a case these tests
+    hold."""
+    names = [x509.Name.from_rfc4514_string(i) if isinstance(i, str) else i for i in (first, second)]
     refused = [_unjudgeable(name) for name in names]
     if not any(refused):
         return False
     assert all(refused), refused
+    assert not same, "a pair the engine cannot judge would be one OpenSSL takes for one issuer"
     for name in names:
         _assert_unjudgeable(name)
     return True
@@ -708,7 +718,7 @@ _ISSUER_PAIRS = [
 def test_a_replacement_supersedes_only_from_the_same_issuer(
     held: str | x509.Name, issuer: str | x509.Name, same: bool
 ) -> None:
-    if _neither_judged(held, issuer):
+    if _neither_judged(held, issuer, same):
         return
     now = _NOW.timestamp()
     verdict = supersede_refusal(
@@ -722,7 +732,7 @@ def test_a_replacement_supersedes_only_from_the_same_issuer(
 def test_a_current_crl_covers_a_future_one_only_from_the_same_issuer(
     current: str | x509.Name, future: str | x509.Name, same: bool
 ) -> None:
-    if _neither_judged(current, future):
+    if _neither_judged(current, future, same):
         return
     now = _NOW.timestamp()
     later = _block(future, -1, 30, b"later")

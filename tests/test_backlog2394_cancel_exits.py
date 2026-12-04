@@ -56,16 +56,19 @@ _CLAIM = "SELECT 1 AS claim"
 
 
 class _Executor(ThreadPoolExecutor):
-    """A thread pool that keeps every future it hands out, so an arm can tell when a worker has
-    started a call, past the point where a cancel makes the pool skip it."""
+    """A thread pool that counts the calls it is handed and keeps the newest one's future, so an
+    arm can tell when a worker has started that call, past the point where a cancel makes the pool
+    skip it. Only the newest is kept, so no finished call's result or traceback outlives it."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.submitted: list[Future[Any]] = []
+        self.submitted = 0
+        self.newest: Future[Any] | None = None
 
     def submit[**P, T](self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Future[T]:
         future = super().submit(fn, *args, **kwargs)
-        self.submitted.append(future)
+        self.submitted += 1
+        self.newest = future
         return future
 
 
@@ -101,16 +104,19 @@ async def rig() -> AsyncIterator[_Rig]:
 
 
 async def _waiting_on_the_gate(rig: _Rig) -> None:
-    """Wait until a worker has started the call just submitted, beside the held statement, so it
-    waits on the gate's lock behind it. Until a worker marks its future running, the executor skips
-    it on a cancel by itself, and an arm built on that window would pass or fail without the gate.
-    Waiting only for the queue to empty, then 50 ms, left that window open on a slow runner: a
-    cancelled close never ran at all (the windows-2025 shard)."""
+    """Wait until a worker has started the call scheduled just before this, beside the held
+    statement, so it waits on the gate's lock behind it. Call it before the arm yields to the loop
+    again, so the call is the next one the executor is handed. Until a worker marks its future
+    running, the executor skips it on a cancel by itself, and an arm built on that window would
+    pass or fail without the gate. Waiting only for the queue to empty, then 50 ms, left that window
+    open on a slow runner: a cancelled close never ran at all (the windows-2025 shard)."""
+    before = rig.executor.submitted
 
-    def beside_the_statement() -> bool:
-        return sum(f.running() for f in rig.executor.submitted) == 2
+    def started() -> bool:
+        newest = rig.executor.newest
+        return rig.executor.submitted > before and newest is not None and newest.running()
 
-    assert await wait_until(beside_the_statement), "no worker started the call beside the statement"
+    assert await wait_until(started), "no worker started the call beside the statement"
     await asyncio.sleep(0.05)  # the worker's few bytecodes between starting the call and the lock
 
 
