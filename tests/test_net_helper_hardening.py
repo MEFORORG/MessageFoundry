@@ -344,6 +344,10 @@ def test_a_folder_that_cannot_be_listed_is_a_finding_and_the_rest_is_still_read(
     )
 
 
+# Windows only: the installer runs on Windows alone, and a drive root is a Windows path. On Linux the
+# root is '/', and the read threw an invalid "path" argument there (ubuntu runner, 2026-12-03). That
+# is not a path the installer can be given.
+@pytest.mark.skipif(sys.platform != "win32", reason="a drive root is a Windows path")
 def test_a_drive_root_install_folder_is_read_itself(report: dict[str, Any]) -> None:
     """Get-NssmHomeProblem's walk stops below a drive root, so the root is read on its own."""
     got = str(report["files"]["root"])
@@ -398,6 +402,7 @@ def test_every_path_cmdlet_takes_a_literal_path(report: dict[str, Any]) -> None:
         "these calls take a -Path, where '[' and ']' are wildcards, so a bracketed folder names a "
         "different file or none:\n" + "\n".join(loose)
     )
+    assert report["commands"], "CONTROL FAILED: no command read from install-net-helper.ps1"
     new_item = [
         f"line {c['line']}: {c['text']}" for c in report["commands"] if c.get("name") == "New-Item"
     ]
