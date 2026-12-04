@@ -181,6 +181,26 @@ def test_visible_mount_follows_the_kernels_resolution() -> None:
     assert ap.mount_link("/", tree) is None
 
 
+def test_a_self_parented_root_mount_is_not_stacked_on_itself() -> None:
+    """A root mount that names itself as its parent, which :func:`visible_mount` admits as the
+    root, is not a mount stacked on itself. Red under ``_top_of_stack`` without its
+    ``m.mount_id != mount.mount_id`` condition, where every path typed as unknown."""
+    self_root = "100 100 0:45 / / rw,relatime - overlay overlay rw"
+    tree = ap.parse_mount_tree("\n".join([self_root, CA_MOUNT]))
+    assert tree is not None
+    assert ap.visible_mount("/", tree) == tree[0]
+    mount = ap.visible_mount("/syslog-ca/ca.pem", tree)
+    assert mount is not None and mount.mount_id == 200
+    v = _verdict("/syslog-ca/ca.pem", [self_root, PROC, CA_MOUNT])
+    assert v.ok is True, v.findings
+    # A mount stacked at / on a self-parented root is still the one a walk reaches.
+    hidden_root = "90 90 8:1 / / rw - ext4 /dev/root rw"
+    tree = ap.parse_mount_tree("\n".join([hidden_root, "300 90 0:60 / / rw - overlay o rw"]))
+    assert tree is not None
+    top = ap.visible_mount("/", tree)
+    assert top is not None and top.mount_id == 300
+
+
 def _host_stubs(monkeypatch: pytest.MonkeyPatch, tables: list[str | None]) -> None:
     """Stand-ins for the module's ``os`` and ``sys``, so nothing outside anchor_path is patched.
     ``tables`` is what successive reads of the mount table return."""

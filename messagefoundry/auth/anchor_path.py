@@ -1559,9 +1559,17 @@ def parse_mount_tree(text: str) -> list[MountEntry] | None:
 
 def _top_of_stack(mount: MountEntry, tree: list[MountEntry]) -> MountEntry | None:
     """The mount a walk reaches at ``mount``'s point: the last one stacked on it there, or
-    ``None`` where two mounts claim the same place."""
+    ``None`` where two mounts claim the same place, or where the stack never ends, which only a
+    table with repeated mount ids can give."""
     for _ in range(len(tree) + 1):
-        above = [m for m in tree if m.parent_id == mount.mount_id and m.point == mount.point]
+        # A self-parented root mount, which visible_mount admits, is not stacked on itself.
+        above = [
+            m
+            for m in tree
+            if m.parent_id == mount.mount_id
+            and m.mount_id != mount.mount_id
+            and m.point == mount.point
+        ]
         if not above:
             return mount
         if len(above) > 1:
