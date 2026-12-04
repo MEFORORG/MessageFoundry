@@ -3835,11 +3835,9 @@ def _verifying_client_ctx(ca: Path) -> ssl.SSLContext:
 #: Key-exchange groups OUTSIDE `APPROVED_KEX_GROUPS` that a client can pin via `set_ecdh_curve`.
 #: `x448` and the hybrid ML-KEM groups are deliberately absent — they are TLS groups but not EC curve
 #: NAMES, so `set_ecdh_curve` raises on them and this technique cannot measure them (the hybrids are
-#: measured with the openssl CLI in tests/test_tls_hybrid_kex.py). `prime256v1` is the EC curve name
-#: of the group-list alias `secp256r1`.
+#: measured with the openssl CLI in tests/test_tls_hybrid_kex.py).
 _NON_APPROVED_KEX_PROBES = (
     "X25519",
-    "prime256v1",
     "ffdhe2048",
     "ffdhe3072",
     "secp521r1",
@@ -3847,8 +3845,9 @@ _NON_APPROVED_KEX_PROBES = (
     "sect571r1",
 )
 
-#: The classical approved group, spelled for `set_ecdh_curve`; the hybrids cannot be (see above).
-_APPROVED_KEX_PROBES = ("secp384r1",)
+#: The classical approved groups, spelled for `set_ecdh_curve` — `prime256v1`, never `secp256r1` (the
+#: group-list alias and the EC curve name differ for exactly this curve). The hybrids cannot be.
+_APPROVED_KEX_PROBES = ("secp384r1", "prime256v1")
 
 
 #: OpenSSL ``verify_code`` values a refusal is pinned to: ``X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT``
@@ -3915,11 +3914,10 @@ def test_which_kex_groups_the_built_context_actually_accepts(tmp_path: Path) -> 
 
     Asserted as INVARIANTS, not as an exact table: the accepted set comes from the linked OpenSSL's
     default group list and a CI leg may link a different build. What must hold is that every PROBED
-    approved group gets in, which is the classical ``secp384r1`` only: the hybrids cannot be probed
-    this way, and today's default refuses the approved ``SecP384r1MLKEM1024`` (see
-    tests/test_tls_hybrid_kex.py). Else the server is over-restricted, or the harness is broken, and the second
-    assertion would pass for the wrong reason) and that *some* non-approved group gets in (proving the
-    approved list is not enforced). The assertions on the verdicts print the measured table when they
+    approved group gets in, which is the classical ``secp384r1`` and ``prime256v1`` only (the hybrids
+    cannot be probed this way; tests/test_tls_hybrid_kex.py covers them). Else the server is
+    over-restricted, or the harness is broken, and the second assertion would pass for the wrong
+    reason. And *some* non-approved group must get in, proving the approved list is not enforced. The assertions on the verdicts print the measured table when they
     fail. A probe that fails first does not.
 
     Mutation: make ``_kex_group_verdict`` return "accepted" unconditionally. Red — the "genuinely weak curves

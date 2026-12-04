@@ -1691,15 +1691,17 @@ controls in [config/tls_policy.py](../messagefoundry/config/tls_policy.py) addre
 only the second of them actually takes effect on today's interpreters:
 
 - **Approved groups are *inherited*, not pinned — corrected 2026-07-29.** Built contexts call
-  `harden_kex_groups`, which pins the approved groups `SecP384r1MLKEM1024:X25519MLKEM768:secp384r1`
-  (hybrid ML-KEM first, then P-384; the subset the linked OpenSSL accepts where it lacks one) via
+  `harden_kex_groups`, which pins `APPROVED_KEX_GROUPS`, a preference order: hybrid ML-KEM first,
+  as NSA advisory PP-26-4956 action 2 directs, then P-384, then P-256. It is not CNSA-compliant: P-256
+  stays because TLS 1.2 uses the group list to limit ECDSA certificate curves (RFC 8422). Where the
+  linked OpenSSL lacks a group it pins the subset it accepts. The pin goes through
   `SSLContext.set_groups` — an API that lands in **Python 3.15**. This bullet previously said "≥ 3.13",
   and the practical effect of the error is that on every interpreter this project currently runs on
   (measured: 3.14.7 / OpenSSL 3.5.7) the helper pins **nothing** and every built context inherits
   OpenSSL's default group list. Every group in that default is forward-secret, but it is **not the
   approved list**. This is the one place the measured groups are stated. Measured on 2026-12-04 on
   OpenSSL 3.5.7 against the real API context, with TLS 1.3 handshakes offering one group each, it
-  accepted at least `X25519`, `prime256v1`, `ffdhe2048` (a 2048-bit finite-field group; RFC 7919
+  accepted at least `X25519`, `ffdhe2048` (a 2048-bit finite-field group; RFC 7919
   estimates its symmetric-equivalent strength at 103 bits, below the 192 bits of P-384), `ffdhe3072`
   and `secp521r1`, all outside the approved list. `tests/test_api_tls.py`,
   `test_which_kex_groups_the_built_context_actually_accepts`, re-runs those probes but asserts only

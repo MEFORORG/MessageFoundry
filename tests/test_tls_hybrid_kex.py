@@ -11,6 +11,7 @@ reason, where that client or the interpreter's OpenSSL predates ML-KEM (OpenSSL 
 
 from __future__ import annotations
 
+import datetime
 import functools
 import re
 import shutil
@@ -21,9 +22,14 @@ import threading
 from pathlib import Path
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from messagefoundry.api.tls import build_api_ssl_context
 from messagefoundry.config.settings import ApiSettings
+from messagefoundry.config.tls_policy import APPROVED_KEX_GROUPS
 from tests._py315_tripwires import PY315_TLS_TRIPWIRE
 from tests.test_api_tls import _SERVER_GROUP_REFUSALS, _self_signed
 
@@ -68,8 +74,11 @@ needs_client = pytest.mark.skipif(_OPENSSL is None, reason="no openssl on PATH")
 needs_mlkem = pytest.mark.usefixtures("require_mlkem")
 
 
-def _dial(server_ctx: ssl.SSLContext, group: str) -> tuple[str, BaseException | None]:
-    """Run one TLS 1.3 handshake against ``server_ctx`` from an ``s_client`` offering ONLY ``group``.
+def _dial(
+    server_ctx: ssl.SSLContext, group: str, *, version: str = "-tls1_3"
+) -> tuple[str, BaseException | None]:
+    """Run one handshake against ``server_ctx`` from an ``s_client`` offering ONLY ``group`` (an
+    OpenSSL group list), at TLS 1.3 unless ``version`` says otherwise.
 
     Returns the client's combined output and the server's handshake error (``None`` when the server
     completed the handshake)."""
@@ -92,7 +101,7 @@ def _dial(server_ctx: ssl.SSLContext, group: str) -> tuple[str, BaseException | 
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
         client = subprocess.run(  # noqa: S603 -- fixed argv, no shell, a throwaway local cert only
-            [_OPENSSL, "s_client", "-connect", f"127.0.0.1:{port}", "-tls1_3", "-groups", group],
+            [_OPENSSL, "s_client", "-connect", f"127.0.0.1:{port}", version, "-groups", group],
             input=b"",
             capture_output=True,
             check=False,
@@ -163,12 +172,135 @@ def test_the_cnsa_hybrid_waits_for_the_pin(api_ctx: ssl.SSLContext) -> None:
     ),
 )
 @needs_client
-@pytest.mark.parametrize("group", ["X25519", "secp256r1"])
-def test_once_pinned_a_client_offering_only_a_dropped_group_is_refused(
-    api_ctx: ssl.SSLContext, group: str
-) -> None:
-    """Plain X25519 and P-256 are outside ``APPROVED_KEX_GROUPS`` (NSA PP-26-4956: remove the weaker
-    elliptic-curve options). Once the pin takes, a client offering only one of them is refused."""
-    out, server_err = _dial(api_ctx, group)
+def test_once_pinned_a_client_offering_only_x25519_is_refused(api_ctx: ssl.SSLContext) -> None:
+    """Plain X25519 is outside ``APPROVED_KEX_GROUPS``. Once the pin takes, a client offering only
+    it is refused."""
+    out, server_err = _dial(api_ctx, "X25519")
     # No reason check: the server's reason under a real pin is unmeasured until 3.15 runs this.
-    assert isinstance(server_err, ssl.SSLError), f"{group} was accepted: {out}"
+    assert isinstance(server_err, ssl.SSLError), f"X25519 was accepted: {out}"
+
+
+# --- TLS 1.2 with P-256 ECDSA certificates under the approved list ------------------------------
+#
+# TLS 1.2 reuses the supported-groups list to limit which ECDSA certificate curves a peer may use
+# (RFC 8422), so the approved list must keep secp256r1 or every TLS 1.2 peer with a P-256 certificate
+# is refused. Python 3.14 cannot put a group LIST on a context, so here the openssl CLI carries
+# APPROVED_KEX_GROUPS, parsed by OpenSSL's own group-list parser, as the pinned side, and the other
+# side is a Python context with a P-256 certificate. Each direction has a control: the same list
+# minus secp256r1 must be refused, or the test could not see the property at all.
+
+_WITHOUT_P256 = ":".join(g for g in APPROVED_KEX_GROUPS.split(":") if g != "secp256r1")
+
+
+def _ec_pair(tmp_path: Path, curve: ec.EllipticCurve, name: str) -> tuple[Path, Path]:
+    """A self-signed ECDSA certificate and key on ``curve``, written under ``tmp_path``."""
+    key = ec.generate_private_key(curve)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.datetime(2020, 1, 1, tzinfo=datetime.UTC))
+        .not_valid_after(datetime.datetime(2040, 1, 1, tzinfo=datetime.UTC))
+        .sign(key, hashes.SHA256())
+    )
+    cert_path, key_path = tmp_path / f"{name}.crt", tmp_path / f"{name}.key"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return cert_path, key_path
+
+
+@needs_mlkem
+@pytest.mark.parametrize(
+    ("groups", "accepted"), [(APPROVED_KEX_GROUPS, True), (_WITHOUT_P256, False)]
+)
+def test_a_pinned_tls12_client_reaches_a_p256_certificate_server(
+    api_ctx: ssl.SSLContext, groups: str, accepted: bool
+) -> None:
+    """The engine as CLIENT under the pin, to a server with a P-256 ECDSA certificate (the real API
+    context, whose test certificate is P-256)."""
+    out, server_err = _dial(api_ctx, groups, version="-tls1_2")
+    if accepted:
+        assert server_err is None, f"refused at TLS 1.2: {server_err!r}\n{out}"
+    else:
+        assert isinstance(server_err, ssl.SSLError), f"accepted without secp256r1: {out}"
+
+
+@needs_mlkem
+@pytest.mark.parametrize(
+    ("groups", "accepted"), [(APPROVED_KEX_GROUPS, True), (_WITHOUT_P256, False)]
+)
+def test_a_pinned_tls12_server_accepts_a_p256_client_certificate(
+    tmp_path: Path, groups: str, accepted: bool
+) -> None:
+    """The engine as SERVER under the pin, to a client presenting a P-256 ECDSA certificate. The
+    server's own certificate is P-384, so only the client certificate's curve is at stake."""
+    assert _OPENSSL is not None
+    server_cert, server_key = _ec_pair(tmp_path, ec.SECP384R1(), "server")
+    client_cert, client_key = _ec_pair(tmp_path, ec.SECP256R1(), "client")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = subprocess.Popen(  # noqa: S603 -- fixed argv, no shell, throwaway local certs only
+        [
+            _OPENSSL,
+            "s_server",
+            "-accept",
+            f"127.0.0.1:{port}",
+            # -www: without it, s_server on Windows waits on its stdin and never finishes the
+            # handshake (measured: the client timed out).
+            "-www",
+            "-naccept",
+            "1",
+            "-tls1_2",
+            "-groups",
+            groups,
+            "-cert",
+            str(server_cert),
+            "-key",
+            str(server_key),
+            "-verify",
+            "1",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        assert server.stdout is not None
+        # s_server prints "ACCEPT" once it listens, after a line or two of set-up notes.
+        seen: list[bytes] = []
+        while len(seen) < 5 and not (seen and b"ACCEPT" in seen[-1]):
+            seen.append(server.stdout.readline())
+        assert b"ACCEPT" in seen[-1], seen
+        client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        client.check_hostname = False
+        client.verify_mode = ssl.CERT_NONE  # the server's identity is not what this test checks
+        client.maximum_version = ssl.TLSVersion.TLSv1_2
+        client.load_cert_chain(client_cert, client_key)
+        try:
+            with (
+                socket.create_connection(("127.0.0.1", port), timeout=_WAIT) as raw,
+                client.wrap_socket(raw) as tls,
+            ):
+                # At TLS 1.2 the server sends Finished only after it has judged the client
+                # certificate, so a completed handshake means that certificate was accepted.
+                assert tls.version() == "TLSv1.2"
+            error: ssl.SSLError | None = None
+        except ssl.SSLError as exc:
+            error = exc
+    finally:
+        server.kill()
+        server.communicate(timeout=_WAIT)
+    if accepted:
+        assert error is None, f"a P-256 client certificate was refused: {error!r}"
+    else:
+        assert error is not None, "a P-256 client certificate was accepted without secp256r1"

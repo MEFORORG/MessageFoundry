@@ -20,6 +20,7 @@ from messagefoundry.config import tls_policy
 from messagefoundry.config.tls_policy import (
     _APPROVED_TLS_SUITES,
     _MIN_TLS_STRENGTH_BITS,
+    APPROVED_KEX_GROUP_NAMES,
     APPROVED_KEX_GROUPS,
     SYSTEM_TRUST_ANCHOR,
     TLS_REVOCATION_ATTESTED_ENV,
@@ -269,15 +270,24 @@ def test_a_refused_subset_reports_the_group_the_context_was_left_on() -> None:
                 raise ssl.SSLError("refused combination")
             super().set_groups(grouplist)
 
-    ctx = _OneAtATime(set(APPROVED_KEX_GROUPS.split(":")))
-    assert harden_kex_groups(ctx) == "secp384r1"  # type: ignore[arg-type]
-    assert ctx.pinned[-1] == "secp384r1"
+    ctx = _OneAtATime(set(APPROVED_KEX_GROUP_NAMES))
+    assert harden_kex_groups(ctx) == "secp256r1"  # type: ignore[arg-type]
+    assert ctx.pinned[-1] == "secp256r1"
 
 
 def test_approved_groups_put_a_hybrid_ml_kem_group_first() -> None:
-    """The approved list leads with the hybrid ML-KEM groups (NSA PP-26-4956), so an edit that drops
-    them, or moves a classical group ahead of them, turns this red."""
-    assert APPROVED_KEX_GROUPS.split(":") == ["SecP384r1MLKEM1024", "X25519MLKEM768", "secp384r1"]
+    """The approved preference order leads with the hybrid ML-KEM groups (NSA PP-26-4956, action 2)
+    and keeps P-256 last for TLS 1.2 ECDSA certificates, so an edit that drops a hybrid, moves a
+    classical group ahead of them, or drops P-256 turns this red. The client key shares are the
+    browser hybrid plus one classical group."""
+    assert APPROVED_KEX_GROUP_NAMES == (
+        "SecP384r1MLKEM1024",
+        "X25519MLKEM768",
+        "secp384r1",
+        "secp256r1",
+    )
+    shares = [g.lstrip("*") for g in APPROVED_KEX_GROUPS.split(":") if g.startswith("*")]
+    assert shares == ["X25519MLKEM768", "secp384r1"]
 
 
 # --- kex_groups_report: report-only KEX read-out (#338, ASVS 11.6.2) ----------------------------

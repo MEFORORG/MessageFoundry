@@ -87,6 +87,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "APPROVED_KEX_GROUPS",
+    "APPROVED_KEX_GROUP_NAMES",
     "CONNECTION_TLS_CIPHERS_SETTING",
     "MIRRORED_CONNECTION_SETTING",
     "OS_ROOTS_CHAIN_CHECK_REASON",
@@ -172,18 +173,23 @@ __all__ = [
 #: NIST SP 800-52r2 minimum negotiated TLS versions (shared with the in-process floor validation).
 _APPROVED_TLS_MIN_VERSIONS = ("1.2", "1.3")
 
-#: Approved key-exchange groups in preference order: the two hybrid ML-KEM groups first, then P-384.
-#: The string is the OpenSSL group list passed to ``set_groups``. ``SecP384r1MLKEM1024`` (ML-KEM-1024
-#: plus P-384) is the CNSA-aligned hybrid the NSA's PP-26-4956 advisory points TLS at;
-#: ``X25519MLKEM768`` is the hybrid browsers offer, so a console in a browser keeps post-quantum key
-#: exchange. ``secp384r1`` is the one classical fallback, the only ECDH curve CNSA 1.0 allows. Plain
-#: X25519 and P-256 are left out, as the advisory asks to remove weaker elliptic-curve options. The
-#: list reaches client contexts too (at least MLLP, DICOM, remote-file, SMTP, LDAPS, Vault and the
-#: verify smoke client), so once the pin
-#: takes, a partner server offering neither hybrid nor P-384 would fail the handshake. The hybrid
-#: names need OpenSSL 3.5 or later; :func:`harden_kex_groups` pins the subset the linked OpenSSL
-#: accepts.
-APPROVED_KEX_GROUPS = "SecP384r1MLKEM1024:X25519MLKEM768:secp384r1"
+#: Approved key-exchange groups, as a PREFERENCE ORDER: the two hybrid ML-KEM groups first, then P-384,
+#: then P-256. The string is the OpenSSL group list passed to ``set_groups``. Hybrid first follows NSA
+#: advisory PP-26-4956 (December 2026), action 2: configure hybrid key exchange (RFC 10024) in TLS.
+#: ``SecP384r1MLKEM1024`` is ML-KEM-1024 plus P-384; ``X25519MLKEM768`` is the hybrid browsers offer.
+#: This list is NOT CNSA-compliant: ``secp256r1`` stays, last, because TLS 1.2 reuses the
+#: supported-groups list to limit ECDSA certificate curves (RFC 8422), so dropping it would refuse
+#: every TLS 1.2 peer with a P-256 certificate, the engine's own minted one included. Plain X25519 is
+#: left out. A ``*`` marks the groups a client sends key shares for (OpenSSL 3.5 syntax): without
+#: one, a client sends only the first group's large share, and every peer lacking that group costs a
+#: HelloRetryRequest (measured with ``openssl s_client`` 3.5.7: two ClientHellos unmarked, one
+#: marked). The list reaches client contexts too (at least MLLP, DICOM, remote-file, SMTP, LDAPS,
+#: Vault and the verify smoke client). The hybrid names and ``*`` need OpenSSL 3.5 or later;
+#: :func:`harden_kex_groups` pins the subset the linked OpenSSL accepts.
+APPROVED_KEX_GROUPS = "SecP384r1MLKEM1024:*X25519MLKEM768:*secp384r1:secp256r1"
+
+#: The group names in :data:`APPROVED_KEX_GROUPS`, in order, without the ``*`` key-share markers.
+APPROVED_KEX_GROUP_NAMES = tuple(g.lstrip("*") for g in APPROVED_KEX_GROUPS.split(":"))
 
 
 def fips_attestation() -> tuple[bool | None, str]:
@@ -210,6 +216,9 @@ def fips_attestation() -> tuple[bool | None, str]:
 
 def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     """Pin ``ctx`` to :data:`APPROVED_KEX_GROUPS`; return the list pinned, or ``None`` if nothing was.
+
+    The list is a preference order, hybrid ML-KEM first; its comment says why each group is there and
+    why it is not CNSA-compliant.
 
     ``SSLContext.set_groups`` is a **Python 3.15** addition — typeshed guards it at
     ``sys.version_info >= (3, 15)``, alongside the ``get_groups`` that will finally make the pin
@@ -265,7 +274,7 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     # ``pinned`` always names the list the context was last left on, never one that raised.
     usable: list[str] = []
     pinned: str | None = None
-    for group in APPROVED_KEX_GROUPS.split(":"):
+    for group in APPROVED_KEX_GROUP_NAMES:  # no `*`: an OpenSSL older than 3.5 may not parse it
         try:
             set_groups(group)
         except (ssl.SSLError, ValueError) as exc:
