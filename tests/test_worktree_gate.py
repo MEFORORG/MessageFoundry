@@ -1018,7 +1018,8 @@ _windows_only = pytest.mark.skipif(
 )
 #: Each console case makes two launches, and each can wait in single_spawn before it starts, so the
 #: suite's --timeout=60 would fire before the labelled diagnostic in _run_gate_in_console could.
-#: The ``hijack_repo`` tests carry it for the same reason: at most two launches, each up to
+#: The ``hijack_repo`` tests not already on ``_multi_launch_budget`` carry it for the same reason: they
+#: make at most two launches, each up to
 #: ``_SINGLE_WAIT_S`` (90s) waiting plus ``GATE_TIMEOUT_S`` running, is 270s, above the windows tier's
 #: flat ``--timeout=120``. When pytest's thread timeout wins that race it ``os._exit``s the xdist worker
 #: and the labelled diagnostic never prints: main run 47213267249 reported only ``node down: Not
@@ -1363,9 +1364,12 @@ def _git(where: Path, *args: str) -> None:
         )
     except subprocess.TimeoutExpired as exc:
         raise AssertionError(
-            f"GIT SPAWN STALLED: `git {' '.join(args)}` did not return in {GIT_TIMEOUT_S}s while "
-            "building a fixture. No gate logic ran; this is runner contention, not a gate verdict."
+            f"GIT SPAWN STALLED: `git {' '.join(args)}` did not return in {GIT_TIMEOUT_S}s. "
+            "No gate logic ran; this is runner contention, not a gate verdict."
         ) from exc
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr.decode(errors="replace").strip()
+        raise AssertionError(f"`git {' '.join(args)}` exited {exc.returncode}: {stderr}") from exc
 
 
 def _committed_repo(where: Path) -> Callable[..., None]:
@@ -1377,6 +1381,12 @@ def _committed_repo(where: Path) -> Callable[..., None]:
     git("init", "-q", "-b", "main")
     git("config", "user.email", "gate@example.invalid")
     git("config", "user.name", "gate")
+    # No background maintenance, set BEFORE the commit that would start it: a detached one can hold
+    # .git/objects/maintenance.lock while ``hijack_repo`` copies the tree, and the copy then fails on a
+    # lock that vanished mid-walk. Measured on the ubuntu tooling leg for
+    # tests/test_coord_cloud_refusal.py's template, PR 2434.
+    git("config", "maintenance.auto", "false")
+    git("config", "gc.auto", "0")
     (where / "f.txt").write_text("one\n", encoding="utf-8")
     git("add", "f.txt")
     git("commit", "-qm", "one")
@@ -1421,19 +1431,17 @@ def _hijack_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The hijack layout built ONCE per module; ``hijack_repo`` copies it rather than rebuilding it.
 
     Building it is ten ``git`` spawns, and 70 collected items use it. On the windows-2025 harness leg
-    the eight-spawn per-test build this replaced measured 18.24s for one test during a runner-wide stall (main run 47213267249),
-    charged to the same 120s per-test budget as the two gate launches that followed, and the worker was
-    killed. A copy plus one ``git worktree repair`` is one spawn.
+    the eight-spawn per-test build this replaced measured 18.24s for one test during a runner-wide
+    stall (main run 47213267249), charged to the same 120s per-test budget as the two gate launches
+    that followed, and the worker was killed. A copy plus one ``git worktree repair`` is one spawn.
+
+    The same copy-then-repair shape, with the same admin-direction post-condition, is
+    ``tests/test_worktree_prune_merged.py``'s ``_clone``; it already runs on every CI leg's git.
     """
     root = tmp_path_factory.mktemp("hijack-template")
     primary, mine, victim = (root / name for name in _HIJACK_NAMES)
     primary.mkdir()
     git = _committed_repo(primary)
-    # No background maintenance: a detached one can hold .git/objects/maintenance.lock while a test
-    # copies the tree, and the copy then fails on a lock that vanished mid-walk. Measured on the ubuntu
-    # tooling leg for tests/test_coord_cloud_refusal.py's template, PR 2434.
-    git("config", "maintenance.auto", "false")
-    git("config", "gc.auto", "0")
     git("worktree", "add", "-q", "-b", "my-branch", str(mine))
     (mine / "sub").mkdir()
     git("worktree", "add", "-q", "-b", "victim-branch", str(victim))
@@ -1464,10 +1472,16 @@ def hijack_repo(tmp_path: Path, _hijack_template: Path) -> HijackRepo:
     )
     primary, mine, victim = (tmp_path / name for name in _HIJACK_NAMES)
     _git(primary, "worktree", "repair", str(mine), str(victim))
+    # File reads, not spawns, in BOTH directions: each copied tree must link to the COPIED primary,
+    # and each of the copied primary's registrations to a COPIED tree. A link is joined to the
+    # directory holding it, so a relative one (worktree.useRelativePaths) resolves where git reads it.
+    copy_root = tmp_path.resolve()
     for tree in (mine, victim):
-        # A file read, not a spawn: each copied tree must now link to the COPIED primary.
-        link = Path((tree / ".git").read_text(encoding="utf-8").removeprefix("gitdir:").strip())
-        assert link.resolve().is_relative_to(primary.resolve()), f"{tree} still links to {link}"
+        link = (tree / ".git").read_text(encoding="utf-8").removeprefix("gitdir:").strip()
+        assert (tree / link).resolve().is_relative_to(primary.resolve()), f"{tree} links to {link}"
+    for reg in (primary / ".git" / "worktrees").glob("*/gitdir"):
+        named = reg.read_text(encoding="utf-8").strip()
+        assert (reg.parent / named).resolve().is_relative_to(copy_root), f"{reg} names {named}"
     return HijackRepo(primary=primary, mine=mine, victim=victim)
 
 
@@ -1636,7 +1650,7 @@ def test_a_head_moving_verb_aimed_at_an_ungoverned_repository_is_allowed(
     """
     other = tmp_path / "GateRepo2"
     other.mkdir()
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=other, check=True, capture_output=True)
+    _git(other, "init", "-q", "-b", "main")
     control = f'git -C "{hijack_repo.victim}" rebase main'
     assert_denied(run_gate(bash(control, cwd=hijack_repo.mine), hijack_repos_file))  # control
     ungoverned = f'git -C "{other}" rebase main'
@@ -1806,12 +1820,7 @@ def test_a_HEAD_move_in_an_isolated_builders_own_nested_tree_is_allowed(
     Builder's merge there is its own work."""
     own = hijack_repo.primary / ".claude" / "worktrees" / "agent-abc"
     own.parent.mkdir(parents=True)
-    subprocess.run(
-        ["git", "worktree", "add", "-q", "-b", "agent-branch", str(own)],
-        cwd=hijack_repo.primary,
-        check=True,
-        capture_output=True,
-    )
+    _git(hijack_repo.primary, "worktree", "add", "-q", "-b", "agent-branch", str(own))
     assert run_gate(bash("git merge main", cwd=own), hijack_repos_file) is None
 
 
@@ -2399,12 +2408,7 @@ def test_git_removes_the_worktree_named_after_a_double_dash(
 ) -> None:
     """Why the rows above are real removals, not refused commands."""
     (hijack_repo.mine / lead).mkdir()
-    subprocess.run(
-        ["git", "worktree", "remove", "--", f"{lead}/../../{hijack_repo.victim.name}"],
-        cwd=hijack_repo.mine,
-        check=True,
-        capture_output=True,
-    )
+    _git(hijack_repo.mine, "worktree", "remove", "--", f"{lead}/../../{hijack_repo.victim.name}")
     assert not hijack_repo.victim.exists()
 
 
