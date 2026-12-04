@@ -30,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
@@ -2385,14 +2386,51 @@ def test_the_detector_records_when_the_stop_pass_cannot_read_its_input(
     assert [_what_is_recorded(r) for r in _records(sb)] == [alone]
 
 
+def _hanging(tmp_path: Path) -> Path:
+    """A repository whose work tree the stop pass cannot read in time.
+
+    A tracked file changed since its commit goes through a clean filter that does not answer, so a
+    ``git commit -a`` here has the pass's git call reading the work tree run out of time on any
+    runner, however fast.
+    """
+    repo = tmp_path / "hang"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _write(repo, "slow.txt", "seed\n")
+    _git(repo, "add", "slow.txt")
+    _git(repo, "commit", "-q", "--no-verify", "-m", "seed")
+    # Set after the commit, which it would otherwise hang. The wait outlasts the pass's 5-second git
+    # call by a wide margin, and is bounded so that a filter the hook's kill misses still ends soon.
+    python = Path(sys.executable).as_posix()
+    _git(repo, "config", "filter.hang.clean", f"'{python}' -c 'import time; time.sleep(20)'")
+    _write(repo, ".git/info/attributes", "slow.txt filter=hang\n")
+    # A new size, so the file reads as changed without relying on the clock's resolution.
+    _write(repo, "slow.txt", "changed, and longer\n")
+    return repo
+
+
+def _run_out_of_time(sb: Sandbox, command: str, cwd: Path, **kw: Any) -> dict[str, Any] | None:
+    """``_run`` for a call the stop pass cannot finish, checked to have reached its deadline.
+
+    A git call that cannot start leaves the pass unfinished too, at once. Every deadline the hanging
+    read can meet, its own 5 seconds (Invoke-TripwireGit in STOPS) or the judge's budget, falls at
+    least 5 seconds after this call began, so a shorter call failed rather than ran out of time.
+    """
+    began = time.monotonic()
+    out = _run(sb, command, cwd=cwd, cloud=False, **kw)
+    assert time.monotonic() - began >= 5, "the pass ended before any deadline it has"
+    return out
+
+
 @pytest.mark.timeout(180)
-def test_the_detector_records_when_the_stop_pass_runs_out_of_time(sb: Sandbox) -> None:
-    # More commits to judge than the pass has time for: each needs at least two git processes, and
-    # the pass has at most 8 seconds. Acts it does not reach run, which the session is told.
-    repo = _plain(sb)
+def test_the_detector_records_when_the_stop_pass_runs_out_of_time(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    # A commit whose work-tree read does not answer before the pass's deadline. Acts it does not
+    # reach run, which the session is told.
+    repo = _hanging(tmp_path)
     alone = _detector_alone(sb, "git reset --hard", repo)
-    many = "; ".join(f"git commit -m {n}" for n in range(1500))
-    out = _run(sb, f"git reset --hard; {many}", cwd=repo, cloud=False)
+    out = _run_out_of_time(sb, "git reset --hard; git commit -a -m y", repo)
     assert out is not None and not _denied(out)
     assert "this command carries git reset --hard" in out["additionalContext"]
     assert "FAILED OR RAN OUT OF TIME" in out["additionalContext"]
@@ -2402,12 +2440,9 @@ def test_the_detector_records_when_the_stop_pass_runs_out_of_time(sb: Sandbox) -
 @pytest.mark.timeout(180)
 def test_a_stop_found_before_the_time_ran_out_is_kept(sb: Sandbox, tmp_path: Path) -> None:
     first = _staged(sb)
-    other = tmp_path / "other"
-    other.mkdir()
-    _git(other, "init", "-q")
-    many = "; ".join(f"git commit -m {n}" for n in range(1500))
-    command = f"git -C '{first.as_posix()}' commit -m x; {many}"
-    out = _run(sb, command, cwd=other, cloud=False)
+    other = _hanging(tmp_path)
+    command = f"git -C '{first.as_posix()}' commit -m x; git commit -a -m y"
+    out = _run_out_of_time(sb, command, other)
     assert _denied(out) and ".github/workflows/ci.yml" in _reason(out)
     assert "FAILED OR RAN OUT OF TIME" in _reason(out)
     assert [r["outcome"] for r in _records(sb)] == ["stopped"]
@@ -2614,10 +2649,10 @@ def test_an_unreadable_transcript_says_nothing_of_approval_in_record_only_mode(
 
 
 @pytest.mark.timeout(180)
-def test_a_record_only_pass_that_runs_out_of_time_claims_no_stop(sb: Sandbox) -> None:
-    repo = _plain(sb)
-    many = "; ".join(f"git commit -m {n}" for n in range(1500))
-    out = _run(sb, many, cwd=repo, cloud=False, switch=None)
+def test_a_record_only_pass_that_runs_out_of_time_claims_no_stop(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    out = _run_out_of_time(sb, "git commit -a -m y", _hanging(tmp_path), switch=None)
     assert out is not None and "permissionDecision" not in out
     assert UNFINISHED in out["additionalContext"]
     for words in (*BLOCK_WORDS, "would have stopped"):
