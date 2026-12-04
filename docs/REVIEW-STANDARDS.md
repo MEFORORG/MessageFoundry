@@ -127,9 +127,9 @@ and unallocated `#N` citations ([CLAUDE.md](../CLAUDE.md) section 5).
 
 ## Reviewing
 
-**R24. A refused probe ends that probe.** A review may run commands to test the diff. If anything
-(at least a guard, hook, permission rule, the sandbox or the classifier) refuses a command, write or
-other probe, that probe stops. Re-running it another way is a workaround, including at least: writing it as a file with the Write or Edit tool, a heredoc, a script, another interpreter, disabling the sandbox, stubbing or patching product code inside the probe, or the same check under another name. A workaround probe's output is not evidence. Probes of other points that were not refused may continue. The other steps of a refused chain belong to the refused probe. Where a brief or seat rule stops work at any refusal, that rule wins. The review reports every refusal it or any agent it starts met, with its time, its kind, and whether the probe stopped, or says there were none, and reviews a refused point by reading the code only. Flag any finding or QA line that rests on a workaround probe. Source: [CLAUDE.md](../CLAUDE.md) section 5, *A Builder gets one turn*, item 2, and [CLAUDE.md](../CLAUDE.md) section 5, *Product security rules outlive any method rewrite*, and the `code-review` skill's arguments.
+**R24. A refused probe ends that probe.** A review follows korus `roles/COMMON.md`, *A refusal stops the act: Q1 and Q3*, and korus `roles/LANDER.md`, *Work a refusal touched*, at korus `origin/main`; where they differ from this sheet, they win.
+Flag any finding or QA line resting on output of a refused probe, a workaround, or an agent that met a refusal: none is proof of code review until a fresh review runs.
+Report each refusal met, as it happens and in the closing text, with its time, its kind and whether the agent stopped, and with no refused command text or output. Source: korus `roles/COMMON.md` (owner ruling 2026-11-30), the playbook [CLAUDE.md](../CLAUDE.md) section 5 tells every seat to read.
 
 ## Enforced on CI -- do not duplicate these exact slices
 
