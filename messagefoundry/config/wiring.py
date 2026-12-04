@@ -6088,7 +6088,8 @@ STATE_KEY_MAX_PAIR_UNITS: Final = 450
 #: and the two need not agree: a 100,000-deep list passed ``json.dumps`` on the ubuntu 3.15.2
 #: canary, and ``json.loads`` on 3.14.7 for Windows refused 50,000 with a ``RecursionError``.
 #: Without the cap a value this check took could fail later, after the Handler had returned. The
-#: sandbox codec's value cap is this constant, so ``mode=subprocess`` carries what ``mode=off`` takes.
+#: sandbox codec's value cap must be at least this, so ``mode=subprocess`` carries what ``mode=off``
+#: takes; a test pins that.
 STATE_VALUE_MAX_DEPTH: Final = 256
 
 _STATE_CONTAINERS: Final = (dict, list, tuple)
@@ -6105,26 +6106,43 @@ def _state_value_too_deep(value: object) -> bool:
     """Whether ``value`` nests lists, tuples or dicts past :data:`STATE_VALUE_MAX_DEPTH`.
 
     Iterative, holding one iterator per level of the current path, so neither the stack nor the
-    memory grows with the value's width. A container already on the current path is a circular
-    reference: it is not descended into, and ``json.dumps`` refuses it next with its own reason.
-    A container shared by several paths is walked once per path, as ``json.dumps`` serializes it."""
+    memory grows with the value's width. Each container's height is remembered once its walk ends,
+    so a container shared by several paths is walked once: the cost is linear in the value's
+    distinct containers and their entries, even where ``json.dumps`` expands every path. A
+    container already on the current path is a circular reference: it is not descended into, and
+    ``json.dumps`` refuses the value next with its own reason. May raise ``TypeError`` or
+    ``ValueError`` from a malformed container subclass, which the caller converts."""
     if not isinstance(value, _STATE_CONTAINERS):
         return False
+    # id -> (container, height). The container is held so its id cannot be reused mid-walk.
+    heights: dict[int, tuple[object, int]] = {}
     path = {id(value)}
-    stack = [(value, _state_children(value))]
+    # (container, its children, the tallest child height seen so far, in a one-slot list)
+    stack: list[tuple[object, Iterator[object], list[int]]] = [(value, _state_children(value), [0])]
     while stack:
-        node, children = stack[-1]
+        node, children, tallest = stack[-1]
         for child in children:
-            if isinstance(child, _STATE_CONTAINERS) and id(child) not in path:
+            if not isinstance(child, _STATE_CONTAINERS) or id(child) in path:
+                continue
+            known = heights.get(id(child))
+            if known is None:
                 break
+            # The node sits at depth len(stack), so the child's deepest container sits here.
+            if len(stack) + known[1] > STATE_VALUE_MAX_DEPTH:
+                return True
+            tallest[0] = max(tallest[0], known[1])
         else:
             path.discard(id(node))
             stack.pop()
+            height = tallest[0] + 1
+            heights[id(node)] = (node, height)
+            if stack:
+                stack[-1][2][0] = max(stack[-1][2][0], height)
             continue
         if len(stack) >= STATE_VALUE_MAX_DEPTH:
             return True
         path.add(id(child))
-        stack.append((child, _state_children(child)))
+        stack.append((child, _state_children(child), [0]))
     return False
 
 
@@ -6200,24 +6218,30 @@ class SetState:
                 f"SetState namespace and key together are {units} UTF-16 code units; the limit is "
                 f"{STATE_KEY_MAX_PAIR_UNITS}"
             )
-        # Checked before json.dumps, so the cap, not the interpreter's stack, sets how deep a value
-        # may go. The message names the cause and the remedy, never the value or its keys.
-        if _state_value_too_deep(self.value):
+        import json
+
+        too_deep = False
+        try:
+            # The depth cap first, so it, not the interpreter's stack, sets how deep a value may go.
+            too_deep = _state_value_too_deep(self.value)
+            if not too_deep:
+                json.dumps(self.value)
+        except (TypeError, ValueError, RecursionError) as exc:
+            # RecursionError: a value nested past the interpreter's depth. The depth cap should
+            # refuse such a value first; this arm stays as the backstop, so the Handler still sees
+            # the documented WiringError, not a bare interpreter fault. TypeError and ValueError
+            # also come from a malformed container subclass the depth walk unpacked.
+            reason = str(exc)
+        else:
+            if not too_deep:
+                return
+            reason = ""
+        if too_deep:
+            # Names the cause and the remedy, never the value or its keys.
             raise WiringError(
                 f"SetState value nests lists, tuples and dicts more than {STATE_VALUE_MAX_DEPTH}"
                 f" levels deep; flatten the state to at most {STATE_VALUE_MAX_DEPTH} levels"
             )
-        import json
-
-        try:
-            json.dumps(self.value)
-        except (TypeError, ValueError, RecursionError) as exc:
-            # RecursionError: a value nested past the interpreter's depth. The depth cap above
-            # should refuse such a value first; this arm stays as the backstop, so the Handler still
-            # sees the documented WiringError, not a bare interpreter fault.
-            reason = str(exc)
-        else:
-            return
         # Raised outside the handler, so no __context__ is chained: on 3.14 json adds __notes__ such
         # as "when serializing dict item '<key>'", and a traceback would print the value's own keys.
         raise WiringError(

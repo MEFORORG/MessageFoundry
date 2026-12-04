@@ -271,6 +271,35 @@ def test_the_depth_walk_judges_a_shared_container_on_every_path() -> None:
     assert not too_deep("scalar") and not too_deep([])
 
 
+def test_the_depth_walk_visits_a_shared_container_once() -> None:
+    """Heights are remembered, so 2**60 paths through 60 shared lists cost 60 walks: the walk
+    finishes (json.dumps would not, so this calls the walk alone)."""
+    fan: Any = 0
+    for _ in range(60):
+        fan = [fan, fan]
+    too_deep = wiring_module._state_value_too_deep
+    assert not too_deep(fan)
+    tower: Any = fan
+    for _ in range(wiring_module.STATE_VALUE_MAX_DEPTH - 60):
+        tower = [tower, fan]
+    assert not too_deep(tower)  # exactly the cap
+    assert too_deep([tower])
+
+
+def test_setstate_converts_a_malformed_dict_subclass_to_a_wiring_error() -> None:
+    """The depth walk unpacks a dict subclass's items() as json.dumps would; a malformed one is
+    the documented WiringError, as it was when json.dumps met it first."""
+
+    class Malformed(dict[str, Any]):
+        def items(self) -> Any:
+            return [("PHI-KEY", 1, 2)]
+
+    with pytest.raises(WiringError, match="JSON-serializable") as exc:
+        SetState("ns", "k", Malformed(a=1))
+    assert "PHI-KEY" not in str(exc.value)
+    assert exc.value.__cause__ is None and exc.value.__context__ is None
+
+
 # --- write side: applied in the handoff transaction --------------------------
 
 

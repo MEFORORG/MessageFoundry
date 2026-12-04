@@ -65,7 +65,6 @@ from messagefoundry.config.response import CapturedResponse
 from messagefoundry.config.run_context import RunContext
 from messagefoundry.config.snapshot import ConfigSnapshot
 from messagefoundry.config.wiring import (
-    STATE_VALUE_MAX_DEPTH,
     Send,
     SetMeta,
     SetState,
@@ -145,11 +144,13 @@ MAX_FRAME: Final = 64 * 1024 * 1024
 #: child's) already refuse a frame over :data:`MAX_FRAME` before a byte is parsed, a separate lower bound buys no protection; it only buys a mode-dependent outage.
 _MAX_HEADER: Final = MAX_FRAME
 _MAX_BLOBS: Final = 65536
-#: Own nesting counter for the value grammar, independent of (and below) ``RecursionError``. Each level
-#: is at least two JSON levels (``{"l":[…]}``; a dict level is three, ``{"d":[[k,v]]}``), so this must
-#: stay well under a third of the recursion limit. It is ``SetState``'s own cap, so it clears anything
-#: ``mode=off`` accepts: a tighter cap here would be a mode-dependent dead-letter.
-_MAX_DEPTH: Final = STATE_VALUE_MAX_DEPTH
+#: Own nesting counter for the value grammar, independent of (and below) ``RecursionError``. It binds
+#: every value this codec carries (lookup results, reference and code sets, ``SetState`` values).
+#: ``dec_value`` spends one Python frame per level, two for a tuple, so the cap must leave half the
+#: recursion limit free with the caller's own stack. It must also be at least ``SetState``'s own
+#: ``STATE_VALUE_MAX_DEPTH``, or a state value ``mode=off`` stores would dead-letter here; a test
+#: pins that.
+_MAX_DEPTH: Final = 256
 #: Encoder-side POLICY only — a ``str`` at least this long travels out of band. Every ``str`` slot
 #: decodes an inline string or a reference interchangeably, so the two ends cannot disagree.
 _BLOB_MIN: Final = 4096
