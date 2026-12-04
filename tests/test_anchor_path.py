@@ -1388,18 +1388,17 @@ def _missing_under(fstype: dict[str, str] | None, anchor: str = "/tmp/ca.pem") -
     )
 
 
-@pytest.mark.parametrize(
-    "fstype", [{"/": "overlay"}, None], ids=["overlay-root", "unread-mount-table"]
-)
+@pytest.mark.parametrize("fstype", [None], ids=["unread-mount-table"])
 @pytest.mark.parametrize("by_path", [False, True], ids=["verified-bytes", "by-path"])
 def test_the_missing_entry_fix_under_an_untrusted_root_says_no_location_passes(
     fstype: dict[str, str] | None, by_path: bool
 ) -> None:
-    """Lander hold item 3: with ``/`` on overlay, or no mount table, no location passes. Restoring
-    the file in a safe folder clears the missing entry but not the mount finding; then a pin made
-    from the verified CA helps only an anchor that loads the checked bytes and whose permission
-    check does not refuse it, and an anchor read again by path cannot pass at enforce there. It
-    does not call the path replaceable. Red under "The path is also replaceable"."""
+    """Lander hold item 3: with no mount table, no location passes. Restoring the file in a safe
+    folder clears the missing entry but not the mount finding; then a pin made from the verified
+    CA helps only an anchor that loads the checked bytes and whose permission check does not refuse
+    it, and an anchor read again by path cannot pass at enforce there. It does not call the path
+    replaceable. Red under "The path is also replaceable". An overlay '/' left this test by
+    decision record d20261203T162325304-fbf47f (BACKLOG #8509): the next test holds it."""
     v = _missing_under(fstype)
     text = _path_text(v, "/tmp/ca.pem", pin_setting="[x].pin", loads_verified_bytes=not by_path)
     low = text.lower()
@@ -1407,6 +1406,28 @@ def test_the_missing_entry_fix_under_an_untrusted_root_says_no_location_passes(
     assert "can clear the missing entry, but not the mount finding" in low, text
     assert "loads the checked bytes" in low and "permission check does not refuse it" in low, text
     assert "read again by path cannot pass at enforce" in low, text
+    assert "the path is also replaceable" not in low, text
+    assert "can be replaced through its path" not in text, text
+    assert "chmod" not in text and "chown" not in text, text
+
+
+@pytest.mark.parametrize("by_path", [False, True], ids=["verified-bytes", "by-path"])
+def test_the_missing_entry_fix_under_an_overlay_root_says_where_a_copy_can_pass(
+    by_path: bool,
+) -> None:
+    """BACKLOG #8509, decision record d20261203T162325304-fbf47f: under an overlay '/', a copy on a
+    trusted mount of its own can pass, so the fix says so (_S7) and no longer says no location
+    passes. A copy left on the overlay keeps the mount finding, and the pin text is as for any
+    other untrusted mount. It does not call the path replaceable. Red under "No location passes"
+    for an overlay '/'."""
+    v = _missing_under({"/": "overlay"})
+    text = _path_text(v, "/tmp/ca.pem", pin_setting="[x].pin", loads_verified_bytes=not by_path)
+    low = text.lower()
+    assert "no location passes" not in low, text
+    assert text.count(_S7) == 1, text
+    assert "a copy left on the overlay clears the missing entry but not the mount finding" in low
+    assert "loads the checked bytes" in low and "permission check does not refuse it" in low, text
+    assert "read again by path cannot pass at enforce there" in low, text
     assert "the path is also replaceable" not in low, text
     assert "can be replaced through its path" not in text, text
     assert "chmod" not in text and "chown" not in text, text
@@ -1494,6 +1515,7 @@ def test_a_path_past_a_file_says_to_correct_the_path_first(
     assert "set [x].pin to" not in text and "pin it to" not in text, text
     if fstype:
         assert _s1("/", "overlay").lower() in low, text
+        assert _S7 in text, text
 
 
 @pytest.mark.parametrize(("anchor", "table", "definite"), _PAST, ids=["writable-file", "fifo"])
@@ -1759,13 +1781,27 @@ def test_posix_clean_chain_on_an_overlay_mount_is_indeterminate() -> None:
     assert "overlay mount" in v.findings[0].reason
 
 
-def test_posix_an_overlay_root_leaves_a_bind_mounted_anchor_indeterminate() -> None:
-    """An overlay root, as in a container: the walk reads the type under ``/`` too, so an anchor
-    on a bind-mounted ext4 volume still answers indeterminate, and the finding names ``/``."""
+def test_posix_an_overlay_root_passes_a_bind_mounted_anchor_whose_host_facts_agree() -> None:
+    """An overlay root, as in a container, above an anchor on a bind-mounted ext4 volume. This
+    replaces the old ruling, that such an anchor stays indeterminate, by decision record
+    d20261203T162325304-fbf47f (BACKLOG #8509): with the host facts agreeing with the table, the
+    overlay-root rule ``posix_path_verdict`` states drops the ``/`` finding. With no host reader,
+    the old verdict stands. tests/test_anchor_path_overlay_root.py holds the rule's cases."""
     table = {"/srv": (0, D755), "/srv/a.pem": (0, F644)}
-    v = _posix("/srv/a.pem", table, fstype={"/": "overlay", "/srv": "ext4"})
-    assert v.ok is None
-    assert [f.path for f in v.findings] == ["/"]
+    old = _posix("/srv/a.pem", table, fstype={"/": "overlay", "/srv": "ext4"})
+    assert old.ok is None and [f.path for f in old.findings] == ["/"]
+    full = {**_ETC, **table}
+    rows: list[ap.MountRow] = [(21, "/", "overlay"), (40, "/srv", "ext4")]
+    v = posix_path_verdict(
+        "/srv/a.pem",
+        cwd="/",
+        euid=10001,
+        lstat_fn=lambda p: PosixStat(*full[p]),
+        readlink_fn=lambda p: "",
+        fstype_fn=lambda p: ap.mount_of(p, [(q, t) for _i, q, t in rows]),
+        anchor_mount_fn=lambda p: ap.AnchorMountRead(rows[1], 40, 0xEF53, True),
+    )
+    assert v.ok is True and v.findings == (), v.findings
 
 
 def test_an_overlay_anchor_refuses_at_enforce_unless_a_pin_matches(
@@ -1859,11 +1895,32 @@ _GONE = (
 )
 
 
+#: Where an anchor can pass under an overlay '/': the overlay-root rule ``posix_path_verdict``
+#: states (BACKLOG #8509, decision record d20261203T162325304-fbf47f).
+_S7 = (
+    "An anchor below an overlay '/' can pass only as a regular file on a mount of its own whose "
+    "type the check trusts (ext2, ext3, ext4, xfs, btrfs or tmpfs), such as a volume or a file "
+    "mounted into the container, with nothing but folders on the overlay along its path, and only "
+    "if it passes every other check. A file baked into the image sits on the overlay and does not."
+)
+
+
 def _s1(mount: str, kind: str) -> str:
-    return (
-        f"The check cannot vouch for the mount at {mount!r} ({kind}), so it cannot settle any "
-        "anchor below that mount."
+    # Under an overlay '/', an anchor on a trusted mount of its own can be settled (_S7).
+    unsettled = (
+        "an anchor on that mount"
+        if (mount, kind) == ("/", "overlay")
+        else "any anchor below that mount"
     )
+    return (
+        f"The check cannot vouch for the mount at {mount!r} ({kind}), so it cannot settle "
+        f"{unsettled}."
+    )
+
+
+def _s7(mount: str, kind: str) -> list[str]:
+    """The overlay-root pass sentence, expected exactly under an overlay '/'."""
+    return [_S7] if (mount, kind) == ("/", "overlay") else []
 
 
 def _s5(mount: str) -> str:
@@ -1957,9 +2014,10 @@ def test_the_fix_under_an_untrusted_mount_is_the_template(
     assert v.ok is None and [(f.path, f.mount) for f in v.findings] == [(mount, True)]
     s5 = [_s5(mount)] if mount != "/" and fstype else []
     s6 = [_S6] if kind == "overlay" else []
-    tail = [_S4, *s5, *s6]
+    tail = [_S4, *s5, *_s7(mount, kind), *s6]
     gone = [_s5(mount)] if not s5 else []
     gone += [_S6] if not s6 else []
+    gone += [_S7] if not _s7(mount, kind) else []
     pinned = _refusal(tmp_path, monkeypatch, v, pin_setting="[x].pin")
     _assert_template(pinned, [_s1(mount, kind), _S3, *tail], [_S2, *gone])
     by_path = _refusal(tmp_path, monkeypatch, v, loads_verified_bytes=False)
@@ -1978,7 +2036,7 @@ def test_an_insecure_path_under_an_untrusted_mount_is_the_template(by_path: bool
     text = _path_text(v, "/srv/a.pem", pin_setting="[x].pin", loads_verified_bytes=not by_path)
     # /srv is the anchor's own folder, so dropping its write bits is the anchor's own fix.
     s2 = [_S2 + ":", "  chmod go-w /srv"]
-    present = [_s1("/", "overlay"), *s2, _S4, _S6]
+    present = [_s1("/", "overlay"), *s2, _S4, _S7, _S6]
     _assert_template(text, present, [_S3, _FINGERPRINT, _S2_FILE, "pin it to", "outside '/'"])
 
 
@@ -1988,7 +2046,7 @@ def test_a_path_that_is_not_a_regular_file_gets_no_command() -> None:
     overlay = _posix("/srv/a.pem", _MOUNT_TABLE, fstype={"/": "overlay"})
     (root,) = overlay.findings
     text = _path_text(ap.PathVerdict(False, (odd, root), "posix", "uid 7"), "/srv/a.pem")
-    _assert_template(text, [_s1("/", "overlay"), _S2 + ".", _S4, _S6], [_S2_FILE, "chmod"])
+    _assert_template(text, [_s1("/", "overlay"), _S2 + ".", _S4, _S7, _S6], [_S2_FILE, "chmod"])
 
 
 def test_a_directory_named_as_the_anchor_gets_no_command() -> None:
@@ -1999,7 +2057,7 @@ def test_a_directory_named_as_the_anchor_gets_no_command() -> None:
     v = _posix("/data/team", table, fstype={"/": "overlay"})
     assert v.ok is False
     text = _path_text(v, "/data/team", pin_setting="[x].pin")
-    _assert_template(text, [_s1("/", "overlay"), _S2 + ".", _S4], [_S2_FILE, "chown", "chmod"])
+    _assert_template(text, [_s1("/", "overlay"), _S2 + ".", _S4, _S7], [_S2_FILE, "chown", "chmod"])
 
 
 def test_a_link_then_dotdot_draws_no_chmod_above_the_anchor() -> None:
@@ -2017,7 +2075,7 @@ def test_a_link_then_dotdot_draws_no_chmod_above_the_anchor() -> None:
     v = _posix(anchor, table, links={"/data/team/link": "/etc"}, fstype={"/": "overlay"})
     assert v.ok is False and [f.path for f in v.findings if f.insecure] == ["/data/team"]
     text = _path_text(v, anchor, pin_setting="[x].pin")
-    _assert_template(text, [_s1("/", "overlay"), _S2 + ".", _S4], ["chmod", "chown"])
+    _assert_template(text, [_s1("/", "overlay"), _S2 + ".", _S4, _S7], ["chmod", "chown"])
 
 
 @pytest.mark.parametrize(
@@ -2042,7 +2100,7 @@ def test_the_acl_warning_under_an_untrusted_mount_is_the_template(
     ta.enforce_anchor(AnchorSpec("t", "[x]", str(p), None, "[x].pin"), enforcing=False)
     acl = [r.message for r in caplog.records if "could not settle" in r.message]
     assert len(acl) == 1, acl
-    tail = [_S4, _S6] if kind == "overlay" else [_S4, _s5(mount)]
+    tail = [_S4, _S7, _S6] if kind == "overlay" else [_S4, _s5(mount)]
     digest = hashlib.sha256(p.read_bytes()).hexdigest()
     _assert_template(acl[0], [_s1(mount, kind), _S2, *tail], [_S3, "pin it to", digest])
 
@@ -2115,7 +2173,7 @@ def test_no_fix_under_an_untrusted_mount_chowns_a_folder(
     mount = next(f.path for f in v.findings if f.mount)
     kind = (fstype or {}).get(mount, "unread mount table")
     s5 = [_s5(mount)] if mount != "/" and fstype else []
-    _assert_template(text, [_s1(mount, kind), _S2, _S4, *s5], [_S3])
+    _assert_template(text, [_s1(mount, kind), _S2, _S4, *s5, *_s7(mount, kind)], [_S3])
     if anchor == "/srv/x/a.pem":
         assert "  chown -h root /srv/x/a.pem" in text, text  # the anchor's own file
 
@@ -2131,7 +2189,7 @@ def test_a_by_path_anchor_with_a_pin_says_why_the_pin_does_not_help(
         tmp_path, monkeypatch, v, pin_setting="[x].pin", loads_verified_bytes=False, pin=digest
     )
     no_pin = "A pin does not help here: this anchor is read again by path"
-    _assert_template(text, [_s1("/", "overlay"), no_pin, _S4, _S6], [_S3, _S2])
+    _assert_template(text, [_s1("/", "overlay"), no_pin, _S4, _S7, _S6], [_S3, _S2])
 
 
 def test_a_pin_is_not_offered_for_a_replaceable_path(
