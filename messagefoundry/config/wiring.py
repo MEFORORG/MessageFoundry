@@ -6082,39 +6082,49 @@ STATE_KEY_MAX_UNITS: Final = 256
 #: clustered primary key, whose key is capped at 900 bytes, two per code unit. Two full-width
 #: ``NVARCHAR(256)`` columns would be 1024 bytes, so this pair cap, not the column width, binds.
 STATE_KEY_MAX_PAIR_UNITS: Final = 450
-#: The deepest a :class:`SetState` ``value`` may nest lists and dicts; a top-level container is
-#: depth 1. A fixed cap, because how deep ``json.dumps`` here and the store's ``json.loads`` at
-#: cache load each reach depends on the interpreter, the platform and the stack, and the two need
-#: not agree: a 100,000-deep list passed ``json.dumps`` on the ubuntu 3.15.2 canary, and
-#: ``json.loads`` on 3.14.7 for Windows refused 50,000 with a ``RecursionError``. Without the cap
-#: a value this check took could fail later, after the Handler had returned.
+#: The deepest a :class:`SetState` ``value`` may nest lists, tuples and dicts; a top-level
+#: container is depth 1. A fixed cap, because how deep ``json.dumps`` here and the store's
+#: ``json.loads`` at cache load each reach depends on the interpreter, the platform and the stack,
+#: and the two need not agree: a 100,000-deep list passed ``json.dumps`` on the ubuntu 3.15.2
+#: canary, and ``json.loads`` on 3.14.7 for Windows refused 50,000 with a ``RecursionError``.
+#: Without the cap a value this check took could fail later, after the Handler had returned. The
+#: sandbox codec's value cap is this constant, so ``mode=subprocess`` carries what ``mode=off`` takes.
 STATE_VALUE_MAX_DEPTH: Final = 256
+
+_STATE_CONTAINERS: Final = (dict, list, tuple)
+
+
+def _state_children(node: dict[Any, Any] | list[Any] | tuple[Any, ...]) -> Iterator[object]:
+    # A dict's values as json.dumps reads them: a subclass through its own items().
+    if isinstance(node, dict):
+        return (child for _, child in node.items())
+    return iter(node)
 
 
 def _state_value_too_deep(value: object) -> bool:
     """Whether ``value`` nests lists, tuples or dicts past :data:`STATE_VALUE_MAX_DEPTH`.
 
-    Iterative, so the check itself cannot overflow the stack. A container reached again is walked
-    again only at a greater depth than before, so a value that shares containers costs at most
-    the cap times its distinct containers, never the exponential expansion of the shared paths. A
-    circular reference keeps deepening until it passes the cap, so the walk ends there."""
-    deepest: dict[int, int] = {}
-    stack: list[tuple[object, int]] = [(value, 1)]
+    Iterative, holding one iterator per level of the current path, so neither the stack nor the
+    memory grows with the value's width. A container already on the current path is a circular
+    reference: it is not descended into, and ``json.dumps`` refuses it next with its own reason.
+    A container shared by several paths is walked once per path, as ``json.dumps`` serializes it."""
+    if not isinstance(value, _STATE_CONTAINERS):
+        return False
+    path = {id(value)}
+    stack = [(value, _state_children(value))]
     while stack:
-        node, depth = stack.pop()
-        children: Iterable[object]
-        if isinstance(node, dict):
-            children = node.values()
-        elif isinstance(node, (list, tuple)):
-            children = node
+        node, children = stack[-1]
+        for child in children:
+            if isinstance(child, _STATE_CONTAINERS) and id(child) not in path:
+                break
         else:
+            path.discard(id(node))
+            stack.pop()
             continue
-        if depth > STATE_VALUE_MAX_DEPTH:
+        if len(stack) >= STATE_VALUE_MAX_DEPTH:
             return True
-        if deepest.get(id(node), 0) >= depth:
-            continue
-        deepest[id(node)] = depth
-        stack.extend((child, depth + 1) for child in children)
+        path.add(id(child))
+        stack.append((child, _state_children(child)))
     return False
 
 
@@ -6126,7 +6136,8 @@ class SetState:
     alongside its :class:`Send`\\ s, and the engine applies the upsert **inside the routed→outbound
     handoff transaction** — so a crash before commit leaves no state and a re-run applies it exactly
     once (preserving the staged pipeline's pure-re-run invariant). ``value`` must be JSON-serializable
-    (validated here); read it back synchronously with
+    and nest at most :data:`STATE_VALUE_MAX_DEPTH` levels deep (both validated here); read it back
+    synchronously with
     :func:`messagefoundry.config.state.state_get`."""
 
     namespace: str
@@ -6193,9 +6204,8 @@ class SetState:
         # may go. The message names the cause and the remedy, never the value or its keys.
         if _state_value_too_deep(self.value):
             raise WiringError(
-                f"SetState value nests lists and dicts more than {STATE_VALUE_MAX_DEPTH} levels "
-                "deep, or holds a circular reference; flatten the state to at most "
-                f"{STATE_VALUE_MAX_DEPTH} levels"
+                f"SetState value nests lists, tuples and dicts more than {STATE_VALUE_MAX_DEPTH}"
+                f" levels deep; flatten the state to at most {STATE_VALUE_MAX_DEPTH} levels"
             )
         import json
 

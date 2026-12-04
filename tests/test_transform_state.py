@@ -236,28 +236,39 @@ def test_setstate_refuses_one_level_past_the_depth_cap_naming_no_value(key: str 
     assert exc.value.__cause__ is None and exc.value.__context__ is None
 
 
-def test_setstate_refuses_a_circular_value_by_the_depth_cap() -> None:
-    """A cycle deepens on every lap, so the walk stops at the cap rather than looping."""
-    loop: list[Any] = []
-    loop.append(loop)
-    with pytest.raises(WiringError, match="circular reference"):
+def test_setstate_refuses_a_tuple_nest_past_the_depth_cap() -> None:
+    """json.dumps writes a tuple as a list, so a tuple counts as a level too."""
+    value: Any = 0
+    for _ in range(wiring_module.STATE_VALUE_MAX_DEPTH + 1):
+        value = (value,)
+    with pytest.raises(WiringError, match="levels deep"):
+        SetState("ns", "k", value)
+
+
+@pytest.mark.parametrize("make", ["list", "dict"])
+def test_setstate_leaves_a_circular_value_to_json_and_ends(make: str) -> None:
+    """The walk does not descend into a container already on its path, so it ends; json.dumps then
+    refuses the cycle with its own reason, not the depth cap's 'flatten' remedy."""
+    loop: Any = []
+    if make == "list":
+        loop.append({"PHI-KEY": loop})
+    else:
+        loop = {"PHI-KEY": [0]}
+        loop["PHI-KEY"].append(loop)
+    with pytest.raises(WiringError, match="Circular reference") as exc:
         SetState("ns", "k", loop)
+    assert "flatten" not in str(exc.value) and "PHI-KEY" not in str(exc.value), exc.value
 
 
-def test_the_depth_walk_counts_a_shared_container_at_its_deepest_path() -> None:
-    """A container reached twice is judged at the deeper path, whichever the walk meets first, and
-    heavy sharing costs the distinct containers, not the paths through them."""
+def test_the_depth_walk_judges_a_shared_container_on_every_path() -> None:
+    """A container reached by two paths is judged on each, whichever the walk meets first."""
     cap = wiring_module.STATE_VALUE_MAX_DEPTH
-    shared = _nested(cap - 2, 0)  # depth cap - 2; one more wrapper reaches cap - 1
-    deep = _nested(2, shared)  # puts `shared` at depth 4 under the root below
+    shared = _nested(cap - 2, 0)  # under the root below, its deepest list sits at cap - 1
+    deep = _nested(2, shared)  # puts that list at cap + 1
     too_deep = wiring_module._state_value_too_deep
     assert too_deep([shared, deep]) and too_deep([deep, shared])
-    assert not too_deep([shared, [shared]])
-    fan: Any = 0
-    for _ in range(cap - 1):  # 2**(cap - 1) paths through cap - 1 distinct lists
-        fan = [fan, fan]
-    assert not too_deep(fan)
-    assert too_deep([[fan]])
+    assert not too_deep([shared, [shared]])  # exactly the cap
+    assert not too_deep("scalar") and not too_deep([])
 
 
 # --- write side: applied in the handoff transaction --------------------------

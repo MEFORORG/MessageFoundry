@@ -1000,10 +1000,10 @@ def test_code_sets_round_trip_through_the_boot_frame() -> None:
 
 
 def test_a_deeply_nested_value_is_not_a_mode_dependent_dead_letter() -> None:
-    """``mode=off`` accepts whatever ``SetState``'s own ``json.dumps`` validator accepts, so a tight
-    codec depth cap was a divergence in the DELIVERING direction: a value nested 80 deep set state
-    in-process and dead-lettered under ``mode=subprocess``. The cap now clears anything a real
-    transform builds — while still bounding the walk, fail-closed, well short of ``RecursionError``."""
+    """A codec depth cap tighter than ``SetState``'s own was a divergence in the DELIVERING
+    direction: a value nested 80 deep set state in-process and dead-lettered under
+    ``mode=subprocess``. The cap is now ``SetState``'s own, so it clears anything ``SetState``
+    accepts — while still bounding the walk, fail-closed, well short of ``RecursionError``."""
     value: Any = "leaf"
     for _ in range(200):
         value = [value]
