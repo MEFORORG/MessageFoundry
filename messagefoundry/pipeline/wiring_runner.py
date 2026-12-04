@@ -787,6 +787,16 @@ _FAULT_RUN_QUIET_SECONDS = 10.0
 _WORKER_RUN_COUNT = IN_THIS_RUN
 
 
+def _stuck_horizon_seconds(stop_after: int, cap: float) -> float:
+    """How long a per-lane worker's fault run lasts before it pages ``lane_stuck`` (BACKLOG #6785):
+    the wall clock the pooled path's capped backoff takes to reach ``stop_after`` faults, so a
+    per-lane worker, which retries at a fixed short backoff, pages after the same time a pooled
+    lane would rather than after the same count. About five minutes at the defaults."""
+    return sum(
+        _capped_backoff(_WORKER_ERROR_BACKOFF_SECONDS, exp, cap) for exp in range(stop_after)
+    )
+
+
 class _WorkerFaultLog:
     """One per-lane worker's backoff on the log lines its loop writes for an UNEXPECTED error
     (BACKLOG #1844).
@@ -819,16 +829,48 @@ class _WorkerFaultLog:
 
     A worker that RETURNS (a STOP, a halt, the runner stopping) takes an open run with it and writes
     no recovery line: the last record's count is then the last word, and it may be behind by up to
-    half the run. Mutable, one per worker task, touched only from that task."""
+    half the run. Mutable, one per worker task, touched only from that task.
 
-    __slots__ = ("_last_fault", "_name", "_repend_run", "_run", "_worker")
+    **A run that lasts pages ``lane_stuck`` once (BACKLOG #6785).** The worker retries a fault for
+    as long as it lasts, and its re-pend undoes the claim's ``attempts`` charge, so neither
+    ``max_attempts`` nor the pooled ``infra_fault_policy`` bounds it, and backed-off log lines are
+    no page. ``page``, when given, is called once per run, on the first fault at which the run has
+    held at least ``stuck_after`` faults over at least ``stuck_seconds``; a run that closes re-arms
+    it. ``page`` gets the lane name and a detail of counts and the exception's type, never its
+    text. A ``page`` that raises is logged and swallowed, so an alert never kills the worker."""
 
-    def __init__(self, worker: str, name: str) -> None:
+    __slots__ = (
+        "_last_fault",
+        "_name",
+        "_page",
+        "_paged",
+        "_repend_run",
+        "_run",
+        "_run_started",
+        "_stuck_after",
+        "_stuck_seconds",
+        "_worker",
+    )
+
+    def __init__(
+        self,
+        worker: str,
+        name: str,
+        *,
+        page: Callable[[str, str], None] | None = None,
+        stuck_after: int = 1,
+        stuck_seconds: float = 0.0,
+    ) -> None:
         self._worker = worker
         self._name = name
         self._run = FailureRun()
         self._repend_run = FailureRun()
         self._last_fault = 0.0  # time.monotonic() of the last fault in either run
+        self._run_started = 0.0  # time.monotonic() of the first fault in the open run
+        self._page = page
+        self._paged = False
+        self._stuck_after = stuck_after
+        self._stuck_seconds = stuck_seconds
 
     def healthy(self) -> None:
         """Call on an empty claim and at the end of a pass that raised nothing."""
@@ -840,10 +882,33 @@ class _WorkerFaultLog:
     def failed(self, exc: BaseException, message: str) -> None:
         """Call from the loop's ``except Exception`` arm, before the backoff. ``message`` is a
         ``%``-format taking the lane name."""
+        now = time.monotonic()
+        if not self._run.count:
+            self._run_started = now
         self._run = self._run.record(
             log, exc, message, self._name, count_label=_WORKER_RUN_COUNT, stacklevel=2
         )
-        self._last_fault = time.monotonic()
+        self._last_fault = now
+        self._maybe_page(exc, now)
+
+    def _maybe_page(self, exc: BaseException, now: float) -> None:
+        if self._page is None or self._paged:
+            return
+        lasted = now - self._run_started
+        if self._run.count < self._stuck_after or lasted < self._stuck_seconds:
+            return
+        self._paged = True
+        try:
+            self._page(
+                self._name,
+                f"per-lane {self._worker} worker: {type(exc).__name__} has recurred "
+                f"{self._run.count} time(s) over {lasted:.0f} s; the worker retries it with no "
+                "stop and no attempts charge, and backs its log lines off",
+            )
+        except Exception:  # noqa: BLE001 -- an alert must not kill the worker holding the lane
+            log.warning(
+                "%s worker %r: lane_stuck alert failed", self._worker, self._name, exc_info=True
+            )
 
     def repend_failed(self, exc: BaseException, message: str, *args: object) -> None:
         """The except arm's re-pend raised; see :meth:`RegistryRunner._repend_claimed_on_fault`."""
@@ -863,6 +928,7 @@ class _WorkerFaultLog:
         # WARNING, the level of the re-pend lines, so a site filtering there still sees the close.
         prefix = "%s worker %r: no fault for %.0f s,"
         quiet = _FAULT_RUN_QUIET_SECONDS
+        self._paged = False  # the next run pages afresh
         if self._run.count:
             self._run = self._run.clear(
                 log,
@@ -11733,6 +11799,20 @@ class RegistryRunner:
 
     # --- delivery path -------------------------------------------------------
 
+    def _worker_faults(self, worker: str, name: str) -> _WorkerFaultLog:
+        """A per-lane worker's fault log (#1844), paging ``lane_stuck`` on a run that lasts the
+        pooled path's ``infra_fault_stop_after`` horizon (BACKLOG #6785), under either
+        ``infra_fault_policy``: a per-lane worker has no STOP path for the policy to choose."""
+        return _WorkerFaultLog(
+            worker,
+            name,
+            page=lambda lane, detail: self._alert_sink.lane_stuck(lane, detail=detail),
+            stuck_after=self._infra_fault_stop_after,
+            stuck_seconds=_stuck_horizon_seconds(
+                self._infra_fault_stop_after, self._infra_fault_backoff_cap
+            ),
+        )
+
     def _repend_fence(self) -> RependFence:
         """The lease a worker claims under, read before its claim (BACKLOG #1611), so a lease
         change during the pass, not only during the re-pend, fences the retries."""
@@ -11797,8 +11877,9 @@ class RegistryRunner:
         resolved are left untouched and the survivors keep their lane position — which is why a caller
         may pass its whole claimed batch without tracking which row died. ``reschedule_claimed`` also
         undoes the claim's ``attempts`` increment, as it always has here, so ``max_attempts`` does NOT
-        bound a row whose handoff faults every pass: the lane stays head-of-line blocked on it, and
-        the in-flight watch and the worker's fault log are what show it.
+        bound a row whose handoff faults every pass: the lane stays head-of-line blocked on it. The
+        re-pended row is pending, so the in-flight watch does not see it; the worker's fault log
+        shows it, and pages ``lane_stuck`` once the run lasts (BACKLOG #6785, :class:`_WorkerFaultLog`).
 
         A failure is caught, never raised: a re-pend that raises inside an except arm would kill the
         worker with the rows still in flight, which is strictly worse than the retry. It is logged at
@@ -12023,7 +12104,7 @@ class RegistryRunner:
         # pass appends, so the STOPPED tail slice below never sees them.
         holding = self._held_rows()  # #1611/#4607: what a respawn re-pends if this task dies
         claimed = holding.ids
-        faults = _WorkerFaultLog("delivery", name)  # #1844: backs off the except arm's traceback
+        faults = self._worker_faults("delivery", name)  # #1844, #6785: backs off the traceback
         while not self._stop.is_set():
             fence = holding.fence = self._repend_fence()  # #1611: the lease this pass claims under
             # #122 (ADR 0189) THE CLAIM GATE, per_lane half: the application log is unwritable and this
@@ -13393,7 +13474,7 @@ class RegistryRunner:
         )
         holding = self._held_rows()  # #1611/#4607: what a respawn re-pends if this task dies
         claimed = holding.ids  # #1611: rows this loop claimed, for the except arm's re-pend
-        faults = _WorkerFaultLog("router", name)  # #1844: backs off the except arm's traceback
+        faults = self._worker_faults("router", name)  # #1844, #6785: backs off the traceback
         while not self._stop.is_set():
             fence = holding.fence = self._repend_fence()  # #1611: the lease this pass claims under
             # #122 (ADR 0162) THE CLAIM GATE: the application log is unwritable and this process has
@@ -13836,7 +13917,7 @@ class RegistryRunner:
         )
         holding = self._held_rows()  # #1611/#4607: what a respawn re-pends if this task dies
         claimed = holding.ids  # #1611: the row this loop claimed, for the except arm's re-pend
-        faults = _WorkerFaultLog("response", name)  # #1844: backs off the except arm's traceback
+        faults = self._worker_faults("response", name)  # #1844, #6785: backs off the traceback
         while not self._stop.is_set():
             fence = holding.fence = self._repend_fence()  # #1611: the lease this pass claims under
             if self._inbound_log_halted(name):  # #122 (ADR 0162) — see _router_worker's gate
@@ -14133,7 +14214,7 @@ class RegistryRunner:
         wait_ev = self._lane_event(Stage.ROUTED, name) if self._per_lane_wake else self._routed_work
         holding = self._held_rows()  # #1611/#4607: what a respawn re-pends if this task dies
         claimed = holding.ids  # #1611: rows this loop claimed, for the except arm's re-pend
-        faults = _WorkerFaultLog("transform", name)  # #1844: backs off the except arm's traceback
+        faults = self._worker_faults("transform", name)  # #1844, #6785: backs off the traceback
         while not self._stop.is_set():
             fence = holding.fence = self._repend_fence()  # #1611: the lease this pass claims under
             if self._inbound_log_halted(name):  # #122 (ADR 0162) — see _router_worker's gate
