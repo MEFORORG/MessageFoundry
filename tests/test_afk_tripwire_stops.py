@@ -2487,6 +2487,44 @@ def test_a_stop_found_before_the_time_ran_out_is_kept(sb: Sandbox, stuck: Path) 
     assert [r["outcome"] for r in _records(sb)] == ["stopped"]
 
 
+# Where the judge writes its closing line, in the sandbox's copy of the stop pass.
+_CLOSING_LINE = "    if (-not $script:GitTimeRanOut) { $writer.WriteLine((@{ Done = $true;"
+
+
+@pytest.mark.timeout(180)
+def test_a_stop_streamed_by_a_judge_killed_at_its_deadline_is_kept(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    # The stuck repository above ends each git call inside the judge's git budget, so its judge
+    # usually exits on its own, unkilled. Here the sandbox's judge streams its stop, marks that it
+    # reached the sleep, then sleeps 90 s, past every deadline the pass can give it (at most 68 s
+    # after the pass started). The parent must kill it at that deadline and read what it had
+    # written with -Partial; a judge left running would hold the output pipe, and its stop would
+    # be lost. 90 s stays inside sb.run's 120 s limit, so a failed kill cannot outlive the row long.
+    asleep = tmp_path / "judge-asleep"
+    local = sb.repo / STOPS.relative_to(ROOT)
+    text = local.read_text(encoding="utf-8")
+    assert text.count(_CLOSING_LINE) == 1
+    block = (
+        f"    Set-Content -LiteralPath '{str(asleep).replace(chr(39), chr(39) * 2)}' -Value x\n"
+        "    Start-Sleep -Seconds 90\n"
+    )
+    local.write_text(
+        text.replace(_CLOSING_LINE, block + _CLOSING_LINE), encoding="utf-8", newline="\n"
+    )
+    repo = _staged(sb)
+    # A cloud run writes no record, so the result does not hang on decision.ps1 finishing in the
+    # time the kill leaves it. Called directly, since _run repeats an unfinished cloud run.
+    proc = sb.run(
+        HOOK, stdin=_payload("git commit -m x", "Bash", repo), CLAUDE_CODE_REMOTE="true", **DENY
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert asleep.is_file(), "the judge never reached its sleep, so it was not killed there"
+    out = json.loads(proc.stdout)["hookSpecificOutput"]
+    assert _denied(out) and ".github/workflows/ci.yml" in _reason(out)
+    assert UNFINISHED in _reason(out)
+
+
 def test_a_command_over_the_length_cap_is_still_recorded(sb: Sandbox) -> None:
     repo = _staged(sb)
     command = f"git commit --no-verify -m {'x' * 70000}"
