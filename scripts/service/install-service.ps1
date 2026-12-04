@@ -818,113 +818,57 @@ function Set-SecureDataDirAcl {
     }
     # THE LOG DIRECTORY AND WHAT WAS ALREADY IN IT (BACKLOG #6309). The grants above reach an item
     # below only through inheritance, so an explicit entry on a log folder whose inheritance was
-    # turned off, or on a log file an earlier install left, kept its access. Only the log tree is
-    # walked and changed: elsewhere in the data directory the engine sets some entries on purpose,
-    # such as a read for Users on its generated certificate and the narrowing entries on its store
-    # files, and removing them would break or widen them.
+    # turned off, or on a log file an earlier install left, keeps its access. The log tree is read
+    # and reported, never changed: each attempt to change it traded one hazard for another (a
+    # hard-linked file sharing its list with a name outside, the account's write through a removed
+    # entry), so a real lockdown of it is its own ledger item. Elsewhere in the data directory the
+    # engine sets some entries on purpose, such as a read for Users on its generated certificate,
+    # so only the log tree is read here.
     $logs = Join-Path $Path "logs"
     if (Test-Path -LiteralPath $logs) {
-        $belowProblems = @(Set-DataDirTreeAcl -Path $logs -Account $Account)
-        if ($belowProblems) {
-            Write-Warning ("In the log directory '$logs': $($belowProblems -join '; '). The engine's " +
-                "logs can contain operational/PHI detail (docs/PHI.md); remove those grants by hand.")
+        foreach ($problem in @(Set-DataDirTreeAcl -Path $logs)) {
+            Write-Warning ("In the log directory '$logs': $problem. The installer changed no entry " +
+                "an item there carries itself. The engine's logs can contain operational/PHI detail " +
+                "(docs/PHI.md): remove that grant by hand, after checking the item's other names " +
+                "('fsutil hardlink list <file>'), since a hard-linked file shares its permissions with them.")
         }
     }
 }
 
 function Set-DataDirTreeAcl {
     <#
-      Remove the well-known broad principals (Get-WellKnownBroadSids) from the entries $Path and each
-      item below it carry themselves, then read each back. Returns one string per problem, nothing
-      when every item is clean. A problem is at least: an item still granting access beyond SYSTEM,
-      Administrators and $Account, an access list that could not be read or changed, a folder that
-      could not be listed, a junction, link, mounted folder or other reparse point, or a hard-linked
-      file (LinkType says so, fsutil lists other than one name for it, or fsutil cannot be run),
-      each named, with the entries it carries itself left as they were and nothing entered. An
-      entry an item only inherits is judged, and changed, where it comes from. On an item carrying a
-      broad entry of its own, $Account (SYSTEM when empty) is first granted Modify: on a file, or a
-      folder whose removed entries are not inheritable, on that item only, with no inherit flags;
-      on a folder losing an inheritable broad entry, inherited by what it holds, a skipped
-      hard-linked file included. If that grant fails the item is named and left as it was. If it
-      succeeds and the removal then fails, the grant stays and the removal failure is named.
-      Nothing else changes. Never throws.
+      REPORT ONLY: changes no access list. Reads $Path and each item below it, and returns one
+      string per problem, nothing when no item carries a broad entry of its own. A problem is at
+      least: an item carrying an Allow entry of its own for a well-known broad principal
+      (Get-WellKnownBroadSids), named with the entry; an access list that could not be read; a
+      folder that could not be listed; or a junction, link, mounted folder or other reparse point,
+      named and not entered. An entry an item only inherits is named where it comes from. The
+      caller warns with each one and the remedy, which is to remove the entry by hand after
+      checking the item's other names, since a hard-linked file shares its list with them. The
+      name is kept from when it changed lists. Never throws.
     #>
-    param([Parameter(Mandatory)][string]$Path, [string]$Account)
-    $broad = Get-WellKnownBroadSids
-    # No -ServiceAccount means the service runs as LocalSystem.
-    $writer = if ($Account) { $Account } else { "*S-1-5-18" }
+    param([Parameter(Mandatory)][string]$Path)
+    $broadSids = @(Get-WellKnownBroadSids | ForEach-Object { $_.TrimStart('*') })
     $problems = @()
-    # One item: skipped and named when it is a link of any kind, else its broad entries removed.
+    # One item: named when it is a link of any kind, else its own broad Allow entries named.
     $lockItem = {
         param($Entry)
         $item = $Entry.FullName
         # The ReparsePoint bit comes from the listing and needs no open (Reset-ConfigTreeAcl).
         if ($Entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-            return "'$item' is a junction, a link or a mounted folder, so it was not changed or entered"
-        }
-        # A hard-linked file shares its list with its other names, perhaps outside $Path. A link
-        # type that cannot be read cannot be shown not to be one. LinkType is not relied on alone:
-        # whether it can read empty for a hard link on Windows PowerShell 5.1 is not settled, so the
-        # file's names are counted too, and a file with more than one, or whose names cannot be
-        # listed, is skipped whatever LinkType says.
-        $linkType = $null
-        try { $linkType = "$($Entry.LinkType)" } catch { $linkType = "unread" }
-        if (-not $Entry.PSIsContainer) {
-            # A run of fsutil that fails, is blocked or is missing cannot tell, so the file is
-            # skipped as one that may have a link. Never thrown: Set-SecureDataDirAcl runs after the
-            # service is registered.
-            $names = $null
-            try {
-                $names = @(& fsutil hardlink list $item 2>$null | Where-Object { "$_".Trim() })
-                if ($LASTEXITCODE -ne 0) { $names = $null }
-            } catch { $names = $null }
-            if ($null -eq $names) {
-                return "the hard links of '$item' could not be counted, so it may have one, and the entries it carries itself were left as they were"
-            }
-            if ($linkType -in @("HardLink", "unread") -or $names.Count -ne 1) {
-                return "'$item' has, or may have, a hard link, so the entries it carries itself, which all its names share, were left as they were; an entry it inherits follows its folder"
-            }
+            return "'$item' is a junction, a link or a mounted folder, so it was not read or entered"
         }
         $acl = $null
         try { $acl = Get-Acl -LiteralPath $item -ErrorAction Stop } catch { }
         if ($null -eq $acl) { return "the permissions of '$item' could not be read" }
-        $explicit = @($acl.Access | Where-Object { -not $_.IsInherited })
-        if (-not $explicit) { return }
-        $broadSids = @($broad | ForEach-Object { $_.TrimStart('*') })
-        $removable = @(foreach ($rule in $explicit) {
+        $found = @(foreach ($rule in @($acl.Access)) {
+                if ($rule.IsInherited) { continue }
                 if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
                 $sid = try { $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
                        catch { "$($rule.IdentityReference)" }
-                if ($broadSids -contains $sid) { $rule }
+                if ($broadSids -contains $sid) { "$($rule.IdentityReference) ($($rule.FileSystemRights))" }
             })
-        if ($removable) {
-            # The service account's own write first: an item whose inheritance is off may give it
-            # write only through a broad entry removed below, and the engine's log capture would
-            # then fail. On a file, and on a folder whose removed entries none of its children
-            # inherit, it is granted on this item only, with no inherit flags. On a folder losing an
-            # inheritable broad entry, the files and folders below may have written only through
-            # that entry, so the grant is (OI)(CI) and reaches them, a hard-linked file the walk
-            # skips included. If that grant fails, nothing on the item is removed.
-            $inherits = $Entry.PSIsContainer -and @($removable | Where-Object {
-                    $_.InheritanceFlags -ne [Security.AccessControl.InheritanceFlags]::None }).Count -gt 0
-            $grant = if ($inherits) { "${writer}:(OI)(CI)M" } else { "${writer}:M" }
-            & icacls $item /L /grant $grant | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                return "the service account's own write on '$item' could not be granted (icacls exit $LASTEXITCODE), so its broad entries were not removed"
-            }
-            # /L so a link that reached here despite the checks above is changed itself, never followed.
-            & icacls $item /L /remove:g @broad | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                "the broad entries on '$item' could not be removed (icacls exit $LASTEXITCODE)"
-            }
-        }
-        try {
-            # Read again, not passed -Acl: the removal above changed the list.
-            $own = @($explicit | ForEach-Object { "$($_.IdentityReference)" })
-            # Only what the item carries itself: an inherited entry is named on its parent.
-            $residue = @(Get-BroadAclResidue -Path $item -Account $Account | Where-Object { $own -contains $_ })
-            if ($residue) { "'$item' still grants access to: $($residue -join ', ')" }
-        } catch { "$($_.Exception.Message)" }
+        if ($found) { "'$item' carries a broad entry of its own: $($found -join ', ')" }
     }
     $root = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     if (-not $root) { return @("'$Path' could not be read") }
@@ -939,7 +883,7 @@ function Set-DataDirTreeAcl {
         if ($dir -ne $Path) {
             $again = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
             if (-not $again -or ($again.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
-                $problems += "'$dir' changed while it was being locked, so nothing in it was"
+                $problems += "'$dir' changed while it was being read, so nothing in it was read"
                 continue
             }
         }

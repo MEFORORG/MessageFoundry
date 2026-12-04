@@ -211,19 +211,14 @@ account Modify on it, inherited by everything below, so the installer refuses, b
 anything, a `-DataDir` that is a junction, a link or a mounted volume, or sits below one, and a
 `-DataDir` that is the engine's install root, a folder above it or a folder inside it, or that is or
 holds `-NssmDir` or `-Config`. The lockdown reads the path again before it grants anything, and
-grants nothing, with a warning, when it has become a junction since. Point it at another folder, such as the default. The lockdown also removes the
-broad principals from the entries the `logs` folder and each file and folder already in it carry
-themselves, and names in a warning anything else it leaves there. On each item that carries a broad
-entry itself it first grants the service account (SYSTEM under `-AllowLocalSystem`) Modify, so the
-removal does not take the account's write on that item: on a file, or a folder whose removed entries
-are not inherited, on that item only; on a folder losing an inheritable broad entry, inherited by
-everything in the folder, a skipped hard-linked file included. An item where that grant fails is
-named and left as it was; where the grant is made and the removal then fails, the grant stays and the
-failure is named. It skips and names a link, and a file with
-more than one name or whose names `fsutil hardlink list` cannot list or cannot be run to list, so a
-log directory on a volume `fsutil` cannot read is named file by file and left as it was. It changes
-nothing else already in the data directory: the engine sets some of
-those entries itself, such as a read for Users on its generated certificate. **`-ServiceName` takes at most 255 characters**, the longest registry key
+grants nothing, with a warning, when it has become a junction since. Point it at another folder, such as the default. **The installer
+only reads the `logs` folder and what is already in it, and changes no entry they carry
+themselves.** For each item there holding an Allow entry of its own for a well-known broad principal,
+such as Users or Everyone, it prints a WARNING naming the item and the entry. Remove such an entry by
+hand, after checking the item's other names with `fsutil hardlink list <file>`, since a hard-linked
+file shares its permissions with them. It names a link in `logs` and does not enter it. Elsewhere in
+the data directory the engine sets some entries itself, such as a read for Users on its generated
+certificate. **`-ServiceName` takes at most 255 characters**, the longest registry key
 name (BACKLOG #5997).
 
 **A path the installer cannot compare is refused, and the refusal names it.** These checks compare

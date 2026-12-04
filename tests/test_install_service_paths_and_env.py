@@ -137,15 +137,15 @@ def test_the_data_dir_lockdown_names_a_read_back_it_could_not_make(tmp_path: Pat
 
 
 @_windows_only
-def test_the_log_dir_and_old_logs_lose_their_broad_entries_and_a_link_is_not_followed(
+def test_the_log_dir_and_old_logs_are_reported_not_changed_and_a_link_is_not_followed(
     tmp_path: Path,
 ) -> None:
-    """The data directory's lockdown reaches the log directory and what was already in it. A log
-    file with an explicit BUILTIN\\Users entry, and a log directory whose inheritance was turned
-    off with one, kept it through the lockdown of the directory above them. A junction in the log
-    directory to a folder outside it is named and not followed, so that folder keeps its entry,
-    and so does a file elsewhere in the data directory, whose entries the engine may set on
-    purpose. The control read is taken before."""
+    """The data directory's lockdown reads the log directory and what was already in it, and
+    changes none of it. A log file with an explicit BUILTIN\\Users entry, and a log directory
+    whose inheritance was turned off with one, keep their access lists exactly, and each is
+    named in a warning with the remedy. A junction in the log directory is named and not
+    followed, and a file elsewhere in the data directory keeps its entry. The control read is
+    taken before."""
     data = tmp_path / f"dd-{uuid.uuid4().hex[:8]}"
     logs = data / "logs"
     logs.mkdir(parents=True)
@@ -171,23 +171,28 @@ def test_the_log_dir_and_old_logs_lose_their_broad_entries_and_a_link_is_not_fol
     -not $_.IsInherited -and $(try {{ $_.IdentityReference.Translate(
       [Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545' }} catch {{ $false }}) }}).Count }}
   $read = {{ $r = [ordered]@{{}}; foreach ($k in $items.Keys) {{ $r[$k] = (& $users $items[$k]) }}; $r }}
+  # The log directory's inheritance is off, so its list and its file's do not follow the data
+  # directory's lockdown: any change to them is the walk's.
+  $sddl = {{ [ordered]@{{ old = (Get-Acl -LiteralPath $items.old).Sddl; logs = (Get-Acl -LiteralPath $logs).Sddl }} }}
   try {{
     & icacls $items.old /grant '*S-1-5-32-545:RX' | Out-Null
     & icacls $items.cert /grant '*S-1-5-32-545:R' | Out-Null
     & icacls $items.outside /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
     & icacls $logs /inheritance:d | Out-Null
-    # This account's own entry, as Administrators and the service account hold one on a real log
-    # directory: an unelevated run may otherwise reach it only through a broad principal.
     & icacls $logs /grant "${{me}}:(OI)(CI)F" '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
     $before = & $read
+    $sddlBefore = & $sddl
     $warnings = @()
     $emitted = & {{ Set-SecureDataDirAcl -Path $data -Account $me }} 3>&1
     foreach ($o in @($emitted)) {{
       if ($o -is [System.Management.Automation.WarningRecord]) {{ $warnings += "$o" }}
     }}
     $after = & $read
-    [pscustomobject]@{{ before = $before; after = $after; warnings = @($warnings) }} |
-      ConvertTo-Json -Compress -Depth 4
+    $sddlAfter = & $sddl
+    [pscustomobject]@{{
+      before = $before; after = $after; warnings = @($warnings)
+      sddlSame = ($sddlBefore.old -eq $sddlAfter.old -and $sddlBefore.logs -eq $sddlAfter.logs)
+    }} | ConvertTo-Json -Compress -Depth 4
   }} finally {{
     & icacls $data /inheritance:e /grant "${{me}}:(OI)(CI)F" | Out-Null
     & icacls $logs /inheritance:e /grant "${{me}}:(OI)(CI)F" | Out-Null
@@ -196,75 +201,22 @@ def test_the_log_dir_and_old_logs_lose_their_broad_entries_and_a_link_is_not_fol
 """
     got = _json(_DATA_ACL_FNS, body, tmp_path)
     assert all(got["before"].values()), f"CONTROL FAILED: {got}"
-    assert not got["after"]["old"], f"the old log file kept its explicit Users entry: {got}"
-    assert not got["after"]["logs"], f"the log directory kept its explicit Users entry: {got}"
-    assert got["after"]["outside"], f"the walk followed a junction out of the log directory: {got}"
-    assert got["after"]["cert"], f"a file outside the log directory was changed: {got}"
+    assert all(got["after"].values()), f"an explicit Users entry was removed: {got}"
+    assert got["sddlSame"] is True, f"the log tree's access lists changed: {got}"
     warnings = " ".join(w for w in (got.get("warnings") or []) if w)
     assert str(link) in warnings and "junction" in warnings, warnings
-
-
-_HAS_ENTRY = r"""
-  $entry = { param($p, $sid) @((Get-Acl -LiteralPath $p).Access | Where-Object {
-    -not $_.IsInherited -and $(try { $_.IdentityReference.Translate(
-      [Security.Principal.SecurityIdentifier]).Value -eq $sid } catch { $false }) }) }
-  $anyEntry = { param($p, $sid) @((Get-Acl -LiteralPath $p).Access | Where-Object {
-    $(try { $_.IdentityReference.Translate(
-      [Security.Principal.SecurityIdentifier]).Value -eq $sid } catch { $false }) }) }
-"""
+    for item in (old, logs):
+        assert f"'{item}'" in warnings, warnings
+    assert "by hand" in warnings and "other names" in warnings, warnings
 
 
 @_windows_only
-def test_a_protected_folder_losing_an_inheritable_broad_entry_keeps_the_accounts_write_below(
-    tmp_path: Path,
-) -> None:
-    """A log folder with inheritance off whose files reach the account's write only through an
-    inheritable BUILTIN\\Users entry: when that entry is removed, the account is granted Modify
-    on the folder, inherited by what it holds, so a file inside that carries no entry of its own
-    keeps a write for the account. The control read is taken before: the file inherits Users and
-    holds no entry for the account."""
-    logs = tmp_path / f"logs-{uuid.uuid4().hex[:8]}"
-    shut = logs / "archive"
-    shut.mkdir(parents=True)
-    inner = shut / "service.out.log"
-    inner.write_text("x", encoding="utf-8")
-    body = rf"""
-  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-{_HAS_ENTRY}
-  $shut = {_psq(str(shut))}
-  $inner = {_psq(str(inner))}
-  $write = {{ param($p) [bool]@(& $anyEntry $p 'S-1-5-20' | Where-Object {{
-    ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::WriteData) -and
-    $_.AccessControlType -eq 'Allow' }}).Count }}
-  try {{
-    & icacls $shut /inheritance:r /grant "${{me}}:(OI)(CI)F" '*S-1-5-32-545:(OI)(CI)M' | Out-Null
-    $before = [ordered]@{{
-      users = [bool]@(& $anyEntry $inner 'S-1-5-32-545').Count; account = (& $write $inner)
-    }}
-    $problems = @(Set-DataDirTreeAcl -Path {_psq(str(logs))} -Account 'NT AUTHORITY\NETWORK SERVICE')
-    [pscustomobject]@{{
-      before = $before; users = [bool]@(& $anyEntry $inner 'S-1-5-32-545').Count
-      account = (& $write $inner); problems = @($problems)
-    }} | ConvertTo-Json -Compress -Depth 4
-  }} finally {{
-    & icacls $shut /inheritance:e /grant "${{me}}:(OI)(CI)F" | Out-Null
-  }}
-"""
-    got = _json(_DATA_ACL_FNS, body, tmp_path)
-    assert got["before"]["users"] is True and got["before"]["account"] is False, (
-        f"CONTROL FAILED: {got}"
-    )
-    assert got["users"] is False, f"the inherited broad entry was not removed: {got}"
-    assert got["account"] is True, f"a file inside the folder lost the account's write: {got}"
-
-
-@_windows_only
-def test_the_account_grant_is_per_item_and_only_where_a_broad_entry_goes(tmp_path: Path) -> None:
-    """Where the broad entry removed from a folder is not inheritable, the account's grant is on
-    that folder only, with no inherit flags, so it does not spread to a child. A file in that
-    folder, hard-linked to a name outside the log directory, gains no entry for the account. A
-    folder with entries of its own but no broad entry gets no grant. The skip text for the linked
-    file does not claim that entries it inherits were left unchanged. The control read is taken
+def test_the_log_walk_changes_no_access_list_and_names_each_broad_entry(tmp_path: Path) -> None:
+    """Set-DataDirTreeAcl only reads. A log folder with inheritance off and an inheritable
+    BUILTIN\\Users entry, a file in it hard-linked to a name outside the log directory, a log file
+    with an explicit Users entry, and a folder with no broad entry all keep their access lists
+    exactly, and the outside name keeps its own. The folder and the file holding Users are each
+    named with the entry; the folder with no broad entry is not. The control read is taken
     before."""
     logs = tmp_path / f"logs-{uuid.uuid4().hex[:8]}"
     shut = logs / "archive"
@@ -278,29 +230,29 @@ def test_the_account_grant_is_per_item_and_only_where_a_broad_entry_goes(tmp_pat
         ["cmd", "/c", "mklink", "/H", str(linked), str(outside)], capture_output=True, text=True
     )
     assert made.returncode == 0, made.stderr
+    single = logs / "single.log"
+    single.write_text("x", encoding="utf-8")
     body = rf"""
   $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-{_HAS_ENTRY}
   $shut = {_psq(str(shut))}
   $plain = {_psq(str(plain))}
-  $outside = {_psq(str(outside))}
+  $single = {_psq(str(single))}
+  $paths = [ordered]@{{
+    logs = {_psq(str(logs))}; shut = $shut; plain = $plain; single = $single
+    linked = {_psq(str(linked))}; outside = {_psq(str(outside))}
+  }}
+  $read = {{ $r = [ordered]@{{}}; foreach ($k in $paths.Keys) {{ $r[$k] = (Get-Acl -LiteralPath $paths[$k]).Sddl }}; $r }}
   try {{
-    & icacls $shut /inheritance:r /grant "${{me}}:(OI)(CI)F" '*S-1-5-32-545:RX' | Out-Null
+    & icacls $shut /inheritance:r /grant "${{me}}:(OI)(CI)F" '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
     & icacls $plain /inheritance:r /grant "${{me}}:(OI)(CI)F" | Out-Null
-    $before = [ordered]@{{
-      shutUsers = [bool]@(& $entry $shut 'S-1-5-32-545').Count
-      outside = [bool]@(& $anyEntry $outside 'S-1-5-20').Count
-    }}
-    $problems = @(Set-DataDirTreeAcl -Path {_psq(str(logs))} -Account 'NT AUTHORITY\NETWORK SERVICE')
-    $own = @(& $entry $shut 'S-1-5-20')
+    & icacls $single /grant '*S-1-5-32-545:RX' | Out-Null
+    $before = & $read
+    $problems = @(Set-DataDirTreeAcl -Path $paths.logs)
+    $after = & $read
+    $changed = @(foreach ($k in $paths.Keys) {{ if ($before[$k] -ne $after[$k]) {{ $k }} }})
     [pscustomobject]@{{
-      before = $before
-      shutUsers = [bool]@(& $entry $shut 'S-1-5-32-545').Count
-      shutGrant = $own.Count
-      shutFlags = @($own | ForEach-Object {{ "$($_.InheritanceFlags)" }})
-      outside = [bool]@(& $anyEntry $outside 'S-1-5-20').Count
-      plain = [bool]@(& $anyEntry $plain 'S-1-5-20').Count
-      problems = @($problems)
+      control = [bool]($before.shut -match "A;OICI;[^;]*;;;BU" -and $before.single -match "A;;[^;]*;;;BU")
+      changed = @($changed); problems = @($problems)
     }} | ConvertTo-Json -Compress -Depth 4
   }} finally {{
     & icacls $shut /inheritance:e /grant "${{me}}:(OI)(CI)F" | Out-Null
@@ -308,146 +260,12 @@ def test_the_account_grant_is_per_item_and_only_where_a_broad_entry_goes(tmp_pat
   }}
 """
     got = _json(_DATA_ACL_FNS, body, tmp_path)
-    assert got["before"]["shutUsers"] is True and got["before"]["outside"] is False, (
-        f"CONTROL FAILED: {got}"
-    )
-    assert got["shutUsers"] is False, f"the broad entry was not removed: {got}"
-    assert got["shutGrant"] >= 1 and got["shutFlags"] == ["None"] * got["shutGrant"], (
-        f"the account's grant on the folder is missing or inherits: {got}"
-    )
-    assert got["outside"] is False, f"the grant reached a hard-linked file outside: {got}"
-    assert got["plain"] is False, f"a folder with no broad entry was granted: {got}"
+    assert got["control"] is True, f"CONTROL FAILED: the Users entries were not set: {got}"
+    assert got["changed"] == [], f"the walk changed an access list: {got}"
     problems = " ".join(got["problems"] or [])
-    assert str(linked) in problems, problems
-    assert "which every name of it shares, were not changed" not in problems, problems
-
-
-@_windows_only
-@pytest.mark.parametrize("failure", ["throws", "exits"])
-def test_a_failed_link_count_skips_the_file_and_never_throws(tmp_path: Path, failure: str) -> None:
-    """When fsutil cannot be run (blocked or missing, which throws) or fails (a non-zero exit),
-    the walk cannot tell how many names a log file has. It skips the file with a problem naming
-    it, keeps its broad entry, and does not throw. The control read is taken before."""
-    logs = tmp_path / f"logs-{uuid.uuid4().hex[:8]}"
-    logs.mkdir()
-    log = logs / "service.out.log"
-    log.write_text("x", encoding="utf-8")
-    stub = {
-        "throws": "function fsutil { throw 'fsutil is blocked by policy' }",
-        "exits": "function fsutil { 'Error 50: The request is not supported.'; $global:LASTEXITCODE = 1 }",
-    }[failure]
-    body = rf"""
-  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-{_HAS_ENTRY}
-  {stub}
-  $log = {_psq(str(log))}
-  & icacls $log /grant '*S-1-5-32-545:RX' | Out-Null
-  $before = [bool]@(& $entry $log 'S-1-5-32-545').Count
-  $res = [ordered]@{{ before = $before; error = '' }}
-  try {{ $res.problems = @(Set-DataDirTreeAcl -Path {_psq(str(logs))} -Account $me) }}
-  catch {{ $res.error = $_.Exception.Message }}
-  $res.after = [bool]@(& $entry $log 'S-1-5-32-545').Count
-  [pscustomobject]$res | ConvertTo-Json -Compress -Depth 4
-"""
-    got = _json(_DATA_ACL_FNS, body, tmp_path)
-    assert got["before"] is True, f"CONTROL FAILED: {got}"
-    assert got["error"] == "", f"the walk threw: {got}"
-    assert got["after"] is True, f"a file whose names could not be counted was changed: {got}"
-    problems = " ".join(got.get("problems") or [])
-    assert str(log) in problems, problems
-
-
-@_windows_only
-def test_the_log_walk_grants_the_account_its_own_write_before_removing_broad_entries(
-    tmp_path: Path,
-) -> None:
-    """A log file whose inheritance is off, which the service account could write only through an
-    explicit BUILTIN\\Users entry, keeps the account's write: Set-DataDirTreeAcl grants the account
-    Modify on the item before it removes the broad entry. Without that grant, removing the Users
-    entry took the account's only write and the engine's log capture would fail. The control read
-    is taken before: Users is there and the account has no entry of its own."""
-    logs = tmp_path / f"logs-{uuid.uuid4().hex[:8]}"
-    logs.mkdir()
-    log = logs / "service.out.log"
-    log.write_text("x", encoding="utf-8")
-    body = rf"""
-  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-  $log = {_psq(str(log))}
-{_HAS_ENTRY}
-  try {{
-    & icacls $log /inheritance:r /grant "${{me}}:F" '*S-1-5-32-545:M' | Out-Null
-    $before = [ordered]@{{
-      users = [bool]@(& $entry $log 'S-1-5-32-545').Count
-      account = [bool]@(& $entry $log 'S-1-5-20').Count
-    }}
-    $problems = @(Set-DataDirTreeAcl -Path {_psq(str(logs))} -Account 'NT AUTHORITY\NETWORK SERVICE')
-    $own = @(& $entry $log 'S-1-5-20')
-    $write = [bool]@($own | Where-Object {{
-      ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::WriteData) -and
-      $_.AccessControlType -eq 'Allow' }}).Count
-    [pscustomobject]@{{
-      before = $before; users = [bool]@(& $entry $log 'S-1-5-32-545').Count; write = $write
-      problems = @($problems)
-    }} | ConvertTo-Json -Compress -Depth 4
-  }} finally {{
-    & icacls $log /inheritance:e /grant "${{me}}:F" | Out-Null
-  }}
-"""
-    got = _json(_DATA_ACL_FNS, body, tmp_path)
-    assert got["before"]["users"] is True and got["before"]["account"] is False, (
-        f"CONTROL FAILED: {got}"
-    )
-    assert got["users"] is False, f"the broad entry was not removed: {got}"
-    assert got["write"] is True, f"the service account lost its only write on the log: {got}"
-
-
-@_windows_only
-def test_a_hard_linked_log_is_skipped_even_when_its_link_type_reads_empty(tmp_path: Path) -> None:
-    """A log file with a second name outside the log directory is skipped and named, by its link
-    count, even when LinkType reads empty, so the entries every name of it shares are not changed.
-    The control: LinkType does read empty through the stub, and a log file with one name loses its
-    broad entry."""
-    logs = tmp_path / f"logs-{uuid.uuid4().hex[:8]}"
-    logs.mkdir()
-    outside = tmp_path / "outside.log"
-    outside.write_text("x", encoding="utf-8")
-    linked = logs / "linked.log"
-    made = subprocess.run(
-        ["cmd", "/c", "mklink", "/H", str(linked), str(outside)], capture_output=True, text=True
-    )
-    assert made.returncode == 0, made.stderr
-    single = logs / "single.log"
-    single.write_text("x", encoding="utf-8")
-    body = rf"""
-  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-{_HAS_ENTRY}
-  # LinkType is a type-level member an instance cannot override, so each item is a stand-in that
-  # carries what the walk reads, with LinkType empty.
-  function Get-ChildItem {{
-    [CmdletBinding()] param([string]$LiteralPath, [switch]$Force)
-    Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $LiteralPath -Force -ErrorAction Stop |
-      ForEach-Object {{ [pscustomobject]@{{ FullName = $_.FullName; Attributes = $_.Attributes
-        PSIsContainer = $_.PSIsContainer; LinkType = '' }} }}
-  }}
-  $outside = {_psq(str(outside))}
-  $single = {_psq(str(single))}
-  & icacls $outside /grant '*S-1-5-32-545:RX' | Out-Null
-  & icacls $single /grant '*S-1-5-32-545:RX' | Out-Null
-  $types = @(Get-ChildItem -LiteralPath {_psq(str(logs))} -Force | ForEach-Object {{ "$($_.LinkType)" }})
-  $problems = @(Set-DataDirTreeAcl -Path {_psq(str(logs))} -Account $me)
-  [pscustomobject]@{{
-    types = @($types)
-    outside = [bool]@(& $entry $outside 'S-1-5-32-545').Count
-    single = [bool]@(& $entry $single 'S-1-5-32-545').Count
-    problems = @($problems)
-  }} | ConvertTo-Json -Compress -Depth 4
-"""
-    got = _json(_DATA_ACL_FNS, body, tmp_path)
-    assert got["types"] == ["", ""], f"CONTROL FAILED: LinkType did not read empty: {got}"
-    assert got["single"] is False, f"CONTROL FAILED: a one-name log kept its entry: {got}"
-    assert got["outside"] is True, f"a hard-linked log's shared entries were changed: {got}"
-    problems = " ".join(got["problems"] or [])
-    assert str(linked) in problems and "hard link" in problems, problems
+    assert f"'{shut}'" in problems and f"'{single}'" in problems, problems
+    assert f"'{plain}'" not in problems, problems
+    assert "Users" in problems, problems
 
 
 @_windows_only
