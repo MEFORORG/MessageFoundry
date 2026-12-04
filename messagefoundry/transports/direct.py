@@ -529,11 +529,13 @@ def _address_binding_problem(
     naming its mailbox and its domain gave it no other subscriber's mailbox. The refusal names the address's position among the checked addresses, never an
     address or a SAN value. One ``recipients`` entry can hold several comma-joined addresses, so
     that position counts addresses, not entries."""
-    names = _extension(cert, x509.SubjectAlternativeName, setting) or (
-        x509.SubjectAlternativeName([])
+    # A cert with no subjectAltName names nothing. Never stand in an empty SubjectAlternativeName:
+    # cryptography 51 refuses to construct one, which replaced this refusal with its own text.
+    names = _extension(cert, x509.SubjectAlternativeName, setting)
+    mailboxes = (
+        {_split_address(v) for v in names.get_values_for_type(x509.RFC822Name)} if names else set()
     )
-    mailboxes = {_split_address(v) for v in names.get_values_for_type(x509.RFC822Name)}
-    dns_names = {v.lower() for v in names.get_values_for_type(x509.DNSName)}
+    dns_names = {v.lower() for v in names.get_values_for_type(x509.DNSName)} if names else set()
     domains = set() if mailboxes else dns_names
     for position, address in enumerate(recipients, start=1):
         local, domain = _split_address(address)
