@@ -133,9 +133,9 @@ def _removal(at: str, reason: str | None = "FAILED_CHECKS") -> dict[str, object]
 
 
 def test_escape_neutralises_terminal_controls_and_non_ascii() -> None:
-    out = mod.escape("ok\x1b[31mred\x07\r\nnext ‮ café back\\slash")
+    out = mod.escape("ok\x1b[31mred\x07\r\nnext \u202e caf\u00e9 back\\slash")
     assert "\x1b" not in out and "\x07" not in out and "\r" not in out and "\n" not in out
-    assert "‮" not in out and "é" not in out
+    assert "\u202e" not in out and "\u00e9" not in out
     assert out.isascii() and out.isprintable()
     assert "\\x1b" in out and "\\u202e" in out and "back\\\\slash" in out
 
@@ -523,3 +523,93 @@ def test_main_exits_2_when_the_runs_query_fails() -> None:
             raise mod.GhError("runs down")
 
     assert mod.main(["--since", "2026-11-20"], source=Broken([], {}), now=UNTIL) == 2
+
+
+# --- the Lander's hold on PR 3625 -------------------------------------------------------------------
+
+
+def _summary(*entries: str) -> str:
+    """A job log whose short test summary block holds ``entries`` exactly as given."""
+    lines = [
+        "=========================== short test summary info ============================",
+        *entries,
+        "============ 1 failed, 900 passed in 312.04s (0:05:12) ============",
+    ]
+    return "\n".join(f"2026-11-21T10:01:02.1234567Z {line}" for line in lines)
+
+
+def _one_failed_ejection(log: str | None) -> FakeSource:
+    """One failed run of PR 100, ejected, with one blamed job whose log is ``log``."""
+    return FakeSource(
+        [_run(1, 100, "failure")],
+        {100: [_removal("2026-11-21T10:30:00Z")]},
+        {1: [_job(11, "test (ubuntu-latest, 1)")]},
+        {11: log},
+        {100: frozenset({"tests/test_alpha.py"})},
+    )
+
+
+def test_in_diff_counts_only_a_test_whose_own_file_is_in_the_diff() -> None:
+    """Hold item 1. PR 100's ejection failed _TEST, whose file is in its diff, and _OTHER, whose
+    file is not. Only _TEST's row may count the ejection as in the diff."""
+    rows = {row.key: row for row in _report().ranking()}
+    assert rows[_TEST].in_diff == 1
+    assert rows[_OTHER].in_diff == 0
+
+
+def test_a_no_test_id_row_is_never_in_diff() -> None:
+    """Hold item 1. A job that named no test shares an ejection whose cause is in-diff; its row
+    names no file, so nothing places it in the diff."""
+    source = _scenario()
+    jobs = source._jobs[1]
+    assert isinstance(jobs, list)
+    jobs.append(_job(13, "lint (ubuntu-latest)", "Ruff check"))
+    source._logs[13] = "2026-11-21T10:01:02.1234567Z error: ruff found 2 problems"
+    rows = {row.key: row for row in _report(source).ranking()}
+    assert rows["[no test id] lint (ubuntu-latest): Ruff check"].in_diff == 0
+
+
+def test_a_summary_the_parser_cannot_read_is_unread_and_incomplete() -> None:
+    """Hold item 2. pytest reported a failure in its summary, but no entry parses to a test id:
+    that is a parser gap, so it is named under UNREAD and the run exits INCOMPLETE."""
+    log = _summary("FAILED a garbled entry with no node id")
+    r = _report(_one_failed_ejection(log))
+    assert r.unread["log unparsed"] == ["job 11 (run 1)"]
+    assert "(no test id in log)" not in mod.render(r, limit=10)
+    code = mod.main(["--since", "2026-11-20"], source=_one_failed_ejection(log), now=UNTIL)
+    assert code == 3
+
+
+def test_a_log_with_no_summary_stays_a_no_test_id_row() -> None:
+    """The asymmetry for hold item 2: a log that never reported a failure is not a parser gap."""
+    r = _report(_one_failed_ejection("2026-11-21T10:01:02.1234567Z step killed"))
+    assert "log unparsed" not in r.unread
+    assert "(no test id in log)" in mod.render(r, limit=10)
+
+
+def test_an_empty_window_is_not_a_clean_zero() -> None:
+    """Hold item 3. No merge_group run read means nothing was measured, not a clean 0 of 0."""
+    r = _report(FakeSource([], {}))
+    assert r.unread["empty window"]
+    assert mod.main(["--since", "2026-11-20"], source=FakeSource([], {}), now=UNTIL) == 3
+
+
+@pytest.mark.parametrize(
+    ("broken", "step"),
+    [("log", "job log read"), ("pr_files", "PR files read"), ("runs", "runs query")],
+)
+def test_an_exit_2_names_the_step_that_failed(
+    broken: str, step: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Hold item 6. A failure that stops the count names the step it stopped at."""
+    source = _one_failed_ejection(_log(_TEST))
+
+    def fail(*args: object) -> Any:
+        raise RuntimeError("source broke")
+
+    setattr(source, broken, fail)
+    assert mod.main(["--since", "2026-11-20"], source=source, now=UNTIL) == 2
+    err = capsys.readouterr().err
+    assert step in err
+    if broken != "runs":
+        assert "runs query" not in err

@@ -36,17 +36,20 @@ WHAT IT READS, all through ``gh api``:
     does not read which.
 
 THE CAUSE LABEL claims no more than the evidence it can state. ``failing test file is in this
-PR's own diff`` means at least one failing test's file is among the files the PR changes (its
-``pulls/<N>/files`` list, read in full). That does not prove the PR's change caused the red. Every
-other ejection is ``unknown``: a test file outside the diff does not prove the PR innocent, because
-the change under test can break a test it does not touch, and the group also carries the PRs
-queued ahead of it.
+PR's own diff`` means at least one failing test's file is among the files of the PR's FINAL diff:
+its ``pulls/<N>/files`` list, read in full at report time. That is not the diff the queue tested
+when it ejected the PR, because commits pushed after the ejection are in it. It does not prove the
+PR's change caused the red. Every other ejection is ``unknown``: a test file outside the diff does
+not prove the PR innocent, because the change under test can break a test it does not touch, and
+the group also carries the PRs queued ahead of it. In the ranking, a row counts an ejection as in
+the diff only when that row's own test file is in the diff; a ``[no test id]`` row never does.
 
 NOTHING UNREAD IS DROPPED. Each thing it could not read is counted and named under UNREAD,
 including at least a truncated day, a queue ref that does not parse, a run with no readable time,
-a timeline, a jobs list, a failed run with no job to blame, a job log, and a PR's file list. An
-ejection with no linked run is kept, listed with no run. Gaps it cannot see are not counted: see
-KNOWN LIMITS.
+a timeline, a jobs list, a failed run with no job to blame, a job log, a log whose pytest summary
+reported a failure that no entry parsed to a test id, a PR's file list, and a window in which no
+merge_group run was read at all. An ejection with no linked run is kept, listed with no run. Gaps
+it cannot see are not counted: see KNOWN LIMITS.
 
 KNOWN LIMITS. At least these:
 
@@ -64,8 +67,12 @@ completed merge_group runs created in the window; ejections of the removals in t
 removal ends one queue entry); and PRs ejected at least once of the population PRs whose timeline
 was read (a PR whose timeline could not be read is left out of both sides).
 
-ALL TEXT FROM GITHUB IS UNTRUSTED DATA. Reasons, job and step names and test ids are printed
-escaped: control characters, non-ASCII and backslashes become escapes, and long values are cut.
+WHICH GITHUB TEXT IS PRINTED ESCAPED. In the text report, the removal reason, the linked run's
+conclusion, job and step names, test ids and ranking keys pass through :func:`escape`: control
+characters, non-ASCII and backslashes become escapes, and long values are cut. ``--json`` output
+relies on ``json.dumps``' ASCII escaping. Not escaped: the UNREAD names, built by this script
+from the window's bounds and the run, job and PR ids the API returned, and the stderr
+diagnostics, which carry gh's own error text cut to 300 characters.
 
 USAGE
     python scripts/ci/queue_ejections.py                 # last 14 days, gh's auth and repo
@@ -74,8 +81,10 @@ USAGE
 
 EXIT
     0  the report was produced and nothing was counted under UNREAD
-    3  the report was produced, but something was counted under UNREAD; the counts are a floor
-    2  no report: a runs query failed, or an option is not valid
+    3  the report was produced, but something was counted under UNREAD (an empty window
+       included); the counts are a floor
+    2  no report: a read that stops the count failed (the message names the step: a runs query,
+       a job log read or a PR files read), or an option is not valid
 """
 
 from __future__ import annotations
@@ -148,9 +157,10 @@ EJECTION_RULE = (
 CAUSE_IN_DIFF = "failing test file is in this PR's own diff"
 CAUSE_UNKNOWN = "unknown"
 CAUSE_RULE = (
-    f"cause = '{CAUSE_IN_DIFF}' when a failing test's file is in the PR's own full file list "
-    "(not proof the PR caused the red); otherwise 'unknown' (a file outside the diff does not "
-    "prove the PR innocent)"
+    f"cause = '{CAUSE_IN_DIFF}' when a failing test's file is in the PR's FINAL diff, its full "
+    "file list read at report time (not the diff the queue tested, and not proof the PR caused "
+    "the red); otherwise 'unknown' (a file outside the diff does not prove the PR innocent); a "
+    "ranking row's in_diff counts only ejections where that row's own test file is in the diff"
 )
 LINK_RULE = (
     "linked run = the PR's latest merge_group run in the window created at or before the "
@@ -239,6 +249,22 @@ def link_run(
 
 class GhError(RuntimeError):
     """A gh call failed, after any retries."""
+
+
+class StepError(RuntimeError):
+    """A read that stops the count, carrying the step it stopped at for the exit-2 message."""
+
+    def __init__(self, step: str, cause: BaseException) -> None:
+        super().__init__(f"{step} failed ({cause})")
+        self.step = step
+
+
+def _step[**P, R](step: str, call: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
+    """``call(*args)``, with an error that stops the count re-raised naming ``step``."""
+    try:
+        return call(*args, **kwargs)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise StepError(step, exc) from exc
 
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
@@ -431,11 +457,18 @@ class JobFinding:
     step: str
     ids: tuple[str, ...]
     log_read: bool
+    #: pytest's summary reported a failure, but no entry parsed to a test id (a parser gap).
+    unparsed: bool = False
 
     def rank_keys(self) -> list[str]:
         if self.ids:
             return [_group_key(node)[0] for node in self.ids]
-        suffix = "" if self.log_read else " (log unreadable)"
+        if not self.log_read:
+            suffix = " (log unreadable)"
+        elif self.unparsed:
+            suffix = " (summary not parsed)"
+        else:
+            suffix = ""
         return [f"[no test id] {self.job}: {self.step}{suffix}"]
 
 
@@ -446,6 +479,15 @@ class Ejection:
     run_conclusion: str
     jobs: list[JobFinding]
     cause: str
+    #: The PR's final diff as read at report time; None when it was not read or not needed.
+    diff_files: frozenset[str] | None = None
+
+    def in_diff_keys(self) -> set[str]:
+        """The ranking keys of this ejection whose own test file is in :attr:`diff_files`."""
+        if self.diff_files is None:
+            return set()
+        files = self.diff_files
+        return {_group_key(n)[0] for job in self.jobs for n in job.ids if _touches(files, n)}
 
 
 @dataclass
@@ -497,11 +539,12 @@ class Report:
         rows: dict[str, RankRow] = {}
         for e in self.ejections:
             keys = {k for job in e.jobs for k in job.rank_keys()}
+            in_diff = e.in_diff_keys()
             for key in keys:
                 row = rows.setdefault(key, RankRow(key))
                 row.ejections += 1
                 row.prs.add(e.removal.pr)
-                if e.cause == CAUSE_IN_DIFF:
+                if key in in_diff:
                     row.in_diff += 1
         return sorted(rows.values(), key=lambda r: (-r.ejections, -len(r.prs), r.key))
 
@@ -570,24 +613,38 @@ def _read_jobs(source: Source, run_id: int, report: Report) -> list[JobFinding]:
         name = str(job.get("name") or "(unnamed job)")
         step = _first_failed_step(job)
         job_id = job.get("id")
-        log = source.log(job_id) if isinstance(job_id, int) else None
+        log = (
+            _step(f"job log read (job {job_id}, run {run_id})", source.log, job_id)
+            if isinstance(job_id, int)
+            else None
+        )
         if not log:
             report.note("job log", f"job {job_id} (run {run_id})")
             found.append(JobFinding(name, step, (), False))
             continue
-        found.append(JobFinding(name, step, tuple(_parse_log(log).ids), True))
+        parsed = _parse_log(log)
+        ids = tuple(parsed.ids)
+        # pytest reported a failure the parser could not read: a gap, as flake_census counts it.
+        unparsed = not ids and bool(parsed.reported)
+        if unparsed:
+            report.note("log unparsed", f"job {job_id} (run {run_id})")
+        found.append(JobFinding(name, step, ids, True, unparsed))
     return found
 
 
-def _cause(source: Source, pr: int, jobs: list[JobFinding], report: Report) -> str:
+def _cause(
+    source: Source, pr: int, jobs: list[JobFinding], report: Report
+) -> tuple[str, frozenset[str] | None]:
+    """(the cause label, the PR's final diff as read now, or None when not read)."""
     ids = [node for job in jobs for node in job.ids]
     if not ids:
-        return CAUSE_UNKNOWN
-    files = source.pr_files(pr)
+        return CAUSE_UNKNOWN, None
+    files = _step(f"PR files read (PR {pr})", source.pr_files, pr)
     if files is None:
         report.note("pr files", f"PR {pr}")
-        return CAUSE_UNKNOWN
-    return CAUSE_IN_DIFF if any(_touches(files, node) for node in ids) else CAUSE_UNKNOWN
+        return CAUSE_UNKNOWN, None
+    in_diff = any(_touches(files, node) for node in ids)
+    return (CAUSE_IN_DIFF if in_diff else CAUSE_UNKNOWN), files
 
 
 def count(source: Source, since: datetime, until: datetime) -> Report:
@@ -596,11 +653,18 @@ def count(source: Source, since: datetime, until: datetime) -> Report:
     report = Report(_iso(since), _iso(until))
     runs: dict[object, dict[str, object]] = {}
     for start, end in day_slices(since, until):
-        got, total = source.runs(f"{start}..{end}")
+        created = f"{start}..{end}"
+        got, total = _step(f"runs query ({created})", source.runs, created)
         if total > len(got):
-            report.note("runs query truncated", f"{start}..{end} ({len(got)} of {total})")
+            report.note("runs query truncated", f"{created} ({len(got)} of {total})")
         for run in got:
             runs[run.get("id")] = run
+    if not runs:
+        # Nothing was measured: never a clean "0 of 0".
+        report.note(
+            "empty window",
+            f"no {WORKFLOW} merge_group run was read for {report.since}..{report.until}",
+        )
     by_pr: dict[int, list[dict[str, object]]] = {}
     for run in runs.values():
         report.runs_total += 1
@@ -669,7 +733,8 @@ def _eject(
             removal, run_id if isinstance(run_id, int) else None, conclusion, [], CAUSE_UNKNOWN
         )
     jobs = _read_jobs(source, run_id, report)
-    return Ejection(removal, run_id, conclusion, jobs, _cause(source, removal.pr, jobs, report))
+    cause, files = _cause(source, removal.pr, jobs, report)
+    return Ejection(removal, run_id, conclusion, jobs, cause, files)
 
 
 def _pct(part: int, whole: int) -> str:
@@ -721,9 +786,14 @@ def render(report: Report, limit: int) -> str:
             f"{run} ({escape(e.run_conclusion)}) cause: {e.cause}"
         )
         for job in e.jobs:
-            tests = ", ".join(escape(t) for t in job.ids) or (
-                "(log unreadable)" if not job.log_read else "(no test id in log)"
-            )
+            if job.ids:
+                tests = ", ".join(escape(t) for t in job.ids)
+            elif not job.log_read:
+                tests = "(log unreadable)"
+            elif job.unparsed:
+                tests = "(failures reported, summary not parsed)"
+            else:
+                tests = "(no test id in log)"
             lines.append(f"    job '{escape(job.job)}' step '{escape(job.step)}' tests: {tests}")
     ranking = report.ranking()
     lines.append("ranking (each ejection counted once per key):")
@@ -764,8 +834,14 @@ def main(
         parser.error(f"--since {args.since!r} is not before now")
     try:
         report = count(source or Gh(args.repo), since, until)
-    except (GhError, RuntimeError, ValueError, OSError) as exc:
-        print(f"queue ejections: a runs query failed ({exc}); no report.", file=sys.stderr)
+    except StepError as exc:
+        print(f"queue ejections: {exc}; no report.", file=sys.stderr)
+        return 2
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(
+            f"queue ejections: the count stopped at a step it does not name ({exc}); no report.",
+            file=sys.stderr,
+        )
         return 2
     print(json.dumps(report.as_json(), indent=2) if args.json else render(report, args.limit))
     return 3 if report.unread else 0
