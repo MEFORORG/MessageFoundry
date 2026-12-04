@@ -441,7 +441,7 @@ INVENTORY: dict[str, frozenset[str]] = {
     "messagefoundry/parsing/xml/signature.py": frozenset({"cryptography", "hashlib"}),
     # BACKLOG #71/#72: the `cert` CLI group's PKI primitives live in ONE module — PKCS#12/.pfx import
     # (pkcs12.load_key_and_certificates), the read-only cert inventory (x509 load + SAN/notAfter facts),
-    # and self-signed dev-cert minting (EC P-256 CertificateBuilder + SHA-256). pipeline/cert_expiry.py's
+    # and self-signed dev-cert minting (EC P-384 CertificateBuilder + SHA-384). pipeline/cert_expiry.py's
     # `_inspect` delegates its load/notAfter/days path here too (read_cert_facts), so it no longer imports
     # `cryptography` directly — this is the single cert-tooling crypto call site. BACKLOG #1352:
     # .pfx import also decrypts each PKCS#12 EncryptedData part (PBKDF2 + AES-CBC) so keywrap can
@@ -1611,7 +1611,7 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             # scratch context it then discards. Public certificates only; no trust is granted.
             "tls_context:.load_verify_locations()",
             "tls_context:ssl.SSLContext",
-            "sign_verify:.sign()[sha256]",
+            "sign_verify:.sign()[sha384]",
             # Vault BACKLOG #2905: _verify_with asks a CA's public key whether it signed a CRL,
             # so a start can tell a proven bad signature from one it cannot check. Verification
             # only, of public material. Every "sign_verify:via ..." token added with it in this

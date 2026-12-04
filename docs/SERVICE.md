@@ -1475,7 +1475,26 @@ HTTPS: with no `[api].tls_cert_file` it mints a self-signed certificate on first
 store database as `api-generated-cert.pem`, so the browser warns until you import that file into the
 trust store or configure your own certificate.
 
-**The engine renews that certificate early, and you must re-import it.** At startup, once less than
+**The certificate's key is ECDSA P-384, signed with SHA-384**, the CNSA 1.0 (CNSSP 15) choice.
+That holds for the pair the engine mints and for the one `messagefoundry cert self-signed` writes.
+It covers the certificate only, not the rest of the handshake:
+
+- The key exchange groups and cipher suites the listener offers are unchanged.
+- At TLS 1.2 the listener signs the handshake with SHA-256 whenever the client offers
+  `ecdsa_secp256r1_sha256`, as the engine's Python API client does, even when the client also
+  offers `ecdsa_secp384r1_sha384`.
+- A client that pins this certificate does not check the certificate's own SHA-384 signature.
+
+**A client must support P-384 to connect.** At TLS 1.2 it must list `secp384r1` among its
+supported groups, or the handshake fails with no shared cipher; at TLS 1.3 it must offer
+`ecdsa_secp384r1_sha384`. The engine's Python API client does both.
+
+An `api-generated-cert.pem` pair minted by an earlier release, on P-256, is reused as found until
+the engine next replaces it, for example at a renewal or a re-mint for a changed bind, and the
+replacement is P-384. The engine never replaces a pair you configured in `[api].tls_cert_file`, so
+a `cert self-signed` pair from an earlier release stays P-256 until you mint a new one.
+
+**The engine renews its generated `api-generated-cert.pem` early, and you must re-import it.** At startup, once less than
 a third of its lifetime is left (about 122 of its 365 days) or it has expired, the engine replaces
 it with a new key and certificate under the same file names. It never touches a certificate you
 configured in `[api].tls_cert_file`, and it never renews while running: the expiry monitor warns

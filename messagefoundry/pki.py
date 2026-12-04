@@ -2081,12 +2081,13 @@ def san_names(pem: bytes, name: str, *, ignore_trailing_dot: bool = False) -> bo
 
 
 def make_self_signed(cn: str, sans: list[str], days: int) -> tuple[bytes, bytes]:
-    """Mint a self-signed EC P-256 cert + key, a TLS PLACEHOLDER. Returns ``(cert_pem, key_pem)``.
+    """Mint a self-signed EC P-384 cert + key, a TLS PLACEHOLDER. Returns ``(cert_pem, key_pem)``.
 
-    Self-issued (subject == issuer), SHA-256, basic-constraints CA=false, and a SubjectAlternativeName
-    covering ``cn`` plus every name in ``sans`` (``cn`` first, de-duplicated, order-stable). Valid
-    from one minute ago (clock-skew slack) for ``days`` days. The returned key PEM is unencrypted
-    PKCS#8 — the caller MUST persist it through the CLI's ``_write_private_key``.
+    Self-issued (subject == issuer), ECDSA with SHA-384 (docs/SERVICE.md says why and what it
+    covers), basic-constraints CA=false, and a
+    SubjectAlternativeName covering ``cn`` plus every name in ``sans`` (``cn`` first, de-duplicated,
+    order-stable). Valid from one minute ago (clock-skew slack) for ``days`` days. The returned key
+    PEM is unencrypted PKCS#8 — the caller MUST persist it through the CLI's ``_write_private_key``.
 
     **The pair is a PLACEHOLDER TO BE REPLACED, not an endorsed production terminator.** A
     self-signed certificate has no chain of trust: strictly better than cleartext, strictly worse
@@ -2104,7 +2105,7 @@ def make_self_signed(cn: str, sans: list[str], days: int) -> tuple[bytes, bytes]
     scheme those clients default to is a separate question that is still moving -- the VS Code
     extension went to ``https://`` under BACKLOG #1695 -- and naming it here would go stale; the HOST
     is what this paragraph rests on."""
-    key = ec.generate_private_key(ec.SECP256R1())
+    key = ec.generate_private_key(ec.SECP384R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     names = list(dict.fromkeys([cn, *sans]))  # CN first, de-duped, order preserved
     now = datetime.datetime.now(datetime.UTC)
@@ -2118,7 +2119,7 @@ def make_self_signed(cn: str, sans: list[str], days: int) -> tuple[bytes, bytes]
         .not_valid_after(now + datetime.timedelta(days=days))
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(x509.SubjectAlternativeName(_general_names(names)), critical=False)
-        .sign(key, hashes.SHA256())
+        .sign(key, hashes.SHA384())
     )
     return cert_to_pem(cert), key_to_pem(key)
 
