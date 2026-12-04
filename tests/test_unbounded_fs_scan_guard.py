@@ -896,18 +896,25 @@ _KEYWORD_BUDGET_LINE = re.compile(r"^\$KEYWORD_BUDGET_MS = (\d+)$", re.MULTILINE
 #: The guard's last allow. The instrumented copy prints the keyword clock just before it.
 _GUARD_ALLOW_EXIT = "\n    exit 0\n} catch {"
 
-#: THE ROOM PAST THE BUDGET, IN MILLISECONDS, AND THE LONGEST UNIT THE PASSES MAY READ UNCHECKED. The
-#: guard reads its keyword clock only between units: at least the steps of a mask (every 1024), the
-#: views of one text and the bounds each view adds. Past the budget the passes run on for the unit in
-#: progress, so the overrun is at most one unit. Before the guard read its clock between the views of
-#: a keyword site text, one unit, the bash mask of the whole-command text, took about 1450 ms of a
-#: 13 to 19 s control locally, and hosted runs on 2026-12-02 and 2026-12-03 overran the 2000 ms budget
-#: by 519 to 946 ms on windows-2025 and ubuntu (run 47171882525 among them). Measured 2026-12-03 on
-#: Windows after it: the longest interval between two clock reads was about 100 to 200 ms on both
-#: shapes. A second of room is about five times that, and a hosted runner's units have been no longer
-#: than this machine's. The line is the budget plus this room, so at the 2000 ms ceiling the passes
-#: stop within 3000 ms however slow the runner.
-_KEYWORD_OVERRUN_MS = 1000
+#: THE LONGEST UNIT THE KEYWORD PASSES MAY READ BETWEEN TWO CLOCK READS. Past the budget the passes
+#: run on for the unit in progress, so the overrun is at most one unit. Before the guard read its
+#: clock inside a keyword text's views, one unit, the bash mask of the whole-command text, took about
+#: 1450 ms of a 13 to 19 s control locally, and hosted runs on 2026-12-02 and 2026-12-03 overran the
+#: 2000 ms budget by 519 to 946 ms on windows-2025 and ubuntu (run 47171882525 among them). Measured
+#: 2026-12-03 on Windows after the reads inside the views, the masks, the bounds and Get-SiteTexts'
+#: re-reads: under 90 ms on the quoted shape and about 110 ms on the other, idle. A unit grows with
+#: load as the whole run does, so the bound is a second, or a twentieth of the no-budget control on a
+#: runner slow enough that a twentieth is more.
+_KEYWORD_UNIT_MS = 1000
+_KEYWORD_UNIT_TWENTIETHS = 1
+
+#: Room past the budget beyond the longest unit allowed, for noise near expiry.
+_KEYWORD_OVERRUN_MS = 500
+
+
+def _keyword_unit_bound_ms(control: int) -> int:
+    """The longest unit allowed on a runner whose no-budget run spent ``control`` ms."""
+    return max(_KEYWORD_UNIT_MS, control * _KEYWORD_UNIT_TWENTIETHS // 20)
 
 
 #: The reads in the guard that decide whether the budget is spent: the function every pass calls,
@@ -934,7 +941,8 @@ _KEYWORD_SPENT_GAUGED = (
 )
 
 
-_KEYWORD_CLOCK_READ = re.compile(r"\$KeywordClock\.Elapsed", re.IGNORECASE)
+#: A read of the keyword clock, in any case, by any Elapsed accessor, scope-qualified or not.
+_KEYWORD_CLOCK_READ = re.compile(r"\$(?:\w+:)?KeywordClock\.Elapsed", re.IGNORECASE)
 
 
 def _with_unit_gauge(source: str) -> str:
@@ -1036,15 +1044,32 @@ def _least_readings(source: str, command: str, line: int) -> list[int]:
     return readings
 
 
-# Seven runs of at most 180 s each, under a cap the marker sets above CI's --timeout.
-@pytest.mark.timeout(1320)
+def _gauged_control(source: str, command: str) -> tuple[int, int, list[tuple[int, int]]]:
+    """Up to three gauged no-budget runs of ``source`` on ``command``, stopping at the first whose
+    longest unit is within its bound. Return the control and unit of the run with the least unit,
+    and every run's pair. A pause from outside the guard only lengthens a unit, as a stall only
+    adds time to a reading, so the least is judged."""
+    gauged = _with_unit_gauge(source)
+    runs: list[tuple[int, int]] = []
+    for _ in range(3):
+        control, unit = _keyword_run(gauged, command)
+        assert unit is not None, "the gauged copy printed no unit"
+        runs.append((control, unit))
+        if unit <= _keyword_unit_bound_ms(control):
+            break
+    control, unit = min(runs, key=lambda run: run[1])
+    return control, unit, runs
+
+
+# At most nine runs of at most 180 s each, under a cap the marker sets above CI's --timeout.
+@pytest.mark.timeout(1680)
 @pytest.mark.parametrize("shape", sorted(_KEYWORD_GLUED_SHAPES))
 def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(
     shape: str, record_property: Callable[[str, object], None]
 ) -> None:
-    """The keyword passes must stop within their budget and ``_KEYWORD_OVERRUN_MS`` on a 64K
-    keyword-glued command, and read their clock at least once every ``_KEYWORD_OVERRUN_MS`` of
-    work, measured on this runner by a gauged no-budget copy.
+    """The keyword passes must read their clock at least once every ``_keyword_unit_bound_ms`` of
+    work on a 64K keyword-glued command, measured by a gauged no-budget copy, and stop within their
+    budget, that bound and ``_KEYWORD_OVERRUN_MS``.
 
     The real budget's reading alone proves nothing on a runner fast enough to finish under it, so
     the control is scaled to the runner. A copy with no budget measures what the passes spend here;
@@ -1057,28 +1082,26 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(
     assert budget <= 2000, f"the keyword budget is {budget} ms, over the hold's ceiling"
     command = _keyword_glued_command(shape)
     assert 65_000 < len(command) <= 65_536
-    control, unit = _keyword_run(
-        _with_unit_gauge(_with_keyword_budget(source, budget, "[long]::MaxValue")), command
+    control, unit, runs = _gauged_control(
+        _with_keyword_budget(source, budget, "[long]::MaxValue"), command
     )
-    assert unit is not None, "the gauged copy printed no unit"
-    record_property("keyword_control_ms", control)
-    record_property("keyword_unit_ms", unit)
+    unit_bound = _keyword_unit_bound_ms(control)
+    record_property("keyword_control_unit_ms", runs)
+    record_property("keyword_unit_bound_ms", unit_bound)
     assert control >= _KEYWORD_CONTROL_FLOOR_MS, (
         f"with no budget the keyword passes ran only {control} ms, under the "
         f"{_KEYWORD_CONTROL_FLOOR_MS} ms floor, so the command does not test the budget here"
     )
-    # The overrun is at most one unit, so a unit longer than the room is an overrun the line below
-    # would catch only where the budget happens to expire in it.
-    assert unit <= _KEYWORD_OVERRUN_MS, (
-        f"the keyword passes read for {unit} ms between two clock reads, over the "
-        f"{_KEYWORD_OVERRUN_MS} ms room past the budget, against {control} ms with no budget"
+    assert unit <= unit_bound, (
+        f"the keyword passes read for {unit} ms between two clock reads, over the {unit_bound} ms "
+        f"bound, in each of {runs} (control, unit) runs with no budget"
     )
-    line = budget + _KEYWORD_OVERRUN_MS
+    line = budget + unit_bound + _KEYWORD_OVERRUN_MS
     readings = _least_readings(source, command, line)
     record_property("keyword_budget_readings_ms", readings)
     record_property("keyword_line_ms", line)
     assert min(readings) < line, (
-        f"the keyword passes ran {readings} ms, each past {budget} ms and "
+        f"the keyword passes ran {readings} ms, each past {budget} ms, a {unit_bound} ms unit and "
         f"{_KEYWORD_OVERRUN_MS} ms of room, against {control} ms with no budget"
     )
     scaled = control // 5
@@ -1090,6 +1113,25 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(
         f"at a {scaled} ms budget the keyword passes ran {scaled_readings} ms, against {control} "
         "ms with none, so the budget did not stop them"
     )
+
+
+#: Where the keyword clock starts. The gauge's own check sleeps right after it.
+_KEYWORD_CLOCK_START = "if (-not $KeywordClock.IsRunning) { $KeywordClock.Start() }"
+
+
+def test_the_gauge_reads_a_long_unit() -> None:
+    """The gauge must see a unit it is shown: a copy that sleeps 1500 ms right after the clock
+    starts, before any read, reports a unit of at least that. A gauge that recorded nothing would
+    read 0 here and let every unit through above."""
+    source = GUARD.read_text(encoding="utf-8")
+    assert source.count(_KEYWORD_CLOCK_START) == 1, "the keyword clock's start moved; re-anchor it"
+    sleeping = source.replace(
+        _KEYWORD_CLOCK_START,
+        "if (-not $KeywordClock.IsRunning) { $KeywordClock.Start(); Start-Sleep -Milliseconds 1500 }",
+    )
+    _, unit = _keyword_run(_with_unit_gauge(sleeping), "if((1)); then :; fi; find ./src")
+    assert unit is not None, "the gauged copy printed no unit"
+    assert unit >= 1500, f"the gauge read {unit} ms across a 1500 ms sleep"
 
 
 #: Signed, unlike ``_KEYWORD_BUDGET_LINE``, so a negative shipped budget fails the check below by

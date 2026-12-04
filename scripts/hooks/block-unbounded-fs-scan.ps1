@@ -84,11 +84,12 @@ $KEYWORD_GLUED_ARITHMETIC = [regex]::new(
 # keyword passes took about 11 to 21 s more than main. Past the budget they give up as Get-SiteTexts
 # does past its step budget: they add nothing more, and the bounds they added but the loop has not
 # judged are dropped, so the verdict is the allow main's views reached. The guard then spends about
-# this much over main, plus the unit a pass is reading when the budget runs out: the clock is read
-# every 1024 steps of the keyword refined mask, Get-SiteTexts and a keyword text's bash mask, between
-# the views of a keyword text and before each view's bounds, and before each bound is judged. The
-# longest such unit measured on a 64K command was about 200 ms (2026-12-03); before the reads
-# between and inside a text's views it was about 1450 ms. A wall clock, unlike the step budgets, gives a verdict that can differ
+# this much over main, plus the unit a pass is reading when the budget runs out. The clock is read at
+# least every 1024 steps of the keyword refined mask, Get-SiteTexts and a keyword text's plain and
+# bash masks, before each of Get-SiteTexts' re-reads, every 1024 bounds a keyword view adds, between
+# the views of a keyword text, and before each bound is judged. The longest such unit measured on a
+# 64K command was about 100 to 400 ms on an idle machine (2026-12-03); before the reads between and
+# inside a text's views it was about 1450 ms. A wall clock, unlike the step budgets, gives a verdict that can differ
 # between runs; the header's list of misses names the walk that costs.
 $KEYWORD_BUDGET_MS = 2000
 $KeywordClock = [System.Diagnostics.Stopwatch]::new()
@@ -477,14 +478,18 @@ function Add-BodySubstitutions([string]$Body, $Into, $Seen, $Spent, [int]$Cap) {
 # and a `$((cmd) )` nested inside arithmetic, and for some nestings past this view's budget; this
 # view is unchanged. Add-HeredocSubstitutions, above, reads a third, a substitution in the body
 # of a heredoc whose delimiter is unquoted, with the limits its own comment names.
-# -Clock reads the keyword passes' shared clock as the bash view goes, and gives up with $null once
-# it is spent; it changes nothing else in the reading. -Keyword under -Refined implies it.
+# -Clock reads the keyword passes' shared clock every 1024 characters of the plain or bash view, and
+# gives up with $null once it is spent; it changes nothing else in the reading. Under -Refined,
+# -Keyword reads the clock instead.
 function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined, [switch]$Keyword, [switch]$Clock) {
     if ($Text.IndexOf('"') -lt 0 -and $Text.IndexOf("'") -lt 0) { return $Text }
+    $clocked = $Clock -and -not $Refined
+    $clockTick = 0
     if ($Plain) {
         $sb = [System.Text.StringBuilder]::new($Text.Length)
         $quote = $null
         foreach ($ch in $Text.ToCharArray()) {
+            if ($clocked -and (++$clockTick -band 1023) -eq 0 -and (Test-KeywordBudgetSpent)) { return $null }
             if ($null -ne $quote) {
                 if ($ch -ceq $quote) { $quote = $null; [void]$sb.Append($ch) }
                 elseif ($ch -ceq "`n") { [void]$sb.Append($ch) }
@@ -538,7 +543,6 @@ function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined, [swit
         # An unquoted `[` earlier on the line: bash reads a subscript such as `a[ x<<y ]=1` whole.
         $bracketOnLine = $false
         $steps = 0
-        $clockTick = 0
         $budget = 8 * $Text.Length + 4096
         $delimRe = [regex]::new('\G-?[ \t]*(?:''([^''\n]+)''|"([^"\n]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))')
         $newSave = {
@@ -554,10 +558,9 @@ function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined, [swit
             }
         }
     }
-    $clockTick = 0
     while ($n -lt $Text.Length) {
         # Under -Clock, the keyword passes' shared clock ($KEYWORD_BUDGET_MS says why).
-        if ($Clock -and -not $Refined -and (++$clockTick -band 1023) -eq 0 -and (Test-KeywordBudgetSpent)) { return $null }
+        if ($clocked -and (++$clockTick -band 1023) -eq 0 -and (Test-KeywordBudgetSpent)) { return $null }
         if ($Refined) {
             if (++$steps -gt $budget) { return $null }
             # Under -Keyword, the keyword passes' shared clock too ($KEYWORD_BUDGET_MS says why).
@@ -1287,6 +1290,8 @@ function Get-SiteTexts([string]$Text, [int]$From = -1, [switch]$Keyword) {
     foreach ($s in $sites) {
         if ($s.Brk -or $s.NoText -or $s.Dec -ceq 'arith' -or -not ($s.Unc -or $null -eq $s.Dec)) { continue }
         if (++$reread -gt 16) { $s.NoText = $true; continue }
+        # Under -Keyword, the shared clock before each re-read, which can cost the whole text.
+        if ($Keyword -and (Test-KeywordBudgetSpent)) { return $null }
         $end = Get-SiteTexts $Text $s.ILo -Keyword:$Keyword
         if ($null -eq $end) { $s.NoText = $true; continue }
         $s.IHi = [int]$end
@@ -1470,9 +1475,13 @@ try {
     $bounds = New-Object 'System.Collections.Generic.List[object[]]'
     # A bound is a range of a view, the raw text its operands are read from at the same offsets, and
     # a tag that keeps a per-site text's ranges apart from the command's own in $checked below.
-    function Add-ScanBounds([string]$Scan, [string]$Raw = $cmd, [string]$Tag = '') {
+    # -Clock, for a keyword view, reads the keyword passes' shared clock every 1024 bounds and stops
+    # adding once it is spent; the judging loop drops a keyword pass's bounds then anyway.
+    function Add-ScanBounds([string]$Scan, [string]$Raw = $cmd, [string]$Tag = '', [switch]$Clock) {
         $cursor = 0
+        $added = 0
         foreach ($m in [regex]::Matches($Scan, '(\|\||&&|[;|&\n()`])')) {
+            if ($Clock -and (++$added -band 1023) -eq 0 -and (Test-KeywordBudgetSpent)) { return }
             $bounds.Add(@($Scan, $cursor, ($m.Index - $cursor), $Raw, $Tag))
             $cursor = $m.Index + $m.Length
         }
@@ -1526,7 +1535,7 @@ try {
         $refinedScan = Hide-HeredocBodies $cmd $refinedMask
         if ($scans -ccontains $refinedScan -or (Test-KeywordBudgetSpent)) { return $false }
         $before = $bounds.Count
-        Add-ScanBounds $refinedScan
+        Add-ScanBounds $refinedScan -Clock
         return $bounds.Count -gt $before
     }
     # THE PER-SITE TEXTS (BACKLOG #5607) COME AFTER EVERY VIEW ABOVE, under the same rule, so they can
@@ -1567,7 +1576,9 @@ try {
             $kw = $sitePending.Keyword
             if ($kw -and (Test-KeywordBudgetSpent)) { return (Step-KeywordSitePass) }
             $views = [System.Collections.Generic.List[string]]::new()
-            $views.Add((Hide-HeredocBodies $t (Hide-QuotedSpans $t -Plain)))
+            $pMask = Hide-QuotedSpans $t -Plain -Clock:$kw
+            if ($null -eq $pMask -or ($kw -and (Test-KeywordBudgetSpent))) { return (Step-KeywordSitePass) }
+            $views.Add((Hide-HeredocBodies $t $pMask))
             if ($kw -and (Test-KeywordBudgetSpent)) { return (Step-KeywordSitePass) }
             $tMask = Hide-QuotedSpans $t -Clock:$kw
             if ($null -eq $tMask -or ($kw -and (Test-KeywordBudgetSpent))) { return (Step-KeywordSitePass) }
@@ -1575,7 +1586,7 @@ try {
             if (-not $views.Contains($v)) { $views.Add($v) }
             if ($kw -and (Test-KeywordBudgetSpent)) { return (Step-KeywordSitePass) }
             if ($refine) {
-                $r = Hide-QuotedSpans $t -Refined -Keyword:($sitePending.Keyword)
+                $r = Hide-QuotedSpans $t -Refined -Keyword:$kw
                 if ($null -ne $r) {
                     $v = Hide-HeredocBodies $t $r
                     if (-not $views.Contains($v)) { $views.Add($v) }
@@ -1583,14 +1594,13 @@ try {
             }
             # The whole-command copy is read against the command itself, untagged, so each of its
             # bounds the earlier views already judged is skipped; it differs only at blanked shifts.
-            # A keyword text read past the budget adds no bounds, rather than bounds the loop drops.
-            if ($sitePending.Keyword -and (Test-KeywordBudgetSpent)) { return (Step-KeywordSitePass) }
-            $tag = if ($sitePending.Keyword) { 'keyword site' } else { 'site' }
-            # Each view's bounds of the whole-command text are a unit of their own on the clock.
+            # A keyword text read past the budget adds no bounds, rather than bounds the loop drops,
+            # so the clock is read before each view's bounds and as they are added.
+            $tag = if ($kw) { 'keyword site' } else { 'site' }
             foreach ($v in $views) {
                 if ($kw -and (Test-KeywordBudgetSpent)) { return (Step-KeywordSitePass) }
-                if ($entry.Whole) { Add-ScanBounds $v $cmd '' }
-                else { Add-ScanBounds $v $t "$tag $($sitePending.Next)|" }
+                if ($entry.Whole) { Add-ScanBounds $v $cmd '' -Clock:$kw }
+                else { Add-ScanBounds $v $t "$tag $($sitePending.Next)|" -Clock:$kw }
             }
             return $true
         }
