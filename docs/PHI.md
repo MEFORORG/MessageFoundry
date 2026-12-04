@@ -1217,21 +1217,34 @@ per tier which of those its code provides, and an operator carries the rest
   chunk carries its own tag and the attachment's `id` is the SHA-256 of the **verbatim plaintext**, so a
   re-seal (rotation) never changes the content address. `shared_body.body` is likewise addressed by the
   plaintext hash.
-  **A damaged attachment is refused, never served short (SQL Server, BACKLOG #5728).** Where an
-  attachment's chunks skip a `seq` or do not add up to its header's `total_bytes`, the SQL Server
-  store's read raises an error naming the attachment id, rather than return a truncated document. The
-  download route then answers 404, and a delivery that needs the document re-pends and retries. On
-  an outbound with an attempt cap it dead-letters at the cap; under `max_attempts = None` it retries
-  until it is cancelled. A retry cannot mend the stored copy. The remedy, in this order:
-  1. Cancel the pending queue rows of the messages that hold the damaged attachment, and replay
-     none of their dead-lettered rows, so none of them delivers the document after the re-send.
-     Once step 2 removes its link, an old message no longer holds that attachment, so a row
-     missed here, or a later replay, is refused permanently rather than sending the fresh copy.
-  2. In one transaction, delete every row for that attachment id: its `message_attachment` links,
-     its `attachment_chunk` rows and its `attachment` header.
-  3. Have the sender re-send the source message, which stores a fresh copy.
+  **A chunk gap or a byte count that disagrees with the header is refused (SQL Server, BACKLOG
+  #5728).** Where an attachment's chunks skip a `seq` or do not add up to its header's
+  `total_bytes`, the SQL Server store's read raises an error naming the attachment id, rather than
+  return a truncated document. That is all this check catches. `total_bytes` is stored in plaintext
+  and is not authenticated, so a writer who drops the last chunk and lowers `total_bytes` to match
+  gets the short document served with no error. The download route answers 404 to a refused read.
+  A delivery that needs the document is refused permanently: the row dead-letters at once, whatever
+  its attempt cap, and stays there for replay, since a retry cannot mend the stored copy.
 
-  Step 2 must come before the re-send, and must take the links as well as the content. A re-send of
+  A healthy copy can be refused too. The read fetches the chunks a page at a time, and a retention
+  collection followed by a re-put of the same content between two pages reads as a gap. So read the
+  attachment again before acting, for example through the download route; a copy that then reads
+  whole is not damaged, and its dead-lettered rows can be replayed. If it is still refused, the
+  remedy, in this order:
+  1. List every message that holds the attachment:
+     `SELECT message_id FROM message_attachment WHERE attachment_id = ?`, with the attachment id
+     the error names. Several messages can hold one copy, since the same content dedups onto one
+     content address.
+  2. Cancel the pending queue rows of every one of those messages, and replay none of their
+     dead-lettered rows, so none of them delivers the document after the re-send. Once step 3
+     removes its link, an old message no longer holds that attachment, so a row missed here, or a
+     later replay, is refused permanently rather than sending the fresh copy.
+  3. In one transaction, delete every row for that attachment id: its `message_attachment` links,
+     its `attachment_chunk` rows and its `attachment` header.
+  4. Re-send every message step 1 listed, not only the one whose delivery was refused. The first
+     re-send stores a fresh copy. A holder left out stays cancelled and is never delivered.
+
+  Step 3 must come before the re-send, and must take the links as well as the content. A re-send of
   the same content dedups onto the stored copy while its header exists. An old message's link left
   in place is released by a later retention purge, which decrefs the fresh copy, since it has the
   same content address, and can collect it while the re-sent message still needs it. No operator

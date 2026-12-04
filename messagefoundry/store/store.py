@@ -12599,6 +12599,14 @@ class StreamingAttachmentsUnsupported(NotImplementedError):
     clear message rather than silently degrading."""
 
 
+class AttachmentDamagedError(KeyError):
+    """An attachment read found the stored copy damaged: its chunks skip a ``seq`` or do not add up
+    to its header's byte count (BACKLOG #5728). A retry cannot mend it, so delivery refuses the row
+    permanently, which dead-letters it and keeps it for replay, rather than re-pending it as the
+    plain :class:`KeyError` of a race with a collection. A ``KeyError`` still, so a caller that
+    catches the missing-attachment case catches this one too."""
+
+
 class MessageStore:
     """Async SQLite-backed durable queue. Open with :meth:`open`."""
 

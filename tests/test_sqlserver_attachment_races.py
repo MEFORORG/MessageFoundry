@@ -15,10 +15,17 @@ import contextlib
 import hashlib
 import threading
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from messagefoundry.config.models import RetryPolicy
+from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.wiring import Registry
+from messagefoundry.parsing.binary import make_doc_ref
+from messagefoundry.pipeline.wiring_runner import RegistryRunner
+from messagefoundry.store import AttachmentDamagedError, MessageStore, OutboxStatus
 from messagefoundry.store import sqlserver as sqlserver_mod
 from messagefoundry.store.crypto import AesGcmCipher, cell_aad, generate_key, make_cipher
 from messagefoundry.store.sqlserver import SqlServerStore
@@ -184,12 +191,124 @@ async def test_a_read_missing_a_chunk_raises(missing: int) -> None:
     db = _Db(cipher, _CHUNKS)
     del db.chunks[missing]
     store = _store(_Cursor(db), cipher)
-    with pytest.raises(KeyError) as refused:
+    with pytest.raises(AttachmentDamagedError) as refused:
         await _read(store, db.ref)
     # The refusal names its remedy, links included, so an operator can act on it.
     remedy = sqlserver_mod._ATTACHMENT_DAMAGED_REMEDY
     assert remedy in str(refused.value)
-    assert "message_attachment" in remedy and "re-send the source message" in remedy
+    assert "message_attachment" in remedy
+    # Every holder is listed and re-sent, since the cancel and the link delete take them all; the
+    # delete is one transaction; and a second read comes first, since a race reads as damage.
+    assert "every message that holds it" in remedy and "re-send every one" in remedy
+    assert "in one transaction" in remedy
+    assert "Read it again before acting" in remedy
+
+
+async def test_a_collection_mid_read_is_not_reported_as_damage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A collection between pages is a race a retry can outlast, so it keeps the plain KeyError,
+    never the damage refusal delivery treats as permanent."""
+    monkeypatch.setattr(sqlserver_mod, "_ATTACHMENT_READ_PAGE", 2)
+    cipher = _cipher()
+    db = _Db(cipher, _CHUNKS)
+    db.after_statement[1] = db.collect
+    store = _store(_Cursor(db), cipher)
+    with pytest.raises(KeyError) as raised:
+        await _read(store, db.ref)
+    assert not isinstance(raised.value, AttachmentDamagedError)
+
+
+_DEST = "OB_TEST_MDM"
+
+
+class _Sender:
+    """A non-framing outbound that keeps what it is sent."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def send(self, payload: str, metadata: dict[str, str] | None = None) -> None:
+        self.sent.append(payload)
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def _deliver_through(
+    tmp_path: Path, db: _Db, cipher: AesGcmCipher, monkeypatch: pytest.MonkeyPatch
+) -> tuple[MessageStore, str, _Sender, float | None]:
+    """Deliver one message that holds ``db``'s document, under retry-forever, reading the document
+    through the SQL Server read over ``db``. Returns the store, the message id, the sender and
+    the retry time the delivery set (None when it did not re-pend). The caller closes the store."""
+    store = await MessageStore.open(tmp_path / "damaged.db")
+    ref = await store.put_attachment(_CHUNKS, "application/pdf")
+    assert ref == db.ref
+    await store.attachment_incref(ref)
+    skeleton = (
+        "MSH|^~\\&|APP|FAC|RCV|RCVF|20260101120000||MDM^T02|MSG1|P|2.5\r"
+        "PID|1||TESTMRN1^^^FAC||TEST^PATIENT\r"
+        f"OBX|1|ED|PDF^Report||^Application^PDF^Base64^{make_doc_ref(ref, 'application/pdf')}"
+        "||||||F\r"
+    )
+    mid = await store.enqueue_message(
+        channel_id="IB", raw=skeleton, deliveries=[(_DEST, skeleton)], now=100.0
+    )
+    await store._db.execute(
+        "INSERT INTO message_attachment (message_id, attachment_id) VALUES (?,?)", (mid, ref)
+    )
+    await store._db.commit()
+    sql_server = _store(_Cursor(db), cipher)
+    monkeypatch.setattr(store, "read_attachment", sql_server.read_attachment)
+    sender = _Sender()
+    runner = RegistryRunner(Registry(), store, egress=EgressSettings(deny_by_default=False))
+    runner._destinations[_DEST] = sender  # type: ignore[assignment]
+    runner._retry[_DEST] = RetryPolicy(max_attempts=None, backoff_seconds=0.01)
+    runner._simulate[_DEST] = False
+    item = await store.claim_next_fifo(_DEST)
+    assert item is not None
+    _outcome, retry_until = await runner._process_delivery_item(_DEST, item)
+    return store, mid, sender, retry_until
+
+
+async def test_a_damaged_attachment_dead_letters_its_delivery_for_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The damage refusal raised the KeyError a transient race raises, so delivery re-pended it:
+    under max_attempts=None it retried forever and held a strict-FIFO lane. A retry cannot mend
+    the stored copy, so it is a permanent refusal now: the row dead-letters, kept for replay."""
+    cipher = _cipher()
+    db = _Db(cipher, _CHUNKS)
+    del db.chunks[2]
+    store, mid, sender, retry_until = await _deliver_through(tmp_path, db, cipher, monkeypatch)
+    try:
+        assert retry_until is None
+        assert sender.sent == []
+        row = (await store.outbox_for(mid))[0]
+        assert row["status"] == OutboxStatus.DEAD.value
+        assert await store.count_dead(allowed_channels=None) == 1
+    finally:
+        await store.close()
+
+
+async def test_control_a_collection_mid_read_still_re_pends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A collection landing between pages is a race, not damage, so its delivery keeps the
+    retryable arm."""
+    monkeypatch.setattr(sqlserver_mod, "_ATTACHMENT_READ_PAGE", 2)
+    cipher = _cipher()
+    db = _Db(cipher, _CHUNKS)
+    db.after_statement[1] = db.collect
+    store, mid, sender, retry_until = await _deliver_through(tmp_path, db, cipher, monkeypatch)
+    try:
+        assert retry_until is not None
+        assert sender.sent == []
+        row = (await store.outbox_for(mid))[0]
+        assert row["status"] == OutboxStatus.PENDING.value
+        assert await store.count_dead(allowed_channels=None) == 0
+    finally:
+        await store.close()
 
 
 async def test_the_read_decrypts_off_the_event_loop() -> None:

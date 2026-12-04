@@ -284,6 +284,7 @@ from messagefoundry.store.store import (
     AlertSummary,
     AppendedAuditRow,
     ApprovalRow,
+    AttachmentDamagedError,
     AuditAppend,
     AuditedWrite,
     AuditVerdict,
@@ -1146,12 +1147,18 @@ _ATTACHMENT_READ_PAGE: Final[int] = _ATTACHMENT_CHUNK_BATCH
 # dedups onto the damaged copy, so the rows must go before a re-send can store a fresh one. The
 # old messages' message_attachment links go too: retention would otherwise release them later and
 # decref the fresh copy, which shares the content address, until it is collected. Nothing an
-# operator runs releases a message's links on demand; only the retention purges do.
+# operator runs releases a message's links on demand; only the retention purges do. Every holder
+# is re-sent, not one: the cancel and the link delete take them all, and any left out would never
+# be delivered. A collection and a re-put landing between two pages of one read look like damage,
+# so the remedy is acted on only once a second read still refuses.
 _ATTACHMENT_DAMAGED_REMEDY: Final[str] = (
-    "the stored copy is damaged and retrying cannot read it; cancel the pending rows of the"
-    " messages that hold it and replay none of their dead rows, delete its message_attachment,"
-    " attachment_chunk and attachment rows, then re-send the source message"
-    " (docs/PHI.md, section 3, Integrity)"
+    "its chunks skip a seq or do not add up to its header's byte count. Read it again before"
+    " acting: a collection and a re-put between two pages of one read look the same, and a copy"
+    " that then reads whole is not damaged. If it is still refused, retrying cannot read it; list"
+    " every message that holds it (SELECT message_id FROM message_attachment WHERE"
+    " attachment_id = ?), cancel the pending rows of all of them and replay none of their dead"
+    " rows, delete its message_attachment, attachment_chunk and attachment rows in one"
+    " transaction, then re-send every one of those messages (docs/PHI.md, section 3, Integrity)"
 )
 # The idempotency claim resend_to and reingress take under their per-key applock; read it with
 # _claim_resend_key, which says why it reports through OUTPUT. Params: key, message id, target,
@@ -13673,9 +13680,10 @@ class SqlServerStore(ServerCipherWalk):
     async def read_attachment(self, ref: str) -> AsyncIterator[str]:
         """Yield the detached document's chunks back as decrypted plaintext, in ``seq`` order — the exact
         verbatim slices that were put (Approach B: concatenating them reconstructs OBX-5.5 byte-for-byte).
-        Raises :class:`KeyError` if the attachment does not exist (corruption or already GC'd), if it is
-        collected while the read is under way, or if its chunks do not add up to its header's byte
-        count. Such a KeyError can follow chunks already yielded.
+        Raises :class:`KeyError` if the attachment does not exist (corruption or already GC'd) or if it
+        is collected while the read is under way, and its subclass :class:`AttachmentDamagedError`
+        if its chunks skip a ``seq`` or do not add up to its header's byte count. Either can follow
+        chunks already yielded.
 
         BACKLOG #5728: the read pages the chunks, :data:`_ATTACHMENT_READ_PAGE` at a time, each page
         ONE statement that joins the header to its chunks. Under RCSI each statement reads its own
@@ -13714,7 +13722,7 @@ class SqlServerStore(ServerCipherWalk):
             chunks = [(int(r[1]), str(r[2])) for r in rows if r[1] is not None]
             for seq, _ in chunks:
                 if seq != after + 1:
-                    raise KeyError(
+                    raise AttachmentDamagedError(
                         f"attachment {ref!r} is missing chunk {after + 1}:"
                         f" {_ATTACHMENT_DAMAGED_REMEDY}"
                     )
@@ -13727,7 +13735,7 @@ class SqlServerStore(ServerCipherWalk):
             if len(chunks) < page or seen == total:
                 break
         if seen != total:
-            raise KeyError(
+            raise AttachmentDamagedError(
                 f"attachment {ref!r} read {seen} of its {total} bytes: {_ATTACHMENT_DAMAGED_REMEDY}"
             )
 
