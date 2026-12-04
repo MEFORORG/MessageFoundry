@@ -2392,48 +2392,53 @@ _STOPS_ENTRY = "if ($Judge) { Invoke-StopJudge } else { Invoke-StopPass $Raw $De
 def _git_never_answers_in(sb: Sandbox, directory: Path) -> None:
     """Make every git call the sandbox's stop pass makes in `directory` run out of time.
 
-    The judge runs its git calls through Invoke-TripwireGit; this wraps it, in the sandbox's copy
-    only, so a call in `directory` starts a child that sleeps far past its deadline and is killed
-    there by Invoke-TripwireProcess, as a git that never answers would be. Every other directory
-    gets real git. Running out of time is then certain on any runner, however fast its git: a
-    command of many commits used to stand in for this, and a fast runner judged them all in time.
-    The deadline is 1 second rather than the judge's own, so the time a stop's record needs after
-    the judge is not eaten by the seam.
+    This wraps Invoke-TripwireProcess, in the sandbox's copy only: a `git -C <directory>` call
+    starts a child that sleeps far past its deadline instead, and the real function kills it there,
+    as it would a git that never answers. Invoke-TripwireGit is untouched, so its own deadline cap
+    and its out-of-time flag are what the tests exercise. Every other call runs as it is. Running
+    out of time is then certain on any runner: a command of 1500 commits used to stand in for this,
+    and a fast runner judged them all within the budget. The hanging call's deadline is at most 1
+    second, so the seam does not use up the time a stop's record needs after the judge.
     """
     stops = sb.repo / STOPS.relative_to(ROOT)
     text = stops.read_text(encoding="utf-8")
-    assert text.count(_STOPS_ENTRY) == 1
+    assert text.count(_STOPS_ENTRY) == 1, f"the stop pass's last line moved: {_STOPS_ENTRY}"
     seam = (
-        "$script:RealTripwireGit = ${function:Invoke-TripwireGit}\n"
-        "function Invoke-TripwireGit([string]$Dir, [string[]]$GitArgs) {\n"
+        "$script:RealTripwireProcess = ${function:Invoke-TripwireProcess}\n"
+        "function Invoke-TripwireProcess {\n"
+        "    param([string]$File, [string[]]$ArgList, [datetime]$Deadline, [string]$In = '',"
+        " [switch]$Partial)\n"
         "    $hung = [System.IO.Path]::GetFullPath('TARGET').TrimEnd('\\', '/')\n"
-        "    if ([System.IO.Path]::GetFullPath($Dir).TrimEnd('\\', '/') -ne $hung) {\n"
-        "        return & $script:RealTripwireGit $Dir $GitArgs\n"
+        "    $at = if ($ArgList) { [Array]::IndexOf($ArgList, '-C') } else { -1 }\n"
+        "    if ($File -eq 'git' -and $at -ge 0 -and $at + 1 -lt $ArgList.Count -and\n"
+        "        [System.IO.Path]::GetFullPath($ArgList[$at + 1]).TrimEnd('\\', '/') -eq $hung) {\n"
+        "        $PSBoundParameters['File'] = [Environment]::ProcessPath\n"
+        "        $PSBoundParameters['ArgList'] = [string[]]@('-NoProfile', '-NonInteractive',"
+        " '-Command', 'Start-Sleep -Seconds 600')\n"
+        "        $soon = [DateTime]::UtcNow.AddSeconds(1)\n"
+        "        if ($soon -lt $Deadline) { $PSBoundParameters['Deadline'] = $soon }\n"
         "    }\n"
-        "    $sleep = @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 600')\n"
-        "    $r = Invoke-TripwireProcess ([Environment]::ProcessPath) $sleep "
-        "([DateTime]::UtcNow.AddSeconds(1))\n"
-        "    if (-not $r) { $script:GitTimeRanOut = $true }\n"
-        "    return $r\n"
+        "    & $script:RealTripwireProcess @PSBoundParameters\n"
         "}\n"
     ).replace("TARGET", str(directory).replace("'", "''"))
     stops.write_text(text.replace(_STOPS_ENTRY, seam + _STOPS_ENTRY), encoding="utf-8")
 
 
+@pytest.mark.timeout(180)
 def test_the_detector_records_when_the_stop_pass_runs_out_of_time(sb: Sandbox) -> None:
-    # A git call that never answers leaves the commits unjudged. Acts the pass does not reach run,
-    # which the session is told.
+    # A git call that never answers leaves the commit unjudged. An act the pass does not reach
+    # runs, which the session is told.
     repo = _plain(sb)
     alone = _detector_alone(sb, "git reset --hard", repo)
     _git_never_answers_in(sb, repo)
-    many = "; ".join(f"git commit -m {n}" for n in range(3))
-    out = _run(sb, f"git reset --hard; {many}", cwd=repo, cloud=False)
+    out = _run(sb, "git reset --hard; git commit -m x", cwd=repo, cloud=False)
     assert out is not None and not _denied(out)
     assert "this command carries git reset --hard" in out["additionalContext"]
-    assert "FAILED OR RAN OUT OF TIME" in out["additionalContext"]
+    assert UNFINISHED in out["additionalContext"]
     assert [_what_is_recorded(r) for r in _records(sb)] == [alone]
 
 
+@pytest.mark.timeout(180)
 def test_a_stop_found_before_the_time_ran_out_is_kept(sb: Sandbox, tmp_path: Path) -> None:
     # The first commit is judged with real git and stopped; git in `other` never answers.
     first = _staged(sb)
@@ -2441,11 +2446,10 @@ def test_a_stop_found_before_the_time_ran_out_is_kept(sb: Sandbox, tmp_path: Pat
     other.mkdir()
     _git(other, "init", "-q")
     _git_never_answers_in(sb, other)
-    many = "; ".join(f"git commit -m {n}" for n in range(3))
-    command = f"git -C '{first.as_posix()}' commit -m x; {many}"
+    command = f"git -C '{first.as_posix()}' commit -m x; git commit -m y"
     out = _run(sb, command, cwd=other, cloud=False)
     assert _denied(out) and ".github/workflows/ci.yml" in _reason(out)
-    assert "FAILED OR RAN OUT OF TIME" in _reason(out)
+    assert UNFINISHED in _reason(out)
     assert [r["outcome"] for r in _records(sb)] == ["stopped"]
 
 
@@ -2649,11 +2653,11 @@ def test_an_unreadable_transcript_says_nothing_of_approval_in_record_only_mode(
     assert "approval" not in proc.stderr and "stays stopped" not in proc.stderr
 
 
+@pytest.mark.timeout(180)
 def test_a_record_only_pass_that_runs_out_of_time_claims_no_stop(sb: Sandbox) -> None:
     repo = _plain(sb)
     _git_never_answers_in(sb, repo)
-    many = "; ".join(f"git commit -m {n}" for n in range(3))
-    out = _run(sb, many, cwd=repo, cloud=False, switch=None)
+    out = _run(sb, "git commit -m x", cwd=repo, cloud=False, switch=None)
     assert out is not None and "permissionDecision" not in out
     assert UNFINISHED in out["additionalContext"]
     for words in (*BLOCK_WORDS, "would have stopped"):
