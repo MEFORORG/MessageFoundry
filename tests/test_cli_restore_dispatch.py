@@ -4175,7 +4175,10 @@ def test_a_vanished_first_unlink_is_never_retried_and_a_store_still_there_is_nam
     assert blinked and removal.unlinks == 1, removal.unlinks  # positive control: it blinked
     assert not outside, "a blip on the first unlink is never followed by an unlink of --to"
     assert dest.exists()
-    assert any("left a store behind" in m and str(dest) in m for m in errors), errors
+    assert any(
+        f"a file is at {dest}" in m and "may be this restore's store or another" in m
+        for m in errors
+    ), errors
     assert dr_backup._kept_at_dest(dest) in err, err
 
 

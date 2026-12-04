@@ -12,7 +12,9 @@ What a scenario can vary: how the first unlink of ``--to`` answers (a blip that 
 not there while the store stays; a refusal; a refusal after which the name really goes), which
 read of ``--to`` after that refusal blips, whether the staged name is held at the placement or
 throughout, and whether later unlinks of ``--to`` are refused. Reads are not recorded: this
-rollback reads ``--to`` where the earlier one did not, and only to word its log and refusal."""
+rollback reads ``--to`` where the earlier one did not, and those reads choose its outcome, at
+least whether the retry unlinks again and how the rest of the rollback treats ``--to`` and the
+staged copy, so they are judged by the file actions and end state they lead to, which are."""
 
 from __future__ import annotations
 

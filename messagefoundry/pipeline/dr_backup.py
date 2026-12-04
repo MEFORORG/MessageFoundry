@@ -7229,12 +7229,22 @@ def _finish_rollback(
                 f"; the staged copy {spared_item} is kept beside it, and holds the decrypted "
                 "store once that store is deleted: delete both by hand"
             )
-        log.error(
-            "the failed restore's rollback left %s behind: %s%s",
-            "a file" if replaced else "a store",
-            _kept_at_dest(dest_store_path, replaced=replaced),
-            beside,
-        )
+        if vanished:
+            log.error(
+                "a file is at %s after the failed restore's rollback took its first unlink of the "
+                "placed store there as a removal: it may be this restore's store or another "
+                "restore's, so check what is at %s before deleting anything there%s",
+                dest_store_path,
+                dest_store_path,
+                beside,
+            )
+        else:
+            log.error(
+                "the failed restore's rollback left %s behind: %s%s",
+                "a file" if replaced else "a store",
+                _kept_at_dest(dest_store_path, replaced=replaced),
+                beside,
+            )
     # Where this second attempt removed the placed store after the teardown had spared the staged
     # name, that name is now the only decrypted copy of it. The rollback finishes the job where it
     # can, and otherwise relabels and reports it. A file read as another one was not removed here.
@@ -7286,7 +7296,9 @@ def _discard_partial_restore(dest_store_path: Path | None, written: list[Path]) 
     precondition about the directory's contents, and a path nobody recorded is a path nobody deletes.
 
     The store is unlinked, never overwritten-and-truncated: :func:`_place_restored_store` creates it
-    exclusively, so a file at that path when this runs is one the failed restore made. ``config_dest``
+    exclusively, so a file at that path is one the failed restore made, unless its name went after
+    the rollback's refused first unlink and another restore created it there before this runs:
+    this unlink does not check which, a residual docs/PHI.md section 3 names. ``config_dest``
     itself is never in the ledger (see :func:`_extract_config_members`). A directory this restore
     created is removed only while empty; one that gained a stranger's file since is kept and logged.
 
