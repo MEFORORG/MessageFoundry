@@ -2,8 +2,9 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """Process-tree helpers for the tests that prove a spawned tree does not outlive its owner.
 
-Shared by ``test_engine_node_process_tree``, ``test_durability_hook_push_bound`` and the connscale
-smoke's leak check, so a fix to how a census reads a process reaches all three. Every read here
+Shared by at least ``test_engine_node_process_tree``, ``test_durability_hook_push_bound``, the
+connscale smoke's leak check, and ``test_branch_leak_scan_range``'s hang guard, so a fix to how a
+census reads a process reaches every one; grep for the importers before changing a helper. Every read here
 tolerates the process vanishing mid-walk: in a leak test that is the outcome being waited for.
 """
 

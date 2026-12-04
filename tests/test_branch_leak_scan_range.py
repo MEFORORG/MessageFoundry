@@ -19,10 +19,13 @@ import contextlib
 import os
 import re
 import subprocess
+import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import psutil
 import pytest
 from _bash_resolver import probe_env, require_bash
 
@@ -31,12 +34,13 @@ from tests._workflow_contexts import jobs_of, load_workflow
 
 _REPO = Path(__file__).resolve().parents[1]
 
-#: Every subprocess here is bounded work, and its timeout is a hang guard, not an assertion. A
-#: Windows tooling leg stalled three workers for about 112 s at once, which put a one-line
-#: ``git init`` past the old 60 s guard. The guard sits above that stall; after it fires, the
-#: call's live process tree is killed and the wait for its pipes is short. Both sit under the
-#: module's per-test timeout, so a real hang fails its own row by name rather than the worker.
-#: The margin over the one measured stall is about 38 s; a longer stall still fails the row.
+#: Every subprocess the rows start is bounded work, and its timeout is a hang guard, not an
+#: assertion. A Windows tooling leg stalled three workers at once: two setups took about 112 s,
+#: inside a 134 s gap in the progress lines, and a one-line ``git init`` passed the old 60 s
+#: guard. The guard sits above that stall, by 16 to 38 s; a longer stall still fails the row.
+#: After it fires, the descendants it can see are killed and the wait for the pipes is short.
+#: A hang in a call that starts in a test's first 140 s fails its own row by name, under the
+#: module's per-test timeout; one that starts later is ended by that timeout instead.
 _CALL_TIMEOUT_S = 150
 _KILL_WAIT_S = 10
 pytestmark = pytest.mark.timeout(300)
@@ -51,12 +55,13 @@ def _run_bounded(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[Any]:
-    """``subprocess.run`` with output captured, whose timeout kills the process tree.
+    """``subprocess.run`` with output captured, whose timeout kills the descendants it can see.
 
     On Windows ``subprocess.run`` kills only the direct child after a timeout and then waits,
     unbounded, for its pipes, which a grandchild or a stalled kill can hold open. The tree is
-    read while the direct child lives; a grandchild already orphaned is not reached, and the
-    short pipe wait still bounds the call."""
+    read by parent id while the direct child lives, so at least an orphaned grandchild and a
+    process Git for Windows bash forks for a pipeline, ``$(...)``, ``<(...)`` or ``&`` are not
+    reached; the short pipe wait bounds the call all the same, and its output is then lost."""
     proc = subprocess.Popen(
         args,
         stdin=subprocess.PIPE if input is not None else None,
@@ -72,6 +77,10 @@ def _run_bounded(
         kill_all(tree_of(proc.pid))
         with contextlib.suppress(subprocess.TimeoutExpired):
             exc.stdout, exc.stderr = proc.communicate(timeout=_KILL_WAIT_S)
+        raise
+    except BaseException:
+        # As subprocess.run does: an interrupt never leaves the child running.
+        kill_all(tree_of(proc.pid))
         raise
     if check and proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, args, out, err)
@@ -877,3 +886,47 @@ def test_an_unset_variable_in_a_step_is_a_refusal_not_a_leak(bash: str, tmp_path
     assert "no_such_variable_for_this_test" in out, f"the mutation did not fire\n{out}"
     assert rcs == [2] and not calls, f"rcs={rcs}, calls={calls}\n{out}"
     assert "failed internally (exit 1)" in out, out
+
+
+def _started_since(pid: int, since: float) -> psutil.Process | None:
+    """The process ``pid`` names if it started at or after ``since``, so a reused PID never reads
+    as the grandchild this module started."""
+    try:
+        proc = psutil.Process(pid)
+        return proc if proc.create_time() >= since else None
+    except psutil.NoSuchProcess:
+        return None
+
+
+def test_a_timed_out_call_kills_its_tree_and_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hang guard's own row. A grandchild holds the output pipe far past this module's per-test
+    timeout, so the call returns only because the timeout killed it; ``subprocess.run`` on Windows
+    would wait for the grandchild. The guard is shortened, never the work: the child needs only to
+    start one process and write one file before it fires."""
+    monkeypatch.setitem(globals(), "_CALL_TIMEOUT_S", 20)
+    pidfile = tmp_path / "grandchild.pid"
+    child = (
+        "import pathlib, subprocess, sys, time;"
+        "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3600)']);"
+        f"pathlib.Path({str(pidfile)!r}).write_text(str(g.pid), encoding='utf-8');"
+        "print('child ready', flush=True);"
+        "time.sleep(3600)"
+    )
+    since = time.time() - 1
+    try:
+        with pytest.raises(subprocess.TimeoutExpired) as caught:
+            _run_bounded([sys.executable, "-c", child])
+        assert pidfile.is_file(), "the child had not started its grandchild when the guard fired"
+        grandchild = int(pidfile.read_text(encoding="utf-8"))
+        assert _started_since(grandchild, since) is None, "the timeout left the grandchild running"
+        assert caught.value.stdout and caught.value.stdout.strip() == b"child ready", (
+            caught.value.stdout
+        )
+    finally:
+        if pidfile.is_file():
+            leftover = _started_since(int(pidfile.read_text(encoding="utf-8")), since)
+            if leftover is not None:
+                with contextlib.suppress(psutil.Error):
+                    kill_all([leftover, *leftover.children(recursive=True)])
