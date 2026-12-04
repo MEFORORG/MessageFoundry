@@ -85,7 +85,7 @@ USAGE
 EXIT
     0  the report was produced and nothing was counted under UNREAD
     3  the report was produced, but something was counted under UNREAD (an empty window
-       included); the counts are a floor
+       included); the counts may be wrong in either direction
     2  no report: a read that stops the count failed (the message names the step: a runs query,
        a job log read or a PR files read), or an option is not valid
 """
@@ -792,7 +792,7 @@ def render(report: Report, limit: int) -> str:
     )
     lines += [f"rule: {EJECTION_RULE}", f"rule: {LINK_RULE}", f"rule: {CAUSE_RULE}"]
     if report.unread:
-        lines.append("UNREAD (the counts above are a floor):")
+        lines.append("UNREAD (the counts above may be wrong in either direction):")
         for category, names in sorted(report.unread.items()):
             lines.append(f"  {category}: {len(names)}: {', '.join(names)}")
     for e in report.ejections:
