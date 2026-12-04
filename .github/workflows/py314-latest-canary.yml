@@ -64,8 +64,8 @@ jobs:
         # Windows is the deployment target; Linux is the cheap breadth.
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    # Setup and install, plus the suite step's 90-minute cap and the quarantine step's 20.
-    timeout-minutes: 130
+    # Setup and install, plus the suite step's per-OS cap and the quarantine step's 20.
+    timeout-minutes: 180
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONFAULTHANDLER: "1"
@@ -166,6 +166,10 @@ jobs:
       #   * The xdist worker-restart hang. ci.yml's note beside its own `--max-worker-restart=0` is the
       #     source of record for it; the flag is copied here. Its cost, as there: one test past the
       #     120s per-test cap kills its worker and ends the whole smoke with a partial count.
+      # 90 MINUTES THEN KILLED THE windows-latest LEG at 97 to 99 percent with tests still passing:
+      # this workflow's run 47063348563 (2026-12-03) and py315-canary.yml's run 46802090200
+      # (2026-12-02), while their ubuntu legs took 66 to 68 minutes. Hence 130 on windows-latest;
+      # ubuntu keeps 90.
       # The selection matches the required legs, `timing_quarantine` excluded; the next step runs the
       # quarantined tests on this interpreter, outside the verdict, as ci.yml's timing-quarantine job
       # does on the pin.
@@ -178,7 +182,7 @@ jobs:
         id: suite
         if: steps.install.outcome == 'success'
         continue-on-error: true
-        timeout-minutes: 90
+        timeout-minutes: ${{ matrix.os == 'windows-latest' && 130 || 90 }}
         run: |
           set -o pipefail
           STATUS=0
