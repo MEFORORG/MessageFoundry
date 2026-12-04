@@ -15,18 +15,96 @@ out what to scan, never the scanner's detectors.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
+import psutil
 import pytest
 from _bash_resolver import probe_env, require_bash
 
+from tests._proc_tree import kill_all, tree_of, wait_until
 from tests._workflow_contexts import jobs_of, load_workflow
 
 _REPO = Path(__file__).resolve().parents[1]
+
+#: Every subprocess the rows start is bounded work, and its timeout is a hang guard, not an
+#: assertion. A Windows tooling leg stalled three workers at once: two setups took about 112 s,
+#: inside a 134 s gap in the progress lines, and a one-line ``git init`` passed the old 60 s
+#: guard. The guard sits above that stall, by 16 to 38 s; a longer stall still fails the row.
+#: After it fires, the descendants it can see are killed and the wait for the pipes is short.
+#: A hang in a call that starts in a test's first 140 s fails its own row by name, under the
+#: module's per-test timeout. One that starts later is ended by that timeout instead, whose
+#: thread method ends the worker and leaves the hung tree running.
+_CALL_TIMEOUT_S = 150
+_KILL_WAIT_S = 10
+pytestmark = pytest.mark.timeout(300)
+
+
+def _run_bounded(
+    args: list[str],
+    *,
+    check: bool = False,
+    input: str | bytes | None = None,
+    text: bool = False,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    """``subprocess.run`` with output captured, whose timeout kills the descendants it can see.
+
+    On Windows ``subprocess.run`` kills only the direct child after a timeout and then waits,
+    unbounded, for its pipes, which a grandchild or a stalled kill can hold open. The tree is
+    read by parent id while the direct child lives, so at least an orphaned grandchild and a
+    process Git for Windows bash forks for a pipeline, ``$(...)``, ``<(...)`` or ``&`` are not
+    reached; the short pipe wait bounds the call all the same, and its output is then lost."""
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE if input is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=text,
+        cwd=cwd,
+        env=env,
+    )
+    try:
+        out, err = proc.communicate(input, timeout=_CALL_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        _end_timed_out(proc, exc)
+        raise
+    except BaseException:
+        # An interrupt never leaves the child running. Only an unreaped child is killed: at least
+        # on POSIX, the PID of a child communicate() has already reaped may name an unrelated
+        # process. A second communicate, bounded as after a timeout, then waits for the child, and
+        # its readers close the pipes; one a process outside the visible tree still holds is left
+        # open, as _end_timed_out leaves it, rather than blocking the interrupt.
+        if proc.returncode is None:
+            kill_all(tree_of(proc.pid))
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+            proc.communicate(timeout=_KILL_WAIT_S)
+        raise
+    if check and proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, args, out, err)
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
+def _end_timed_out(proc: subprocess.Popen[Any], exc: subprocess.TimeoutExpired) -> None:
+    """Kill ``proc``'s visible tree, then give its pipes a short wait. The output collected goes
+    on ``exc``; a wait that also times out is noted on ``exc``, since something unreached still
+    holds a pipe and the output is lost."""
+    kill_all(tree_of(proc.pid))
+    try:
+        exc.stdout, exc.stderr = proc.communicate(timeout=_KILL_WAIT_S)
+    except subprocess.TimeoutExpired:
+        exc.add_note(
+            f"after the tree kill, a process outside the visible tree still held the output "
+            f"pipe {_KILL_WAIT_S} s later; the output is lost"
+        )
+
 
 _WORKFLOW = "branch-leak-scan.yml"
 _STEP = "Scan the pushed tree and every pushed commit for forbidden content"
@@ -95,9 +173,7 @@ def _body(name: str = _STEP) -> str:
 
 
 def _git(repo: Path, *args: str) -> str:
-    out = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, timeout=60
-    )
+    out = _run_bounded(["git", "-C", str(repo), *args], text=True, check=True)
     return out.stdout.strip()
 
 
@@ -168,9 +244,7 @@ def _run_steps(
     env = probe_env(Path(bash), dict(os.environ))
     prefix = stub_dir.as_posix()
     if fail_revlist is not None:
-        real_git = subprocess.run(
-            [bash, "-c", "command -v git"], capture_output=True, text=True, timeout=60, env=env
-        ).stdout.strip()
+        real_git = _run_bounded([bash, "-c", "command -v git"], text=True, env=env).stdout.strip()
         assert real_git, "no git on the bash PATH"
         shim_dir = tmp_path / "gitshim"
         shim_dir.mkdir(exist_ok=True)
@@ -191,15 +265,11 @@ def _run_steps(
     )
     env.update(extra_env or {})
     if fail_revlist is not None:
-        which_git = subprocess.run(
-            [bash, "-c", "command -v git"], capture_output=True, text=True, timeout=60, env=env
-        ).stdout.strip()
+        which_git = _run_bounded([bash, "-c", "command -v git"], text=True, env=env).stdout.strip()
         assert "gitshim" in which_git.replace("\\", "/"), f"the git shim lost to {which_git!r}"
     # The stub must WIN, not merely be first on PATH: Git for Windows' bash can reorder PATH, and a
     # real python here would run a real scanner against nothing (BACKLOG #1216).
-    which = subprocess.run(
-        [bash, "-c", "command -v python"], capture_output=True, text=True, timeout=60, env=env
-    ).stdout.strip()
+    which = _run_bounded([bash, "-c", "command -v python"], text=True, env=env).stdout.strip()
     assert stub_dir.name in which.replace("\\", "/"), f"the python stub lost to {which!r}"
     rcs: list[int] = []
     out = ""
@@ -207,14 +277,7 @@ def _run_steps(
         script = tmp_path / f"step{i}.sh"
         body = _body(name)
         script.write_text(transform(body) if transform else body, encoding="utf-8", newline="\n")
-        proc = subprocess.run(
-            [bash, "-e", script.as_posix()],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            env=env,
-        )
+        proc = _run_bounded([bash, "-e", script.as_posix()], cwd=repo, text=True, env=env)
         rcs.append(proc.returncode)
         out += proc.stdout + proc.stderr
         if i == 0 and between is not None:
@@ -623,12 +686,8 @@ def test_an_unsafe_path_is_refused_and_the_walk_goes_on(
 
 def _plumb(repo: Path, *args: str, stdin: str) -> str:
     # Bytes, not text: text mode on Windows writes CRLF, and each name would gain a CR.
-    out = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        input=stdin.encode("utf-8"),
-        capture_output=True,
-        check=True,
-        timeout=60,
+    out = _run_bounded(
+        ["git", "-C", str(repo), *args], input=stdin.encode("utf-8"), check=True
     ).stdout
     return out.decode("utf-8").strip()
 
@@ -846,3 +905,114 @@ def test_an_unset_variable_in_a_step_is_a_refusal_not_a_leak(bash: str, tmp_path
     assert "no_such_variable_for_this_test" in out, f"the mutation did not fire\n{out}"
     assert rcs == [2] and not calls, f"rcs={rcs}, calls={calls}\n{out}"
     assert "failed internally (exit 1)" in out, out
+
+
+def _running(proc: psutil.Process) -> bool:
+    """Whether ``proc`` still runs. The object is pinned to its process's create time, so a reused
+    PID never reads as it; a zombie awaiting its reaper reads as gone."""
+    try:
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
+def test_a_timed_out_call_kills_its_tree_and_drains_its_pipes(tmp_path: Path) -> None:
+    """The hang guard's own row, with no timer: the timeout branch runs on a child that has said it
+    is ready. Its grandchild holds the output pipe for an hour, so the pipes drain only because the
+    branch killed the grandchild too; a direct-child kill, as ``subprocess.run`` does, leaves the
+    pipe held and the output lost."""
+    pidfile = tmp_path / "grandchild.pid"
+    child = (
+        "import os, pathlib, subprocess, sys, time;"
+        "print('child ready', flush=True);"
+        "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3600)']);"
+        f"pathlib.Path({str(pidfile)!r} + '.tmp').write_text(str(g.pid), encoding='utf-8');"
+        f"os.replace({str(pidfile)!r} + '.tmp', {str(pidfile)!r});"
+        "time.sleep(3600)"
+    )
+    args = [sys.executable, "-c", child]
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    grandchild: psutil.Process | None = None
+    try:
+        assert wait_until(pidfile.is_file, 240), "the child never started its grandchild"
+        # Pinned while the child that started it still runs, so this object names that process
+        # and no later one that reuses its PID.
+        grandchild = psutil.Process(int(pidfile.read_text(encoding="utf-8")))
+        exc = subprocess.TimeoutExpired(args, _CALL_TIMEOUT_S)
+        _end_timed_out(proc, exc)
+        assert not getattr(exc, "__notes__", None), exc.__notes__
+        assert exc.stdout is not None and exc.stdout.strip() == b"child ready", exc.stdout
+        assert wait_until(lambda: not _running(grandchild), 30), "the grandchild survived"
+    finally:
+        # Only what this row started: the child while it is unreaped, and the grandchild by the
+        # object pinned to it.
+        if proc.poll() is None:
+            kill_all(tree_of(proc.pid))
+            proc.wait(timeout=_KILL_WAIT_S)
+        if grandchild is not None and _running(grandchild):
+            with contextlib.suppress(psutil.Error):
+                kill_all([grandchild, *grandchild.children(recursive=True)])
+
+
+class _Interrupt(BaseException):
+    """Stands in for a KeyboardInterrupt, which pytest would read as the run's own."""
+
+
+def _interrupt_communicate(
+    monkeypatch: pytest.MonkeyPatch, *, after_reap: bool
+) -> list[subprocess.Popen[Any]]:
+    """Make the first ``communicate`` of the row raise ``_Interrupt``: after it reaped its child,
+    or at once with the child still running. Later calls run as shipped. Returns the processes it
+    interrupted."""
+    real = subprocess.Popen.communicate
+    seen: list[subprocess.Popen[Any]] = []
+
+    def communicate(self: subprocess.Popen[Any], *args: Any, **kwargs: Any) -> Any:
+        if seen:
+            return real(self, *args, **kwargs)
+        seen.append(self)
+        if after_reap:
+            real(self, *args, **kwargs)
+            assert self.returncode is not None
+        raise _Interrupt
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
+    return seen
+
+
+def test_an_interrupt_after_the_child_is_reaped_kills_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A reaped child's PID may name another process, so nothing is looked up by it.
+    looked_up: list[int] = []
+
+    def spy(pid: int) -> list[psutil.Process]:
+        looked_up.append(pid)
+        return []
+
+    monkeypatch.setattr(sys.modules[__name__], "tree_of", spy)
+    seen = _interrupt_communicate(monkeypatch, after_reap=True)
+    with pytest.raises(_Interrupt):
+        _run_bounded([sys.executable, "-c", "pass"])
+    (proc,) = seen
+    assert not looked_up, looked_up
+    assert proc.stdout is not None and proc.stdout.closed
+    assert proc.stderr is not None and proc.stderr.closed
+
+
+def test_an_interrupt_with_the_child_running_kills_and_reaps_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _interrupt_communicate(monkeypatch, after_reap=False)
+    with pytest.raises(_Interrupt):
+        _run_bounded([sys.executable, "-c", "import time; time.sleep(3600)"])
+    (proc,) = seen
+    try:
+        assert proc.returncode is not None, "the interrupted child was not reaped"
+        assert proc.stdout is not None and proc.stdout.closed
+        assert proc.stderr is not None and proc.stderr.closed
+    finally:
+        # Only the child this row started, and only while it is unreaped.
+        if proc.poll() is None:
+            kill_all(tree_of(proc.pid))
+            proc.wait(timeout=_KILL_WAIT_S)
