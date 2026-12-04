@@ -83,10 +83,11 @@
     ProvisionFirst, StartFirst or StartFirstEndToEnd.
 
 .PARAMETER DataDir
-    A data directory this script owns for the run. It is DELETED if it exists, right before the
-    install, once the script has found no service already registered under -ServiceName.
-    It must not equal or contain the run's working or config folder under TEMP, or it is refused. That check covers the
-    service NAME only: nothing checks whether another registered service keeps its data here.
+    A data directory this script owns for the run. It is DELETED if it exists, at preflight, once
+    the script has found no service already registered under -ServiceName, and before the run
+    makes its working and config folders, so nothing the run makes is inside what it deletes. The
+    service check covers the service NAME only: nothing checks whether another registered service
+    keeps its data here.
 
 .EXAMPLE
     .\measure-store-access.ps1 -Order ProvisionFirst -DataDir C:\ProgramData\MessageFoundry-w0-provision-first
@@ -509,7 +510,8 @@ function Assert-ServiceAbsent([string]$Name, [switch]$Recheck) {
       deletes -DataDir, installs its own service and uninstalls it at the end, so beside a service
       it did not install it would delete a data directory that service may use and then uninstall
       that service. Called twice, both times before -DataDir is deleted and before the install: at
-      the start, and again right before the delete, after the setup steps that run child processes.
+      the start, and again right before the delete, which comes before the run makes its working
+      and config folders.
 
       A service whose display name is $Name refuses too: SCM names and display names share one
       namespace, so the install would fail after -DataDir was gone. It checks the NAME only: it
@@ -533,171 +535,6 @@ function Assert-ServiceAbsent([string]$Name, [switch]$Recheck) {
             "this host. measure-store-access.ps1 installs and uninstalls its own service and deletes " +
             "-DataDir, so it will not run beside a registration it did not make. -DataDir was not " +
             "deleted, and no service was installed or uninstalled. " + $remedy)
-    }
-}
-
-function Assert-DataDirClear([string]$Path, [string[]]$Keep) {
-    <#
-      Refuse a -DataDir that equals or contains a folder this run writes before the delete, such as
-      $Work (the probe) or $ConfigDir (the config module). -DataDir is deleted right before the
-      install, so it would take those with it and the install and every later step would fail.
-      Called at preflight, before anything is deleted.
-
-      Folders are compared by FILE ID (volume serial and file index, read through a handle that
-      follows junctions and links), not by spelling, so an 8.3 short name, a junction, a link, a
-      subst drive or another spelling of the same folder is caught. A path that does not exist yet
-      is compared as its deepest existing folder, by ID, plus the rest of its components as text.
-      Both parent chains are walked: the parents as written, which catch a path running through
-      -DataDir by a junction that points out of it, and the real parents of that deepest folder's
-      final path, which catch a TEMP that is a junction or subst drive for a folder inside
-      -DataDir. A side that cannot be resolved this way, including any folder whose ID cannot be
-      read, is refused with a message naming that path and why, never passed or compared as text.
-    #>
-    if (-not ('MeforStoreAccessDirId' -as [type])) {
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-public static class MeforStoreAccessDirId {
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Info {
-        public uint Attributes;
-        public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
-        public uint VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
-    }
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern SafeFileHandle CreateFileW(string name, uint access, uint share,
-        IntPtr security, uint disposition, uint flags, IntPtr template);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out Info info);
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle,
-        System.Text.StringBuilder path, uint size, uint flags);
-    // FILE_READ_ATTRIBUTES, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (opens a folder,
-    // and follows a junction or link to its target).
-    private static SafeFileHandle Open(string path) {
-        return CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
-    }
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern uint GetFileAttributesW(string name);
-    // "folder" when the path is an existing folder, "missing" only when Windows says it is not
-    // there (file or path not found), and "unknown" for anything else, such as access denied or a
-    // file in the way, which the caller refuses rather than reading as absent.
-    public static string State(string path) {
-        uint a = GetFileAttributesW(path);
-        if (a != 0xFFFFFFFF) { return (a & 0x10) != 0 ? "folder" : "unknown"; }
-        int e = Marshal.GetLastWin32Error();
-        return (e == 2 || e == 3) ? "missing" : "unknown";
-    }
-    // The folder's ID. Null when it cannot be read.
-    public static string Get(string path) {
-        using (SafeFileHandle h = Open(path)) {
-            if (h.IsInvalid) { return null; }
-            Info i;
-            if (!GetFileInformationByHandle(h, out i)) { return null; }
-            return i.VolumeSerial.ToString("x8") + ":" + i.IndexHigh.ToString("x8") + i.IndexLow.ToString("x8");
-        }
-    }
-    // The folder's final path, every junction, link and subst drive resolved, as a DOS path
-    // (\\?\C:\... or \\?\UNC\...). Null when it cannot be read.
-    public static string Final(string path) {
-        using (SafeFileHandle h = Open(path)) {
-            if (h.IsInvalid) { return null; }
-            System.Text.StringBuilder b = new System.Text.StringBuilder(1024);
-            uint n = GetFinalPathNameByHandleW(h, b, (uint)b.Capacity, 0);
-            if (n == 0) { return null; }
-            if (n >= b.Capacity) {
-                b = new System.Text.StringBuilder((int)n + 1);
-                n = GetFinalPathNameByHandleW(h, b, (uint)b.Capacity, 0);
-                if (n == 0 || n >= b.Capacity) { return null; }
-            }
-            return b.ToString();
-        }
-    }
-}
-'@
-    }
-    # [char[]] explicitly: PowerShell 7 would bind a plain array to Split(string, ...).
-    $parts = { param([string]$s) @($s.Split([char[]]@('\', '/'), [StringSplitOptions]::RemoveEmptyEntries)) }
-    # The deepest existing folder on the path, resolved to its final path, then each of that final
-    # path's real parents, deepest first, with its ID and the components after it (the final path's
-    # own, then the part of the path as written that does not exist yet). Throws when any of it
-    # cannot be read, which the caller turns into a refusal.
-    $resolve = {
-        param([string]$Spelled)
-        $full = [IO.Path]::GetFullPath($Spelled)
-        if ($full.Length -gt [IO.Path]::GetPathRoot($full).Length) { $full = $full.TrimEnd('\', '/') }
-        # Up past folders Windows reports as not there; anything it cannot say for certain stops it.
-        $e = $full
-        while ($e) {
-            $state = [MeforStoreAccessDirId]::State($e)
-            if ($state -eq 'folder') { break }
-            if ($state -ne 'missing') { throw "whether '$e' exists cannot be read" }
-            $e = [IO.Path]::GetDirectoryName($e)
-        }
-        if (-not $e) { throw "no existing folder on '$Spelled'" }
-        $tail = @(& $parts $full.Substring($e.Length))
-        $real = [MeforStoreAccessDirId]::Final($e)
-        if (-not $real) { throw "the final path of '$e' cannot be read" }
-        if ($real.StartsWith('\\?\UNC\')) { $real = '\\' + $real.Substring(8) }
-        elseif ($real.StartsWith('\\?\')) { $real = $real.Substring(4) }
-        $out = @()
-        # Both chains. The parents AS WRITTEN catch a path that runs through -DataDir by a junction
-        # pointing out of it; the REAL parents catch an alias whose target lies inside -DataDir.
-        # The first entry is the deepest existing folder itself, with the part not yet created.
-        $p = $e
-        while ($p) {
-            $id = [MeforStoreAccessDirId]::Get($p)
-            if (-not $id) { throw "the ID of '$p' cannot be read" }
-            $out += New-Object PSObject -Property @{ Id = $id; Rest = @(& $parts $full.Substring($p.Length)) }
-            $p = [IO.Path]::GetDirectoryName($p)
-        }
-        $p = $real
-        while ($p) {
-            $id = [MeforStoreAccessDirId]::Get($p)
-            if (-not $id) { throw "the ID of '$p' cannot be read" }
-            $rest = @(& $parts $real.Substring($p.Length)) + $tail
-            $out += New-Object PSObject -Property @{ Id = $id; Rest = $rest }
-            $p = [IO.Path]::GetDirectoryName($p)
-        }
-        return $out
-    }
-    $refuse = {
-        param([string]$Which)
-        throw ("-DataDir '$Path' equals or contains '$Which', which this run writes before it deletes " +
-            "-DataDir (working folder: '$($Keep[0])'; config folder: '$($Keep[1])'). Nothing was " +
-            "deleted. Pick a -DataDir outside both.")
-    }
-    # A side that cannot be resolved is refused with its own cause, never as a containment.
-    $unresolved = {
-        param([string]$Which, [string]$Why)
-        throw ("-DataDir '$Path' could not be checked against the folders this run writes before it " +
-            "deletes -DataDir (working folder: '$($Keep[0])'; config folder: '$($Keep[1])'), because " +
-            "'$Which' could not be resolved: $Why. Nothing was deleted. Make that path readable, or " +
-            "pick a -DataDir whose folders can be read.")
-    }
-    $mine = @()
-    try { $mine = @(& $resolve $Path) } catch { & $unresolved $Path $_.Exception.Message }
-    if ($mine.Count -eq 0) { & $unresolved $Path "no folder on it could be read" }
-    foreach ($k in $Keep) {
-        $p = $k.TrimEnd('\', '/')
-        $theirs = @()
-        try { $theirs = @(& $resolve $k) } catch { & $unresolved $p $_.Exception.Message }
-        if ($theirs.Count -eq 0) { & $unresolved $p "no folder on it could be read" }
-        # -DataDir is its deepest existing folder ($mine[0]) plus $mine[0].Rest. It equals or contains
-        # the kept folder when one of the kept folder's ancestors, on either chain, is that same
-        # folder and the kept folder's remaining components begin with -DataDir's.
-        $tail = @($mine[0].Rest)
-        foreach ($a in $theirs) {
-            if ($a.Id -ne $mine[0].Id) { continue }
-            $rest = @($a.Rest)
-            if ($rest.Count -lt $tail.Count) { continue }
-            $same = $true
-            for ($i = 0; $i -lt $tail.Count; $i++) {
-                if (-not $rest[$i].Equals($tail[$i], [StringComparison]::OrdinalIgnoreCase)) { $same = $false; break }
-            }
-            if ($same) { & $refuse $p }
-        }
     }
 }
 
@@ -988,7 +825,11 @@ $TempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
 $Work = Join-Path $TempRoot "w0-store-access-$Order"
 $ConfigDir = Join-Path $TempRoot "w0-store-access-config"
 $Probe = Join-Path $Work "probe.py"
-Assert-DataDirClear $DataDir @($Work, $ConfigDir)
+# Checked again right before the delete, and only then is -DataDir deleted, so neither refusal
+# has deleted it. The delete comes before $Work and $ConfigDir are made, so nothing this run makes
+# can be inside what it deletes, whatever -DataDir is.
+Assert-ServiceAbsent $ServiceName -Recheck
+if (Test-Path -LiteralPath $DataDir) { Remove-Item -LiteralPath $DataDir -Recurse -Force }
 
 Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
@@ -1182,11 +1023,6 @@ try {
     # service ran from the checkout.
     $installArgs = @{}
     if ($PSBoundParameters.ContainsKey('AppExe')) { $installArgs['AppExe'] = $AppExe }
-    # Checked again here, since the setup above ran child processes after the first check, and only
-    # then is -DataDir deleted, so neither refusal has deleted it. Nothing above needs it gone: the
-    # screen opens no store, and the settings file sits in a sibling folder.
-    Assert-ServiceAbsent $ServiceName -Recheck
-    if (Test-Path -LiteralPath $DataDir) { Remove-Item -LiteralPath $DataDir -Recurse -Force }
     # Set before the installer runs, so a registration it leaves behind on a failure is cleaned up.
     $ServiceInstalledByThisRun = $true
     & (Join-Path $PSScriptRoot "install-service.ps1") -ServiceName $ServiceName @installArgs `

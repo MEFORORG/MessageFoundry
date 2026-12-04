@@ -263,6 +263,37 @@ ConvertTo-Json -Compress -InputObject @{
     assert r["uninstall_count"] == 1 and r["guards"] == [True], r
 
 
+def test_data_dir_is_deleted_before_the_work_and_config_folders_are_made(tmp_path: Path) -> None:
+    """The re-check, then the -DataDir delete, then $Work and $ConfigDir are made.
+
+    In that order nothing the run makes can be inside what it deletes, whatever -DataDir is.
+    """
+    script = (
+        _PARSE
+        + r"""
+$cmds = @($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true))
+function At($xs) { if (@($xs).Count) { @($xs)[0].Extent.StartOffset } else { -1 } }
+$recheck = @($cmds | Where-Object { $_.GetCommandName() -eq 'Assert-ServiceAbsent' -and
+    $_.Extent.Text -match '-Recheck\b' })
+$delete = @($cmds | Where-Object { $_.GetCommandName() -eq 'Remove-Item' -and
+    $_.Extent.Text -match '\$DataDir\b' -and $_.Extent.Text -match '-Recurse' })
+$made = @($cmds | Where-Object { $_.GetCommandName() -eq 'New-Item' -and
+    $_.Extent.Text -match '\$(Work|ConfigDir)\b' })
+$cleared = @($cmds | Where-Object { $_.GetCommandName() -eq 'Remove-Item' -and
+    $_.Extent.Text -match '-LiteralPath \$Work\b' })
+ConvertTo-Json -Compress -InputObject @{
+    recheck = (At $recheck); recheck_count = $recheck.Count
+    delete = (At $delete); delete_count = $delete.Count
+    made = (At $made); made_count = $made.Count; cleared = (At $cleared) }
+"""
+    )
+    r = _run("pwsh", tmp_path, script)
+    at = {k: int(str(r[k])) for k in ("recheck", "delete", "made", "cleared")}
+    assert r["recheck_count"] == 1 and r["delete_count"] == 1, r
+    assert int(str(r["made_count"])) >= 2, r  # $Work and $ConfigDir
+    assert 0 <= at["recheck"] < at["delete"] < at["cleared"] < at["made"], r
+
+
 @pytest.mark.parametrize("host", ["pwsh", "powershell"])
 def test_assert_service_absent_refuses_a_registered_name(tmp_path: Path, host: str) -> None:
     # A stand-in Get-Service, so no real service on this machine is read.
@@ -307,231 +338,6 @@ ConvertTo-Json -Compress -InputObject @{
     assert "pass a -ServiceName no registered service uses, or stop that other run" in recheck, r
     # Any other SCM read failure is not "absent": the run stops rather than deleting -DataDir.
     assert "could not read 'Unreadable'" in str(r["unreadable"]), r
-
-
-@pytest.mark.parametrize("host", ["pwsh", "powershell"])
-def test_a_data_dir_holding_the_work_or_config_folder_is_refused(tmp_path: Path, host: str) -> None:
-    """-DataDir is deleted right before the install, so it must not hold what setup wrote."""
-    work = "C:\\T\\w0-store-access-ProvisionFirst"
-    config = "C:\\T\\w0-store-access-config"
-    cases = {
-        "equal_work": work,
-        "equal_config": config + "\\",
-        "parent": "C:\\T",
-        "parent_case": "c:\\t\\",
-        "root": "C:\\",
-        "sibling_prefix": "C:\\T\\w0",
-        "unrelated": "C:\\ProgramData\\MessageFoundry-w0",
-    }
-    script = _lift(["Assert-DataDirClear"]) + (
-        f"""
-$cases = {_psq(json.dumps(cases))} | ConvertFrom-Json
-$out = @{{}}
-foreach ($n in $cases.PSObject.Properties.Name) {{
-    try {{ Assert-DataDirClear $cases.$n @({_psq(work)}, {_psq(config)}); $out[$n] = 'ok' }}
-    catch {{ $out[$n] = $_.Exception.Message }}
-}}
-ConvertTo-Json -Compress -InputObject $out
-"""
-    )
-    r = _run(host, tmp_path, script)
-    for name in ("equal_work", "equal_config", "parent", "parent_case", "root"):
-        message = str(r[name])
-        assert "equals or contains" in message, r
-        assert work in message and config in message, r  # both paths named
-        assert "Pick a -DataDir outside both." in message, r
-    assert r["sibling_prefix"] == "ok", r
-    assert r["unrelated"] == "ok", r
-
-
-@pytest.mark.parametrize("host", ["pwsh", "powershell"])
-def test_the_data_dir_check_sees_through_another_spelling(tmp_path: Path, host: str) -> None:
-    """An 8.3 short name or a junction names the same folder, so it is refused the same way.
-
-    Real folders under tmp_path: the check reads each folder's file ID, not its spelling.
-    """
-    if sys.platform != "win32":
-        pytest.skip("SKIP (nothing run): junctions and 8.3 names are Windows features")
-    base = tmp_path / "Data Folder With A Long Name"
-    config = base / "w0-store-access-config"
-    config.mkdir(parents=True)
-    work = base / "w0-store-access-ProvisionFirst"  # not created yet, as at preflight
-    other = tmp_path / "unrelated"
-    other.mkdir()
-    junction = tmp_path / "jn"
-    script = _lift(["Assert-DataDirClear"]) + (
-        f"""
-$base = {_psq(str(base))}
-$junction = {_psq(str(junction))}
-New-Item -ItemType Junction -Path $junction -Target $base | Out-Null
-# Empty where the volume makes no 8.3 names; that case then reports 'skipped'.
-$short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($base).ShortPath
-$keep = @({_psq(str(work))}, {_psq(str(config))})
-function Try-Clear([string]$d, [string[]]$k) {{
-    try {{ Assert-DataDirClear $d $k; 'ok' }} catch {{ $_.Exception.Message }}
-}}
-$out = @{{
-    junction_data = (Try-Clear $junction $keep)
-    junction_keep = (Try-Clear $base @((Join-Path $junction 'w0-store-access-ProvisionFirst'), (Join-Path $junction 'w0-store-access-config')))
-    unrelated = (Try-Clear {_psq(str(other))} $keep)
-    not_yet = (Try-Clear (Join-Path $base 'w0-store-access-ProvisionFirst') $keep)
-    sibling = (Try-Clear (Join-Path $base 'w0-store') $keep)
-    unresolvable = 'skipped'
-    short = 'skipped'
-}}
-# A drive letter this runner does not have, found here rather than assumed.
-$free = @([char[]](90..68) | Where-Object {{ -not (Test-Path -LiteralPath ($_ + ':\\')) }}) | Select-Object -First 1
-if ($free) {{ $out.unresolvable = (Try-Clear ($free + ':\\no\\such\\drive') $keep) }}
-if ($short -and $short -ne $base) {{ $out.short = (Try-Clear $short $keep) }}
-ConvertTo-Json -Compress -InputObject $out
-"""
-    )
-    r = _run(host, tmp_path, script)
-    for name in ("junction_data", "junction_keep", "not_yet"):
-        message = str(r[name])
-        assert "equals or contains" in message, (name, r)
-        assert "Pick a -DataDir outside both." in message, (name, r)
-    if r["short"] != "skipped":
-        assert "equals or contains" in str(r["short"]), r
-    if r["unresolvable"] != "skipped":
-        # A path that cannot be resolved says so and why, not that it holds a kept folder.
-        message = str(r["unresolvable"])
-        assert "could not be resolved" in message, r
-        assert "no existing folder" in message, r
-        assert "equals or contains" not in message, r
-    assert r["unrelated"] == "ok", r
-    assert r["sibling"] == "ok", r
-
-
-@pytest.mark.parametrize("host", ["pwsh", "powershell"])
-def test_a_junction_inside_data_dir_that_points_out_is_refused(tmp_path: Path, host: str) -> None:
-    """The kept folder's path as written runs through -DataDir, by a junction that leads outside.
-
-    Its real parents never include -DataDir, so only the parents as written show that deleting
-    -DataDir would cut the path the probe and config are reached by.
-    """
-    if sys.platform != "win32":
-        pytest.skip("SKIP (nothing run): junctions are a Windows feature")
-    data = tmp_path / "data"
-    data.mkdir()
-    elsewhere = tmp_path / "elsewhere"
-    (elsewhere / "w0-store-access-config").mkdir(parents=True)
-    other = tmp_path / "other"
-    other.mkdir()
-    via = data / "tmp"
-    script = _lift(["Assert-DataDirClear"]) + (
-        f"""
-New-Item -ItemType Junction -Path {_psq(str(via))} -Target {_psq(str(elsewhere))} | Out-Null
-$keep = @((Join-Path {_psq(str(via))} 'w0-store-access-ProvisionFirst'),
-    (Join-Path {_psq(str(via))} 'w0-store-access-config'))
-function Try-Clear([string]$d, [string[]]$k) {{
-    try {{ Assert-DataDirClear $d $k; 'ok' }} catch {{ $_.Exception.Message }}
-}}
-ConvertTo-Json -Compress -InputObject @{{
-    through = (Try-Clear {_psq(str(data))} $keep)
-    other = (Try-Clear {_psq(str(other))} $keep) }}
-"""
-    )
-    r = _run(host, tmp_path, script)
-    assert "equals or contains" in str(r["through"]), r
-    assert "Pick a -DataDir outside both." in str(r["through"]), r
-    assert r["other"] == "ok", r
-
-
-@pytest.mark.parametrize("host", ["pwsh", "powershell"])
-def test_an_alias_that_leads_into_data_dir_is_refused(tmp_path: Path, host: str) -> None:
-    """The kept folder's path runs through a junction whose TARGET lies inside -DataDir.
-
-    Its parents as written never include -DataDir, so only a compare along the real parents of
-    the folder the alias points to sees that deleting -DataDir would delete the config.
-    """
-    if sys.platform != "win32":
-        pytest.skip("SKIP (nothing run): junctions are a Windows feature")
-    data = tmp_path / "data"
-    real_tmp = data / "tmp"
-    (real_tmp / "w0-store-access-config").mkdir(parents=True)
-    alias = tmp_path / "temp-alias"
-    other = tmp_path / "other"
-    other.mkdir()
-    script = _lift(["Assert-DataDirClear"]) + (
-        f"""
-New-Item -ItemType Junction -Path {_psq(str(alias))} -Target {_psq(str(real_tmp))} | Out-Null
-$keep = @((Join-Path {_psq(str(alias))} 'w0-store-access-ProvisionFirst'),
-    (Join-Path {_psq(str(alias))} 'w0-store-access-config'))
-function Try-Clear([string]$d, [string[]]$k) {{
-    try {{ Assert-DataDirClear $d $k; 'ok' }} catch {{ $_.Exception.Message }}
-}}
-ConvertTo-Json -Compress -InputObject @{{
-    into = (Try-Clear {_psq(str(data))} $keep)
-    other = (Try-Clear {_psq(str(other))} $keep) }}
-"""
-    )
-    r = _run(host, tmp_path, script)
-    assert "equals or contains" in str(r["into"]), r
-    assert "Pick a -DataDir outside both." in str(r["into"]), r
-    assert r["other"] == "ok", r
-
-
-@pytest.mark.parametrize("host", ["pwsh", "powershell"])
-def test_a_folder_whose_id_cannot_be_read_is_refused(tmp_path: Path, host: str) -> None:
-    """A -DataDir whose file ID cannot be read is refused, never compared as text.
-
-    The folder's read-attributes right is denied to this user for the case, then restored. Where
-    this host still reads the ID (an implicit grant, or a backup privilege), the case skips with
-    that reading rather than asserting on a folder that was readable.
-    """
-    if sys.platform != "win32":
-        pytest.skip("SKIP (nothing run): folder ACLs are a Windows feature")
-    locked = tmp_path / "locked"
-    locked.mkdir()
-    other = tmp_path / "other"
-    other.mkdir()
-    script = _lift(["Assert-DataDirClear"]) + (
-        f"""
-$locked = {_psq(str(locked))}
-$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-# Lifting defines the ID helper on the first call, so make one call that passes first.
-try {{ Assert-DataDirClear {_psq(str(other))} @({_psq(str(tmp_path / "w0"))}) }} catch {{ }}
-$null = & icacls $locked /deny ($me + ':(RA)')
-try {{
-    $id = [MeforStoreAccessDirId]::Get($locked)
-    $result = try {{ Assert-DataDirClear $locked @({_psq(str(other / "w0"))}); 'ok' }} catch {{ $_.Exception.Message }}
-}} finally {{
-    $null = & icacls $locked /remove:d $me
-}}
-ConvertTo-Json -Compress -InputObject @{{ id = $id; result = $result }}
-"""
-    )
-    r = _run(host, tmp_path, script)
-    if r["id"]:
-        pytest.skip(f"SKIP (read, not asserted): the denied folder's ID was still readable: {r}")
-    assert "could not be resolved" in str(r["result"]), r
-
-
-def test_the_data_dir_check_runs_before_anything_is_deleted(tmp_path: Path) -> None:
-    script = (
-        _PARSE
-        + r"""
-$cmds = @($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true))
-$check = @($cmds | Where-Object { $_.GetCommandName() -eq 'Assert-DataDirClear' -and
-    $_.Parent.Parent.Parent -eq $ast -and $_.CommandElements[1].Extent.Text -eq '$DataDir' -and
-    $_.CommandElements[2].Extent.Text -match '\$Work\b' -and $_.CommandElements[2].Extent.Text -match '\$ConfigDir\b' })
-# Every top-level-script delete outside a function definition.
-$deletes = @($cmds | Where-Object { $_.GetCommandName() -eq 'Remove-Item' -and
-    -not ($_.Extent.Text -match '\$Probe\b') } | Where-Object {
-        $p = $_.Parent; $inFn = $false
-        while ($p) { if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $inFn = $true; break }; $p = $p.Parent }
-        -not $inFn })
-ConvertTo-Json -Compress -InputObject @{
-    count = $check.Count
-    check = $(if ($check.Count) { $check[0].Extent.StartOffset } else { -1 })
-    first_delete = ($deletes | ForEach-Object { $_.Extent.StartOffset } | Measure-Object -Minimum).Minimum }
-"""
-    )
-    r = _run("pwsh", tmp_path, script)
-    assert r["count"] == 1, r
-    # Measure-Object reports the minimum as a double.
-    assert 0 <= int(str(r["check"])) < int(float(str(r["first_delete"]))), r
 
 
 # --- #6186: the probe's opener ---------------------------------------------------------------------
