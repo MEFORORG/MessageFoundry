@@ -290,6 +290,10 @@ def test_a_path_past_a_file_stays_unsettled(anchor: str) -> None:
         ("mount id unread", _Facts(_rows("ext4"), mount_id=lambda row: None)),
         ("magic is overlay's", _Facts(_rows("ext4"), magic=lambda row: OVERLAY_MAGIC)),
         ("magic is nfs's", _Facts(_rows("ext4"), magic=lambda row: 0x6969)),
+        (
+            "magic is another trusted type's",
+            _Facts(_rows("ext4"), magic=lambda row: ap.POSIX_TRUSTED_FS_MAGIC["xfs"]),
+        ),
         ("magic unread", _Facts(_rows("ext4"), magic=lambda row: None)),
         ("row not found", _Facts(_rows("ext4"), row=lambda p: None)),
         (
@@ -307,6 +311,18 @@ def test_host_facts_that_disagree_or_were_not_read_keep_the_finding(
     v = _verdict("/srv/m/a.pem", _SRV, _rows("ext4"), facts=facts)
     assert v.ok is None and _overlay_root_finding(v), (change, v.findings)
     assert facts.asked == ["/srv/m/a.pem"], change
+
+
+def test_a_trusted_row_type_with_no_magic_keeps_the_finding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A row type trusted by name with no entry in the magic table cannot agree with any
+    ``fstatfs`` read, so the finding stays and nothing raises."""
+    monkeypatch.setattr(ap, "POSIX_TRUSTED_FS", ap.POSIX_TRUSTED_FS | {"zfs"})
+    facts = _Facts(_rows("zfs"), magic=lambda row: 0xEF53)
+    v = _verdict("/srv/m/a.pem", _SRV, _rows("zfs"), facts=facts)
+    assert v.ok is None and _overlay_root_finding(v), v.findings
+    assert facts.asked == ["/srv/m/a.pem"]
 
 
 def test_a_host_reader_that_raises_keeps_the_finding() -> None:

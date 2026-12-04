@@ -1116,8 +1116,6 @@ POSIX_TRUSTED_FS_MAGIC: Mapping[str, int] = MappingProxyType(
     }
 )
 
-_TRUSTED_MAGICS = frozenset(POSIX_TRUSTED_FS_MAGIC.values())
-
 #: The one mount type the overlay-root rule judges, named whole: ``fuse.fuse-overlayfs`` and every
 #: other type stay outside it.
 OVERLAY_TYPE = "overlay"
@@ -1236,8 +1234,9 @@ def posix_path_verdict(
     d. every object the walk visited on the overlay, links included, is a directory;
     e. the host reader's kernel reads agree with the table: the ``mnt_id`` read for the opened
        anchor is the id of the table row the prefix match chose, that row is the mount ``c``
-       names, and the ``fstatfs`` magic is a trusted type's (:data:`POSIX_TRUSTED_FS_MAGIC`),
-       never overlay's. Any disagreement, or a value that could not be read, keeps the finding;
+       names, and the ``fstatfs`` magic is the one :data:`POSIX_TRUSTED_FS_MAGIC` gives for that
+       row's own type. Any disagreement, a type with no magic there, or a value that could not be
+       read, keeps the finding;
     f. the mount table read after the walk equals the one read before it.
 
     Overlay at any other mount point, overlay as the anchor's own mount, every other type that is
@@ -1245,10 +1244,11 @@ def posix_path_verdict(
     ``fuse.fuse-overlayfs`` included) and an unread table stay indeterminate at every level,
     between ``/`` and the anchor's mount included. The owner, write-bit, sticky, link and
     missing-entry findings on overlay folders are made as on any other folder. **Residual:** the
-    rule trusts whoever supplies the root file system, because that party supplies the engine's
-    own code; a remote or FUSE lower layer under ``/`` is not judged; and the kernel behaviour the
-    rule rests on, that the folders above another mount and the mount itself cannot carry the
-    anchor's bytes, is derived, not measured.
+    rule trusts whoever supplies the root file system, usually the same party that supplies the
+    engine's own code; nothing here checks that, and the engine's code can sit on a separate mount
+    under an overlay root; a remote or FUSE lower layer under ``/`` is not judged; and the kernel
+    behaviour the rule rests on, that the folders above another mount and the mount itself cannot
+    carry the anchor's bytes, is derived, not measured.
 
     Each object must be owned by root or by the engine; when the engine runs as root, only root.
     A directory must carry no group or other write bit, unless it is sticky and the entry below it
@@ -1485,7 +1485,8 @@ def _overlay_root_dropped(
         and (facts.row[1], facts.row[2]) == held
         and facts.mount_id is not None
         and facts.mount_id == facts.row[0]
-        and facts.magic in _TRUSTED_MAGICS
+        and facts.magic is not None
+        and facts.magic == POSIX_TRUSTED_FS_MAGIC.get(facts.row[2])
     )
 
 
