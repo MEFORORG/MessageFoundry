@@ -153,9 +153,9 @@ def _or_raise[T](value: T | Exception) -> T:
 
 
 def _scenario(src: FakeSource | None = None) -> FakeSource:
-    """PR 10 evicted then merged with the same change (not_own_change); PR 11 evicted and never
-    merged (unknown); PR 12 removed by hand at a commit whose only run was cancelled (unjoined).
-    Built into ``src`` where one is given."""
+    """PR 10 evicted then merged with the same change (merged_unchanged_later); PR 11 evicted and
+    never merged (unknown); PR 12 removed by hand at a commit whose only run was cancelled
+    (unjoined). Built into ``src`` where one is given."""
     if src is None:
         src = FakeSource()
     src.window = [
@@ -230,7 +230,7 @@ def test_the_cause_rule_states_its_evidence_or_reads_unknown() -> None:
     report = _report(_scenario())
     by_pr = {e.pr: e for e in report.evictions}
     assert set(by_pr) == {10, 11}
-    assert by_pr[10].cause == mod.NOT_OWN
+    assert by_pr[10].cause == mod.UNCHANGED_LATER == "merged_unchanged_later"
     assert "the same change merged at m1" in by_pr[10].evidence
     assert "https://example.invalid/runs/2" in by_pr[10].evidence
     assert by_pr[11].cause == mod.UNKNOWN
@@ -238,6 +238,14 @@ def test_the_cause_rule_states_its_evidence_or_reads_unknown() -> None:
     (manual,) = report.set_aside
     assert (manual.pr, manual.cause, manual.runs) == (12, mod.UNKNOWN, [])
     assert "not an ejection" in manual.evidence
+    # Hold fix 2: the label says what the rule shows, and the report says what it does not prove.
+    data = report.as_json()
+    assert data["evictions_by_cause"] == {"merged_unchanged_later": 1, "unknown": 1}
+    text = mod.render(report, 40)
+    assert "cause: merged_unchanged_later 1, unknown 1" in text
+    assert "the same change later merged through a green queue run" in text
+    assert "does not prove the red was not the change's own" in data["cause_rule"]
+    assert "not_own" not in text and "not_own" not in json.dumps(data)
 
 
 def test_a_changed_change_or_an_unpassed_merge_reads_unknown() -> None:
@@ -265,8 +273,9 @@ def test_ranking_counts_each_run_once_per_test() -> None:
     src.logs[102] = _log(f"FAILED {_TEST}[c] - AssertionError: boom", f"FAILED {_TEST}[a]")
     rows = {r.key: r for r in _report(src).rows}
     row = rows[_TEST]
-    assert len(row.eviction_runs) == 2
-    assert len(row.not_own_runs) == 1
+    assert len(row.evictions) == 2
+    assert len(row.merged_unchanged_later) == 1
+    assert row.as_json()["evictions_merged_unchanged_later"] == 1
     assert len(row.runs) == 2
     assert row.signature == "AssertionError: boom"
     assert row.as_json()["eviction_run_urls"] == [
@@ -305,7 +314,7 @@ def test_a_summary_the_parser_cannot_read_is_named_as_unread() -> None:
     assert report.incomplete
 
 
-def test_only_a_joined_ejection_can_read_not_own_change() -> None:
+def test_only_a_joined_ejection_can_read_merged_unchanged_later() -> None:
     """Finding 1: a manual or merge_conflict removal, and a failed_checks one joined to no failed
     run, read unknown even where the same change later merged green."""
     src = _scenario()
@@ -469,7 +478,10 @@ def test_a_failed_run_with_no_int_id_is_unread_in_the_window_and_the_join() -> N
         _removed("2026-12-01T08:00:00Z", "failed_checks", "old"),
     ]
     src.window.append(_run(8, 16, "s", "success"))
-    src.at_sha["old"] = [{**_run(0, 16, "old"), "id": None, "html_url": None}]
+    # Started before the 08:00 removal, so the run is one the eviction could join.
+    src.at_sha["old"] = [
+        {**_run(0, 16, "old", created="2026-12-01T07:30:00Z"), "id": None, "html_url": None}
+    ]
     report = _report(src)
     assert report.as_json()["unread"]["failed_runs_no_id"] == [
         "https://example.invalid/runs/0",
@@ -792,6 +804,71 @@ def test_an_eviction_re_run_to_green_joins_the_failed_attempt() -> None:
     ]
     assert "could not be read" in report.evictions[0].unjoined
     assert report.incomplete
+
+
+def test_a_re_run_started_after_the_removal_is_not_credited_with_it() -> None:
+    """Hold fix 1: an attempt that started after the removal could not have caused it. Its failed
+    test is a failed run, never an eviction."""
+    src = FakeSource()
+    other = "tests/test_c.py::test_z"
+    latest = {
+        **_run(60, 60, "gR", created="2026-12-01T10:00:00Z"),
+        "run_attempt": 2,
+        "run_started_at": "2026-12-01T12:00:00Z",
+    }
+    first = {**latest, "run_attempt": 1, "run_started_at": "2026-12-01T10:00:00Z"}
+    src.window = [latest, _run(5, 50, "m5", "success")]
+    src.attempts = {(60, 1): first}
+    src.jobs_by_run = {60: [_job(602)]}
+    src.attempt_jobs = {(60, 1): [_job(601)]}
+    src.logs = {601: _log(f"FAILED {_TEST} - boom"), 602: _log(f"FAILED {other} - later")}
+    src.timelines = {
+        60: [
+            _added("2026-12-01T09:00:00Z"),
+            _removed("2026-12-01T11:00:00Z", "failed_checks", "gR"),
+        ],
+        50: [_added("2026-12-01T09:00:00Z"), _removed("2026-12-01T10:00:00Z", "merged", "m5")],
+    }
+    report = _report(src)
+    (eviction,) = report.evictions
+    assert [(r.run_id, r.attempt) for r in eviction.runs] == [(60, 1)]
+    rows = {r.key: r for r in report.rows}
+    assert rows[_TEST].as_json()["evictions"] == 1
+    assert rows[other].as_json()["evictions"] == 0
+    assert rows[other].as_json()["failed_runs"] == 1
+    assert not report.incomplete
+
+    # Every failed attempt there started after the removal: unjoined, and it says why.
+    src.attempts = {(60, 1): {**first, "conclusion": "success"}}
+    (eviction,) = _report(src).evictions
+    assert eviction.runs == []
+    assert "1 failed attempt(s) started after the removal, not credited" in eviction.unjoined
+
+
+def test_an_ejection_is_counted_once_however_many_failed_runs_it_joins() -> None:
+    """Hold fix 1: one queue entry ejected is one eviction in the ranking, though two runs and a
+    re-run at its group commit, all started before the removal, failed the same test."""
+    src = FakeSource()
+    latest = {**_run(70, 70, "gD"), "run_attempt": 2, "run_started_at": "2026-12-01T10:30:00Z"}
+    src.window = [latest, _run(71, 70, "gD"), _run(5, 50, "m5", "success")]
+    src.attempts = {(70, 1): {**latest, "run_attempt": 1, "run_started_at": "2026-12-01T10:00:00Z"}}
+    src.jobs_by_run = {70: [_job(702)], 71: [_job(711)]}
+    src.attempt_jobs = {(70, 1): [_job(701)]}
+    src.logs = {j: _log(f"FAILED {_TEST} - boom") for j in (701, 702, 711)}
+    src.timelines = {
+        70: [
+            _added("2026-12-01T09:00:00Z"),
+            _removed("2026-12-01T11:00:00Z", "failed_checks", "gD"),
+        ],
+        50: [_added("2026-12-01T09:00:00Z"), _removed("2026-12-01T10:00:00Z", "merged", "m5")],
+    }
+    report = _report(src)
+    (eviction,) = report.evictions
+    assert sorted((r.run_id, r.attempt) for r in eviction.runs) == [(70, 1), (70, 2), (71, 1)]
+    row = next(r for r in report.rows if r.key == _TEST)
+    assert row.as_json()["evictions"] == 1
+    assert row.as_json()["failed_runs"] == 2
+    assert report.as_json()["evictions"] == 1
 
 
 def test_the_live_reader_reads_a_run_attempt_and_its_jobs() -> None:

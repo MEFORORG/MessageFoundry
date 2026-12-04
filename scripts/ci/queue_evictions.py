@@ -25,10 +25,13 @@ AN EVICTION (the queue's ejection) is a removal with reason ``failed_checks``, c
 Its group commit is the removal's ``beforeCommit``, which is the ``head_sha`` of the queue run for
 that entry, so an eviction is JOINED to the failed ``ci.yml`` ``merge_group`` run(s) at that commit.
 A run created before the window is looked up by its commit. A run at that commit that was re-run
-(``run_attempt`` above 1) has each earlier attempt read too, and every failed attempt is joined,
-with its attempt number, so a run re-run to green still joins the attempt that failed. An eviction
-with no failed ``ci.yml`` attempt at its commit (another workflow's check), or with no group commit,
-is counted and named as unjoined. A removal with reason ``manual`` or ``merge_conflict`` is not an
+(``run_attempt`` above 1) has each earlier attempt read too, and every failed attempt that STARTED
+BEFORE THE REMOVAL (its ``run_started_at``; attempt 1 may fall back to the run's ``created_at``) is
+joined, with its attempt number, so a run re-run to green still joins the attempt that failed. An
+attempt started at or after the removal, a re-run made once the entry was gone, could not have
+caused it and is never joined; one with no start time is UNREAD. An eviction with no such failed
+``ci.yml`` attempt at its commit (another workflow's check), or with no group commit, is counted
+and named as unjoined. A removal with reason ``manual`` or ``merge_conflict`` is not an
 eviction: it is listed and counted apart, and never joined, classified or ranked.
 
 THE REASONS are read as a fixed set, :data:`KNOWN_REASONS`. A removal whose reason is outside it
@@ -36,18 +39,19 @@ THE REASONS are read as a fixed set, :data:`KNOWN_REASONS`. A removal whose reas
 these silently. A window whose removals hold none with reason ``merged`` is SUSPECT: the queue
 merged nothing, or the reasons are not what this tool expects.
 
-THE CAUSE RULE. A red is told apart from the pull request's own change only by evidence stated with
-it, and only for an eviction joined to at least one failed run; every other eviction reads
-``unknown``. The evidence is ``not_own_change``: the pull request later left the queue with reason
-``merged``; a ``ci.yml`` ``merge_group`` run at the merged commit concluded ``success``; and the
-files its change touched, with their resulting blob ids and status, are identical in the evicted
-group commit and in the merged commit (each read from the commits API against the commit's first
-parent). So the same change passed, and the red came from a flake or from what lay under it (the
-base, or a pull request queued ahead), never from the change alone. Any step that cannot be read, or
-a file list that is empty or at the API's 300-file page, reads ``unknown`` with the reason.
+THE CAUSE RULE. An eviction is labelled only by evidence stated with it, and only where it is joined
+to at least one failed run; every other eviction reads ``unknown``. The label is
+``merged_unchanged_later``, the same change later merged through a green queue run: the pull
+request later left the queue with reason ``merged``; a ``ci.yml`` ``merge_group`` run at the merged
+commit concluded ``success``; and the files its change touched, with their resulting blob ids and
+status, are identical in the evicted group commit and in the merged commit (each read from the
+commits API against the commit's first parent). What the label does not prove is stated once, in
+:data:`CAUSE_RULE`, which every report prints. Any step that cannot be read, or a file list that is
+empty or at the API's 300-file page, reads ``unknown`` with the reason.
 
-THE RANKING lists each test (node id without its parameter suffix) by joined evictions, then by
-failed runs in the window; each run counts at most once per test. A failed job whose log named no
+THE RANKING lists each test (node id without its parameter suffix) by joined evictions, each counted
+once per queue entry however many of its runs or attempts failed, then by failed runs in the
+window; each run counts at most once per test. A failed job whose log named no
 test is kept as flake_census's ``[no test id] <step>`` row, never dropped.
 
 RATES. Each names its denominator: failed runs over succeeded plus failed runs (flake_census's
@@ -61,10 +65,11 @@ window the rate reads ``n/a`` only when no eviction was read either.
 WHAT IT COULD NOT READ is counted and named, never dropped: a runs query cut short (TRUNCATED), a
 queue ref that does not parse, a removal reason outside the known set, a failed run with no usable
 id or no blamed job, a jobs list, a job log, a stopped job's annotations, an earlier run attempt or
-a timeline that could not be read, a log where a failed pytest step reported failures but the
-parser named no test, a commit lookup or change read that failed (an empty or capped change is not
-a failed read: it reads ``unknown`` with its reason), and, with ``--open-prs``, an open pull request
-list or file list. Any of those, and a SUSPECT window, sets INCOMPLETE (exit 3).
+a timeline that could not be read, a failed attempt at a group commit with no start time, a log
+where a failed pytest step reported failures but the parser named no test, a commit lookup or
+change read that failed (an empty or capped change is not a failed read: it reads ``unknown`` with
+its reason), and, with ``--open-prs``, an open pull request list or file list. Any of those, and a
+SUSPECT window, sets INCOMPLETE (exit 3).
 
 THE POSITIVE FLOOR. A window with no ``ci.yml`` ``merge_group`` run, or with runs but no timeline read
 that holds any queue event at all, read nothing the counts could rest on: it is EMPTY, named with
@@ -82,8 +87,6 @@ KNOWN LIMITS. At least these:
   * The runs API reports a run's latest attempt only, so the run counts and the failed-run rate
     read a run re-run to green as succeeded. Earlier attempts are read only for runs at an
     eviction's group commit.
-  * ``not_own_change`` compares the change's own files only. A failure the change caused only on
-    top of a base that a later fix changed reads as ``not_own_change``.
   * A failed run is not an eviction: a run whose entry was rebuilt (a pull request ahead of it left
     the queue) can end red without its pull request being removed.
   * Text is log text: the signature is the first summary message line seen for a node id, and the
@@ -140,6 +143,9 @@ _FC: Any = _load_census()
 
 WORKFLOW: str = _FC.WORKFLOW
 PAGE: int = _FC.PAGE
+#: flake_census's two ``pytest_verdict`` values, typed here: ``_FC`` is Any to mypy.
+UNPARSED: str = _FC.UNPARSED
+UNREPORTED: str = _FC.UNREPORTED
 EVENT = "merge_group"
 MERGED = "merged"
 #: The removal reason of an eviction: the queue ejected the entry because a required check failed.
@@ -148,7 +154,7 @@ EJECTED = "failed_checks"
 SET_ASIDE: tuple[str, ...] = ("manual", "merge_conflict")
 #: Every reason this tool reads. Any other, a missing one, or one in another case is UNREAD.
 KNOWN_REASONS: frozenset[str] = frozenset({MERGED, EJECTED, *SET_ASIDE})
-NOT_OWN = "not_own_change"
+UNCHANGED_LATER = "merged_unchanged_later"
 UNKNOWN = "unknown"
 #: Characters of untrusted text (a signature, a step or job name, a reason) printed per field.
 TEXT_LIMIT = 160
@@ -169,14 +175,17 @@ _TIMELINE_QUERY = (
 )
 
 CAUSE_RULE = (
-    "not_own_change = a failed_checks eviction joined to a failed ci.yml merge_group run, whose PR "
-    "later merged through the queue, a ci.yml merge_group run at the merged commit succeeded, and "
-    "its change's files, blob ids and status are identical in the evicted group commit and the "
-    "merged commit; every other eviction is unknown"
+    "merged_unchanged_later = the same change later merged through a green queue run: a "
+    "failed_checks eviction joined to a failed ci.yml merge_group run, whose PR later merged "
+    "through the queue, a ci.yml merge_group run at the merged commit succeeded, and its change's "
+    "files, blob ids and status are identical in the evicted group commit and the merged commit. "
+    "It does not prove the red was not the change's own, and it names no flaky test: a change "
+    "that added a nondeterministic failure, or one that failed only on a base a later commit "
+    "changed, can fail once and pass once with the same files. Every other eviction is unknown"
 )
 NOTICE = (
     "Counts are of what was read; anything not read is named below. A failed run is not an "
-    "eviction, and not_own_change says the same change later passed, not which test is flaky."
+    "eviction."
 )
 
 
@@ -411,11 +420,11 @@ class JobRead:
 
     @property
     def unparsed(self) -> bool:
-        return self.pytest == _FC.UNPARSED
+        return self.pytest == UNPARSED
 
     @property
     def unreported(self) -> bool:
-        return self.pytest == _FC.UNREPORTED
+        return self.pytest == UNREPORTED
 
 
 @dataclass
@@ -478,8 +487,12 @@ class Eviction:
 class Row:
     key: str
     signature: str = ""
+    #: The evictions joined to a failed run naming this key, each once, by ``(PR, removal time)``:
+    #: one per queue entry ejected, however many of its runs or attempts failed.
+    evictions: set[tuple[int, str]] = field(default_factory=set)
+    merged_unchanged_later: set[tuple[int, str]] = field(default_factory=set)
+    #: The joined runs naming this key, by run id, for their URLs.
     eviction_runs: set[int] = field(default_factory=set)
-    not_own_runs: set[int] = field(default_factory=set)
     #: The failed runs naming this key, by run id.
     runs: dict[int, FailedRun] = field(default_factory=dict)
     open_prs: list[int] | None = None
@@ -494,8 +507,8 @@ class Row:
     def as_json(self) -> dict[str, object]:
         return {
             "key": self.key,
-            "evictions": len(self.eviction_runs),
-            "evictions_not_own_change": len(self.not_own_runs),
+            "evictions": len(self.evictions),
+            "evictions_merged_unchanged_later": len(self.merged_unchanged_later),
             "failed_runs": len(self.runs),
             "signature": self.signature,
             "prs": sorted({r.pr for r in self.runs.values()}),
@@ -587,7 +600,11 @@ class Report:
             ),
             ("timelines_unread", "timelines unread (PR)", [str(p) for p in self.timelines_unread]),
             ("commit_lookups_unread", "commit run lookups unread", self.lookups_unread),
-            ("run_attempts_unread", "earlier run attempts unread", self.attempts_unread),
+            (
+                "run_attempts_unread",
+                "run attempts unread or with no start time",
+                self.attempts_unread,
+            ),
             ("change_reads_unread", "commit change reads that failed", self.changes_unread),
             (
                 "open_pr_files_unread",
@@ -664,7 +681,7 @@ class Report:
             "pytest_unreported": self.pytest_unreported(),
             "evictions_joined": sum(1 for e in self.evictions if e.runs),
             "evictions_by_cause": {
-                NOT_OWN: sum(1 for e in self.evictions if e.cause == NOT_OWN),
+                UNCHANGED_LATER: sum(1 for e in self.evictions if e.cause == UNCHANGED_LATER),
                 UNKNOWN: sum(1 for e in self.evictions if e.cause == UNKNOWN),
             },
         }
@@ -714,6 +731,17 @@ def _attempt_of(run: Mapping[str, object]) -> int:
     if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 0:
         return attempt
     return 1
+
+
+def _started_at(run: Mapping[str, object], attempt: int) -> str:
+    """When run attempt ``attempt`` started: its ``run_started_at``, else, for attempt 1 only, the
+    run's ``created_at`` (a re-run keeps the run's creation time, so it says nothing about when a
+    later attempt started); "" where neither holds."""
+    for key in ("run_started_at",) if attempt > 1 else ("run_started_at", "created_at"):
+        stamp = run.get(key)
+        if isinstance(stamp, str) and stamp:
+            return stamp
+    return ""
 
 
 def _read_or_none[T](what: str, read: Callable[[], T | None]) -> T | None:
@@ -829,13 +857,18 @@ class _Census:
             )
         return self.failed[run_id, attempt]
 
-    def failed_attempts(self, run: Mapping[str, object]) -> tuple[list[FailedRun], int]:
-        """The failed attempts of a run at a group commit, read, and how many could not be: its
-        latest attempt where it failed, and each earlier attempt (``run_attempt`` above 1) that
-        failed, so a run re-run to green still yields the attempt that failed."""
+    def failed_attempts(
+        self, run: Mapping[str, object], removed_at: str
+    ) -> tuple[list[FailedRun], int, int]:
+        """The failed attempts of a run at a group commit that started before the removal at
+        ``removed_at``, read; how many could not be; and how many failed attempts started at or
+        after it. Its latest attempt where it failed, and each earlier attempt (``run_attempt``
+        above 1) that failed, so a run re-run to green still yields the attempt that failed. An
+        attempt started after the removal (a re-run once the entry was gone) could not have caused
+        it, so it is never joined."""
         # Each attempt to judge: the latest (``earlier`` None), then every earlier one read.
         judged: list[tuple[Mapping[str, object], int | None]] = [(run, None)]
-        unread = 0
+        unread = later = 0
         run_id = self._run_id(run)
         if run_id is not None:
             for n in range(1, _attempt_of(run)):
@@ -851,12 +884,23 @@ class _Census:
         for attempt_run, earlier in judged:
             if _conclusion(attempt_run) != _FC._RED:
                 continue
+            attempt = _attempt_of(attempt_run) if earlier is None else earlier
+            started = _started_at(attempt_run, attempt)
+            if not started:
+                where = _run_url(run, run_id) if run_id is not None else "a run with no id"
+                self.report.attempts_unread.append(f"{where}/attempts/{attempt} (no start time)")
+                unread += 1
+                continue
+            # Both are GitHub's fixed-width UTC form, so text order is time order.
+            if not started < removed_at:
+                later += 1
+                continue
             read = self.failed_run(attempt_run, earlier)
             if read is None:
                 unread += 1
             else:
                 found.append(read)
-        return found, unread
+        return found, unread, later
 
     def join(self, eviction: Eviction) -> None:
         if not eviction.group_sha:
@@ -866,24 +910,26 @@ class _Census:
         if runs is None:
             eviction.unjoined = "the runs at its group commit could not be read"
             return
-        unread = 0
+        unread = later = 0
         for run in runs:
-            found, missed = self.failed_attempts(run)
+            found, missed, after = self.failed_attempts(run, eviction.created_at)
             eviction.runs += found
             unread += missed
+            later += after
         if not eviction.runs:
             seen = sorted({_conclusion(r) or str(r.get("status") or "") for r in runs})
             eviction.unjoined = (
                 f"{unread} failed run(s) or earlier attempt(s) at its group commit have no usable "
-                "id or could not be read"
+                "id, no start time, or could not be read"
                 if unread
-                else f"no failed {WORKFLOW} {EVENT} run or attempt at its group commit (latest "
-                f"attempts there: {', '.join(seen) or 'none'})"
+                else f"no failed {WORKFLOW} {EVENT} run or attempt that started before the removal "
+                f"at its group commit (latest attempts there: {', '.join(seen) or 'none'}; {later} "
+                "failed attempt(s) started after the removal, not credited)"
             )
 
     def classify(self, eviction: Eviction, later: Removal | None) -> None:
-        """Set ``not_own_change`` where the rule's evidence holds; else name what was missing.
-        Only a ``failed_checks`` eviction joined to a failed run can reach ``not_own_change``."""
+        """Set ``merged_unchanged_later`` where the rule's evidence holds; else name what was
+        missing. Only a ``failed_checks`` eviction joined to a failed run can reach it."""
         if eviction.reason != EJECTED or not eviction.runs:
             eviction.evidence = f"not classified: {eviction.unjoined or 'not an ejection'}"
             return
@@ -917,7 +963,7 @@ class _Census:
                 f"the PR's change differs between {eviction.group_sha[:10]} and {merged[:10]}"
             )
             return
-        eviction.cause = NOT_OWN
+        eviction.cause = UNCHANGED_LATER
         through = passed.get("html_url") or passed.get("id")
         eviction.evidence = f"the same change merged at {merged[:10]} through {through}"
 
@@ -988,8 +1034,9 @@ def run_report(source: Source, since: str, as_of: str, open_prs: bool = False) -
 
 
 def rank(failed: Iterable[FailedRun], evictions: Iterable[Eviction]) -> list[Row]:
-    """One row per key; each run counts at most once per key. Every joined eviction run is among
-    ``failed``, so the eviction pass only marks rows the first pass made."""
+    """One row per key; each run counts at most once per key, and each eviction once per key.
+    Every joined eviction run is among ``failed``, so the eviction pass only marks rows the first
+    pass made."""
     rows: dict[str, Row] = {}
     for run in failed:
         for key, signature in run.row_keys().items():
@@ -997,12 +1044,14 @@ def rank(failed: Iterable[FailedRun], evictions: Iterable[Eviction]) -> list[Row
             row.signature = row.signature or signature
             row.runs[run.run_id] = run
     for eviction in evictions:
+        entry = (eviction.pr, eviction.created_at)
         for run in eviction.runs:
             for key in run.row_keys():
+                rows[key].evictions.add(entry)
                 rows[key].eviction_runs.add(run.run_id)
-                if eviction.cause == NOT_OWN:
-                    rows[key].not_own_runs.add(run.run_id)
-    return sorted(rows.values(), key=lambda r: (-len(r.eviction_runs), -len(r.runs), r.key))
+                if eviction.cause == UNCHANGED_LATER:
+                    rows[key].merged_unchanged_later.add(entry)
+    return sorted(rows.values(), key=lambda r: (-len(r.evictions), -len(r.runs), r.key))
 
 
 def _mark_open_prs(source: Source, report: Report) -> None:
@@ -1047,8 +1096,8 @@ def render(report: Report, limit: int) -> str:
         "or not read (listed, not in the rate)",
         "set aside, not evictions: " + ", ".join(f"{k} {v}" for k, v in s["set_aside"].items()),
         f"evictions joined to a failed {WORKFLOW} run: {s['evictions_joined']} of "
-        f"{s['evictions']}; cause: {NOT_OWN} {causes[NOT_OWN]}, {UNKNOWN} {causes[UNKNOWN]} "
-        f"(of {s['evictions']} evictions)",
+        f"{s['evictions']}; cause: {UNCHANGED_LATER} {causes[UNCHANGED_LATER]}, {UNKNOWN} "
+        f"{causes[UNKNOWN]} (of {s['evictions']} evictions)",
     ]
     if s["empty"]:
         lines.append(f"EMPTY: {s['empty']}")
@@ -1090,15 +1139,16 @@ def render(report: Report, limit: int) -> str:
             lines.append(f"    {esc(job.name)} / {esc(job.step)}: {ids}")
     lines += [
         "",
-        "ranking (evict = joined eviction runs naming the key; failed = failed runs in the window",
-        "or joined; each run once per key):",
-        "evict  not_own  failed  open_prs  key | signature | runs",
+        "ranking (evict = evictions joined to a failed run naming the key, each once per queue",
+        "entry; failed = failed runs in the window or joined; each run once per key):",
+        f"evict  {UNCHANGED_LATER}  failed  open_prs  key | signature | runs",
     ]
     for row in report.rows[:limit]:
         open_prs = "-" if row.open_prs is None else (",".join(map(str, row.open_prs)) or "none")
         urls = row.urls(row.eviction_runs or row.runs)
         lines.append(
-            f"{len(row.eviction_runs):>5}  {len(row.not_own_runs):>7}  {len(row.runs):>6}  "
+            f"{len(row.evictions):>5}  {len(row.merged_unchanged_later):>{len(UNCHANGED_LATER)}}  "
+            f"{len(row.runs):>6}  "
             f"{open_prs:>8}  {esc(row.key)} | {esc(row.signature)} | {' '.join(urls)}"
         )
     if len(report.rows) > limit:
