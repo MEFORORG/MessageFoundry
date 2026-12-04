@@ -4080,9 +4080,14 @@ Write-Host ("           (that PEM is the placeholder pair the engine mints on fi
     "own [api].tls_cert_file configured, verify against THAT chain instead - the generated pair is " +
     "never created.)")
 # BACKLOG #8725: the API requires TLS 1.3 by default, and Schannel on Server 2019 / Windows 10 has no
-# TLS 1.3 client, so the inbox curl.exe there is refused; say so rather than leave a failed check.
-Write-Host ("           (The API requires TLS 1.3 by default. On Windows Server 2019 or Windows 10 the " +
-    "inbox curl.exe cannot speak it, so run the check from a newer host, or see " +
-    "[api].tls_min_version in docs/CONFIGURATION.md.)")
+# TLS 1.3 client, so the inbox curl.exe there is refused. Print a check that works on THIS host: the
+# engine's own interpreter speaks TLS 1.3 everywhere. Printed only, never run here. Its Python code
+# carries no double quote, because Windows PowerShell 5.1 mangles one inside a native argument, and
+# it matches the runbooks' copy (tests/test_health_check_python_alternative.py).
+Write-Host ("           (The API requires TLS 1.3 by default, and on Windows Server 2019 or Windows 10 " +
+    "the inbox curl.exe cannot speak it. There, check with the engine's own Python:)")
+Write-Host ("  & `"$PythonExe`" -I -c `"import ssl, urllib.request; " +
+    "ctx = ssl.create_default_context(cafile=r'$GeneratedCert'); " +
+    "print(urllib.request.urlopen('https://${ListenHost}:${Port}/health', context=ctx).read().decode())`"")
 Write-Host "  Stop:      Stop-Service '$ServiceName'"
 Write-Host "  Uninstall: .\uninstall-service.ps1"

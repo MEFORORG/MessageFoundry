@@ -137,6 +137,15 @@ Confirm it's up:
 curl.exe --cacert .\api-generated-cert.pem https://127.0.0.1:8765/health
 ```
 
+On Windows Server 2019 or Windows 10 the inbox `curl.exe` cannot reach the API at its default TLS
+1.3 floor
+([SYSTEM-REQUIREMENTS.md](SYSTEM-REQUIREMENTS.md#inbox-tls-tools-on-windows-server-2019-and-windows-10)).
+Check with the engine's own Python there:
+
+```powershell
+& .venv\Scripts\python.exe -I -c "import ssl, urllib.request; ctx = ssl.create_default_context(cafile=r'.\api-generated-cert.pem'); print(urllib.request.urlopen('https://127.0.0.1:8765/health', context=ctx).read().decode())"
+```
+
 ### 4. Scaffold your own config repo
 
 When you're ready to author real interfaces, scaffold a standalone, `check`-green config repo instead of editing the samples:

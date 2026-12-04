@@ -399,6 +399,15 @@ curl.exe --cacert <DataDir>\api-generated-cert.pem https://127.0.0.1:8765/health
 # tail <DataDir>\logs\service.out.log for the "wiring started" banner
 ```
 
+On Windows Server 2019 or Windows 10 the inbox `curl.exe` cannot reach the API at its default TLS
+1.3 floor
+([SYSTEM-REQUIREMENTS.md](SYSTEM-REQUIREMENTS.md#inbox-tls-tools-on-windows-server-2019-and-windows-10)).
+Check with the engine's own Python there:
+
+```powershell
+& "<install>\Scripts\python.exe" -I -c "import ssl, urllib.request; ctx = ssl.create_default_context(cafile=r'<DataDir>\api-generated-cert.pem'); print(urllib.request.urlopen('https://127.0.0.1:8765/health', context=ctx).read().decode())"
+```
+
 Then send a synthetic message to confirm the end-to-end path. The scaffolded starter feed listens on
 MLLP `2575` and ships a PHI-free fixture at `messages/sets/example_adt.hl7` — send it with any MLLP
 client. The convenience senders (`samples/send_mllp.py`, `python -m harness`) ship with the **engine

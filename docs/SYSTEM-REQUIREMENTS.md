@@ -106,10 +106,32 @@ SEV-SNP needs EPYC 7003+ and TDX needs 5th Gen Xeon Scalable+, which is newer th
 | Platform | Status |
 |---|---|
 | **Windows Server 2022 / 2025** | ✅ Primary supported & serviced platform (Windows-service deployment via NSSM) |
-| Windows Server 2019 | ✅ Supported |
-| Windows 10 / 11 | ✅ Supported (development, pilot, test-harness host) |
+| Windows Server 2019 | ✅ Supported. Its inbox TLS tools cannot reach the API at its default floor ([below](#inbox-tls-tools-on-windows-server-2019-and-windows-10)) |
+| Windows 10 / 11 | ✅ Supported (development, pilot, test-harness host). On Windows 10 the inbox TLS tools cannot reach the API at its default floor ([below](#inbox-tls-tools-on-windows-server-2019-and-windows-10)) |
 | **Linux** (any distribution, on a host or in a container) | **Not supported for v1 deployment** ([below](#linux-is-not-a-supported-v1-deployment-target)); development and CI use only |
 | macOS | **CAUTION:** Development / test-harness use only |
+
+### Inbox TLS tools on Windows Server 2019 and Windows 10
+
+The API listener requires TLS 1.3 by default (`[api].tls_min_version`,
+[CONFIGURATION.md](CONFIGURATION.md)). Schannel on Windows Server 2019 and Windows 10 has no TLS 1.3
+client, so the tools built on it cannot reach the API at that default: at least the inbox `curl.exe`,
+which the installer's printed `/health` check uses, and Windows PowerShell's `Invoke-WebRequest` and
+`Invoke-RestMethod`. A third-party monitoring agent or probe on those systems that uses Schannel is
+affected the same way; check that it speaks TLS 1.3 before you point it at the API.
+
+A current browser, the tray, the test harness, the VS Code extension and the API client library are
+not affected; they negotiate TLS 1.3. To check `/health` on those systems, use the engine's own
+Python, as the runbooks show beside each `curl.exe` line:
+
+```powershell
+& "<install>\Scripts\python.exe" -I -c "import ssl, urllib.request; ctx = ssl.create_default_context(cafile=r'<DataDir>\api-generated-cert.pem'); print(urllib.request.urlopen('https://127.0.0.1:8765/health', context=ctx).read().decode())"
+```
+
+`cafile` names the certificate the engine minted on first start; with your own
+`[api].tls_cert_file`, name your certificate or CA bundle instead. A client that must use Schannel
+on those systems needs `tls_min_version = "1.2"`, which is a named loosening
+([SECURITY-LOOSENING.md](SECURITY-LOOSENING.md)).
 
 ### Linux is not a supported v1 deployment target
 

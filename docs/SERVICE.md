@@ -486,6 +486,15 @@ Restart-Service MessageFoundry
 curl.exe --cacert C:\ProgramData\MessageFoundry\api-generated-cert.pem https://127.0.0.1:8765/health
 ```
 
+On Windows Server 2019 or Windows 10 the inbox `curl.exe` cannot reach the API at its default TLS
+1.3 floor
+([SYSTEM-REQUIREMENTS.md](SYSTEM-REQUIREMENTS.md#inbox-tls-tools-on-windows-server-2019-and-windows-10)).
+Check with the engine's own Python there:
+
+```powershell
+& "$env:ProgramFiles\MessageFoundry\engine\Scripts\python.exe" -I -c "import ssl, urllib.request; ctx = ssl.create_default_context(cafile=r'C:\ProgramData\MessageFoundry\api-generated-cert.pem'); print(urllib.request.urlopen('https://127.0.0.1:8765/health', context=ctx).read().decode())"
+```
+
 Install the release's `requirements.lock` first when its dependencies changed, then reset the
 owner as
 [Install the engine where only administrators can write](#install-the-engine-where-only-administrators-can-write)
@@ -1327,6 +1336,15 @@ curl.exe --cacert <DataDir>\api-generated-cert.pem https://127.0.0.1:8765/health
 ```
 
 `--cacert` names the certificate the engine minted on first start. If you set `[api].tls_cert_file`, pass your own certificate or CA bundle instead.
+
+On Windows Server 2019 or Windows 10 the inbox `curl.exe` cannot reach the API at its default TLS
+1.3 floor
+([SYSTEM-REQUIREMENTS.md](SYSTEM-REQUIREMENTS.md#inbox-tls-tools-on-windows-server-2019-and-windows-10)).
+Check with the engine's own Python there; `cafile` takes the same certificate as `--cacert`:
+
+```powershell
+& "<install>\Scripts\python.exe" -I -c "import ssl, urllib.request; ctx = ssl.create_default_context(cafile=r'<DataDir>\api-generated-cert.pem'); print(urllib.request.urlopen('https://127.0.0.1:8765/health', context=ctx).read().decode())"
+```
 
 Send a test message and confirm it flows through:
 
