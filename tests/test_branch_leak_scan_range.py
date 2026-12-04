@@ -77,8 +77,15 @@ def _run_bounded(
         _end_timed_out(proc, exc)
         raise
     except BaseException:
-        # As subprocess.run does: an interrupt never leaves the child running.
-        kill_all(tree_of(proc.pid))
+        # An interrupt never leaves the child running. Only an unreaped child is killed: at least
+        # on POSIX, the PID of a child communicate() has already reaped may name an unrelated
+        # process. A second communicate, bounded as after a timeout, then waits for the child, and
+        # its readers close the pipes; one a process outside the visible tree still holds is left
+        # open, as _end_timed_out leaves it, rather than blocking the interrupt.
+        if proc.returncode is None:
+            kill_all(tree_of(proc.pid))
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+            proc.communicate(timeout=_KILL_WAIT_S)
         raise
     if check and proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, args, out, err)
@@ -945,3 +952,67 @@ def test_a_timed_out_call_kills_its_tree_and_drains_its_pipes(tmp_path: Path) ->
         if grandchild is not None and _running(grandchild):
             with contextlib.suppress(psutil.Error):
                 kill_all([grandchild, *grandchild.children(recursive=True)])
+
+
+class _Interrupt(BaseException):
+    """Stands in for a KeyboardInterrupt, which pytest would read as the run's own."""
+
+
+def _interrupt_communicate(
+    monkeypatch: pytest.MonkeyPatch, *, after_reap: bool
+) -> list[subprocess.Popen[Any]]:
+    """Make the first ``communicate`` of the row raise ``_Interrupt``: after it reaped its child,
+    or at once with the child still running. Later calls run as shipped. Returns the processes it
+    interrupted."""
+    real = subprocess.Popen.communicate
+    seen: list[subprocess.Popen[Any]] = []
+
+    def communicate(self: subprocess.Popen[Any], *args: Any, **kwargs: Any) -> Any:
+        if seen:
+            return real(self, *args, **kwargs)
+        seen.append(self)
+        if after_reap:
+            real(self, *args, **kwargs)
+            assert self.returncode is not None
+        raise _Interrupt
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
+    return seen
+
+
+def test_an_interrupt_after_the_child_is_reaped_kills_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A reaped child's PID may name another process, so nothing is looked up by it.
+    looked_up: list[int] = []
+
+    def spy(pid: int) -> list[psutil.Process]:
+        looked_up.append(pid)
+        return []
+
+    monkeypatch.setattr(sys.modules[__name__], "tree_of", spy)
+    seen = _interrupt_communicate(monkeypatch, after_reap=True)
+    with pytest.raises(_Interrupt):
+        _run_bounded([sys.executable, "-c", "pass"])
+    (proc,) = seen
+    assert not looked_up, looked_up
+    assert proc.stdout is not None and proc.stdout.closed
+    assert proc.stderr is not None and proc.stderr.closed
+
+
+def test_an_interrupt_with_the_child_running_kills_and_reaps_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _interrupt_communicate(monkeypatch, after_reap=False)
+    with pytest.raises(_Interrupt):
+        _run_bounded([sys.executable, "-c", "import time; time.sleep(3600)"])
+    (proc,) = seen
+    try:
+        assert proc.returncode is not None, "the interrupted child was not reaped"
+        assert proc.stdout is not None and proc.stdout.closed
+        assert proc.stderr is not None and proc.stderr.closed
+    finally:
+        # Only the child this row started, and only while it is unreaped.
+        if proc.poll() is None:
+            kill_all(tree_of(proc.pid))
+            proc.wait(timeout=_KILL_WAIT_S)
