@@ -6652,6 +6652,28 @@ def _snapshot_on_send_setting(service_config: str | None) -> bool:
         return PipelineSettings().snapshot_on_send
 
 
+def _simulate_all_egress_setting(service_config: str | None) -> bool:
+    """Best-effort ``[shadow].simulate_all_egress`` for ``dryrun``'s frame check (vault BACKLOG
+    #2824), loaded as :func:`_snapshot_on_send_setting` loads its flag: live treats a batch as shadow
+    when this or the outbound's own ``simulate`` is set, and a shadow batch never rewrites its
+    envelope. When no settings load it falls back to the ``ShadowSettings`` default, as that helper
+    does; a :class:`~messagefoundry.config.settings.SectionNameEnvError` is raised for the caller."""
+    from pydantic import ValidationError
+
+    from messagefoundry.config.settings import (
+        SectionNameEnvError,
+        ShadowSettings,
+        load_settings,
+    )
+
+    try:
+        return load_settings(config_path=service_config).shadow.simulate_all_egress
+    except SectionNameEnvError:
+        raise  # why: SectionNameEnvError's docstring
+    except (FileNotFoundError, ValueError, ValidationError, OSError):
+        return ShadowSettings().simulate_all_egress
+
+
 def _dryrun_loop_error(exc: ValueError | KeyError) -> str:
     """The text ``dryrun`` reports for an error that stopped its per-message loop.
 
@@ -6714,6 +6736,9 @@ def _dryrun(args: argparse.Namespace) -> int:
     # True, is the PipelineSettings default and applies only where nothing is passed (BACKLOG #5794).
     try:
         snapshot_on_send = _snapshot_on_send_setting(service_config)
+        # The frame check reads it as live does (vault BACKLOG #2824): a shadow batch never
+        # rewrites its envelope, so the preview must know when every outbound is shadow.
+        simulate_all_egress = _simulate_all_egress_setting(service_config)
     except SectionNameEnvError as exc:
         return _emit_error(str(exc), as_json=args.json)
 
@@ -6752,6 +6777,7 @@ def _dryrun(args: argparse.Namespace) -> int:
                     show_phi=show_phi,
                     snapshot_on_send=snapshot_on_send,
                     reference_view=reference_view,
+                    simulate_all_egress=simulate_all_egress,
                 )
                 traced.append({"source": source, "path": path, **entry})
         except (ValueError, KeyError) as exc:  # e.g. ambiguous/unknown --inbound
@@ -6768,6 +6794,7 @@ def _dryrun(args: argparse.Namespace) -> int:
                 inbound=args.inbound,
                 snapshot_on_send=snapshot_on_send,
                 reference_view=reference_view,
+                simulate_all_egress=simulate_all_egress,
             )
             out.append(
                 {
@@ -6781,8 +6808,14 @@ def _dryrun(args: argparse.Namespace) -> int:
                     # payloads — dryrun stdout is routinely piped to files/CI logs (review H-12).
                     "summary": result.summary if show_phi else None,
                     "handlers": result.handlers,
+                    # A delivery a live MLLP or TCP send would refuse stays listed, marked `refused`,
+                    # so --show-phi still shows the payload it refused (vault BACKLOG #2824).
                     "deliveries": [
-                        {"to": d.to, "payload": d.payload if show_phi else _redact_body(d.payload)}
+                        {
+                            "to": d.to,
+                            "payload": d.payload if show_phi else _redact_body(d.payload),
+                            "refused": d.refused,
+                        }
                         for d in result.deliveries
                     ],
                     # Destinations a Handler addressed that are present but NOT deployed (#233,

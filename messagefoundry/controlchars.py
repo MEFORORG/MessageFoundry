@@ -18,14 +18,14 @@ appropriate: a raise suits a path context, a bool suits a filter, and the except
 (``WiringError`` in config, a PHI-safe negative ACK in FHIR). So each call site keeps its own
 refusal and its own message. A flag parameter would have re-created the coupling the item exists to
 remove, one indirection further away. What a call site CANNOT sensibly keep its own copy of is the
-alphabet, or a neutraliser derived from it -- so :func:`strip_control_chars` and
-:func:`scrub_control_chars` are here beside :func:`has_control_char`, all three built on the one
-predicate, which the escape widens. (This paragraph replaced a "shares the predicate, not the
+alphabet, or a neutraliser derived from it -- so :func:`strip_control_chars`,
+:func:`escape_control_chars` and :func:`scrub_control_chars` are here beside
+:func:`has_control_char`, all four built on the one predicate, which the log escape widens. (This paragraph replaced a "shares the predicate, not the
 action" thesis that its own module had already outgrown: a reader taking that literally puts the next neutraliser elsewhere,
 which is how the escape table came to live in ``logging_setup``.)
 
 THE NEUTRALISERS ARE DIFFERENT AND ONE MUST NEVER BE "SIMPLIFIED" INTO ANOTHER. Beside the
-refusals, that makes three actions built on one predicate. QUOTE, a fourth, escapes by an
+refusals, that makes four actions built on one predicate. QUOTE, a fifth, escapes by an
 allowlist rather than by the predicate; its bullet below gives the encoding. The actions:
 
   * REJECT -- six sites. A control character in a value that reaches a URL path, a header, a
@@ -39,9 +39,14 @@ allowlist rather than by the predicate; its bullet below gives the encoding. The
     the toolkit's ``corepoint_import.py`` and the engine's ``uploads.py`` strip too. The upload
     filename is display-only and never locates a file, so the #1238 ruling does not reach it
     either.
+  * ESCAPE, STORED -- :func:`escape_control_chars`, on a value stored as display text, the ingress
+    summary first (vault BACKLOG #2823). Its alphabet is the predicate's, tab included, each
+    character written as ``\\uXXXX``; it never refuses or deletes. Past a caller's length limit
+    each such character is written as the one placeholder U+FFFD instead, so the value keeps its
+    length and values a control told apart stay distinct.
   * ESCAPE -- every log line, :func:`scrub_control_chars`. Neither refuses nor deletes: it renders
     the code point as a readable backslash escape, so one record cannot become two. Its alphabet is
-    WIDER than the other two arms' (vault BACKLOG #2815); :func:`_escapes_in_a_log_line` states it.
+    WIDER than the other arms' (vault BACKLOG #2815); :func:`_escapes_in_a_log_line` states it.
     Every escape it writes is also valid inside a JSON string (:func:`_log_escape`), so a
     document from ``json.dumps`` without ``indent`` still parses after it (vault BACKLOG #3012):
     that output holds no character of the alphabet outside a string. A document with a CR or LF
@@ -196,6 +201,53 @@ def json_unicode_escape(code: int) -> str:
         return f"\\u{code:04x}"
     code -= 0x10000
     return f"\\u{0xD800 + (code >> 10):04x}\\u{0xDC00 + (code & 0x3FF):04x}"
+
+
+#: :func:`escape_control_chars`'s ``str.translate`` table: each character the one predicate
+#: screens for, as :func:`json_unicode_escape` spells it. Built from the predicate over U+0000 to
+#: U+00FF, so a widening of it inside that range, C1 included, reaches the table; one past U+00FF
+#: would not, and must widen this range with it.
+_STORED_ESCAPES: dict[int, str] = {
+    cp: json_unicode_escape(cp) for cp in range(0x100) if _is_control_char(chr(cp))
+}
+
+
+#: The same characters as :data:`_STORED_ESCAPES`, each mapped to deletion, for
+#: :func:`escape_control_chars`'s count.
+_STORED_DELETIONS: dict[int, None] = dict.fromkeys(_STORED_ESCAPES)
+
+#: What :func:`escape_control_chars` writes for each such character past its limit: one character,
+#: U+FFFD, so the text keeps its length and two values a control told apart stay distinct.
+_STORED_PLACEHOLDER = "�"
+_STORED_PLACEHOLDERS: dict[int, str] = dict.fromkeys(_STORED_ESCAPES, _STORED_PLACEHOLDER)
+
+#: How many characters each escape in :data:`_STORED_ESCAPES` adds, at most.
+_STORED_ESCAPE_GROWTH = max(len(escape) for escape in _STORED_ESCAPES.values()) - 1
+
+
+def escape_control_chars(text: str, *, limit: int | None = None) -> str:
+    """``text`` with each C0 control and DEL, tab included, written as its six-character
+    ``\\uXXXX`` escape, and every other character left as it is.
+
+    The escape arm for a value stored as display text, such as the ingress summary (vault BACKLOG
+    #2823): a hex escape the parser expands can put a raw NUL there, which a PostgreSQL text column
+    refuses. Its alphabet is :func:`has_control_char`'s, so the result never fails that test, within
+    the range :data:`_STORED_ESCAPES` states: unlike :func:`scrub_control_chars` it escapes tab, and
+    leaves C1 and the Unicode separators alone. A backslash in the text is not doubled, so text that
+    spells an escape reads the same as an escaped character, as in the log.
+
+    ``limit`` bounds the escape's growth: where the escaped text would be longer than ``limit``,
+    each such character is written as the one placeholder character U+FFFD instead, so the result
+    is never longer than ``text`` or ``limit``, whichever is longer, and two values a control told
+    apart, such as ``10<NUL>01`` and ``1001``, stay distinct. The length is counted before any
+    escaped text is built, in C-level passes, so an over-limit input never allocates its escaped
+    form."""
+    controls = len(text) - len(text.translate(_STORED_DELETIONS))
+    if not controls:
+        return text
+    if limit is not None and len(text) + controls * _STORED_ESCAPE_GROWTH > limit:
+        return text.translate(_STORED_PLACEHOLDERS)
+    return text.translate(_STORED_ESCAPES)
 
 
 def _log_escape(code: int) -> str:

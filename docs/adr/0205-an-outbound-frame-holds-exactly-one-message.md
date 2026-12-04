@@ -341,12 +341,15 @@ cannot hold is now a content-free permanent failure on MLLP and TCP too.
 
 **Out of scope** --
 
-- The dry-run, `messagefoundry check` and the Test Bench do not run `frame_for_delivery`, so a
-  payload a live MLLP or TCP outbound would refuse at rule 1 previews as a delivery. Rule 4 means an
+- The dry-run, `messagefoundry check` and the Test Bench did not run `frame_for_delivery`, so a
+  payload a live MLLP or TCP outbound would refuse at rule 1 previewed as a delivery. Rule 4 means an
   `hl7v2` inbound toward an MLLP outbound that sends the parsed message previews correctly. The gap
   is a non-HL7 payload, another codec's bytes toward a TCP outbound, and (*qualified 2026-10-02, in
   review*) a Handler that sends a `str` or a `RawMessage` it built holding a raw `0x0B` or `0x1C`:
-  that previews clean and dead-letters live. Filed as vault #2824.
+  that previews clean and dead-letters live. Filed as vault #2824. *Closed by vault #2824:* the dry
+  run now runs the same checks on each MLLP and TCP delivery, from the outbound's settings, and
+  reports a refusal as `ERROR`. Where a framing setting is an `env()` reference it runs only the
+  ADR 0209 more-than-one-`MSH` refusal, since a pure preview has no environment values.
 - *2026-10-02, in review:* a shadow (simulate) outbound and each member of an MLLP batch now run
   rule 1's check too, through the destination's `check_frame` hook, so neither previews
   or batches what a live single send would refuse. That is the delivery stage, not the dry-run, so
@@ -358,9 +361,13 @@ cannot hold is now a content-free permanent failure on MLLP and TCP too.
 - The test harness builds its hostile messages through the model, which no longer writes a raw
   frame byte or NUL, so it now puts those bytes back after the encode, in place of a placeholder.
 
-- The ingress **summary** still decodes a hex-escaped NUL, `0x0B` or `0x1C` to the raw character,
+- The ingress **summary** decoded a hex-escaped NUL, `0x0B` or `0x1C` to the raw character,
   because `summarize` reads unescaped fields. That is a read-side path into the store, not into a
-  frame, and none of the five rules reaches it. It is left for its own item.
+  frame, and none of the five rules reaches it. It was left for its own item, vault #2823, which
+  closed it: `summarize` now writes each C0 control and DEL as its `\uXXXX` escape. Where that
+  escape would lift the summary past the bound the expansion budget already sets (the raw body plus
+  `DEFAULT_MAX_MESSAGE_BYTES`), each such character is written as the one placeholder U+FFFD
+  instead, so the summary keeps its length and values a control told apart stay distinct.
 - The ACK side on a persistent MLLP connection was not analysed further. Rule 1 means a forged
   second frame never leaves, so it cannot draw a second ACK.
 - A second `MSH` inside one message, and data becoming structure through `copy_field` or the

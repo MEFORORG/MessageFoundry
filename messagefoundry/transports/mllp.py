@@ -158,6 +158,7 @@ __all__ = [
     "EncodingCharacters",
     "parse_encoding_characters",
     "reencode_delimiters",
+    "check_mllp_frame",
     "MLLPDestination",
     "MLLPSource",
     "InsecureHopGuard",
@@ -878,6 +879,61 @@ def _mllp_ssl_context(
     return ctx
 
 
+def _rewrite_for_wire(
+    payload: str, encoding_characters: EncodingCharacters | None, hl7_raw_separators: bool
+) -> str:
+    """``payload`` after an MLLP destination's delimiter rewrites, as its send frames it. The one
+    definition for :meth:`MLLPDestination._rewrite_for_wire` and :func:`check_mllp_frame`, so a
+    preview refuses what a live send refuses."""
+    if encoding_characters is not None:
+        # Re-encode the body with this destination's delimiters before framing. A non-HL7/
+        # garbled payload can't be rewritten, nor can a value the target delimiters cannot
+        # carry as data (ADR 0206 rule 4). Either is a property of the payload, so a retry
+        # re-derives the same failure: it is permanent, and the worker dead-letters the row
+        # at once (ADR 0204) rather than hold the lane for the retry budget. The message
+        # reached neither the wire nor the peer.
+        try:
+            payload = reencode_delimiters(payload, encoding_characters)
+        except ValueError as exc:
+            raise NegativeAckError(
+                f"MLLP encoding-character override failed: {exc}",
+                code="reencode",
+                permanent=True,
+            ) from exc
+    if hl7_raw_separators:
+        # BACKLOG #107: re-serialize emitting the reserved structural separators as raw bytes
+        # (composes after any delimiter rewrite above). A non-HL7 / unparseable payload can't be
+        # rewritten; like the override above that is a property of the payload, so it is a
+        # permanent failure (ADR 0204, ADR 0206) and the message reached neither wire nor peer.
+        try:
+            payload = emit_raw_separators(payload)
+        except (ValueError, IndexError) as exc:
+            # ValueError includes HL7PeekError (no leading MSH, or an over-budget escape
+            # expansion). IndexError: the same truncated-header shapes that
+            # reencode_delimiters maps to ValueError above (BACKLOG #1601).
+            raise NegativeAckError(
+                f"MLLP hl7_raw_separators emit failed (payload not parseable HL7): {safe_exc(exc)}",
+                code="reencode",
+                permanent=True,
+            ) from exc
+    return payload
+
+
+def check_mllp_frame(settings: Mapping[str, Any], payload: str, *, rewrite: bool = True) -> None:
+    """:meth:`MLLPDestination.check_frame` for an outbound no connector was built for, read from
+    its resolved ``settings``: the dry run, which ``messagefoundry check`` and the Test Bench
+    preview through, builds none (vault BACKLOG #2824). It reads the settings the destination's
+    constructor reads for the check, ``encoding``, ``encoding_characters`` and
+    ``hl7_raw_separators`` (as ``_dest_config`` types the last), and raises the same permanent
+    :class:`NegativeAckError`. A malformed ``encoding_characters`` raises the ``ValueError`` the
+    constructor would."""
+    chars = settings.get("encoding_characters")
+    encoding_characters = parse_encoding_characters(chars) if chars is not None else None
+    raw_separators = bool(settings.get("hl7_raw_separators", False))
+    body = _rewrite_for_wire(payload, encoding_characters, raw_separators) if rewrite else payload
+    check_frame_bytes(MLLP_CODEC, body, settings.get("encoding", "utf-8"), transport="MLLP")
+
+
 def raw_cleartext_guard(
     config: Destination, *, host: str, port: int, transport: str, description: str
 ) -> InsecureHopGuard:
@@ -1134,39 +1190,7 @@ class MLLPDestination(DestinationConnector):
         payload the rewrites refuse is a permanent :class:`NegativeAckError` with code
         ``reencode``; :meth:`send` and :meth:`check_frame` share this, so a shadow outbound refuses
         what a live send refuses."""
-        if self.encoding_characters is not None:
-            # Re-encode the body with this destination's delimiters before framing. A non-HL7/
-            # garbled payload can't be rewritten, nor can a value the target delimiters cannot
-            # carry as data (ADR 0206 rule 4). Either is a property of the payload, so a retry
-            # re-derives the same failure: it is permanent, and the worker dead-letters the row
-            # at once (ADR 0204) rather than hold the lane for the retry budget. The message
-            # reached neither the wire nor the peer.
-            try:
-                payload = reencode_delimiters(payload, self.encoding_characters)
-            except ValueError as exc:
-                raise NegativeAckError(
-                    f"MLLP encoding-character override failed: {exc}",
-                    code="reencode",
-                    permanent=True,
-                ) from exc
-        if self.hl7_raw_separators:
-            # BACKLOG #107: re-serialize emitting the reserved structural separators as raw bytes
-            # (composes after any delimiter rewrite above). A non-HL7 / unparseable payload can't be
-            # rewritten; like the override above that is a property of the payload, so it is a
-            # permanent failure (ADR 0204, ADR 0206) and the message reached neither wire nor peer.
-            try:
-                payload = emit_raw_separators(payload)
-            except (ValueError, IndexError) as exc:
-                # ValueError includes HL7PeekError (no leading MSH, or an over-budget escape
-                # expansion). IndexError: the same truncated-header shapes that
-                # reencode_delimiters maps to ValueError above (BACKLOG #1601).
-                raise NegativeAckError(
-                    "MLLP hl7_raw_separators emit failed (payload not parseable HL7): "
-                    f"{safe_exc(exc)}",
-                    code="reencode",
-                    permanent=True,
-                ) from exc
-        return payload
+        return _rewrite_for_wire(payload, self.encoding_characters, self.hl7_raw_separators)
 
     def waiting_for_reply(self, now: float) -> bool:
         """#136 (ADR 0065 amendment): whether this outbound is currently AWAITING an MLLP ACK and at
