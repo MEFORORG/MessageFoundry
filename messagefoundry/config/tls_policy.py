@@ -173,23 +173,75 @@ __all__ = [
 #: NIST SP 800-52r2 minimum negotiated TLS versions (shared with the in-process floor validation).
 _APPROVED_TLS_MIN_VERSIONS = ("1.2", "1.3")
 
-#: Approved key-exchange groups, as a PREFERENCE ORDER: the two hybrid ML-KEM groups first, then P-384,
-#: then P-256. The string is the OpenSSL group list passed to ``set_groups``. Hybrid first follows NSA
-#: advisory PP-26-4956 (December 2026), action 2: configure hybrid key exchange (RFC 10024) in TLS.
-#: ``SecP384r1MLKEM1024`` is ML-KEM-1024 plus P-384; ``X25519MLKEM768`` is the hybrid browsers offer.
-#: This list is NOT CNSA-compliant: ``secp256r1`` stays, last, because TLS 1.2 reuses the
-#: supported-groups list to limit ECDSA certificate curves (RFC 8422), so dropping it would refuse
-#: every TLS 1.2 peer with a P-256 certificate, the engine's own minted one included. Plain X25519 is
-#: left out. A ``*`` marks the groups a client sends key shares for (OpenSSL 3.5 syntax): without
-#: one, a client sends only the first group's large share, and every peer lacking that group costs a
-#: HelloRetryRequest (measured with ``openssl s_client`` 3.5.7: two ClientHellos unmarked, one
-#: marked). The list reaches client contexts too (at least MLLP, DICOM, remote-file, SMTP, LDAPS,
-#: Vault and the verify smoke client). The hybrid names and ``*`` need OpenSSL 3.5 or later;
-#: :func:`harden_kex_groups` pins the subset the linked OpenSSL accepts.
-APPROVED_KEX_GROUPS = "SecP384r1MLKEM1024:*X25519MLKEM768:*secp384r1:secp256r1"
+#: Approved key-exchange groups: the OpenSSL 3.5 group list passed to ``set_groups``. It is the one
+#: statement of which groups are approved and why; docs name this constant rather than restate it.
+#:
+#: * Three preference TUPLES, split by ``/``: the hybrids ``SecP384r1MLKEM1024`` (ML-KEM-1024 plus
+#:   P-384) and ``X25519MLKEM768`` (the hybrid browsers offer), then ``secp384r1``, then
+#:   ``secp256r1``. A server picks from the earliest tuple the client offers, even at the cost of a
+#:   HelloRetryRequest, so a hybrid wins whenever the client offers one, and a classical-only client
+#:   gets P-384 before P-256. Measured with ``openssl s_server`` 3.5.7, with and without server
+#:   preference: as one flat tuple, a client whose key share was ``secp384r1`` or ``secp256r1`` got
+#:   that classical group although it also offered a hybrid; with P-384 and P-256 in one tuple, a
+#:   ``secp256r1:secp384r1`` client got P-256. ``tests/test_tls_hybrid_kex.py`` asserts the tuple
+#:   behaviour. Hybrid first follows NSA advisory PP-26-4956 (December 2026), action 2: configure
+#:   hybrid key exchange (RFC 10024) in TLS.
+#: * A ``*`` marks each group whose share a client sends up front, the browser hybrid and P-384. Without it a
+#:   client sends only the first group's large share, and every peer lacking that group costs a
+#:   HelloRetryRequest (``openssl s_client`` 3.5.7: two ClientHellos unmarked, one marked).
+#: * NOT CNSA-compliant: ``secp256r1`` stays, last, because TLS 1.2 reuses the supported-groups list
+#:   to limit ECDSA certificate curves (RFC 8422), so dropping it would refuse every TLS 1.2 peer with
+#:   a P-256 certificate, the engine's own minted one included. Plain X25519 is left out.
+#: * It reaches client contexts too (at least MLLP, DICOM, remote-file, SMTP, LDAPS, Vault and the
+#:   verify smoke client). The hybrid names, ``*`` and ``/`` need OpenSSL 3.5 or later;
+#:   :func:`harden_kex_groups` falls back where the linked OpenSSL refuses them.
+#: Built from the tuples so each reads on its own line.
+_KEX_PREFERENCE_TUPLES = (
+    ("SecP384r1MLKEM1024", "*X25519MLKEM768"),
+    ("*secp384r1",),
+    ("secp256r1",),
+)
+APPROVED_KEX_GROUPS = "/".join(":".join(t) for t in _KEX_PREFERENCE_TUPLES)
 
-#: The group names in :data:`APPROVED_KEX_GROUPS`, in order, without the ``*`` key-share markers.
-APPROVED_KEX_GROUP_NAMES = tuple(g.lstrip("*") for g in APPROVED_KEX_GROUPS.split(":"))
+#: The group names in :data:`APPROVED_KEX_GROUPS`, in order, without tuples or ``*`` markers.
+APPROVED_KEX_GROUP_NAMES = tuple(g.lstrip("*") for t in _KEX_PREFERENCE_TUPLES for g in t)
+
+#: The groups a fallback pin must keep at least one of. A pin holding only P-256 would be narrower
+#: than OpenSSL's own default without being stronger, so the fallback keeps the default instead.
+_KEX_FALLBACK_FLOOR = frozenset({"SecP384r1MLKEM1024", "X25519MLKEM768", "secp384r1"})
+
+
+def _openssl_accepts_groups(grouplist: str) -> bool:
+    """Whether the linked OpenSSL accepts ``grouplist``, judged on a throwaway context so a refusal or
+    a partial probe never touches a context the engine will use."""
+    set_groups = getattr(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), "set_groups", None)
+    if set_groups is None:
+        return False
+    try:
+        set_groups(grouplist)
+    except (ssl.SSLError, ValueError):
+        return False
+    return True
+
+
+def _fallback_kex_groups() -> tuple[str | None, list[str]]:
+    """The approved list minus the groups this OpenSSL refuses, and the refused names.
+
+    Keeps the tuples and ``*`` markers where the OpenSSL accepts them, else the bare names in order.
+    Returns ``None`` when nothing is accepted, or when what is left holds no group from
+    ``_KEX_FALLBACK_FLOOR``."""
+    dropped = [n for n in APPROVED_KEX_GROUP_NAMES if not _openssl_accepts_groups(n)]
+    kept = [n for n in APPROVED_KEX_GROUP_NAMES if n not in dropped]
+    if not _KEX_FALLBACK_FLOOR.intersection(kept):
+        return None, dropped
+    tuples = (
+        ":".join(g for g in t.split(":") if g.lstrip("*") in kept)
+        for t in APPROVED_KEX_GROUPS.split("/")
+    )
+    for candidate in ("/".join(t for t in tuples if t), ":".join(kept)):
+        if _openssl_accepts_groups(candidate):
+            return candidate, dropped
+    return None, dropped
 
 
 def fips_attestation() -> tuple[bool | None, str]:
@@ -217,8 +269,8 @@ def fips_attestation() -> tuple[bool | None, str]:
 def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     """Pin ``ctx`` to :data:`APPROVED_KEX_GROUPS`; return the list pinned, or ``None`` if nothing was.
 
-    The list is a preference order, hybrid ML-KEM first; its comment says why each group is there and
-    why it is not CNSA-compliant.
+    The list prefers a hybrid ML-KEM group whenever the peer offers one; its comment says how, why
+    each group is there, and why it is not CNSA-compliant.
 
     ``SSLContext.set_groups`` is a **Python 3.15** addition — typeshed guards it at
     ``sys.version_info >= (3, 15)``, alongside the ``get_groups`` that will finally make the pin
@@ -236,9 +288,10 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
 
     Where ``set_groups`` exists but the linked OpenSSL rejects :data:`APPROVED_KEX_GROUPS` (an OpenSSL
     older than 3.5 does not know the hybrid names, and a group list with one unknown name is refused
-    whole), this tries each approved group alone, pins the ones that OpenSSL accepts, in order,
-    returns that subset, and logs once. Without the fallback, that context would keep OpenSSL's
-    wider default; with an all-or-nothing fallback, one missing hybrid would drop the other.
+    whole), this works out on throwaway contexts which approved groups that OpenSSL accepts, pins
+    that subset with its tuples and markers where it can, returns it, and logs once what it pinned
+    and dropped. If the subset holds no hybrid and no P-384, or the one call on ``ctx`` raises, it
+    pins nothing and ``ctx`` keeps OpenSSL's default rather than a weaker set.
 
     The **return value is the point.** A security control that cannot report whether it did anything
     reports success forever; that is how a call at every one of those sites with zero effect
@@ -266,29 +319,21 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     try:
         set_groups(APPROVED_KEX_GROUPS)
     except (ssl.SSLError, ValueError) as exc:
-        failures = [f"{APPROVED_KEX_GROUPS}: {exc}"]
+        refusal = str(exc)
     else:
         return APPROVED_KEX_GROUPS
-    # One unknown or unavailable name refuses the whole list, so keep each approved group this
-    # OpenSSL accepts on its own, in order, and pin those. The probes run on ``ctx`` itself, so
-    # ``pinned`` always names the list the context was last left on, never one that raised.
-    usable: list[str] = []
+    # One unknown name refuses the whole list. Work out the subset on throwaway contexts, then make
+    # ONE call on ``ctx``: it ends on that subset or, if the call raises, untouched on OpenSSL's
+    # default. It is never left on a partial probe.
+    fallback, dropped = _fallback_kex_groups()
     pinned: str | None = None
-    for group in APPROVED_KEX_GROUP_NAMES:  # no `*`: an OpenSSL older than 3.5 may not parse it
+    if fallback is not None:
         try:
-            set_groups(group)
+            set_groups(fallback)
         except (ssl.SSLError, ValueError) as exc:
-            failures.append(f"{group}: {exc}")
+            refusal = f"{refusal}; then {fallback!r}: {exc}"
         else:
-            usable.append(group)
-            pinned = group
-    if len(usable) > 1:
-        try:
-            set_groups(":".join(usable))
-        except (ssl.SSLError, ValueError) as exc:
-            failures.append(f"{':'.join(usable)}: {exc}")
-        else:
-            pinned = ":".join(usable)
+            pinned = fallback
     # (The former `# pragma: no cover` here is gone — these branches are driven by stand-in contexts
     # in tests/test_tls_policy.py rather than left to an unusual OpenSSL build to exercise.)
     # Once per process (BACKLOG #1131): a context is built per SMTP send, and a line per send is a
@@ -297,10 +342,12 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     if not _KEX_PIN_WARNED:
         _KEX_PIN_WARNED = True
         logger.warning(
-            "Could not pin all the approved TLS key-exchange groups (%s); pinned %r "
-            "(logged once per process)",
-            "; ".join(failures),
-            pinned,
+            "The linked OpenSSL refused the approved TLS key-exchange groups %r (%s). Dropped: %s. "
+            "Pinned: %s (logged once per process)",
+            APPROVED_KEX_GROUPS,
+            refusal,
+            ", ".join(dropped) or "none",
+            repr(pinned) if pinned is not None else "nothing; OpenSSL's default group list stays",
         )
     return pinned
 

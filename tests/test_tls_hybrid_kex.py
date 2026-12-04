@@ -11,14 +11,18 @@ reason, where that client or the interpreter's OpenSSL predates ML-KEM (OpenSSL 
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import functools
+import queue
 import re
 import shutil
 import socket
 import ssl
 import subprocess  # nosec B404 -- fixed argv to the openssl CLI, no shell
 import threading
+import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -189,7 +193,8 @@ def test_once_pinned_a_client_offering_only_x25519_is_refused(api_ctx: ssl.SSLCo
 # side is a Python context with a P-256 certificate. Each direction has a control: the same list
 # minus secp256r1 must be refused, or the test could not see the property at all.
 
-_WITHOUT_P256 = ":".join(g for g in APPROVED_KEX_GROUPS.split(":") if g != "secp256r1")
+assert APPROVED_KEX_GROUPS.endswith("/secp256r1")
+_WITHOUT_P256 = APPROVED_KEX_GROUPS.removesuffix("/secp256r1")
 
 
 def _ec_pair(tmp_path: Path, curve: ec.EllipticCurve, name: str) -> tuple[Path, Path]:
@@ -234,6 +239,63 @@ def test_a_pinned_tls12_client_reaches_a_p256_certificate_server(
         assert isinstance(server_err, ssl.SSLError), f"accepted without secp256r1: {out}"
 
 
+@contextlib.contextmanager
+def _s_server(groups: str, cert: Path, key: Path, *args: str) -> Iterator[int]:
+    """Run ``openssl s_server`` for ONE connection with ``groups`` as its group list; yield its port.
+
+    It binds port 0 itself and prints the port it got, so no other process can take the port
+    between a probe and the bind. Its output is read on a thread with a deadline, so a server that
+    never starts fails this test within ``_WAIT`` instead of hanging the worker."""
+    assert _OPENSSL is not None
+    server = subprocess.Popen(  # noqa: S603 -- fixed argv, no shell, throwaway local certs only
+        [
+            _OPENSSL,
+            "s_server",
+            "-accept",
+            "127.0.0.1:0",
+            # -www: without it, s_server on Windows waits on its stdin and never finishes the
+            # handshake (measured: the client timed out).
+            "-www",
+            "-naccept",
+            "1",
+            "-groups",
+            groups,
+            "-cert",
+            str(cert),
+            "-key",
+            str(key),
+            *args,
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    lines: queue.Queue[bytes] = queue.Queue()
+
+    def pump() -> None:
+        assert server.stdout is not None
+        for line in server.stdout:
+            lines.put(line)
+
+    threading.Thread(target=pump, daemon=True).start()
+    try:
+        deadline = time.monotonic() + _WAIT
+        seen: list[bytes] = []
+        while True:
+            try:
+                line = lines.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                pytest.fail(f"s_server printed no ACCEPT line within {_WAIT} s: {seen}")
+            seen.append(line)
+            found = re.search(rb"ACCEPT 127\.0\.0\.1:(\d+)", line)
+            if found:
+                break
+        yield int(found.group(1))
+    finally:
+        server.kill()
+        server.wait(timeout=_WAIT)
+
+
 @needs_mlkem
 @pytest.mark.parametrize(
     ("groups", "accepted"), [(APPROVED_KEX_GROUPS, True), (_WITHOUT_P256, False)]
@@ -243,49 +305,15 @@ def test_a_pinned_tls12_server_accepts_a_p256_client_certificate(
 ) -> None:
     """The engine as SERVER under the pin, to a client presenting a P-256 ECDSA certificate. The
     server's own certificate is P-384, so only the client certificate's curve is at stake."""
-    assert _OPENSSL is not None
     server_cert, server_key = _ec_pair(tmp_path, ec.SECP384R1(), "server")
     client_cert, client_key = _ec_pair(tmp_path, ec.SECP256R1(), "client")
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    server = subprocess.Popen(  # noqa: S603 -- fixed argv, no shell, throwaway local certs only
-        [
-            _OPENSSL,
-            "s_server",
-            "-accept",
-            f"127.0.0.1:{port}",
-            # -www: without it, s_server on Windows waits on its stdin and never finishes the
-            # handshake (measured: the client timed out).
-            "-www",
-            "-naccept",
-            "1",
-            "-tls1_2",
-            "-groups",
-            groups,
-            "-cert",
-            str(server_cert),
-            "-key",
-            str(server_key),
-            "-verify",
-            "1",
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    try:
-        assert server.stdout is not None
-        # s_server prints "ACCEPT" once it listens, after a line or two of set-up notes.
-        seen: list[bytes] = []
-        while len(seen) < 5 and not (seen and b"ACCEPT" in seen[-1]):
-            seen.append(server.stdout.readline())
-        assert b"ACCEPT" in seen[-1], seen
-        client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        client.check_hostname = False
-        client.verify_mode = ssl.CERT_NONE  # the server's identity is not what this test checks
-        client.maximum_version = ssl.TLSVersion.TLSv1_2
-        client.load_cert_chain(client_cert, client_key)
+    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client.check_hostname = False
+    client.verify_mode = ssl.CERT_NONE  # the server's identity is not what this test checks
+    client.maximum_version = ssl.TLSVersion.TLSv1_2
+    client.load_cert_chain(client_cert, client_key)
+    error: ssl.SSLError | None = None
+    with _s_server(groups, server_cert, server_key, "-tls1_2", "-verify", "1") as port:
         try:
             with (
                 socket.create_connection(("127.0.0.1", port), timeout=_WAIT) as raw,
@@ -294,13 +322,60 @@ def test_a_pinned_tls12_server_accepts_a_p256_client_certificate(
                 # At TLS 1.2 the server sends Finished only after it has judged the client
                 # certificate, so a completed handshake means that certificate was accepted.
                 assert tls.version() == "TLSv1.2"
-            error: ssl.SSLError | None = None
         except ssl.SSLError as exc:
             error = exc
-    finally:
-        server.kill()
-        server.communicate(timeout=_WAIT)
     if accepted:
         assert error is None, f"a P-256 client certificate was refused: {error!r}"
     else:
         assert error is not None, "a P-256 client certificate was accepted without secp256r1"
+
+
+# --- The approved list as a SERVER preference order ----------------------------------------------
+#
+# A server context pinned to APPROVED_KEX_GROUPS must pick a hybrid whenever the client offers one,
+# even when the client's key share is classical, and must pick P-384 before P-256. The openssl CLI
+# carries the pin, as above; each row runs with and without server preference, which CPython sets
+# on its server contexts. The flat-list control shows the test can see the difference.
+
+_FLAT = APPROVED_KEX_GROUPS.replace("/", ":")
+
+
+def _negotiated_group(out: str) -> str | None:
+    """The group ``s_client`` reports: the TLS 1.3 group line for a hybrid, else the temp-key line."""
+    found = re.search(r"Negotiated TLS1\.3 group: (\S+)", out)
+    if found and found.group(1) != "<NULL>":
+        return found.group(1)
+    found = re.search(r"Temp Key: ECDH, (\w+)", out)
+    return found.group(1) if found else None
+
+
+@needs_mlkem
+@pytest.mark.parametrize("serverpref", [False, True], ids=["clientpref", "serverpref"])
+@pytest.mark.parametrize(
+    ("server_groups", "client_groups", "expected"),
+    [
+        (APPROVED_KEX_GROUPS, "secp384r1:SecP384r1MLKEM1024", "SecP384r1MLKEM1024"),
+        (APPROVED_KEX_GROUPS, "secp256r1:X25519MLKEM768", "X25519MLKEM768"),
+        (APPROVED_KEX_GROUPS, "secp256r1:secp384r1", "secp384r1"),
+        (APPROVED_KEX_GROUPS, "secp256r1", "prime256v1"),
+        # Control: as one flat tuple, the client's classical key share wins over its hybrid.
+        (_FLAT, "secp384r1:SecP384r1MLKEM1024", "secp384r1"),
+    ],
+)
+def test_the_pinned_server_prefers_a_hybrid_then_p384(
+    tmp_path: Path, server_groups: str, client_groups: str, expected: str, serverpref: bool
+) -> None:
+    assert _OPENSSL is not None
+    cert, key = _ec_pair(tmp_path, ec.SECP384R1(), "server")
+    extra = ["-tls1_3", *(["-serverpref"] if serverpref else [])]
+    with _s_server(server_groups, cert, key, *extra) as port:
+        client = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+            [_OPENSSL, "s_client", "-connect", f"127.0.0.1:{port}", "-tls1_3"]
+            + ["-groups", client_groups],
+            input=b"",
+            capture_output=True,
+            check=False,
+            timeout=_WAIT,
+        )
+    out = client.stdout.decode(errors="replace") + client.stderr.decode(errors="replace")
+    assert _negotiated_group(out) == expected, out

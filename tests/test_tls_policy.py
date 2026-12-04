@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import logging
 import ssl
 import tomllib
 import types
@@ -225,69 +226,99 @@ def test_a_pin_that_raises_reports_nothing_pinned() -> None:
     assert harden_kex_groups(_Rejecting()) is None  # type: ignore[arg-type]
 
 
-class _KnowsOnly:
-    """A stand-in ``set_groups`` that accepts a list only when every name in it is in ``known``."""
+@pytest.fixture(autouse=True)
+def _restore_kex_pin_warned(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The stand-in tests drive the once-per-process warning, which sets a module global. Restore
+    it after each test so a later test that expects the warning does not depend on order."""
+    monkeypatch.setattr(tls_policy, "_KEX_PIN_WARNED", tls_policy._KEX_PIN_WARNED)
 
-    def __init__(self, known: set[str]) -> None:
+
+class _KnowsOnly:
+    """A stand-in OpenSSL that knows only ``known`` group names and, unless ``syntax``, refuses the
+    OpenSSL 3.5 ``*`` and ``/`` group-list syntax."""
+
+    def __init__(self, known: set[str], *, syntax: bool = True) -> None:
         self.known = known
+        self.syntax = syntax
         self.pinned: list[str] = []
 
+    def accepts(self, grouplist: str) -> bool:
+        if not self.syntax and ("*" in grouplist or "/" in grouplist):
+            return False
+        names = {g.lstrip("*") for t in grouplist.split("/") for g in t.split(":")}
+        return names <= self.known
+
     def set_groups(self, grouplist: str) -> None:
-        if not set(grouplist.split(":")) <= self.known:
+        if not self.accepts(grouplist):
             raise ssl.SSLError("unknown group name")
         self.pinned.append(grouplist)
 
 
 @pytest.mark.parametrize(
-    ("known", "expected"),
+    ("known", "syntax", "expected"),
     [
-        ({"secp384r1"}, "secp384r1"),  # an OpenSSL older than 3.5: no hybrid name at all
-        ({"SecP384r1MLKEM1024", "secp384r1"}, "SecP384r1MLKEM1024:secp384r1"),  # no X25519 hybrid
+        # OpenSSL 3.0: no hybrid name and no `*` or `/`, so the bare classical names, in order.
+        ({"secp384r1", "secp256r1"}, False, "secp384r1:secp256r1"),
+        # Knows the syntax but not the hybrids: the tuples and the P-384 key share survive.
+        ({"secp384r1", "secp256r1"}, True, "*secp384r1/secp256r1"),
+        # Lacks only the X25519 hybrid: the CNSA hybrid is kept, not dropped with it.
+        (
+            {"SecP384r1MLKEM1024", "secp384r1", "secp256r1"},
+            True,
+            "SecP384r1MLKEM1024/*secp384r1/secp256r1",
+        ),
+        # Only P-256 left: narrower than OpenSSL's default without being stronger, so nothing.
+        ({"secp256r1"}, True, None),
     ],
 )
 def test_an_openssl_missing_a_group_gets_the_subset_it_knows(
-    known: set[str], expected: str
+    monkeypatch: pytest.MonkeyPatch, known: set[str], syntax: bool, expected: str | None
 ) -> None:
-    """One unknown name refuses the whole list, so the helper pins each approved group the linked
-    OpenSSL accepts, in order, and reports that subset rather than leaving OpenSSL's wider default.
-    The second row is why it is per group: an all-or-nothing fallback would drop the CNSA hybrid
-    along with the one this OpenSSL lacks. Mutation: return ``None`` after the full list fails.
-    Red: both rows."""
-    ctx = _KnowsOnly(known)
+    """One unknown name refuses the whole list. The helper works out the accepted subset on
+    throwaway contexts, keeps tuples and markers where it can, and makes ONE call on the live
+    context, or none. Mutation: return ``None`` after the full list fails. Red: rows 1 to 3."""
+    ctx = _KnowsOnly(known, syntax=syntax)
+    monkeypatch.setattr(tls_policy, "_openssl_accepts_groups", ctx.accepts)
     assert harden_kex_groups(ctx) == expected  # type: ignore[arg-type]
-    assert ctx.pinned[-1] == expected, "the reported subset is not the list the context ended on"
+    assert ctx.pinned == ([] if expected is None else [expected])
 
 
-def test_a_refused_subset_reports_the_group_the_context_was_left_on() -> None:
-    """A build that takes each group alone but refuses them together leaves the context on the last
-    single group it took. The helper must report that group, not ``None`` (which reads as OpenSSL's
-    wide default) and not the subset that raised. Mutation: keep the joined subset after its
-    ``set_groups`` raises. Red."""
+def test_a_refused_final_pin_leaves_the_default_and_says_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When the throwaway probes accept a subset but the live context refuses it, the context must
+    stay on OpenSSL's default, untouched, and the warning must say what was dropped and that
+    nothing was pinned. Mutation: probe on the live context, as the previous fallback did. Red:
+    ``ctx.pinned`` holds a single-group probe."""
+    ctx = _KnowsOnly({"secp384r1", "secp256r1"})
+    monkeypatch.setattr(tls_policy, "_openssl_accepts_groups", ctx.accepts)
+    monkeypatch.setattr(tls_policy, "_KEX_PIN_WARNED", False)
 
-    class _OneAtATime(_KnowsOnly):
-        def set_groups(self, grouplist: str) -> None:
-            if ":" in grouplist:
-                raise ssl.SSLError("refused combination")
-            super().set_groups(grouplist)
+    def refuse(_grouplist: str) -> None:
+        raise ssl.SSLError("refused")
 
-    ctx = _OneAtATime(set(APPROVED_KEX_GROUP_NAMES))
-    assert harden_kex_groups(ctx) == "secp256r1"  # type: ignore[arg-type]
-    assert ctx.pinned[-1] == "secp256r1"
+    ctx.set_groups = refuse  # type: ignore[method-assign,assignment]
+    with caplog.at_level(logging.WARNING, logger=tls_policy.logger.name):
+        assert harden_kex_groups(ctx) is None  # type: ignore[arg-type]
+    assert ctx.pinned == []
+    (line,) = [r.getMessage() for r in caplog.records if "key-exchange groups" in r.getMessage()]
+    assert "Dropped: SecP384r1MLKEM1024, X25519MLKEM768" in line, line
+    assert "Pinned: nothing; OpenSSL's default group list stays" in line, line
 
 
 def test_approved_groups_put_a_hybrid_ml_kem_group_first() -> None:
-    """The approved preference order leads with the hybrid ML-KEM groups (NSA PP-26-4956, action 2)
-    and keeps P-256 last for TLS 1.2 ECDSA certificates, so an edit that drops a hybrid, moves a
-    classical group ahead of them, or drops P-256 turns this red. The client key shares are the
-    browser hybrid plus one classical group."""
+    """The hybrid ML-KEM groups share the first preference tuple (NSA PP-26-4956, action 2), then
+    P-384, then P-256, which stays for TLS 1.2 ECDSA certificates. Clients send key shares for the
+    browser hybrid and P-384. An edit that drops a hybrid, merges the tuples, or drops P-256 turns
+    this red."""
+    tuples = [t.split(":") for t in APPROVED_KEX_GROUPS.split("/")]
+    assert tuples == [["SecP384r1MLKEM1024", "*X25519MLKEM768"], ["*secp384r1"], ["secp256r1"]]
     assert APPROVED_KEX_GROUP_NAMES == (
         "SecP384r1MLKEM1024",
         "X25519MLKEM768",
         "secp384r1",
         "secp256r1",
     )
-    shares = [g.lstrip("*") for g in APPROVED_KEX_GROUPS.split(":") if g.startswith("*")]
-    assert shares == ["X25519MLKEM768", "secp384r1"]
 
 
 # --- kex_groups_report: report-only KEX read-out (#338, ASVS 11.6.2) ----------------------------

@@ -1691,10 +1691,10 @@ controls in [config/tls_policy.py](../messagefoundry/config/tls_policy.py) addre
 only the second of them actually takes effect on today's interpreters:
 
 - **Approved groups are *inherited*, not pinned — corrected 2026-07-29.** Built contexts call
-  `harden_kex_groups`, which pins `APPROVED_KEX_GROUPS`, a preference order: hybrid ML-KEM first,
-  as NSA advisory PP-26-4956 action 2 directs, then P-384, then P-256. It is not CNSA-compliant: P-256
-  stays because TLS 1.2 uses the group list to limit ECDSA certificate curves (RFC 8422). Where the
-  linked OpenSSL lacks a group it pins the subset it accepts. The pin goes through
+  `harden_kex_groups`, which pins `APPROVED_KEX_GROUPS`: a hybrid ML-KEM group whenever the peer
+  offers one, as NSA advisory PP-26-4956 action 2 directs, else P-384, else P-256. It is not
+  CNSA-compliant; the constant's comment says why each group is there. Where the linked OpenSSL
+  lacks a group it pins the subset it accepts, or nothing. The pin goes through
   `SSLContext.set_groups` — an API that lands in **Python 3.15**. This bullet previously said "≥ 3.13",
   and the practical effect of the error is that on every interpreter this project currently runs on
   (measured: 3.14.7 / OpenSSL 3.5.7) the helper pins **nothing** and every built context inherits
