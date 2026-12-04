@@ -2857,7 +2857,11 @@ class MLLPSource(SourceConnector):
         ssl_object = writer.get_extra_info("ssl_object")
         try:
             peercert = ssl_object.getpeercert() if ssl_object is not None else None
-        except ValueError:  # ssl's "handshake not done": nothing verified, so refuse
+        except (ssl.SSLError, ValueError):
+            # ValueError is ssl's "handshake not done": nothing verified. SSLError is a verified
+            # certificate ssl cannot render, such as one with a long Registered ID OID (BACKLOG
+            # #6627 item 2). Either way it is refused through the charged, audited refusal, never
+            # left to escape into the per-connection handler, which neither charges nor audits.
             return False
         if not peercert:
             return False
@@ -2917,9 +2921,9 @@ class MLLPSource(SourceConnector):
         each one still writes an audit row and an event, and only its log line is throttled, so a
         peer that keeps reconnecting on a spent budget drives one audit write per completed
         handshake. A refused sender is charged one failed attempt. A listed one is not noted as
-        authenticated, as HTTP notes its partners: here the note would gate nothing for the listed
-        sender and would only exempt an unlisted certificate from the same address from the global
-        arm. Each refusal writes the connection event and the audit row the HTTP listener
+        authenticated, nor is one on the HTTP ``mtls_subject`` arm, which reads its arms the same
+        way (BACKLOG #6627 item 3): the note would gate nothing for the listed sender and would only
+        exempt an unlisted certificate from the same address from the global arm. Each refusal writes the connection event and the audit row the HTTP listener
         writes for the same decision. The log line, the event and the audit row name the peer
         address only, never the certificate: a subject can name a person."""
         assert self._handler is not None
@@ -2945,7 +2949,8 @@ class MLLPSource(SourceConnector):
         if count := self._unlisted_log.note(peer):
             logger.warning(
                 "MLLP listener %s: the verified certificate of the sender at %s is not on "
-                "tls_client_subjects under its issuing CA; %s (%d refused so far)",
+                "tls_client_subjects under its issuing CA, or its names could not be read; %s "
+                "(%d refused so far)",
                 self._pacing_name,
                 peer,
                 "messages completed by its first read are recorded as ERROR, then the "

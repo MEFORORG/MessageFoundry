@@ -563,7 +563,8 @@ class IntakeRateLimiter(Protocol):
         **Read-only**, as :meth:`check` is.
 
         For a source that can tell a listed peer apart before anything is read, as MLLP's
-        ``tls_client_subjects`` can (BACKLOG #4907): it consults this before the compare and the
+        ``tls_client_subjects`` (BACKLOG #4907) and the HTTP listener's ``mtls_subject`` arm
+        (BACKLOG #6627 item 3) can: it consults this before the compare and the
         global arm only once the compare has refused, so refusals from other addresses can never
         close a listed sender unread.
         """

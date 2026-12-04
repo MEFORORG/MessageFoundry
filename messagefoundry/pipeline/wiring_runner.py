@@ -23,6 +23,7 @@ Reuses the store, the connector registry, and the ACK builder.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import concurrent.futures
 import contextvars
 import errno
@@ -33,6 +34,7 @@ import math
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from collections.abc import (
     Awaitable,
     Callable,
@@ -135,6 +137,7 @@ from messagefoundry.config.wiring import (
     resolve_env_settings,
     resolve_listener_binding,
     resolved_encoding_problems,
+    unprovisioned_env_settings,
 )
 from messagefoundry.config.wiring import _type_name as _exc_type_name
 from messagefoundry.connection_events import CONNECTION_EVENT_KINDS
@@ -434,13 +437,30 @@ class _IntakeRateLimiter:
     ``429`` **pre-ingress**, where it is not even counted. That is exactly the silent-loss defect this
     design exists to avoid, merely relocated from the per-peer arm to the global one.
 
+    **One limit on that (BACKLOG #6774):** the record of authenticated peers holds at most
+    :data:`_INTAKE_SUCCESS_KEEP_MAX` entries. A peer that authenticates is always recorded: while
+    the record is full of peers still inside their window, the oldest is evicted to make room, and
+    that evicted peer can then get a 429 while the global arm stays spent, because that arm is read
+    before its credential; it is recorded again on its next successful authentication. Forcing
+    that takes that many distinct budget keys each holding a valid credential within one window.
+    Growing without a bound would let the same churn grow memory without limit.
+
     Injected as a synchronous predicate, so ``transports/`` gains no ``auth/`` edge. In-process and
     non-distributed: under HA only the leader binds (so it is effectively global), and under engine
     sharding each shard counts separately, making the effective ceiling N x limit for N shards.
     """
 
-    def __init__(self, *, per_peer: int, glob: int, window_seconds: float = 60.0) -> None:
+    def __init__(
+        self,
+        *,
+        per_peer: int,
+        glob: int,
+        window_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._window = window_seconds
+        #: The success record's clock. The two failed-attempt windows keep their own.
+        self._clock = clock
         self._per_peer = SlidingWindowRateLimiter(
             per_key=per_peer, glob=0, window_seconds=window_seconds
         )
@@ -449,7 +469,9 @@ class _IntakeRateLimiter:
             if glob
             else None
         )
-        self._succeeded: dict[str, float] = {}
+        #: Oldest first: :meth:`note_success` moves a peer it refreshes to the end, so the front is
+        #: always the stalest entry and pruning reads only the front (BACKLOG #6774).
+        self._succeeded: OrderedDict[str, float] = OrderedDict()
 
     def check(self, peer: str) -> bool:
         # would_allow, never allow: consulting must not consume the budget, or a correctly
@@ -469,17 +491,32 @@ class _IntakeRateLimiter:
             self._global.allow(peer)
 
     def note_success(self, peer: str) -> None:
-        now = time.monotonic()
-        if len(self._succeeded) >= _INTAKE_SUCCESS_KEEP_MAX:
-            cutoff = now - self._window
-            self._succeeded = {k: v for k, v in self._succeeded.items() if v > cutoff}
-        self._succeeded[peer] = now
+        """Record ``peer`` as authenticated now. Amortised constant time, and never more than
+        :data:`_INTAKE_SUCCESS_KEEP_MAX` entries (BACKLOG #6774): expired entries are dropped from
+        the front as it goes. A peer already recorded is refreshed. While the record is full of
+        peers still inside their window, the oldest is evicted, so a peer that has just
+        authenticated is always recorded, as it was before the cap."""
+        now = self._clock()
+        succeeded = self._succeeded
+        cutoff = now - self._window
+        while succeeded:
+            oldest = next(iter(succeeded))
+            if succeeded[oldest] > cutoff:
+                break
+            del succeeded[oldest]
+        if peer in succeeded:
+            succeeded.move_to_end(peer)
+        elif len(succeeded) >= _INTAKE_SUCCESS_KEEP_MAX:
+            # Every entry left is live (the prune above), so evict the oldest: the newly
+            # authenticated peer is always recorded, as before the cap.
+            succeeded.popitem(last=False)
+        succeeded[peer] = now
 
     def _authenticated_recently(self, peer: str) -> bool:
         stamp = self._succeeded.get(peer)
         if stamp is None:
             return False
-        if time.monotonic() - stamp > self._window:
+        if self._clock() - stamp > self._window:
             del self._succeeded[peer]
             return False
         return True
@@ -1395,12 +1432,26 @@ def _header_segment(raw: bytes, encoding: str) -> str:
     Bounded and lenient: nothing past the first segment break is read, and a segment that does not
     decode strictly gives ``""``, so ``build_ack`` falls back to its own header defaults. Strict, not
     ``errors="replace"``: a U+FFFD echoed into the AR would not re-encode under a charset such as
-    ``ascii``, and the reply would then fail to frame after the row was written."""
+    ``ascii``, and the reply would then fail to frame after the row was written.
+
+    Where no break falls inside the scan, the cut may land inside a multibyte character, so the
+    trailing partial character is left out rather than failing the whole echo (BACKLOG #6627 item
+    7). ``UnicodeError``, not only ``UnicodeDecodeError``: a codec such as ``undefined`` raises the
+    bare class, which escaped the refusal and answered ``AE`` (BACKLOG #6627 added item 1)."""
     prefix = raw[:_UNLISTED_SENDER_HEADER_SCAN_BYTES].lstrip()
     breaks = [i for i in (prefix.find(b"\r"), prefix.find(b"\n")) if i >= 0]
     try:
-        return prefix[: min(breaks, default=len(prefix))].decode(encoding)
-    except (LookupError, UnicodeDecodeError):
+        if breaks:
+            return prefix[: min(breaks)].decode(encoding)
+        try:
+            # bytes.decode refuses a codec that is not a text encoding (LookupError), which the
+            # incremental decoder below does not, so it is asked first.
+            return prefix.decode(encoding)
+        except UnicodeDecodeError:
+            if len(raw) <= _UNLISTED_SENDER_HEADER_SCAN_BYTES:
+                raise
+            return codecs.getincrementaldecoder(encoding)("strict").decode(prefix, final=False)
+    except (UnicodeError, LookupError):
         return ""
 
 
@@ -6503,27 +6554,14 @@ class RegistryRunner:
         source_cfg = _source_config(
             ic, self._inbound_bind_host, self._env_values, self._trust_anchor_policy
         )
-        # Exposed-gate (ADR 0002 §0 / ADR 0025 §9): refuse a non-loopback MLLP or DICOM SCP listener
-        # without TLS at start, and a non-loopback raw-TCP/X12 listener (plaintext-only — no TLS option)
-        # at start (cleartext PHI on the wire). Each guard no-ops for the other's type.
-        # #200: thread the derived instance posture so --allow-insecure-bind is CLAMPED — a
-        # production-PHI listener refuses cleartext even with the flag (a per-connection
-        # tls_hop_attested is the surgical per-hop opt-in).
-        check_inbound_tls_exposure(
+        # The listener gates, through the one list the offline build check also runs (BACKLOG
+        # #6026). #200: the derived instance posture, so --allow-insecure-bind is CLAMPED.
+        check_inbound_listener_gates(
             source_cfg,
             ic.name,
             allow_insecure_bind=self._allow_insecure_bind,
             posture=self._hop_posture,
         )
-        # #1005: the revocation sibling of the four gates above. Separate because it fires on the
-        # opposite condition -- those refuse a listener with NO TLS, this one refuses a listener
-        # whose TLS is correct but whose client certificates are never checked for revocation.
-        check_inbound_revocation(source_cfg, ic.name, posture=self._hop_posture)
-        # ADR 0154 D7, immediately after its confidentiality sibling and deliberately separate from it:
-        # check_http_tls_exposure returns early whenever tls is truthy, which is exactly the case an
-        # authentication requirement most needs to cover. No allow_insecure_bind is passed — a
-        # cleartext escape hatch does not get to waive authentication.
-        check_http_intake_auth(source_cfg, ic.name, posture=self._hop_posture)
         # BACKLOG #5677: the resolved budgets, before the off-loop build below does any TLS work.
         check_intake_budgets(source_cfg, ic.name, ic.spec.settings)
         # BACKLOG #1729, sited with the gates above because it shares their seam and nothing else does:
@@ -7540,7 +7578,7 @@ class RegistryRunner:
                     # below (backlog drains), exactly like a DR-filtered listener. No-op (byte-identical)
                     # when auto_start is True — every normal connection. Both flags are read through
                     # inbound_listener_starts, the predicate the offline build check uses to pick the
-                    # listeners it runs the exposure gates on (vault BACKLOG #2622 item 1).
+                    # listeners it runs the listener gates on (vault BACKLOG #2622 item 1, #6026).
                     # DR run-profile (#61, ADR 0048): a below-threshold inbound LISTENER is NOT bound
                     # (no source.start) — but its router + transform workers are still spawned below, so
                     # any crash-recovered ingress/routed backlog carried in the (cold-restored) store
@@ -9199,7 +9237,7 @@ class RegistryRunner:
         ``env_values`` defaults to the runner's own. A dry run passes the values it re-read, so it
         checks them without making them the live graph's (vault BACKLOG #2596).
 
-        ``now`` pins the schedule clock the exposure gates' predicate reads
+        ``now`` pins the schedule clock the listener gates' predicate reads
         (:meth:`listener_bind_predicate`); ``None`` reads the clock.
 
         Synchronous, for a caller that is not on a serving event loop; one that is awaits
@@ -9256,7 +9294,7 @@ class RegistryRunner:
             posture=self._hop_posture,
             trust_anchor_policy=self._trust_anchor_policy,
             allow_insecure_bind=self._allow_insecure_bind,
-            # The exposure gates run on the listeners this runner would bind, read against its live
+            # The listener gates run on the listeners this runner would bind, read against its live
             # state. A reload calls this under its lock; a dry run does not, and
             # listener_bind_predicate says why that window is accepted (vault BACKLOG #3063 item 5).
             exposure_gated=lambda ic: ic.name in gated,
@@ -16607,7 +16645,8 @@ def build_check_registry(
     the engine already accepted; ``messagefoundry check`` has no such flag and passes the
     setting half alone. The default ``False`` is the strict side: it refuses, never admits.
 
-    ``exposure_gated`` picks the inbound listeners those four gates run on. ``None`` means
+    ``exposure_gated`` picks the inbound listeners those four gates run on, and with them the
+    revocation and HTTP peer-control gates (BACKLOG #6026). ``None`` means
     :func:`inbound_listener_starts`, the deployed-and-auto-start test engine start applies, which is
     all an offline caller (``check``, ``connection``) can know. A live runner passes
     :meth:`RegistryRunner.listener_bind_predicate`. A listener the gates skip meets
@@ -16703,7 +16742,7 @@ def _build_check_connectors(
 
     This skip IS the feature. This loop is the one place that build-checks EVERY connection with no
     lifecycle filter (``auto_start`` / DR-park / simulate all dodge it by never reaching a build), the
-    four inbound exposure gates excepted (the last paragraph),
+    inbound listener gates excepted (the last paragraph),
     and it is reached from ``messagefoundry check`` (the required commit/CI gate), from every live reload
     and promote, and from every ``connection upsert``/``remove`` (the GUI write path — where one
     unresolvable connection currently blocks edits to EVERY OTHER connection). Without the skip, a
@@ -16712,8 +16751,10 @@ def _build_check_connectors(
     one still raises here, which is exactly the promote-time gate ("a graph whose env keys aren't defined
     for the target never goes live").
 
-    The four inbound exposure gates are the one lifecycle-filtered step: they run only on a listener
-    ``exposure_gated`` says would be bound (:func:`build_check_registry` says why)."""
+    The inbound listener gates are the one lifecycle-filtered step: the four exposure gates and the
+    revocation gate run only on a listener ``exposure_gated`` says would be bound
+    (:func:`build_check_registry` says why). The HTTP peer-control gate runs on every deployed
+    inbound, bound or parked."""
     # ADR 0154 D4: normalise the graph BEFORE validating it, so the passthrough content-type rule
     # below sees the implied header rather than refusing the ADR's own headline shape. Idempotent.
     apply_sync_reply_capture_implication(registry)
@@ -16725,31 +16766,27 @@ def _build_check_connectors(
         # ADR 0154 D4's cross-registry arm: reply_from's target must exist, be deployed, capture
         # responses, and resolve to a lane that can actually serve concurrent callers.
         check_http_sync_reply(ic, registry, delivery=delivery, env_values=env_values)
-        # Vault BACKLOG #2622 item 1: the four inbound exposure gates, through the one function
-        # _start_inbound_unsafe also calls. Before this they ran only at start, so
-        # `messagefoundry check` passed a cleartext off-loopback listener that serve then refused.
-        # Same posture (the one active_hop_posture stamped) and the caller's own escape value. The
-        # revocation gate that follows them at start, check_inbound_revocation, is NOT run here.
-        # Only on a listener the caller's start or reload would bind: refusing a reload or a DR
-        # activation for one that stays down would be worse than start, which never sees it.
+        # The listener gates _start_inbound_unsafe runs before its bind, in its order: the four
+        # exposure gates (vault BACKLOG #2622 item 1), the revocation gate, then ADR 0154 D7's
+        # peer-control gate. Same posture (the one active_hop_posture stamped) and the caller's own
+        # escape value. Without them `messagefoundry check` passed a listener serve then refused.
+        # All of them on a listener the caller's start or reload would bind (BACKLOG #6026).
         if listener_starts(ic):
             try:
-                check_inbound_tls_exposure(
+                check_inbound_listener_gates(
                     source_cfg,
                     ic.name,
                     allow_insecure_bind=allow_insecure_bind,
                     posture=current_hop_posture(),
+                    binding=False,
                 )
             except WiringError as exc:
                 raise WiringError(f"{exc} {_build_check_exposure_tail(ic.name)}") from exc
-        # ADR 0154 D7's parallel offline arm. The runner-side call in _start_inbound_unsafe does NOT
-        # fire at `messagefoundry check`, so without this a config that refuses to start would pass
-        # the commit/CI gate and only fail at serve. Same predicate, and posture-keyed the same way:
-        # the ADR describes this arm as running "without a posture", but that is not true of the
-        # source — build_check_registry takes one and `messagefoundry check` passes the real derived
-        # posture, which active_hop_posture has stamped around this whole loop. Warning-only here
-        # would leave this gate weaker at check time than every posture-keyed neighbour.
-        check_http_intake_auth(source_cfg, ic.name, posture=current_hop_posture())
+        else:
+            # A parked listener still meets ADR 0154 D7's peer-control gate here, as it always has:
+            # a deployed HTTP intake with no peer control is refused at check, reload and connection
+            # edit whether or not it binds now, so parking it is never how a config passes.
+            check_http_intake_auth(source_cfg, ic.name, posture=current_hop_posture())
         check_intake_budgets(source_cfg, ic.name, ic.spec.settings)  # BACKLOG #5677, as at start
         build_source(source_cfg, egress=egress)
     # The whole config's Loopback inbounds — NOT just this process's. Under engine sharding (ADR 0073)
@@ -16802,7 +16839,7 @@ def _build_check_connectors(
     # posture, so weakened TLS that every sync would refuse fails check and a reload, dry run included,
     # rather than only surfacing as a failed sync after start. The egress allowlist stays at sync; the
     # read-only statement test runs here and again at sync (BACKLOG #2617). Builds no pool and opens
-    # no socket. A source whose env() values do not resolve here is left to its sync, as before, so
+    # no socket. A source with an env() key not provisioned here is left to its sync, as before, so
     # one unprovisioned set does not refuse the whole graph.
     # Every source kind, and before the unresolved-env skip below: this refusal needs no value. The
     # same call Engine.start makes (vault BACKLOG #3139).
@@ -16815,9 +16852,25 @@ def _build_check_connectors(
         literal_statement = isinstance(rspec.source.settings.get("statement"), str)
         if literal_statement:
             _check_reference_statement(rspec.source.settings, rname)
+        # Only a key with no value and no default is "not provisioned yet" (BACKLOG #6026 item 1).
+        # Every other env() reference is still read, so a value that fails its cast, a blank pin or
+        # an unusable default is refused here rather than skipped as though it were unprovisioned.
+        unprovisioned = unprovisioned_env_settings(rspec.source.settings, env_values)
+        provisioned = {k: v for k, v in rspec.source.settings.items() if k not in unprovisioned}
+        refused: str | None = None
         try:
-            rsettings = resolve_env_settings(rspec.source.settings, env_values)
-        except WiringError:
+            rsettings = resolve_env_settings(provisioned, env_values)
+        except WiringError as exc:
+            # Raised outside the handler, so no chain: resolve_env_settings withholds values and
+            # raises unchained for that reason.
+            refused = str(exc)
+        if refused is not None:
+            raise WiringError(
+                f"reference set {rname!r}: {refused}. Until it is fixed, check, reload, promote and "
+                "every connection edit are refused; only a key with no value and no default is "
+                "left to the set's sync."
+            )
+        if unprovisioned:
             continue
         if not literal_statement:
             _check_reference_statement(rsettings, rname)
@@ -16927,7 +16980,17 @@ def refuse_reference_hop_flags(registry: Registry) -> None:
         refuse_bool_literals(rspec.source.settings, f"reference set {rname!r}")
 
 
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"})
+def _listener_bind_host(source: Source) -> str:
+    """The host an inbound listener binds, as the four exposure gates and the HTTP peer-control
+    gate judge it (BACKLOG #6027): its ``host`` setting, or the listeners' own ``127.0.0.1`` when
+    that is unset, blank or null, the default each listener applies itself (``host or
+    "127.0.0.1"``). Each gate then asks
+    :func:`~messagefoundry.config.tls_policy.is_loopback_hop_host`, so one spelling cannot pass one
+    gate and be refused by another: all of ``127.0.0.0/8``, ``::1`` and their IPv4-mapped forms,
+    plus ``localhost`` in any case, are local; a spelling it cannot prove local, such as
+    ``localhost.`` or one with surrounding space, is judged remote by every gate alike."""
+    return str(source.settings.get("host") or DEFAULT_BIND_HOST)
+
 
 #: How the four inbound bind refusals below end, after "... on a trusted, firewalled network ".
 #: The flag's caveat first: an enforcing instance ignores it (:func:`_inbound_insecure_bind_permitted`).
@@ -17177,10 +17240,11 @@ def _inbound_revocation_gap_permitted(*, posture: HopPosture | None) -> bool:
 
 
 def check_inbound_revocation(
-    source: Source, name: str, *, posture: HopPosture | None = None
+    source: Source, name: str, *, posture: HopPosture | None = None, binding: bool = True
 ) -> None:
     """Exposed-gate sibling (BACKLOG #1005, ASVS 12.1.4 band B1): refuse an mTLS listener that
-    verifies client certificates but checks NO revocation, on an enforcing production-PHI instance.
+    verifies client certificates but checks NO revocation, on an enforcing instance
+    (``[security].enforcement = enforce``); otherwise it warns.
 
     **Measured on this tree**: the three server builders load a CA, set ``CERT_REQUIRED`` and finish
     with ``harden_verify_flags`` -- strict RFC 5280 path validation, NOT revocation -- so a client
@@ -17214,8 +17278,10 @@ def check_inbound_revocation(
         # Nothing to warn about: the operator took responsibility. AUDIT only the crossing the
         # attestation actually bought (an enforcing instance would otherwise have refused), the
         # condition RevocationHopGuard.enforce_construction audits on the outbound side. The Source
-        # validator guarantees the reason is present.
-        if posture is not None and posture.enforcing:
+        # validator guarantees the reason is present. Only where the listener binds: the build
+        # check (``binding=False``) binds nothing, so recording a crossing there would count binds
+        # that never happened (BACKLOG #6026).
+        if binding and posture is not None and posture.enforcing:
             log_attested_crossing(
                 log,
                 crossing="mTLS listener that checks no client-certificate revocation bound",
@@ -17238,8 +17304,8 @@ def check_inbound_revocation(
         return
     raise WiringError(
         f"inbound connection {name!r} requires and verifies a client certificate (mTLS) but checks "
-        "no revocation, on an enforcing production-PHI instance; a partner certificate revoked "
-        "today would keep authenticating to this interface until its notAfter. Set tls_crl_file "
+        "no revocation, on an enforcing instance; a revoked partner certificate would keep "
+        "authenticating to this interface until its notAfter. Set tls_crl_file "
         "(a PEM file holding a CRL from each CA in the client chain) on the connection, or set "
         "tls_revocation_attested=true with a tls_revocation_attested_reason if a "
         "revocation-checking PKI covers these certificates outside the engine. An HTTP proxy can "
@@ -17251,8 +17317,9 @@ def check_inbound_revocation(
 def inbound_listener_starts(ic: InboundConnection) -> bool:
     """Whether engine start binds ``ic``'s listener, by its declared lifecycle flags: deployed
     (#233, ADR 0111) and auto-start (#115). :meth:`RegistryRunner.start` applies it before the DR
-    filter, and the offline build check runs the inbound exposure gates only where it holds (vault
-    BACKLOG #2622 item 1). An operator can still start an ``auto_start = false`` listener at run time,
+    filter, and the offline build check runs the inbound listener gates only where it holds: the
+    exposure gates (vault BACKLOG #2622 item 1), the revocation gate and the HTTP peer-control gate
+    (BACKLOG #6026). An operator can still start an ``auto_start = false`` listener at run time,
     and that start runs the same gates."""
     return ic.deployed and ic.auto_start
 
@@ -17268,12 +17335,14 @@ class _ListenerSkip(Enum):
 
 
 def _build_check_exposure_tail(name: str) -> str:
-    """What the build check adds to an inbound exposure refusal (vault BACKLOG #2622 item 1). Start
-    isolates the one listener and brings the rest up (ADR 0031); the build check refuses the whole
-    config, so a reload, promote, connection edit or DR activation stops on this one listener.
+    """What the build check adds to an inbound listener gate's refusal: an exposure refusal (vault
+    BACKLOG #2622 item 1), a revocation refusal or an HTTP peer-control refusal (BACKLOG #6026).
+    Start isolates the one listener and brings the rest up (ADR 0031); the build check refuses the
+    whole config, so a reload, promote, connection edit or DR activation stops on this one listener.
 
-    It follows the gate's own text, which names ``serve --allow-insecure-bind``; ``check`` and
-    ``connection`` key their note on that flag. What each setting does when the listener is
+    It follows the gate's own text. An exposure refusal's names ``serve --allow-insecure-bind``, and
+    ``check`` and ``connection`` key their note on that flag; the other two name no flag, so that
+    note does not follow them. What each setting does when the listener is
     started is the meaning ``docs/SECURITY.md`` Table B gives (vault BACKLOG #3063 item 10)."""
     return (
         f"The build check refuses the whole config while {name!r} would be bound; engine start "
@@ -17281,8 +17350,38 @@ def _build_check_exposure_tail(name: str) -> str:
         "or set auto_start = false and stop it if it is running. An operator start of an "
         "auto_start = false listener meets the same refusal. A deployed = false listener cannot be "
         "started; the reload that deploys it meets the refusal if the engine would then bind it, "
-        "and otherwise its first start does."
+        "and otherwise its first start does. An HTTP peer-control refusal is the exception: the "
+        "build check runs that gate on every deployed listener, so auto_start = false does not "
+        "clear it. Give the listener a peer control, or set deployed = false on it."
     )
+
+
+def check_inbound_listener_gates(
+    source: Source,
+    name: str,
+    *,
+    allow_insecure_bind: bool,
+    posture: HopPosture | None,
+    binding: bool = True,
+) -> None:
+    """Run every inbound listener gate, in order: the four exposure gates, the revocation gate,
+    then ADR 0154 D7's HTTP peer-control gate. The one list listener start and the offline build
+    check both run (BACKLOG #6026), so a gate added here reaches both and the two cannot drift
+    apart. ``binding=False`` is the build check, which binds nothing, so the revocation gate
+    records no attested crossing there.
+
+    * The exposure gates refuse a listener with no TLS off loopback (cleartext on the wire).
+    * The revocation gate (#1005) fires on the opposite condition: TLS is right, but client
+      certificates are never checked for revocation.
+    * The peer-control gate stays separate from its confidentiality sibling: the HTTP exposure
+      gate returns early whenever ``tls`` is truthy, exactly the case an authentication
+      requirement most needs to cover. It takes no ``allow_insecure_bind``: a cleartext escape
+      does not get to waive authentication."""
+    check_inbound_tls_exposure(
+        source, name, allow_insecure_bind=allow_insecure_bind, posture=posture
+    )
+    check_inbound_revocation(source, name, posture=posture, binding=binding)
+    check_http_intake_auth(source, name, posture=posture)
 
 
 def check_inbound_tls_exposure(
@@ -17310,8 +17409,8 @@ def check_mllp_tls_exposure(
     and TLS-on binds pass unconditionally. MLLP only (raw-TCP/X12 TLS is out of ADR-0002 scope)."""
     if source.type is not ConnectorType.MLLP:
         return
-    host = str(source.settings.get("host", "127.0.0.1"))
-    if host in _LOOPBACK_HOSTS or source.settings.get("tls"):
+    host = _listener_bind_host(source)
+    if is_loopback_hop_host(host) or source.settings.get("tls"):
         return
     if _inbound_insecure_bind_permitted(
         allow_insecure_bind=allow_insecure_bind, attested=source.tls_hop_attested, posture=posture
@@ -17346,8 +17445,8 @@ def check_http_tls_exposure(
     Loopback binds and TLS-on binds pass unconditionally."""
     if source.type is not ConnectorType.HTTP:
         return
-    host = str(source.settings.get("host", "127.0.0.1"))
-    if host in _LOOPBACK_HOSTS or source.settings.get("tls"):
+    host = _listener_bind_host(source)
+    if is_loopback_hop_host(host) or source.settings.get("tls"):
         return
     if _inbound_insecure_bind_permitted(
         allow_insecure_bind=allow_insecure_bind, attested=source.tls_hop_attested, posture=posture
@@ -17543,8 +17642,8 @@ def check_http_intake_auth(source: Source, name: str, *, posture: HopPosture | N
 
     **A separate function, never folded into :func:`check_http_tls_exposure`.** That gate returns early
     the moment ``tls`` is truthy — precisely the case an authentication requirement most needs to
-    cover. ``Http(port=..., tls=True, tls_cert_file=...)`` on ``0.0.0.0`` therefore binds a PHI intake
-    socket today with no peer identity requirement at all, and passes every gate.
+    cover. Without this gate, ``Http(port=..., tls=True, tls_cert_file=...)`` on ``0.0.0.0`` would
+    bind an intake socket with no peer identity requirement at all and pass every exposure gate.
 
     **The composition rule, stated once: TLS is confidentiality; intake auth is authentication.**
     Enabling auth is never an argument for relaxing the exposed gate, and TLS being on is never a
@@ -17561,10 +17660,9 @@ def check_http_intake_auth(source: Source, name: str, *, posture: HopPosture | N
     if source.type is not ConnectorType.HTTP:
         return
     # A blank host binds HttpSource's own default, so the gate judges that address: the shared
-    # predicate does not take "" as loopback (BACKLOG #5512).
-    host = str(source.settings.get("host", DEFAULT_BIND_HOST)) or DEFAULT_BIND_HOST
-    # CIDR-aware. Reused rather than minting another _LOOPBACK_HOSTS frozenset; the tree already
-    # carries five same-named copies across two distinct contents.
+    # predicate does not take "" as loopback (BACKLOG #5512). The same reading the four exposure
+    # gates take (BACKLOG #6027).
+    host = _listener_bind_host(source)
     if is_loopback_hop_host(host):
         return
     if _has_effective_peer_control(source.settings):
@@ -17603,8 +17701,8 @@ def check_dimse_tls_exposure(
     cleartext even with it (``posture``-keyed). Loopback binds and TLS-on binds pass unconditionally."""
     if source.type is not ConnectorType.DIMSE:
         return
-    host = str(source.settings.get("host", "127.0.0.1"))
-    if host in _LOOPBACK_HOSTS or source.settings.get("tls"):
+    host = _listener_bind_host(source)
+    if is_loopback_hop_host(host) or source.settings.get("tls"):
         return
     if _inbound_insecure_bind_permitted(
         allow_insecure_bind=allow_insecure_bind, attested=source.tls_hop_attested, posture=posture
@@ -17641,8 +17739,8 @@ def check_tcp_tls_exposure(
     Loopback binds pass unconditionally; the guard no-ops for any non-TCP/X12 type."""
     if source.type not in (ConnectorType.TCP, ConnectorType.X12):
         return
-    host = str(source.settings.get("host", "127.0.0.1"))
-    if host in _LOOPBACK_HOSTS:
+    host = _listener_bind_host(source)
+    if is_loopback_hop_host(host):
         return
     if _inbound_insecure_bind_permitted(
         allow_insecure_bind=allow_insecure_bind, attested=source.tls_hop_attested, posture=posture

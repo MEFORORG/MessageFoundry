@@ -4583,12 +4583,20 @@ def test_the_thirteenth_sweep_probes_the_code_the_docs_now_state(
         "allow_insecure_bind"
         not in inspect.signature(wiring_runner.check_http_intake_auth).parameters
     )
+    # Both callers reach it through the one list of listener gates (BACKLOG #6026), which must
+    # still call it.
+    gates = ast.parse(
+        textwrap.dedent(inspect.getsource(wiring_runner.check_inbound_listener_gates))
+    )
+    assert _called(gates, "check_http_intake_auth"), "the listener gate list lost the intake gate"
     for caller in (
         wiring_runner.RegistryRunner._start_inbound_unsafe,
         wiring_runner._build_check_connectors,
     ):
         tree = ast.parse(textwrap.dedent(inspect.getsource(caller)))
-        assert _called(tree, "check_http_intake_auth"), f"{caller.__name__} lost the intake gate"
+        assert _called(tree, "check_inbound_listener_gates"), (
+            f"{caller.__name__} lost the intake gate"
+        )
 
     # 3. The only directory bind a user's password reaches is the step-up re-bind. Two layers. In
     #    the LDAP client, a connection is opened only by the service-account helper and by

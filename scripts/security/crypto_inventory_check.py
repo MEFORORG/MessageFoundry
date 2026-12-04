@@ -1946,6 +1946,9 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "key_cert:via messagefoundry.pki",
             "key_cert:via messagefoundry.transports.mllp",
             "tls_context:via messagefoundry.transports.mllp",
+            # BACKLOG #6627 item 3: an mtls_subject listener refuses renegotiation, so a TLS 1.2
+            # client cannot present another certificate after the subject check at accept.
+            "tls_context:.options |= OP_NO_RENEGOTIATION",
         }
     ),
     "messagefoundry/transports/mllp.py": frozenset(

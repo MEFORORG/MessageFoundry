@@ -216,6 +216,7 @@ __all__ = [
     "ReferenceSpec",
     "ReferenceSourceSpec",
     "resolve_env_settings",
+    "unprovisioned_env_settings",
     "guarding_with_env_values",
     "guarded_env_values",
     "referenced_env_keys",
@@ -2257,6 +2258,19 @@ def resolve_env_settings(
     if parts:
         raise WiringError("; ".join(parts))
     return resolved
+
+
+def unprovisioned_env_settings(
+    settings: Mapping[str, Any], values: Mapping[str, Any]
+) -> frozenset[str]:
+    """The names of the settings whose ``env()`` reference :func:`resolve_env_settings` would
+    report *missing*: a key ``values`` does not hold, with no ``default``. A value that fails its
+    cast, a blank pin and an unusable default are not missing, so they are not named here."""
+    return frozenset(
+        name
+        for name, value in settings.items()
+        if isinstance(value, EnvRef) and value.key not in values and value.default is _UNSET
+    )
 
 
 #: What :func:`_resolved_setting` returns for an ``env()`` reference it cannot resolve.

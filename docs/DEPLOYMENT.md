@@ -438,7 +438,9 @@ the management API, and it does not inherit the API's auth: harden it deliberate
   [CONNECTIONS.md](CONNECTIONS.md#http-web-service-listener--http-inbound-only-adr-0023).
 - **Off loopback, a peer control is required, and TLS alone is not one.** `check_http_tls_exposure`
   checks only that **TLS is on**. `check_http_intake_auth` runs beside it each time the engine starts
-  the connection, and again at `messagefoundry check`. Under the default `[security].enforcement =
+  the connection, and again at `messagefoundry check`, a reload and a connection edit, on every
+  deployed listener, an `auto_start = false` one included; a `deployed = false` listener is skipped
+  there and meets it when it is deployed and started. Under the default `[security].enforcement =
   enforce` it refuses to start an off-loopback `Http()` that has no effective peer control. Under
   `warn` it only logs a warning. The listener then accepts a POST from any peer that can reach it, so
   configure a control anyway. What counts depends on `intake_auth`. With `api_key` or `bearer` it is
@@ -1083,11 +1085,13 @@ a PHI instance with **no** allow-list populated, and `block_unlisted_outbound` n
   `check_dimse_tls_exposure`, `check_http_tls_exposure`, and `check_tcp_tls_exposure` (raw-TCP **and** X12,
   shipped in PR #558) — each refuses a non-loopback bind without TLS, on the same paths and with the
   same effect as the MLLP guard: all four run through one function, `check_inbound_tls_exposure`.
-  All four treat a bind host as loopback by matching it, as written, against the literal set
-  `_LOOPBACK_HOSTS` in that module, not against an address range. So, for example, an MLLP or HTTP
-  bind on `127.0.0.2` is judged off loopback, and a bind on `localhost`, which the set holds, passes
-  whatever that name resolves to. HTTP's separate peer-control gate, `check_http_intake_auth`, uses
-  the CIDR-aware `is_loopback_hop_host` instead. raw-TCP/X12 are
+  All four, HTTP's separate peer-control gate `check_http_intake_auth`, and the DICOM SCP's own
+  peer-control check judge a bind host by one predicate, `is_loopback_hop_host` in
+  `config/tls_policy.py`, so one spelling cannot pass one gate and be refused by another (BACKLOG
+  #6027). It reads all of `127.0.0.0/8` and its IPv4-mapped form (`::ffff:127.0.0.0/104`), `::1`,
+  and the name `localhost` in any case as loopback, whatever that name resolves to; it never resolves DNS, so any other name,
+  and a spelling such as `localhost.`, `[::1]` or one with surrounding space, is judged off loopback.
+  An unset or blank host is judged as the `127.0.0.1` each listener then binds. raw-TCP/X12 are
   plaintext-only, so for them the supported passes include loopback and `--allow-insecure-bind` (or its
   config twin `[security].require_encryption_for_remote = false`) under the clamp below. OS
   firewall/segmentation is still worth doing, but it clears none of these gates. So every inbound
