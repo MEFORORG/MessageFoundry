@@ -4404,6 +4404,22 @@ def test_no_api_exemption_outlives_its_field() -> None:
     assert set(_API_BOOLS_EXEMPT) <= bools
 
 
+def test_an_api_tls_1_2_floor_is_a_named_loosening() -> None:
+    """``[api].tls_min_version = "1.2"`` lowers the shipped 1.3 floor (BACKLOG #8725), so it is
+    named; the default names nothing, and on the plaintext upstream hop, where the floor governs
+    nothing, it is not named either."""
+    assert "tls_min_version" not in _names()
+    risk = dict(_pairs(api=ApiSettings(tls_min_version="1.2")))["tls_min_version"]
+    assert "TLS 1.2" in risk
+    plaintext_hop = ApiSettings(
+        tls_min_version="1.2",
+        tls_terminated_upstream=True,
+        trusted_proxies=["127.0.0.1"],
+    )
+    assert plaintext_hop.serves_plaintext_upstream_hop  # the control: this IS the plaintext hop
+    assert "tls_min_version" not in _names(api=plaintext_hop)
+
+
 def test_exposed_api_docs_are_a_named_loosening() -> None:
     """``[api].expose_docs`` was the one ``[api]`` bool the new floor found unnamed. The text says
     what is served and that it asks for no sign-in, and the default names nothing."""

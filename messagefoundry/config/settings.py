@@ -1859,8 +1859,11 @@ class ApiSettings(_Section):
     # Passphrase for an encrypted private key. Secret — supply via MEFOR_API_TLS_KEY_PASSWORD, never
     # the file.
     tls_key_password: str | None = None
-    # Minimum negotiated TLS version floor (NIST SP 800-52r2: 1.2+). "1.2" or "1.3".
-    tls_min_version: str = "1.2"
+    # Minimum negotiated TLS version floor: "1.3" (default) or "1.2" (NIST SP 800-52r2 floor), for a
+    # client that cannot speak 1.3. 1.3 is the only version a hybrid post-quantum key exchange is
+    # defined for (NSA PP-26-4956 action 2). "1.2" is a loosening security_loosenings() names.
+    # docs/CONFIGURATION.md states who needs "1.2".
+    tls_min_version: str = "1.3"
     # Optional OpenSSL cipher string (default = the approved AEAD suites, BACKLOG #300).
     tls_ciphers: str | None = None
     # Optional CA bundle to verify CLIENT certs (in-process mTLS; opt-in, requires tls_cert_file).
@@ -11367,6 +11370,7 @@ def security_loosenings(
     wording where the entries together cover every peer of a family (#1131),
     ``[api].plaintext_upstream_hop_acknowledged`` (#1179), ``[api].expose_docs`` (vault BACKLOG
     #2385, which also put the ``[api]`` bools under a floor of their own in the same test file),
+    ``[api].tls_min_version = "1.2"`` while the engine serves the API hop over TLS (BACKLOG #8725),
     ``[backup].allow_unencrypted`` (vault BACKLOG #2302),
     ``[store].vault_revocation_attested`` and ``[secrets].vault_revocation_attested`` (vault BACKLOG
     #2983), ``[alerts].email_tls_revocation_attested`` and
@@ -11912,6 +11916,18 @@ def security_loosenings(
                 "/openapi.json) with NO sign-in -- anyone who can reach the API socket reads "
                 "every route, parameter and response shape the engine has (the schema, not "
                 "message data)",
+            )
+        )
+    # BACKLOG #8725: the API floor ships at 1.3, so "1.2" is a deviation from the shipped posture.
+    # Conditional on the engine serving that hop over TLS, by the predicate serve uses: on the
+    # plaintext upstream hop the floor governs nothing, and that hop has its own entry below.
+    if api.tls_min_version == "1.2" and not api.serves_plaintext_upstream_hop:
+        out.append(
+            (
+                "tls_min_version",
+                "the API/WebSocket listener admits TLS 1.2 clients, below the shipped 1.3 floor -- "
+                "a 1.2 handshake cannot carry a hybrid post-quantum key exchange, so recorded "
+                "traffic stays open to a later quantum break of its classical key exchange",
             )
         )
     # BACKLOG #1179, owner ruling 2026-09-27 (#2006 question (a)): a silent weakening keeps ASVS

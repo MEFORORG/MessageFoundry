@@ -197,6 +197,7 @@ class _Pki:
             tls_cert_file=str(self.path("server.pem")),
             tls_key_file=str(self.path("server-key.pem")),
             tls_client_ca_file=str(self.path("root.pem")),
+            tls_min_version="1.2",  # admit the TLS 1.2 client :meth:`client` drives
             **update,
         )
 

@@ -144,12 +144,58 @@ def _self_signed_combined(tmp_path: Path) -> Path:
 # --- build_api_ssl_context ---------------------------------------------------
 
 
-def test_context_defaults_to_tls_1_2_server(tmp_path: Path) -> None:
+def test_context_defaults_to_tls_1_3_server(tmp_path: Path) -> None:
+    assert ApiSettings().tls_min_version == "1.3"
     cert, key = _self_signed(tmp_path)
     ctx = build_api_ssl_context(ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key)))
     assert isinstance(ctx, ssl.SSLContext)
-    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2  # NIST 800-52r2 floor
+    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_3
     assert ctx.verify_mode == ssl.CERT_NONE  # no client auth unless a client CA is set
+
+
+def _handshake_version(server: ssl.SSLContext, client_max: ssl.TLSVersion) -> str:
+    """Drive a real in-memory handshake from a client capped at ``client_max``; return the
+    negotiated version, or raise the :class:`ssl.SSLError` either side gave up with."""
+    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client.check_hostname = False
+    client.verify_mode = ssl.CERT_NONE
+    client.minimum_version = ssl.TLSVersion.TLSv1_2
+    client.maximum_version = client_max
+    c_in, c_out, s_in, s_out = (ssl.MemoryBIO() for _ in range(4))
+    c = client.wrap_bio(c_in, c_out)
+    s = server.wrap_bio(s_in, s_out, server_side=True)
+    for _ in range(20):
+        for end in (c, s):
+            with contextlib.suppress(ssl.SSLWantReadError):
+                end.do_handshake()
+        s_in.write(c_out.read())
+        c_in.write(s_out.read())
+        version = c.version()
+        if version is not None and s.version() is not None:
+            return version
+    raise AssertionError("handshake neither completed nor failed within 20 rounds")
+
+
+def test_default_context_refuses_a_tls_1_2_only_client(tmp_path: Path) -> None:
+    """The default floor holds on the wire: a client that offers only TLS 1.2 is refused, and the
+    same context still completes a TLS 1.3 handshake (the positive control)."""
+    cert, key = _self_signed(tmp_path)
+    ctx = build_api_ssl_context(ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key)))
+    assert _handshake_version(ctx, ssl.TLSVersion.TLSv1_3) == "TLSv1.3"
+    # The server is the first end to read a hello, so the error raised is the server's refusal.
+    with pytest.raises(ssl.SSLError) as refused:
+        _handshake_version(ctx, ssl.TLSVersion.TLSv1_2)
+    assert refused.value.reason == "UNSUPPORTED_PROTOCOL", refused.value
+
+
+def test_an_explicit_1_2_floor_still_admits_a_tls_1_2_client(tmp_path: Path) -> None:
+    """``tls_min_version = "1.2"`` stays an operator choice, and it really admits a 1.2 client."""
+    cert, key = _self_signed(tmp_path)
+    ctx = build_api_ssl_context(
+        ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key), tls_min_version="1.2")
+    )
+    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2  # NIST 800-52r2 floor
+    assert _handshake_version(ctx, ssl.TLSVersion.TLSv1_2) == "TLSv1.2"
 
 
 def test_context_enforces_tls_1_3_floor(tmp_path: Path) -> None:
@@ -4488,7 +4534,7 @@ def test_an_operator_combined_cert_pem_still_builds_a_serving_context(tmp_path: 
     assert cert == str(combined)
     serving = api.model_copy(update={"tls_cert_file": cert, "tls_key_file": key})
     ctx = build_api_ssl_context(serving)  # the regression raised OSError [Errno 22] right here
-    assert ctx.minimum_version is ssl.TLSVersion.TLSv1_2
+    assert ctx.minimum_version is ssl.TLSVersion.TLSv1_3
     # Pin the contract the line above depends on, so a future "or ''" cannot creep back silently.
     assert key is None
     assert serving.tls_key_file is None
@@ -5680,7 +5726,7 @@ def test_the_minted_pair_builds_a_serving_context(tmp_path: Path) -> None:
     cert, key = ensure_api_tls_material(api, state_dir=tmp_path)
     serving = api.model_copy(update={"tls_cert_file": cert, "tls_key_file": key})
     ctx = build_api_ssl_context(serving)
-    assert ctx.minimum_version is ssl.TLSVersion.TLSv1_2
+    assert ctx.minimum_version is ssl.TLSVersion.TLSv1_3
 
 
 # --- BACKLOG #1118 / ASVS 3.3.3: what always-serve-TLS did to the `__Host-` cookie prefix ---------

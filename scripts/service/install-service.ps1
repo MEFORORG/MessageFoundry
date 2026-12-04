@@ -4079,5 +4079,10 @@ Write-Host "  curl.exe --cacert `"$GeneratedCert`" https://${ListenHost}:${Port}
 Write-Host ("           (that PEM is the placeholder pair the engine mints on first start. With your " +
     "own [api].tls_cert_file configured, verify against THAT chain instead - the generated pair is " +
     "never created.)")
+# BACKLOG #8725: the API requires TLS 1.3 by default, and Schannel on Server 2019 / Windows 10 has no
+# TLS 1.3 client, so the inbox curl.exe there is refused; say so rather than leave a failed check.
+Write-Host ("           (The API requires TLS 1.3 by default. On Windows Server 2019 or Windows 10 the " +
+    "inbox curl.exe cannot speak it, so run the check from a newer host, or see " +
+    "[api].tls_min_version in docs/CONFIGURATION.md.)")
 Write-Host "  Stop:      Stop-Service '$ServiceName'"
 Write-Host "  Uninstall: .\uninstall-service.ps1"

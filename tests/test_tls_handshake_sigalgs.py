@@ -431,8 +431,12 @@ _LDAPS_SITE = (
 #: Every derived site, with how to build it. Each factory calls the REAL builder; the context
 #: measured is the one that builder handed to ``harden_cipher_suites``, captured by a spy.
 _SITES: dict[str, Callable[[Kit], object]] = {
+    # The 1.2 floor, so these TLS 1.2 readings reach the listener; the default 1.3 floor refuses a
+    # 1.2 hello outright (test_the_api_tls13_floor_refuses_the_tls12_hello).
     "messagefoundry/api/tls.py::build_api_ssl_context::'API/UI listener'": lambda k: (
-        api_tls.build_api_ssl_context(ApiSettings(tls_cert_file=k.cert, tls_key_file=k.key))
+        api_tls.build_api_ssl_context(
+            ApiSettings(tls_cert_file=k.cert, tls_key_file=k.key, tls_min_version="1.2")
+        )
     ),
     "messagefoundry/transports/mllp.py::_mllp_ssl_context::listener": _mllp_listener,
     "messagefoundry/transports/dicom.py::_server_ssl_context::'DICOM listener'": _dicom_listener,
@@ -774,27 +778,28 @@ def test_listener_prefers_rsae_pss_when_the_peer_offers_both(
 
 
 def test_the_api_tls13_floor_refuses_the_tls12_hello(rsa_identity: tuple[str, str]) -> None:
-    """One of at least three refusals available on 3.14 today: ``[api].tls_min_version = "1.3"``
-    refuses the TLS 1.2 ClientHello outright, and no other listener exposes that knob. The others
-    are an EC identity on any listener (the next test) and the process-wide ``OPENSSL_CONF`` route
-    (the module docstring). This test raises no floor; it reads the operator setting that already
-    exists, against the same hello the other arms accept."""
+    """One of at least three refusals available on 3.14 today: ``[api].tls_min_version = "1.3"``,
+    the default, refuses the TLS 1.2 ClientHello outright, and no other listener exposes that knob.
+    The others are an EC identity on any listener (the next test) and the process-wide
+    ``OPENSSL_CONF`` route (the module docstring). The control is the operator's ``"1.2"`` floor,
+    which accepts the same hello."""
     cert, key = rsa_identity
-    floored = api_tls.build_api_ssl_context(
-        ApiSettings(tls_cert_file=cert, tls_key_file=key, tls_min_version="1.3")
-    )
+    floored = api_tls.build_api_ssl_context(ApiSettings(tls_cert_file=cert, tls_key_file=key))
     reading = server_choice(floored, [RSA_PKCS1_SHA256])
     assert reading.chosen is None and reading.refusal is not None, reading
-    stock = api_tls.build_api_ssl_context(ApiSettings(tls_cert_file=cert, tls_key_file=key))
-    assert server_choice(stock, [RSA_PKCS1_SHA256]).chosen == RSA_PKCS1_SHA256
+    lowered = api_tls.build_api_ssl_context(
+        ApiSettings(tls_cert_file=cert, tls_key_file=key, tls_min_version="1.2")
+    )
+    assert server_choice(lowered, [RSA_PKCS1_SHA256]).chosen == RSA_PKCS1_SHA256
 
 
 def test_the_minted_ec_api_identity_never_signs_with_pkcs1(tmp_path: Path) -> None:
     """The API listener's own default identity (ADR 0172), minted through the engine's real path
     (``ensure_api_tls_material`` with no operator certificate), is EC. Under it the listener signs
     with ECDSA and refuses a PKCS#1-only peer, so the RSA readings above describe an
-    operator-supplied RSA certificate, not the listener's minted default."""
-    api = ApiSettings()
+    operator-supplied RSA certificate, not the listener's minted default. Read at the operator's
+    ``"1.2"`` floor, since the default 1.3 floor refuses these TLS 1.2 hellos before any signature."""
+    api = ApiSettings(tls_min_version="1.2")
     material = api_tls.ensure_api_tls_material(api, state_dir=tmp_path)
     assert material is not None, "no operator certificate, so the engine must mint one"
     cert, key = material

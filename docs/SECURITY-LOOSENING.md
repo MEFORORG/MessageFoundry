@@ -251,6 +251,7 @@ Earlier versions of this guide called this an open owner question. The 2026-10-2
 | | `[[alerts.rules]]` | `[]` (a rule that can send a credential reminder to no transport: `mute = true`, `transports = []`, or an `escalate` tier with `transports = []`; named as `alerts.rules`) |
 | | `[alerts].security_signals`, its five detector counts and `security_window_seconds` | `true`, each count's default, `300` (`false` turns the security-signal layer off and is named as `alerts.security_signals`; with the layer on, a count at `0` turns that one detector off, a count above its default needs a larger burst, a shorter window lets a burst spread past it raise nothing, and each is named as `alerts.<setting>`, the window only while any count is above `0`) |
 | | `[api].plaintext_upstream_hop_acknowledged` | `false` (*conditional* — a loosening only while `[api].tls_terminated_upstream` is set with no `[api].tls_cert_file`, the one topology where the engine serves the proxy-to-engine hop in plaintext) |
+| | `[api].tls_min_version` | `"1.3"` (*conditional* -- `"1.2"` is a loosening while the engine serves the API hop over TLS, which is every topology but the plaintext upstream hop; named as `tls_min_version`) |
 | | `[api].expose_docs` | `false` (`true` serves at least `/docs`, `/redoc` and `/openapi.json` with no sign-in) |
 | | `[backup].allow_unencrypted` | `false` (`true` lets a keyless instance write a cleartext backup archive; named as `backup.allow_unencrypted`) |
 | | `[store].vault_revocation_attested`, `[secrets].vault_revocation_attested` | `false` / `false` (`true`, with its mandatory reason, lifts the revocation refusal on that section's Vault hops; named as `store.vault_revocation_attested` and `secrets.vault_revocation_attested`) |
@@ -285,7 +286,7 @@ keys, the three named `[auth].phi_read_rate_limit_*` keys, the three named
 `[secret_rotation].enforce_store_key_expiry`, `[secret_rotation].warn_days`,
 `[cert_monitor].warn_days`, both `check_interval_seconds`, `[[alerts.rules]]`, `[alerts].security_signals`, its counts and
 `security_window_seconds`, `[api].trusted_proxies`,
-`[api].plaintext_upstream_hop_acknowledged`, `[api].expose_docs`, `[backup].allow_unencrypted`,
+`[api].plaintext_upstream_hop_acknowledged`, `[api].tls_min_version`, `[api].expose_docs`, `[backup].allow_unencrypted`,
 `[store].vault_revocation_attested`, `[secrets].vault_revocation_attested`,
 `[alerts].email_tls_revocation_attested`, `[alerts].webhook_tls_revocation_attested` and
 `[ai].endpoint_revocation_attested` sit in their own sections for cohesion, and the per-connection rows are per-**connection** facts, not service
@@ -1521,6 +1522,19 @@ count is above `0` (vault BACKLOG #2613).
 - **Reversible:** yes. Supply `[api].tls_cert_file` and restart; the acknowledgement then does nothing
   and may stay. To drop the terminator instead, remove `tls_terminated_upstream`, the acknowledgement
   and `trusted_proxies` together, or the load refuses.
+
+### `[api].tls_min_version = "1.2"` -- the API listener admits TLS 1.2 clients
+> **Conditional** (BACKLOG #8725): named while the engine serves the API hop over TLS. On the
+> plaintext upstream hop the floor governs nothing, and that hop has its own entry above.
+- **What you lose:** a client may negotiate TLS 1.2. A hybrid post-quantum key exchange is defined
+  only for TLS 1.3, so a 1.2 session's recorded traffic stays open to a later quantum break of its
+  classical key exchange.
+- **When acceptable:** a client that cannot speak TLS 1.3 must reach the API, for example the
+  inbox `curl.exe` or Windows PowerShell on a Windows host whose TLS stack has no 1.3 client, or a
+  re-encrypting reverse proxy that cannot speak 1.3 to the engine.
+- **Compensating controls:** none in the engine. The 1.2 suites stay limited to the approved
+  forward-secret AEAD set (`[api].tls_ciphers`).
+- **Reversible:** yes. Delete the line, or set it to `"1.3"`, and restart.
 
 ### `[api].expose_docs = true` — the API schema is served with no sign-in
 > **Not conditional** (vault BACKLOG #2385). The documentation routes exist only while the switch is

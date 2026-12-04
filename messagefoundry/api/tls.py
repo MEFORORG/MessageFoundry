@@ -4,7 +4,7 @@
 
 Builds the ``ssl.SSLContext`` uvicorn terminates the engine API + ``/ws/stats`` WebSocket with, from the
 ``[api]`` ``tls_*`` settings. Pure stdlib ``ssl`` — no FastAPI/uvicorn import — so it is unit-testable in
-isolation. The ``tls_min_version`` floor (NIST SP 800-52r2: 1.2+) is enforced via
+isolation. The ``tls_min_version`` floor (default 1.3; 1.2 selectable) is enforced via
 ``SSLContext.minimum_version``; an encrypted key's passphrase comes from ``MEFOR_API_TLS_KEY_PASSWORD``.
 """
 
