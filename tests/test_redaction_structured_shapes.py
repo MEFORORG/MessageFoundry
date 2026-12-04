@@ -603,8 +603,9 @@ def _cpu_ratio(
     pass still lands on one arm only. A windows-2025 run (47175028020) read a linear shape at
     26.2x against the line of 24: over three passes the large arm's mean was 0.375 s a call and
     its least pass 0.109 s, and the small arm's mean was 0.0143 s a call, 0.1146 s over the eight
-    calls of a pass. The junit record holds no per-pass figures, so it cannot say whether one pass took the
-    whole 1.0 s excess or two passes took about half each, nor what charged it; a Windows thread
+    calls of a pass. The junit record holds no per-pass figures, so it cannot say whether one
+    pass took the whole 1.0 s excess or two passes took about half each, nor what charged it; a
+    Windows thread
     clock is charged by the tick, and on a VM it can be charged time the host took away. A pass
     ratio pairs two runs that sit next to each other in time, and the median sets aside a burst on
     fewer than half the passes: both splits of that run, as long as they land on at most two of
@@ -766,11 +767,12 @@ def test_the_growth_check_fails_a_quadratic_pass(
     """Control: the growth check above must fail :func:`_with_a_quadratic_pass`, or its passes
     prove nothing. It asserts exactly the negation of that test's pass condition, on the same
     instrument, at ``min_passes=1`` rather than :data:`_MIN_PASSES`, because one run of this
-    subject's large input is about a second of CPU. The floor can still add a pass: eight small
-    calls can fall short of it. In the runs the growth test's docstring describes it read 48x to
-    65x, and 50x to 71x under the unsized draft. **At one or two passes the median is the pass
-    ratio or the mean of two**, so this shows the bound rejects the added work, not how the median
-    over :data:`_MIN_PASSES` behaves; the stand-in-clock tests below pin that arithmetic."""
+    subject's large input is about a second of CPU. The small run is sized to about the large
+    one's time, so one pass meets the floor. In the runs the growth test's docstring describes it
+    read 48x to 65x, and 50x to 71x under the unsized draft. **At one pass the median is that pass's
+    ratio, and at two it is the lower of the two** (``_Reading.ratio``), so this shows the bound
+    rejects the added work, not how the median over :data:`_MIN_PASSES` behaves; the stand-in-clock
+    tests below pin that arithmetic."""
     reading = _growth(_with_a_quadratic_pass, _YARDSTICK_SHAPE, min_passes=1)
     _record(record_property, reading, _MAX_GROWTH, over=True, unit="growth_8x")
     assert reading.ratio >= _MAX_GROWTH, (
@@ -897,8 +899,8 @@ def _spin(seconds: float) -> None:
 def test_a_reading_keeps_its_least_pass_and_its_mean() -> None:
     """:func:`_cpu_ratio`'s ``top_least`` is the top arm's least pass, ``top`` and ``bottom`` stay
     on the mean, and ``ratio`` is the median pass ratio. The top arm's first call spends 0.5 s and
-    the others 0.05 s, so over three passes the mean is about 0.2 s and the least about 0.05 s. Every bottom call spends at
-    least 0.1 s, so its mean is at least 0.1 s, and at about 0.1 s it sits under the top arm's mean
+    the others 0.05 s, so over three passes the mean is about 0.2 s and the least about 0.05 s.
+    Every bottom call spends at least 0.1 s, so its mean is at least 0.1 s, and at about 0.1 s it sits under the top arm's mean
     of about 0.2 s. That bounds ``bottom``; with a bottom arm of one cost a pass, it cannot tell the
     mean from the least."""
     costs = iter([0.5])
@@ -994,9 +996,9 @@ def test_a_run_that_read_zero_is_not_read_as_free() -> None:
     assert zeros.ratio == pytest.approx(4.0), zeros
     one = _stand_in_reading([0.0, 0.2, 0.2, 0.2, 0.2], [0.05] * 5, bottom_span=1)
     assert one.ratio == pytest.approx(4.0), one
-    small_zeros = _stand_in_reading([0.2] * 5, [0.1, 0.1, 0.0, 0.0, 0.0], bottom_span=1)
+    small_zeros = _stand_in_reading([0.2] * 5, [0.15, 0.15, 0.0, 0.0, 0.0], bottom_span=1)
     assert small_zeros.ratio == math.inf, small_zeros
-    unread = _stand_in_reading([0.0, 0.0, 0.0, 0.5], [0.05] * 4, bottom_span=1)
+    unread = _stand_in_reading([0.0, 0.0, 0.0, 0.5], [0.06] * 4, bottom_span=1)
     assert math.isnan(unread.top_least), unread
 
 
