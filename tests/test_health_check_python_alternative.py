@@ -68,8 +68,11 @@ def _installer_check() -> str:
 def test_every_copy_is_the_same_check() -> None:
     copies = {_normalize(c) for c in [*_doc_checks(), _installer_check()]}
     assert len(copies) == 1, copies
+    # _CODE_RE stops at the first double quote, so read the check's whole statement: it must end at
+    # that closing quote, or a double quote inside the code (which PowerShell 5.1 mangles inside a
+    # native argument) would leave a shortened match the comparison above still passes.
     (code,) = copies
-    assert '"' not in code, "a double quote is mangled inside a native argument by PowerShell 5.1"
+    assert code.endswith(".read().decode())"), code
 
 
 @pytest.fixture

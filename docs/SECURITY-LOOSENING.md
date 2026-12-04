@@ -1527,17 +1527,19 @@ count is above `0` (vault BACKLOG #2613).
 > **Conditional** (BACKLOG #8725): named while the engine serves the API hop over TLS. On the
 > plaintext upstream hop the floor governs nothing, and that hop has its own entry above.
 - **What you lose:** a client may negotiate TLS 1.2. At TLS 1.3 the API context negotiates a
-  hybrid post-quantum key exchange with a client that offers one: on Python 3.14 with OpenSSL 3.5
-  through OpenSSL's default group list, which holds `X25519MLKEM768`, and once Python 3.15 lets the
-  engine pin `APPROVED_KEX_GROUPS`, through that list. [PHI.md](PHI.md) §4 has the measured groups;
-  an OpenSSL older than 3.5 has no hybrid group in its default. A hybrid is defined only for TLS 1.3,
+  hybrid post-quantum key exchange with a client that offers a hybrid it holds: on Python 3.14 with
+  OpenSSL 3.5 that is only `X25519MLKEM768`, from OpenSSL's default group list, so a client offering
+  only the CNSA hybrid `SecP384r1MLKEM1024` gets none; once Python 3.15 lets the engine pin
+  `APPROVED_KEX_GROUPS`, it is either hybrid in that list. [PHI.md](PHI.md) §4 has the measured
+  groups; an OpenSSL older than 3.5 has no hybrid group in its default. A hybrid is defined only for TLS 1.3,
   so a 1.2 session never gets one, and its recorded traffic stays open to a later quantum break of
   its classical key exchange.
 - **When acceptable:** a client that cannot speak TLS 1.3 must reach the API, for example the
   inbox `curl.exe` or Windows PowerShell on a Windows host whose TLS stack has no 1.3 client, or a
   re-encrypting reverse proxy that cannot speak 1.3 to the engine.
-- **Compensating controls:** none in the engine. The 1.2 suites stay limited to the approved
-  forward-secret AEAD set (`[api].tls_ciphers`).
+- **Compensating controls:** none for the lost hybrid key exchange. The 1.2 suites stay limited to
+  the approved forward-secret AEAD set (`[api].tls_ciphers`), which keeps the 1.2 session
+  forward-secret against a classical attacker but not against a later quantum break.
 - **Reversible:** yes. Delete the line, or set it to `"1.3"`, and restart.
 
 ### `[api].expose_docs = true` — the API schema is served with no sign-in
