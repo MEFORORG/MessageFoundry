@@ -178,3 +178,58 @@ it the notifier, or the logging sink when no notifier is configured.
   audit-row sentence read "records every process's own reading", corrected the same day.
 - **Best effort.** A sink that raises is logged and never masks the finding, the audit row or the
   refusal.
+
+## Amendment B (2026-12-01): the connector-secret token's grants on the store's paths can refuse
+
+Vault BACKLOG #4851. Status unchanged: Proposed. The Lander decided the change under the owner's
+delegation of 2026-12-01 (US Central), after an adversarial review; the question asked and the
+owner's answer are in decision record d20261202T053010258-eb19bb. That is a delegated decision,
+not an owner ruling. It tightens: it refuses a grant the owner's 2026-10-04 line *"Everything else
+warns, alerts and audits."* puts in the warning class. The operator-facing statement is
+[SECURITY.md](../SECURITY.md#each-backend-hops-least-privilege-the-engine-probes-the-store-vault-and-ldap);
+this amendment records the decision.
+
+- **The connector-secret token's grants on the store's paths can refuse.** The check is one way:
+  the connector-secret token is asked about the paths the store hop calls
+  (`privilege_probes._store_paths`), and `privilege_check.vault_admin_paths` adds those keys'
+  control and export paths; the store token is never asked about the connector-secret paths. It
+  runs only when the two Vault addresses compare equal under `privilege_probes._same_vault`, which
+  ignores the case of the scheme and host and a trailing slash and resolves nothing, so two names
+  for one server read as two and the store's paths go unasked. `privilege_check.vault_hop` judges
+  a grant found on such a path (`reading.other_paths`). On a Transit key's own path, only the
+  grants that create, rewrite or delete the key refuse, and any other grant there warns. On any
+  other such path, any grant but read or list refuses, so a capability string nobody recognises
+  fails closed. The example is a connector-secret token holding update on the store hop's Transit
+  decrypt path: it now refuses a start under `enforce`, unless
+  `[security].allow_over_granted_vault_token` accepts it (audited), as the gravest grants do. It
+  still only warns in at least these cases: read or list on such a path; a path the other hop
+  calls when both hops hold this same token, which the shared-token check reports; and a non-key
+  grant while whether the other hop holds this same token is unknown. Unknown means either reading
+  carries no token reference (`privilege_check.vault_hops`), at least when a token is unset, a
+  client could not be built, or a probe raised or could not start its thread.
+- **Serve still waits for each probe to finish.** The probes now run side by side, each on a
+  thread of its own off the event loop. A start cancelled while one runs does not wait on its
+  thread, which runs on and may go on calling Vault with the token until the probe ends. A limit on the whole wait, after which a probe still running would read as a timeout and
+  only warn, was considered and declined: decided by the Lander under the owner's delegation of
+  2026-11-29, decision record d20261202T202356290-48e563, which supersedes the probe-wait half of
+  d20261202T053010258-eb19bb. Such a limit would have turned a probe slow for a reason the Decision
+  does not excuse, a code defect or a hung read of the token file among them, into a warning, and
+  a slow probe on a token holding root into a pass under `enforce`. So, as before this amendment,
+  the preflight's own clock never turns a probe into a reading; a request the Vault client's
+  timeout ends still reads as a timeout, which only warns. So declining the limit does not stop a
+  token holding root from starting under `enforce` when the client's timeout ends its probe. Only the Vault client's own per-request
+  timeouts end a request, as they do for the store open, and they do not end everything: at least
+  a reply that trickles in, or a hung read of the token file holds the start for as long as it
+  lasts. A name lookup the resolver gives up on is a network failure, which only warns.
+
+The same PR also added to the refusing set this ADR's Decision lists, at least the grants that
+create, rewrite or delete the hop's own Transit key, more Transit key administration paths and more
+administrative paths. They were judged to fit the ruling's *"Root policy, admin paths and Transit
+key control"*; `privilege_check.VAULT_REFUSING_CLASS` states the class once. The Decision's
+warning-class example *"an extra capability on a path the engine calls"* no longer covers a grant
+that creates, rewrites or deletes the hop's own Transit key: that grant refuses.
+
+Undo for the cross-hop refusal: judge the non-key cross-hop grant as a warning. Before this amendment the
+connector-secret token was never asked about the store hop's paths, so the undo makes a new warning
+rather than restoring an earlier state, and leaves the unknown-sharing downgrade with nothing to
+soften.

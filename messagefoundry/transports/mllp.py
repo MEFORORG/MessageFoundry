@@ -422,8 +422,8 @@ def _outgoing_control_id(payload: str) -> str | None:
 
 # --- posture-keyed cleartext-hop refusal (#200, ADR 0092) --------------------------------------
 #
-# The raw-TCP / DIMSE / plain-FTP outbound transports carry PHI over a hop with NO TLS (mllp/dicom when
-# tls is off) or no TLS option at all (tcp/x12/anonymous-ftp). Off-loopback that is cleartext PHI on the
+# The raw-TCP / DIMSE / plain-FTP outbound transports carry PHI over a hop with NO TLS (mllp/dicom/tcp/x12
+# when tls is off) or no TLS option at all (anonymous-ftp). Off-loopback that is cleartext PHI on the
 # wire, and it was UNGUARDED before #200. `InsecureHopGuard` consumes the ONE pure authority
 # (`config.tls_policy.insecure_hop_disposition`) so every raw transport decides identically — refuse a
 # production-PHI cleartext hop, warn on a non-production PHI hop, allow a loopback / synthetic /
@@ -713,6 +713,7 @@ def _mllp_ssl_context(
     trust_anchor_policy: TrustAnchorPolicy | None = None,
     name: str = "",
     listener_family: str = "MLLP listener",
+    destination_family: str = "MLLP destination",
     on_client_ca: Callable[[str], None] | None = None,
 ) -> ssl.SSLContext | None:
     """Build the per-connection MLLP ``SSLContext`` (WP-13b, ADR 0002), or ``None`` when ``tls`` is off.
@@ -743,7 +744,8 @@ def _mllp_ssl_context(
     refusal does. Not every refusal names it yet: at least a certificate or key load failure here,
     the DICOM listener's labels and the DICOM destination's pin refusal do not.
     ``listener_family`` names the listener in those labels: the inbound HTTP listener builds its
-    context here too, and passes its own.
+    context here too, and passes its own. ``destination_family`` names the outbound the same way:
+    the raw-TCP and X12 destinations build their client context here too (BACKLOG #311).
 
     ``on_client_ca`` (inbound mTLS only) is called once with the exact ``cadata`` text the context
     loaded as its client trust store. The inbound HTTP listener passes it to index which loaded CA
@@ -760,7 +762,7 @@ def _mllp_ssl_context(
     refuse_an_unread_ca_pin(
         s,
         inbound=server,
-        connector=_tls_label(listener_family if server else "MLLP destination", name),
+        connector=_tls_label(listener_family if server else destination_family, name),
     )
     if not tls:
         return None
@@ -819,7 +821,7 @@ def _mllp_ssl_context(
     verify = bool_setting(s, "tls_verify", default=True)
     if not verify and not weakened_tls_escape_permitted_here():
         raise ValueError(
-            f"{_tls_label('MLLP destination', name)}: tls_verify=false disables server-certificate "
+            f"{_tls_label(destination_family, name)}: tls_verify=false disables server-certificate "
             "verification (MITM risk). Use a trusted CA (tls_ca_file), or set "
             f"{INSECURE_TLS_ESCAPE_ENV}=1 on an instance at "
             "[security].enforcement = warn to allow it on a trusted-network bind (the escape has no "
@@ -843,12 +845,13 @@ def _mllp_ssl_context(
         ctx.check_hostname = bool_setting(s, "tls_check_hostname", default=True)
         if not ctx.check_hostname:  # ASVS 12.3.2: a recorded loosening, never a silent one
             warn_hostname_check_off(
-                connector="MLLP destination", name=name, host=str(s.get("host", "127.0.0.1"))
+                connector=destination_family, name=name, host=str(s.get("host", "127.0.0.1"))
             )
     else:
         logger.warning(
-            "MLLP-over-TLS certificate verification is DISABLED (tls_verify=false, permitted by %s "
+            "%s TLS certificate verification is DISABLED (tls_verify=false, permitted by %s "
             "at [security].enforcement = warn).",
+            destination_family,
             INSECURE_TLS_ESCAPE_ENV,
         )
         ctx.check_hostname = False
@@ -859,7 +862,7 @@ def _mllp_ssl_context(
     # See the listener above: narrow first (ADR 0188), assert second, both visible here. The pair runs
     # on the tls_verify=false path too -- a hop that skips certificate verification still negotiates a
     # suite, and an operator who narrowed this connection meant that hop as much as any other.
-    destination = _tls_label("MLLP destination", name)
+    destination = _tls_label(destination_family, name)
     apply_connection_tls_ciphers(ctx, s, connector=destination)  # opt-in per-hop suite list
     harden_cipher_suites(ctx, connector=destination)  # assert forward secrecy (ASVS 12.1.2)
     if verify:  # skip the tls_verify=false / CERT_NONE path — nothing to validate (ASVS 12.1.4)
@@ -929,6 +932,31 @@ def check_mllp_frame(settings: Mapping[str, Any], payload: str, *, rewrite: bool
     raw_separators = bool(settings.get("hl7_raw_separators", False))
     body = _rewrite_for_wire(payload, encoding_characters, raw_separators) if rewrite else payload
     check_frame_bytes(MLLP_CODEC, body, settings.get("encoding", "utf-8"), transport="MLLP")
+
+
+def raw_cleartext_guard(
+    config: Destination, *, host: str, port: int, transport: str, description: str
+) -> InsecureHopGuard:
+    """The cleartext guard of a raw-TCP or X12 destination with ``tls`` off (BACKLOG #311), its
+    construction gate run: it refuses the hop off-loopback unless the connection is attested or
+    declares ``cleartext_accepted``, as :class:`MLLPDestination`'s does. ``transport`` names the
+    guard's cell, such as ``"TCP"``. With ``tls`` on the destination builds its context with
+    :func:`_mllp_ssl_context` and captures the revocation guard in its own ``__init__``, where
+    ``tests/test_revocation_guard_census.py`` reads it."""
+    cleartext = InsecureHopGuard.capture(
+        host=host,
+        port=port,
+        cell=f"{transport} outbound",
+        description=description,
+        attested=config.tls_hop_attested,
+        attested_reason=config.tls_hop_attested_reason,
+        # ADR 0153: TRANSITIONAL since BACKLOG #311 gave this connector tls=true, as on MLLP.
+        cleartext_accepted=config.cleartext_accepted,
+        cleartext_reason=config.cleartext_reason,
+        connection=config.name,
+    )
+    cleartext.enforce_construction()
+    return cleartext
 
 
 class MLLPDestination(DestinationConnector):
@@ -1652,8 +1680,8 @@ class MLLPDestination(DestinationConnector):
         # Without it the engine fell back to an unencrypted protocol on a hop its own configuration
         # says is encrypted (ASVS 12.3.1), and — the half an operator feels — a broken certificate,
         # CA or hostname passed a green connection test and then failed every delivery. The DICOM
-        # SCU already works this way, associating its C-ECHO through the same tls_args as a C-STORE;
-        # TCP and X12 pass nothing because neither can speak TLS in any configuration.
+        # SCU already works this way, associating its C-ECHO through the same tls_args as a C-STORE,
+        # and so do the TCP and X12 destinations since they speak TLS (BACKLOG #311).
         await probe_tcp_reachable(
             self.host, self.port, self.connect_timeout, "MLLP", ssl_context=self._ssl
         )

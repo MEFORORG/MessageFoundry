@@ -418,11 +418,20 @@ async def test_a_queued_call_is_cancelled_at_shutdown_and_never_runs() -> None:
     assert ran == []
 
 
+async def _cancel_this_stop() -> None:
+    """A cancel of the stopping task itself. A bare ``raise CancelledError`` with no cancel of the
+    task is a leaked cancel, which Engine.stop reads as a step failure (BACKLOG #8190)."""
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel()
+    await asyncio.sleep(0)
+
+
 class _CancelledDrain:
     """An alert sink whose state drain is cancelled, so the stop runs on as a cancelled stop."""
 
     async def drain_state(self, timeout: float) -> None:
-        raise asyncio.CancelledError
+        await _cancel_this_stop()
 
 
 async def test_a_cancelled_stop_logs_no_still_running_warning(
@@ -451,6 +460,8 @@ async def test_the_lease_is_released_when_the_store_close_raises(
 
     async def close() -> None:
         await real_close()
+        if raised is asyncio.CancelledError:
+            await _cancel_this_stop()
         raise raised
 
     monkeypatch.setattr(eng.store, "close", close)
@@ -524,7 +535,7 @@ async def test_a_join_that_raises_still_ends_the_wait() -> None:
     assert await asyncio.wait_for(shutdown_transit_pools(None), 3.0) is False
 
 
-class _FailingBackupRunner:
+class _FailingStop:
     async def stop(self) -> None:
         raise RuntimeError("synthetic stop step failure")
 
@@ -533,17 +544,33 @@ async def test_a_stop_that_raises_before_the_close_keeps_the_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Item 1: a stop that raises before it reaches the store's close keeps the lease, since the
-    store and the graph may still use the pools; a later stop that reaches the close releases it."""
+    store and the graph may still use the pools; a later stop that reaches the close releases it.
+    Since BACKLOG #8190 the cases that end the stop before the close include at least a failed
+    graph stop, the one this test builds; Engine.stop's docstring lists the others."""
     monkeypatch.setattr(row_seal, "_leases", 0)
     eng = await _engine(tmp_path / "e.db")
     pool = row_seal._transit_pool()
-    eng._backup_runner = _FailingBackupRunner()
+    eng._registry_runner = _FailingStop()
     with pytest.raises(RuntimeError, match="synthetic stop step failure"):
         await eng.stop()
     assert row_seal._leases == 1
     assert row_seal._transit_pool() is pool, "the early raise detached pools still in use"
-    eng._backup_runner = None
+    eng._registry_runner = None
     await eng.stop()
+    assert row_seal._leases == 0
+
+
+async def test_a_failed_step_before_the_graph_stop_still_releases_the_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #8190: a step that fails without leaving the graph live no longer ends the stop,
+    so the store closes and the lease is released."""
+    monkeypatch.setattr(row_seal, "_leases", 0)
+    eng = await _engine(tmp_path / "b.db")
+    row_seal._transit_pool()
+    eng._backup_runner = _FailingStop()
+    with pytest.raises(RuntimeError, match="synthetic stop step failure"):
+        await eng.stop()
     assert row_seal._leases == 0
 
 

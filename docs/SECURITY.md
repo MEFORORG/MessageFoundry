@@ -1019,7 +1019,8 @@ caller's address and the first 12 characters of the id, and nothing else: an unk
 another account's id get the same answer and the same row. The console takes the id as plain
 text, so an id that is not lower-case hex is recorded as `malformed` rather than copied. The
 write is soft: if the audit log refuses it, the answer still stands and the loss is logged at
-ERROR, so the row is the record of a miss only while the audit log accepts writes.
+ERROR, so the row is the record of a miss only while the audit log accepts writes. How a sign-out
+answers for a session owed a revoke is stated once, under BACKLOG #8289 below.
 
 **A session revoke that follows a committed change is retried, and a miss is audited (vault BACKLOG
 #3023).** At least a password change or reset, an MFA reset, a disable, a role, channel-scope or
@@ -1147,9 +1148,9 @@ backend hops that present a static credential or none (the *Delegated identity* 
 | Store, SQL Server | the `[store]` login: the service account under `auth = "integrated"`, else `[store].username` | `db_datareader` + `db_datawriter`, plus `db_ddladmin` only under `schema_management = "auto"`; under `key_provider = "host"`, the login that runs `provision-admin` needs more, at least what [DEPLOY-SERVER-DB.md §1.1](DEPLOY-SERVER-DB.md#11-integrated-gmsa-authentication--sql-server-worked-example-99) names; `UPDATE` and `DELETE` denied on `audit_log`; no server role | **Yes**, at every start and by `check-privileges`; an over-grant refuses start under `enforce` |
 | Store, PostgreSQL | `[store].username` | a `LOGIN` role with no attributes: `CONNECT`, `USAGE` on the store schema and row grants, only `INSERT` and `SELECT` on `audit_log`; it owns that schema only under `auto` | **Yes**, at every start and by `check-privileges`; an over-grant refuses start under `enforce` |
 | Store, SQLite | the service account | only that account may read and write the `.db` file and its `-wal`/`-shm` sidecars | No: reported **not applicable**; the filesystem ACL governs it |
-| Vault, store key provider | the token in `MEFOR_STORE_VAULT_TOKEN` | `read` on `transit/keys/<KEK>` and `update` on `transit/decrypt/<KEK>`; plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.store`); the root policy or an administrative grant refuses start under `enforce`, anything else warns |
-| Vault, Transit cipher | the token in `MEFOR_STORE_VAULT_TOKEN` | `read` on the data and audit keys under `transit/keys/`; `update` on `transit/encrypt/` and `transit/decrypt/` for the data key and `transit/hmac/` and `transit/verify/` for the audit key (the verify grant is for the row seals of ADR 0217); plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.store`); the root policy or an administrative grant refuses start under `enforce`, anything else warns |
-| Vault, connector secrets | the token in `MEFOR_SECRETS_VAULT_TOKEN` | `read` on the KV v2 data path of each `*_secret` reference, and nothing else; plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.secrets`); the root policy or an administrative grant refuses start under `enforce`, anything else warns |
+| Vault, store key provider | the token in `MEFOR_STORE_VAULT_TOKEN` | `read` on `transit/keys/<KEK>` and `update` on `transit/decrypt/<KEK>`; plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.store`); a refusing-class grant (listed below) refuses start under `enforce`, a warning-class one warns |
+| Vault, Transit cipher | the token in `MEFOR_STORE_VAULT_TOKEN` | `read` on the data and audit keys under `transit/keys/`; `update` on `transit/encrypt/` and `transit/decrypt/` for the data key and `transit/hmac/` and `transit/verify/` for the audit key (the verify grant is for the row seals of ADR 0217); plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.store`); a refusing-class grant (listed below) refuses start under `enforce`, a warning-class one warns |
+| Vault, connector secrets | the token in `MEFOR_SECRETS_VAULT_TOKEN` | `read` on the KV v2 data path of each `*_secret` reference, and nothing else; plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.secrets`); a refusing-class grant (listed below) refuses start under `enforce`, a warning-class one warns |
 | LDAP (AD) | `[auth].ad_bind_dn` | read and search on the user and group search bases; no write and no administrative group | **Partly**, by `check-privileges`: identity and administrative groups; delegated ACLs not read; never gates a start |
 | SMTP (alerts) | `[alerts].email_username`, or no AUTH account | send as `[alerts].email_from` only | No: printed, not probed |
 | IdP (OIDC) | `[auth].oidc_client_id` at `[auth].oidc_issuer` | a confidential client allowed the configured `oidc_scopes` only; no directory or admin API permission | No: printed, not probed |
@@ -1174,10 +1175,35 @@ The administrative paths it is asked about are at least these:
 - two policy writes under a placeholder name, `sys/policies/acl/` and the older `sys/policy/`;
 - the same two writes for each policy the token carries, which catches a policy that may rewrite
   itself;
-- two identity-group paths that can attach a policy, `identity/group` and `identity/group/name/`;
-- a secrets mount (`sys/mounts/`), an auth method (`sys/auth/`) and `auth/token/create`;
+- two identity-group paths that can attach a policy, `identity/group` and `identity/group/name/`,
+  and three identity-entity paths that can too, `identity/entity`, `identity/entity/name/` and
+  `identity/entity-alias`;
+- a secrets mount (`sys/mounts/`), an auth method (`sys/auth/`), `auth/token/create`, a token role
+  (`auth/token/roles/`) and a plugin registration (`sys/plugins/catalog/`);
+- an audit device (`sys/audit/`), `sys/seal`, raw storage (`sys/raw/`), and the root-token
+  generation and rekey endpoints (`sys/generate-root/attempt`, `sys/rekey/init`). Vault serves
+  those two without a token (`disable_unauthed_rekey_endpoints` closes only the rekey one to
+  unauthenticated callers), so a token clean there does not mean nobody can start one;
 - for each Transit key the engine uses, its `config` (which can make the key exportable), `rotate`,
-  `export` and `backup` paths.
+  `trim`, `import`, `import_version`, `export` (every version, and one version), BYOK export,
+  `backup`, and `restore` with and without the key's name;
+- when the connector-secret token talks to the same Vault address as the store (read as written,
+  so two spellings of one server read as two), every path the store hop calls, and its keys' paths
+  above. The store key's own path is judged by the Transit-key rule in the next paragraph. On any
+  other path the store hop calls, which uses the key (such as `update` on
+  `transit/decrypt/<KEK>`), every grant but `read` and `list` is in the refusing class, and those
+  two warn. A token shared by both hops is judged as the shared-token rule above says instead.
+  When either hop's reading names no token, whether the two share one is unknown. At least these
+  leave it unnamed: an unset token, a client that could not be built, and a probe that raised or
+  could not start its thread; most other probe failures keep it. Then a refusing-class grant on a
+  path the store hop calls, other than the key's own, only warns, and the hop says why and is
+  marked partial: shared, it would only warn. Under `enforce` the start is still refused when the
+  store hop's own failure is not one the excused list below names (a network failure, a timeout
+  or a 403).
+
+On a Transit key's own path a `create`, `update`, `patch`, `delete`, `sudo` or `root` grant creates,
+rewrites or deletes the key, and is in the refusing class. Any other grant there that the engine
+does not need, such as `list`, only warns.
 
 Grants on other paths the engine does not call are not read, so a clean token still needs its policy
 read by hand.
@@ -1253,9 +1279,13 @@ uses with the probe `check-privileges` runs. It builds its client with the provi
 constructor and reads the token from the same variable or secrets-directory file the provider reads,
 at that moment. The over-grants above fall in two classes:
 
-- **The refusing class:** the `root` policy, and any grant on an administrative path the probe asks
-  about, which includes a write of the token's own policies and a Transit key's `config`, `rotate`,
-  `export` and `backup`. Under the shipped `enforcement = enforce` such a token **refuses to start**.
+- **The refusing class:** the `root` policy, any grant on an administrative path the probe asks
+  about (the list above, which includes a write of the token's own policies and each Transit key's
+  control, export, backup and restore paths; on a path the store hop calls, only the grants that
+  list names), a grant that creates, rewrites or deletes a Transit key, and any grant but `read` or
+  `list` on a path that uses the store hop's key. That last grant only warns when either hop's
+  reading names no token, as the list above says. Under the shipped
+  `enforcement = enforce` such a token **refuses to start**.
   The audited opt-out is `[security].allow_over_granted_vault_token = true`: it logs an `AUDIT:`
   line, marks the `vault_privilege_preflight` audit row `over_grant_accepted`, and is named on
   `GET /security/posture`.
@@ -1270,6 +1300,21 @@ least a code defect such as a `TypeError` after an hvac change, an engine refusa
 token variable, another Vault error status, and an answer that names no capabilities for a path.
 Under `enforce` such a failure **refuses to start**, the audit row names it under `unexcused`, and
 the opt-out does not lift it.
+
+The probes run side by side, and `serve` waits for each one to finish; the preflight never turns a
+probe into a timeout by itself. A limit on the whole wait was considered and declined (ADR 0216,
+Amendment B). Only the Vault client's own per-request timeouts end a request, as they do for the
+store open, and they do not end everything: at least a reply that trickles in, or a hung read of
+the token file holds the start, before any listener binds, for as long as it lasts. A name lookup
+the resolver gives up on is a network failure, which only warns. If a start is cancelled while a probe runs, the start does not wait for it, but
+the probe's thread runs on and may go on calling Vault with the token until the probe ends. A
+token whose `auth/token/lookup-self` is denied (a 403, so only a warning) cannot name its own
+policies, so whether it can rewrite them is not asked; its hop says so. What the preflight read of
+each token is on `GET /security/posture`, under `vault_privilege`; a channel-scoped reader is shown each hop's state and counts, not its text. There, as in the audit
+row, the refusing reasons and the detail are cut to a length cap, and `refusing_count` keeps the
+true count, but nothing marks a reason or detail that was cut. A probe that cannot start its
+thread reads as not observed: it warns under `warn` and, being no network failure, timeout or 403,
+refuses under `enforce`.
 
 Under `enforcement = warn` nothing refuses. The probe's limits stay: it asks about exact paths only,
 so a wildcard grant such as `secret/data/*` would read clean, and a token made with `-no-default-policy` reads
@@ -3130,15 +3175,29 @@ failure. On an outbound it holds for a failure raised as a `TrustAnchorError`, a
 store-stopped CA check is; any other outbound start failure records its line and alerts each time. A
 refused-CA lane whose line a store fault replaced is no longer kept failed across a reload, so the
 next reload reads its CA again. An outbound checks its CA at a start only when it has no connector.
-An operator start of such a lane that was paused would leave it paused with its rows pending,
-because a resumed lane with no connector charges each row it claims an attempt, and a finite
-`max_attempts` would dead-letter it with nothing known against the CA.
+An operator start of such a lane that was paused would leave it paused with its rows pending.
 
-**That hold covers the operator control route only, and it ends at the lane's next start**, which
-at least an operator, a schedule or a rule can make. While a lane is held it sits in the paused
-set, which suppresses its buildup and stall pages. A lane that was not paused, such as one that failed at boot
-on the same fault, is not held: it would keep claiming with no connector, unless a restart paused
-it.
+**A lane the store stopped from building would charge no row an attempt, whichever door resumed it
+(vault BACKLOG #5147).** The rule is at the claim: while the lane has no connector and its line is a
+store fault, each row it claims goes back with its attempts and its place in the lane kept, due
+again after a delay that starts at 1 second and doubles each time it passes, to 60 seconds. Rows
+taken back before it passes share that deadline, and once a start builds the connector they may
+wait out the rest of it, up to 60 seconds, before they are sent. That delay is the engine's,
+not the lane's retry policy, and nothing is charged against it. It covers at least a lane that
+failed at boot on the fault and was never paused, a schedule's window open, an alert rule's restart,
+the calendar's resume and an operator start. A lane whose CA was checked and refused is not covered,
+nor is a lane a reload dropped from the graph, which no start can build; the rows of both are still
+charged as any connector-less lane's are. A start that builds the connector ends it.
+
+**The pause the operator route leaves a lane in ends at the lane's next start**, which at least an
+operator, a schedule or a rule can make. The route's start makes no pause of its own: it leaves a
+lane that was already paused, by `auto_start = false` or an earlier stop, as it was. Its restart's
+stop half pauses the lane before the check. While that hold lasts, the lane still pages its buildup
+and stall, as a lane held after a failed DR build does (vault BACKLOG #5148). An operator stop
+after it makes the pause the stop's, and the lane is then silent as any paused lane is; the route's
+restart, while the store still stops the check, holds the lane again and it keeps paging. A #122
+halt or a schedule's window close does not silence it either. A lane the DR run-profile parks is
+silent, as that park is by design.
 
 A connection test the store stopped would report `success: false` with one fixed line, and the row
 the route writes to `audit_log.detail` would carry that line and the same `reason`. The
@@ -3748,6 +3807,9 @@ with no page.
     `audit_write_failed` pages keyed `directory-sign-in:auth.ad_roles_resynced`, and the sign-in
     fails. An error there that is not a store refusal, such as a defect, also fails the sign-in,
     even when its row then lands on its own, and so does an error from writing the roles again.
+    That last case pages the same `audit_write_failed` key whatever the error was, a seal fault or
+    an unknown role included, although no row was refused on its own: the page means the roles may
+    have been written with no row, not only that a row was refused.
     In each of these cases the engine first tries to revoke the account's other sessions and sends
     the notice. The sign-in route raises `administrator_granted`, keyed `user:<username>`, with
     `granted_by` set to `<directory>` and `via` naming the route: `directory_sign_in_negotiate`
@@ -4207,6 +4269,64 @@ revoke outcomes are recorded where, the federated step-up's gap, and the Lander'
 that accepts this sign-out during a Vault transit Outage, are stated once, in the 2026-11-19
 amendment to the Outage row of
 [ADR 0217](adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md).
+
+**A stamped session whose revoke does not land resolves nothing in the engine process that asked
+(BACKLOG #8289).** The revokes covered are at least these. First, the stamped ones
+`AuthService._revoke_stamped_shielded` asks the store for: a stamp window's revoke of the hash a
+ceremony stamped, the revoke by the rotation or its lapse check on an Unverifiable answer, and
+`AuthService._revoke_rotated_shielded`'s revoke of a rotated session that is never handed back,
+after `verify_mfa`'s refused success write (BACKLOG #5782) or a raise or cancel between the
+rotation and its return in `AuthService._elevated_hash` or in `confirm_mfa_enrollment` (BACKLOG
+#8156). Second, the revoke after a lapse-check read, a load or a re-key in the rotation that the
+store or a Vault Transit Outage refused, when the ceremony's stamp window stamped that session's
+hash. Before each such revoke the engine records the hash in memory. The record
+stops refusing the token when that revoke, or the engine's own retry below, lands, or after one
+absolute session lifetime (`[auth].session_absolute_hours`), whichever comes first, so a refusal,
+any other exception and a cancel all leave it recorded. From then on that process resolves the
+token to no session without reading its row, and asks the store to revoke it again each time the
+token is presented, until that lands. This covers a re-auth whose stamp write committed and then
+raised while every later write was refused, and a clean stamp followed by a refused rotation step
+and a refused revoke; each otherwise left the old token live, stamped and unrotated.
+
+A rotation that re-keys a recorded hash carries the record to the new hash and hands back no
+token: it asks the store to revoke the new hash at once, and once more if that is refused, keeps
+the record on it unless one lands, and the ceremony answers that the session was lost. Its
+`auth.session_rotation_failed` row, of reason `revoke_owed`, says whether the revoke landed; it is
+written best effort, and a cancel that lands during the revoke propagates with no row. A re-auth
+then runs no BACKLOG #5900
+clear, and its `auth.reauth` row has `session_lost` true; that row's `ok` is the password verdict,
+so it is `true` there, and a reader counting granted elevations counts `ok` only where
+`session_lost` is false. A ceremony that writes success rows
+before its rotation has already written them, at least the passkey assertion's
+`auth.webauthn_verified` row and its login-success record.
+
+Other revokes are not covered, at least: the revoke after a refused rotation step on a session
+whose ceremony had no stamp window, or whose window stamped no hash; a load or re-key in the
+rotation that raises anything else, or is cancelled, after the lapse check, where the stamp window
+has closed and the hash is not recorded; the re-auth's own revoke of a
+rotated session it will not hand back after its clear or its `auth.reauth` row raises (BACKLOG
+#5900); the revoke of a row that fails its seal; the post-commit revokes of vault BACKLOG
+#3023; a revoke of a recorded hash that the store accepts after a rotation's re-key of that hash
+has committed, which matches no row, since the row has moved to the new hash, but the store reports
+no row count, so it can drop the record; when that drop runs before the rotation carries the record,
+the rotation hands back the new token, live and stamped, as before BACKLOG #8289; and a session
+minted before `[auth].session_absolute_hours` was lowered and the engine restarted, whose stored
+expiry can outlast the record, so once the record lapses its row resolves again unless a store
+revoke has landed. The record is
+process-local: a restart forgets it, and another process serving the API never saw it, so until the
+store revoke lands the row stays live there until at least its own timers end it. The store is
+asked again only when the session's row is loaded by its hash to resolve it, at least when the
+token is presented, and never by the session-list sign-out below, so in the process that holds the
+record too the row stays live in the store until then. A token nobody presents, such as a rotated
+session never handed back, is not asked again, though the account can still end its row by signing
+it out from its list. A retry the store accepts, when it is the one that drops the
+record, writes an `auth.session_owed_revoke_landed` row naming the session's first 12 characters,
+with no actor; it is soft, and the store does not say whether the revoke matched a live row, so the
+row records that the store accepted it. The account's own session list still shows such a session
+as active. A sign-out of it from that list reads the row as it stands: when the sign-out ends the
+row it answers that the session was revoked, writes `auth.session_revoked` and drops the record,
+not the miss row and the "Nothing was revoked" notice; when it ends nothing it is a miss as for any
+other id, asks no retry, and the record stays.
 
 **A directory step-up or enrolment leg refuses a present account that lost a role in the directory
 (BACKLOG #2240).** At least the code and passkey legs above, the two enrolment legs, the IdP
@@ -5286,12 +5406,43 @@ empty string, are refused by the store itself, which logs a WARNING and writes t
 key reads is refused too, as a cell the store's keys cannot open: a 423, with no store row or
 alert. The route tries to write its refusal row, and it is written only where the audit chain
 accepts it, for example on a store that was always keyless. On a store a key wrote and that is
-reopened with no key, the keyed audit chain refuses that row, so the only records are the
-route's rate-limited ERROR lines: the refusal and that it could not audit it. The store rate-limits its WARNING, alert and
-`integrity.preset_tag_failed` row for a repeated refusal, and the route rate-limits some of its
-refusal logs, including the failed-write ERROR. These limits are best effort and held in memory per
-engine process, and the AlertSink's per-subject re-alert cooldown applies on top, so the operator
-may see fewer notifications than refusals.
+reopened with no key, the keyed audit chain refuses that row, so the engine's only records of the
+cause are the route's rate-limited ERROR lines: the refusal and that it could not audit it. The
+API server's access log, where it is kept, also records the 423, without the cause. The store
+rate-limits its WARNING, alert and `integrity.preset_tag_failed` row for a repeated refusal, and
+the route rate-limits some of its refusal logs, including the failed-write ERROR. These limits are
+best effort and held in memory per engine process, and the AlertSink's per-subject re-alert
+cooldown applies on top, so the operator may see fewer notifications than refusals.
+
+Once every preset has opened, `GET /search/layered` scans the messages, and a cipher error the
+store raises there is a refusal, not a 500 (BACKLOG #5523). On a keyed store the scan leaves out,
+rather than raising, at least a message with a cell that fails its tag, is unmarked or is not text,
+one corrupt under an in-process key the store holds, and one refused only for a key or key version
+the store does not hold. So a 200 does not mean every scanned message opened. With
+`[store].allow_unmarked_ciphertext` set, an unmarked cell is scanned instead, with no audit row or
+alert. Without that setting,
+an unmarked cell is audited as `integrity.message_tag_failed` and raises the cipher's own alert. A
+failed tag and a non-text cell are audited so either way, as on any scan, and also raise the
+`integrity_drift` alert. A keyless store does not refuse a sealed message cell; it scans the
+ciphertext as text.
+
+A cipher error on which the key service gave no verdict answers 503 with `Retry-After`, logged at
+WARNING. Its causes include at least a `CipherUnavailableError`, a key-service outage, and a plain
+cipher error raised from an `OSError`, such as a TLS failure, or from an `hvac` error other than
+Vault's 400, such as a 403. Not every one clears on a retry: a refused certificate or a revoked
+policy stays until the key service is fixed. Any other cipher error
+answers 423, logged at ERROR; its causes include at least a Vault Transit 400 that is neither the
+value's tag nor a key version the store does not hold, which a value written outside the store can
+raise. Both log lines give the error's class and its cause's class only, never the error's text,
+and each is rate-limited to about one an hour per pair of those classes. The refusal itself writes
+no integrity row and raises no alert. The route tries to write its `preset.layered_search` refusal
+row for each, best effort as above, with `scan` where a preset id would be and the channel the
+presets named. Neither log line names the message. To find the cause, check the key service first,
+then run `messagefoundry cipher-audit` with the service's own key settings: it reads back,
+read-only, at least the sealed values its login can see in the store's cipher-covered tables, the
+messages table's among them, and reports the first failing row of each table column, never a
+value. That row may be one the scan leaves out. A key-service failure, or a 413 for an oversize
+cell, stops it without naming the row.
 
 **Roles and visibility.** `messages:view_raw` is **not** a superset of `messages:view_summary` —
 `Identity.has()` is a flat membership check. The built-in roles happen to grant them nested
@@ -6571,7 +6722,10 @@ residuals, at least a holder of the active audit key and a writer who lowers the
 to a genuine revocation of the same account. On a keyless audit chain no repeat is quiet.
 Any other revocation that ends nothing and changes no role, such as a scope, role, undetermined or
 unkeyed one, is quiet too. Two reconcilers that both read the audit chain before either writes its
-row both report. Two that both read the old roles do not, because the role write is a
+row both report. That read, where it is made at all, is made just before the revoke of a disabled
+or absent revocation that changed no role, one more read per such account, and the window runs
+from it until that revocation's own row lands, later when the row is refused in the revoke's
+transaction and written on its own. Two reconcilers that both read the old roles do not, because the role write is a
 compare-and-set on the roles it read (vault BACKLOG #3085): only the first counts the change, and
 the second, ending no session, is quiet. The exception is a write that raises and is applied
 again: when the retry finds the roles moved, it reads them back, and finding them as it would
@@ -6637,8 +6791,12 @@ commits in the revoke's own transaction, and a role revocation's `auth.ad_roles_
 the role write's (BACKLOG #3018 step 4). If either is refused there, the write is applied again
 without its row and the row is written on its own. A row refused that second time is lost, and a
 pass that completes pages `audit_write_failed` keyed `directory-reconciler:<action>`, once per
-action. A pass that raises part-way raises no such page, and its refused rows have only their
-ERROR lines. An error in either write or its row that is not a store refusal still ends the pass,
+action. A pass that raises part-way, as it does when a write raises again without its row, raises
+no such page, and its refused rows have only their ERROR lines. At least one lost row is never
+counted for that page: the `auth.no_enabled_administrator` row, written only when a demotion leaves
+no enabled Administrator. It is tried after the `no_enabled_administrator` alert, even if that alert
+failed; its loss is logged at ERROR and never ends the pass. An error in the role write or the revoke, or
+in either's row, that is not a store refusal still ends the pass,
 and that account gets no `ad_session_revoked` alert; a role change's `no_enabled_administrator`
 and `administrator_granted` alerts are raised before it. The error is raised only after that
 account's revoke has been tried, again without its row if the row raised. The revoke without its
@@ -6797,7 +6955,7 @@ unreachable. So is at least an operating-system error saying the network or host
 down or reset. Another network-class error can still read as a probe fault and page.
 **The cost:** while a fault repeats, that account's sessions are never revoked by the
 reconciler, so they run to the absolute cap. That cap is the only bound; the alert makes the gap
-visible and limits nothing. A pass with a fault marks no alert clear. When it resolves is stated once, in
+visible and limits nothing. A pass with a fault marks no clear of the breaker, the hold or the referral. When it resolves is stated once, in
 [CONFIGURATION.md](CONFIGURATION.md#when-the-reconcilers-alerts-resolve-themselves). Step-up
 refuses the account with outcome `probe_fault`.
 
@@ -6812,12 +6970,24 @@ revocation. A pass with any such refusal logs one ERROR naming the code and no a
 probe is refused, faulted or fails, at least one refused and none referred, the pass aborts as
 `directory_misconfigured`: it judges no account it asked about and revokes nothing, but it pages.
 Like the fault's, that alert has no inverse; an operator resolves it, and a pass with such a
-refusal marks no alert clear. A service-account bind the directory refuses with one of those codes
-takes the same path, as a malformed `ad_bind_dn` does. **The cost:** while the
+refusal marks no clear of the breaker, the hold or the referral. A service-account bind the directory refuses with one of those codes
+takes the same path, as a malformed `ad_bind_dn` does. One it refuses with invalidCredentials, as
+a wrong or expired service password or a locked service account does, reads as an outage, so it
+counts toward the lasting outage's page and each account's unreached window. On top of either,
+every pass that meets a refused service bind raises `ad_reconcile_aborted` with reason
+`directory_misconfigured` under a source of its own, `directory-reconciler-service-bind`, so one
+fault can page twice, and a suspend of the other page does not mute it. That alert can resolve
+itself, because a service bind can recover without a restart, as when a lockout ends. When it
+resolves, and where it never does, is stated once, in
+[CONFIGURATION.md](CONFIGURATION.md#when-the-reconcilers-alerts-resolve-themselves).
+Each probe still sends its own service bind, so a refused password is sent again for every
+account a pass probes, and each try with a wrong password counts toward the service account's
+lockout. **The cost:** while the
 refusal lasts, the refused accounts' sessions are never revoked by the reconciler, so they run to
 the absolute cap. Other result codes that are not an answer, such as busy or unavailable, are an
 outage. A second-factor step-up and a passkey assertion, which probe the directory before they
-grant, refuse the account with outcome `misconfigured`. At least two other step-up legs refuse it
+grant, refuse the account with outcome `misconfigured` for one of those codes, and as for an
+outage for a service bind refused with invalidCredentials. At least two other step-up legs refuse it
 as `directory_unavailable`, the reason each gives for any directory error: the password step-up, a
 live re-bind, and the federated step-up's directory lookup.
 
@@ -8371,6 +8541,21 @@ writes `alert_rules_withheld`. So do the console pages that read the rules throu
 with the viewer. Read the trail via `GET /audit` (`audit:read`). **Credentials, tokens, and PHI bodies
 are never logged** (only ids/counts land in `detail`).
 
+**Some local account writes commit their row in the write's own transaction (BACKLOG #2221).**
+`user.created` (with the account and its roles), `user.roles_changed`, `user.deleted` and
+`user.updated` (with a profile edit, or with a disable) commit with the write they record, so a
+store refusal of the row fails the request and leaves that write undone. A save that re-enables an
+account commits its `user.updated` row with the profile edit and the re-enable after it, in a
+transaction of its own, so the row can stand for a re-enable that then failed. A save that disables an account edits its profile first, in a
+transaction of its own with no row, so a failure before the disable commits, a refused
+`user.updated` row or a crash among them, can leave the profile edit in place with no row. The row
+does not prove the sessions ended: the revoke runs after it, and one given up on fails the request
+with the row in place. A disable refused because a racing removal left this the last enabled
+Administrator writes its row, with `disable_refused`, after the profile edit has committed. Not every local account write
+works this way: at least an administrator's password reset and MFA reset write `auth.password_reset`
+and `auth.mfa_reset` after the change has committed, so a refused row there leaves the change with
+no row.
+
 **A directory account's enrolment code writes five actions** (ADR 0207): `auth.enrolment_code_issued`
 under the issuing Administrator (`cli:<osuser>` from the host command),
 `auth.enrolment_code_revoked` under the Administrator who revoked the code, who need not be
@@ -8772,7 +8957,7 @@ onto keyless rows fails the verify, and is also reported as
 | Exit | Meaning |
 |---|---|
 | `0` | A clean walk, either with the key or, in a shell that holds no key, under settings that allow the store to run keyless. It covers at least one row, unless `--allow-empty` or an expected anchor of `0:` accepted an empty log (see exit `3`). |
-| `1` | The chain did not verify. It covers at least a broken chain, a mismatch with `--expected-anchor`, an expected row (`--expected-row`, `--expected-rows-file`) that is gone or whose hash differs, a chain checked with a key that is not the chain's, and a chain that names a key in a shell that holds no key and whose settings allow the store to run keyless. Those print a `FAIL` line that says which. A key, key-provider or database error that stops the check part way prints one too, such as a Transit outage or a row that is not UTF-8. That line names the error's class and its cause's class, never its text. It says the rest of the chain was not checked. Before vault BACKLOG #3054 these exited 1 or 2 with no `FAIL` line. An error the command does not classify still exits 1 with none. |
+| `1` | The chain did not verify. It covers at least a broken chain, a mismatch with `--expected-anchor`, an expected row (`--expected-row`, `--expected-rows-file`) that is gone or whose hash differs, a chain checked with a key that is not the chain's, and a chain that names a key in a shell that holds no key and whose settings allow the store to run keyless. Those print a `FAIL` line that says which. A key, key-provider or database error that stops the check part way prints one too, such as a Transit outage or a row that is not UTF-8. That line names the error's class and its cause's class, never its text. It says the rest of the chain was not checked. Before vault BACKLOG #3054 these exited 1 or 2 with no `FAIL` line. Under `key_provider = "host"`, the store id pin refusing the chain's first row itself also exits 1 with a `FAIL` line, which says the rest of the chain and any expected anchor or rows were not checked: at least when the row is not a genesis record, the walk refuses it, there is none at sequence number 1 while the log holds rows, it fails its MAC (its action included) under a key the host blob holds, or it names this store's id under a key the blob does not hold. Before vault BACKLOG #3411 these exited 2. An error the command does not classify still exits 1 with none. |
 | `2` | The command could not start. It covers at least an absent path, a zero-byte file, a file carrying no `audit_log` table, a path that is not a SQLite database at all, settings that cannot be read or fail validation (a `--service-config` path that is a directory or unreadable included, which exited 1 before vault BACKLOG #2725), a store key the settings name that cannot be resolved, a store key that is not base64 of 32 bytes (which exited 1 before vault BACKLOG #3054), an expected row the parser refuses as malformed (it passes a `vault:v` head unchecked, so a `vault:v` row or anchor with a valid count and a malformed head exits `1`, not `2`; the `_audit_head_shape` docstring in [`store/store.py`](../messagefoundry/store/store.py) states that cost), two expected rows giving one `seq` different hashes, or an `--expected-rows-file` that cannot be read, is not UTF-8, is over its bound or holds no pair (vault BACKLOG #2612), and an empty log in a shell that holds no key and whose settings require one. |
 | `3` | A clean walk over an **empty** log. |
 | `4` | The chain's first row names a key, this shell holds no key, and its settings do not allow the store to run keyless. No row was checked against its MAC. It prints a `NOT CHECKED` line. This is not a pass. |
@@ -8809,6 +8994,14 @@ out of band, verified in a shell that holds no key and whose settings require on
 store open refuses it, as the paragraph on that setup below says. A writer can cause it, so a 2
 from a job that ran clean before is worth the same look as a 1. A store-open error that quotes a
 row's text has that text cut from its line.
+
+Under `key_provider = "host"`, the store id pin also exits 2 when the chain's first row names a
+store id the host blob does not, or names none, and that row does not fail its MAC under a key the
+blob holds: the blob may be another store's, or the store may have been made under another key
+provider. Where the row names a key the blob does not hold, the pin cannot tell that from an altered
+row, so a writer who edits the row's text to name another key, and another store id or none, can
+still turn it into this 2. Read a 2 that names a store id like a 1 when the blob and the store are
+the ones the engine runs with.
 
 Exits 4 and 5 are each decided by a flag the store's verify sets only in a process that holds no
 key, so nothing a database holds can turn a verify run with the key into either (vault BACKLOG

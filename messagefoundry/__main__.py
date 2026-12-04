@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     from messagefoundry.config.tls_policy import HopPosture
     from messagefoundry.config.wiring import Registry
     from messagefoundry.pipeline.alert_sinks import NotifierAlertSink
+    from messagefoundry.pipeline.dr_backup import RestoreCleanupError, RestoreResult
     from messagefoundry.pipeline.security_notify import NoticeAuditSink, SecurityEventNotifier
     from messagefoundry.store.base import AdminStore, Store
     from messagefoundry.store.custody_host import MintedCustody
@@ -12979,13 +12980,15 @@ def _audit_verify(args: argparse.Namespace) -> int:
         _warn_on_an_unrevoked_store_hop(settings)  # serve's WARNING at warn (#2532)
         try:
             store = await _open_store_or_refuse(
-                open_store(
-                    settings.store,
-                    read_only=True,
-                    posture=posture,
-                    keyless_chain_refusal=keyless_opt_out_refusal(
-                        settings.store, settings.security
-                    ),
+                _genesis_refusal_as_broken_chain(
+                    open_store(
+                        settings.store,
+                        read_only=True,
+                        posture=posture,
+                        keyless_chain_refusal=keyless_opt_out_refusal(
+                            settings.store, settings.security
+                        ),
+                    )
                 )
             )
         except CipherError as exc:
@@ -13018,6 +13021,16 @@ def _audit_verify(args: argparse.Namespace) -> int:
 
     try:
         verdict = run_guarded(run())
+    except _AuditGenesisRefused as exc:
+        # EXIT 1 WITH A FAIL LINE (vault BACKLOG #3411 added item 20), where it was 2. The text is
+        # the engine's own refusal, which names no row's content and no key. The open stopped at
+        # row 1, so the line says nothing after it was checked.
+        print(
+            f"FAIL: audit chain broken at its first row, which the host key provider's store id "
+            f"pin refused ({exc}). The rest of the chain, and any expected anchor or rows, were "
+            "not checked"
+        )
+        return 1
     # #1916; #1780: a server database with no store; #2725: no key; #2532: a store hop the posture
     # refuses; #5000: the hop's own TLS settings the open refuses (`StoreTlsRefused` lists them).
     # Could not start, never the broken chain's 1.
@@ -14902,14 +14915,27 @@ def _restore(args: argparse.Namespace) -> int:
     refuses anything but a ``PASS``, then decrypts it and writes the store to ``--to``. A config-only
     archive carries no store, so ``--to`` refuses one, and ``--config-to`` alone writes its config
     bundle instead. **Never overwrites:** an existing destination is refused rather than clobbered.
-    PHI-safe output (paths, counts, fingerprints — never a body or key bytes)."""
+    It also refuses, before the store or bundle is placed, an archive older than
+    ``--max-age-days`` and one whose age is unknown or that says it was taken more than an hour
+    after this host's clock (``_ARCHIVE_CLOCK_SKEW_SECONDS``), unless
+    ``--allow-old-archive`` is given (BACKLOG #2614).
+    PHI-safe output (paths, counts, fingerprints — never a body or key bytes).
+
+    Exit 0 on a whole restore. A restore that completed but whose staging teardown left a file it
+    could neither remove nor empty still prints what it restored and the re-apply notice, then the
+    leftover, and exits 1, or 120 where the interpreter's exit flush of stdout fails
+    (BACKLOG #5097).
+    A refusal, a failure and an OS error exit 1; a store key or cipher that cannot be resolved
+    exits 2."""
     from messagefoundry.last_resort import run_guarded
     from messagefoundry.pipeline.dr_backup import (
         RESTORE_NEEDS_A_DESTINATION,
         BackupError,
+        RestoreCleanupError,
         join_before_checks,
         run_restore,
     )
+    from messagefoundry.redaction import safe_exc
 
     # Before the settings load, so a broken service config cannot hide this usage error.
     if args.to is None and args.config_to is None:
@@ -14940,6 +14966,11 @@ def _restore(args: argparse.Namespace) -> int:
                 max_age_seconds=None if args.allow_old_archive else args.max_age_days * 86400,
             )
         )
+    except RestoreCleanupError as exc:
+        # BACKLOG #5097: the restore is in place, so this is not "restore failed". What it restored
+        # and what to re-apply print as on success; the leftover follows, and the command exits 1,
+        # or 120 where the interpreter's exit flush of stdout fails.
+        return _report_restore_cleanup_failure(exc, as_json=args.json)
     except BackupError as exc:
         # BACKLOG #2614: the primitive states the age; the override is this command's to name.
         hint = ""
@@ -14955,12 +14986,62 @@ def _restore(args: argparse.Namespace) -> int:
         )
     except _key_unresolved() as exc:  # BACKLOG #3471: it reached the dispatch floor
         return _emit_key_unresolved(exc, as_json=args.json)
+    except OSError as exc:
+        # BACKLOG #5097: one the primitive does not translate, such as a --config-to directory
+        # it may not list, met before the staging starts. A refusal line naming the restore,
+        # rather than the dispatch floor's uncaught-exception line.
+        return _emit_error(f"restore failed (os): {safe_exc(exc)}", as_json=args.json)
 
+    if args.json:
+        _print_json(_restore_payload(result), compact=True)
+    else:
+        _print_restore_summary(result)
+    return 0
+
+
+def _report_restore_cleanup_failure(exc: RestoreCleanupError, *, as_json: bool) -> int:
+    """Report a restore that completed but whose staging teardown failed (BACKLOG #5097): what was
+    restored and what to re-apply, as on success, then the leftover as an error. Exit 1, because
+    the leftover needs the operator, or 120 where the interpreter's exit flush of stdout
+    fails; and never as "restore failed", because the restore did not."""
+    message = f"restore cleanup failed (cleanup): {exc}"
+    # The leftover names a directory that can hold decrypted data, and the notice names what to
+    # re-apply, so when a write to stdout, or the text arm's flush, fails here (a closed pipe, a full
+    # volume, a closed stream) the notice and the leftover still go to stderr. The --json arm does
+    # not flush: its error object, leftover included, is stdout's, and where only the interpreter's
+    # exit flush fails, this report puts neither on stderr. Bytes still buffered for stdout are left
+    # to that flush.
+    try:
+        if as_json:
+            return _emit_error(
+                message,
+                as_json=True,
+                code="cleanup",
+                extra={"restored": _restore_payload(exc.result)},
+            )
+        _print_restore_summary(exc.result, lead="RESTORED, CLEANUP FAILED")
+        # Flushed first, so a redirect of both streams to one file reads summary, then leftover.
+        if sys.stdout is not None:
+            sys.stdout.flush()
+    except (OSError, ValueError) as write_exc:
+        from messagefoundry.redaction import safe_exc
+        from messagefoundry.restore_notice import RESTORE_ROLLBACK_NOTICE
+
+        logging.getLogger(__name__).warning(
+            "restore: the summary and the re-apply notice did not reach stdout: %s",
+            safe_exc(write_exc),
+        )
+        if sys.stderr is not None:
+            print(RESTORE_ROLLBACK_NOTICE, file=sys.stderr)
+    return _emit_error(message, as_json=False)
+
+
+def _restore_payload(result: RestoreResult) -> dict[str, object]:
+    """The ``restore`` command's JSON summary of what it restored (PHI-free)."""
     from messagefoundry.pipeline.alerts import utc_or_unknown
-    from messagefoundry.pipeline.dr_backup import restored_accounts_notice
     from messagefoundry.restore_notice import RESTORE_ROLLBACK_NOTICE
 
-    payload = {
+    return {
         "archive": result.archive_path,
         "archive_sha256": result.archive_sha256,
         "archive_created_at": utc_or_unknown(result.archive_created_at),
@@ -14979,33 +15060,43 @@ def _restore(args: argparse.Namespace) -> int:
         "config_dir": result.config_dir,
         "config_files": result.config_files,
     }
-    if args.json:
-        _print_json(payload, compact=True)
-    elif result.store_path is None:
+
+
+def _print_restore_summary(result: RestoreResult, *, lead: str = "OK") -> None:
+    """Print the ``restore`` command's text summary: what was restored, the archive's age and,
+    on the store route, its newest audit time, and what to re-apply by hand. ``lead`` starts its
+    first line, so a restore whose cleanup failed does not open with ``OK``."""
+    archive = result.archive_path
+    from messagefoundry.pipeline.alerts import utc_or_unknown
+    from messagefoundry.pipeline.dr_backup import restored_accounts_notice
+    from messagefoundry.restore_notice import RESTORE_ROLLBACK_NOTICE
+
+    taken = utc_or_unknown(result.archive_created_at)
+
+    if result.store_path is None:
         print(
-            f"OK: restored the config bundle of the CONFIG-ONLY archive {args.archive}: "
+            f"{lead}: restored the config bundle of the CONFIG-ONLY archive {archive}: "
             f"{result.config_files} file(s) into {result.config_dir}"
         )
         print(f"  encrypted={result.encrypted} key_id={result.key_id}")
-        print(f"  archive taken {payload['archive_created_at']}")
+        print(f"  archive taken {taken}")
         print(
             "  It carries no store. Restore the store by other means: a whole-store archive with "
             "--to, or on a server-DB store the DBA's own backup. That restore rolls back the store: "
             f"{RESTORE_ROLLBACK_NOTICE}"
         )
     else:
-        print(f"OK: restored {result.store_path} ({result.store_bytes} bytes) from {args.archive}")
+        print(f"{lead}: restored {result.store_path} ({result.store_bytes} bytes) from {archive}")
         print(
             f"  encrypted={result.encrypted} key_id={result.key_id} row_counts={result.row_counts}"
         )
         if result.config_dir is not None:
             print(f"  config: {result.config_files} file(s) into {result.config_dir}")
         print(
-            f"  archive taken {payload['archive_created_at']}; newest audit row in it "
-            f"{payload['last_audit_at']}"
+            f"  archive taken {taken}; newest audit row in it "
+            f"{utc_or_unknown(result.last_audit_at)}"
         )
         print(f"  {restored_accounts_notice(result.sessions_revoked)}")
-    return 0
 
 
 def _ai_policy(args: argparse.Namespace) -> int:
@@ -16157,6 +16248,26 @@ def _store_label(settings: StoreSettings) -> str:
 class _StoreUnreachable(RuntimeError):
     """A driver or connection error ``audit-verify``'s open raised outside its read of the chain's
     rows: "could not start", exit 2 (vault BACKLOG #3054, item 10). The error is its cause."""
+
+
+class _AuditGenesisRefused(RuntimeError):
+    """``audit-verify``'s open was refused by the host key provider's store id pin for the row at
+    the start of the audit chain itself (``StoreGenesisRecordRefused``): a broken chain, exit 1
+    (vault BACKLOG #3411 added item 20). Its text is the open's refusal, which the engine wrote."""
+
+
+async def _genesis_refusal_as_broken_chain(opening: Awaitable[Store]) -> Store:
+    """Await ``audit-verify``'s store open, turning a ``StoreGenesisRecordRefused`` into
+    :class:`_AuditGenesisRefused` before :func:`_open_store_or_refuse` would read it, as the
+    ``KeyProviderError`` it also is, as "could not start" (vault BACKLOG #3411 added item 20). Every
+    other pin refusal, one over which store id the record names among them, passes through."""
+    from messagefoundry.redaction import codec_safe_str
+    from messagefoundry.store.store import StoreGenesisRecordRefused
+
+    try:
+        return await opening
+    except StoreGenesisRecordRefused as exc:
+        raise _AuditGenesisRefused(codec_safe_str(exc)) from exc
 
 
 class _AuditWalkStopped(RuntimeError):

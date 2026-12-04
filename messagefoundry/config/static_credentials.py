@@ -603,19 +603,13 @@ def _connection_hop(
 ) -> StaticCredentialHop | None:
     """Classify one dialled connection's own hop. DATABASE is not here: the database arm owns it."""
     peer = _peer_label(settings)
-    if ctype in (ConnectorType.MLLP, ConnectorType.DIMSE):
+    if ctype in (ConnectorType.MLLP, ConnectorType.DIMSE, ConnectorType.TCP, ConnectorType.X12):
         # The client certificate is loaded only into a TLS context; with tls off it is never sent.
+        # TCP and X12 take it since BACKLOG #311.
         if settings.get("tls") and settings.get("tls_cert_file"):
             return None
         return StaticCredentialHop(
             name, "none", f"presents no client certificate; set tls + tls_cert_file ({peer})", True
-        )
-    if ctype in (ConnectorType.TCP, ConnectorType.X12):
-        return StaticCredentialHop(
-            name,
-            "none",
-            f"raw socket; the factory offers no credential of any kind ({peer})",
-            False,
         )
     if ctype in _HTTP_FAMILY:
         return _http_hop(name, ctype, settings, peer, env_values=env_values)

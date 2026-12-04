@@ -1178,7 +1178,8 @@ def _transient_send_fault(patch: pytest.MonkeyPatch) -> None:
     patch.setattr(Association, "send_c_store", _raiser(RuntimeError(_REFUSAL)))
 
 
-#: One case for each ``raise ... from`` in ``_store_object``; the census test below holds the count.
+#: One case for each ``raise ... from`` in ``_store_object`` and the two methods it runs, which
+#: vault BACKLOG #2829 split out of it; the census test below holds the count.
 _CHAINED_REFUSALS: list[tuple[str, Callable[[pytest.MonkeyPatch], None], str | None, type]] = [
     ("deflate-bomb", _bomb_in_the_guard, "deflate-bomb", DicomBombError),
     ("unreadable-header", _unreadable_header, "bad-object", ValueError),
@@ -1193,12 +1194,17 @@ _CHAINED_REFUSALS: list[tuple[str, Callable[[pytest.MonkeyPatch], None], str | N
 
 def test_every_chained_raise_in_the_scu_has_a_refusal_case() -> None:
     tree = ast.parse(Path(dicom_module.__file__).read_text(encoding="utf-8"))
-    body = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "_store_object"
-    )
-    chained = [n for n in ast.walk(body) if isinstance(n, ast.Raise) and n.cause is not None]
+    names = {"_store_object", "_prepare_store", "_associate_and_store"}
+    bodies = [
+        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    assert {body.name for body in bodies} == names  # each is found, so a rename fails here
+    chained = [
+        n
+        for body in bodies
+        for n in ast.walk(body)
+        if isinstance(n, ast.Raise) and n.cause is not None
+    ]
     assert len(chained) == len(_CHAINED_REFUSALS)
 
 

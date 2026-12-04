@@ -327,7 +327,8 @@ duplicate name (across **any** of these files) and an inbound that binds a route
 > `serve` starts), not merely warned. **At least nine** hops carry that gate — the connection-level ones are
 > **MLLP-over-TLS, REST, SOAP, FHIR, DICOMweb (https), EMAIL/SMTP, and a connection's SMART token
 > endpoint**, and since BACKLOG #2193 **the DICOM C-STORE SCU with `tls=true`, an FTPS upload, an
-> FTPS poll, a `Direct()` relay that sets a `username`, and an https `FhirLookup` read**, plus some that are not
+> FTPS poll, a `Direct()` relay that sets a `username`, and an https `FhirLookup` read**, and since
+> BACKLOG #311 **a `Tcp()` or `X12()` outbound with `tls=true`**, plus some that are not
 > connections at all: the **PostgreSQL store hop**, the
 > **`[logging]` TLS syslog forwarder**, the **OIDC token and JWKS legs** and, since BACKLOG #2193, the **LDAPS AD bind**; those last two are refused when
 > `serve` builds the auth service. `messagefoundry check` reports the OIDC legs in its
@@ -472,6 +473,22 @@ egress** (no bytes/SQL leave the box) and retains the would-send payload for par
 shadow instance can process real traffic without double-delivering. Set it per-outbound here, or force it
 on for every outbound with `[shadow].simulate_all_egress` (see [CONFIGURATION.md](CONFIGURATION.md)). A
 simulated lane shows as `simulated` on `GET /connections` and `[SIMULATED]` in the console.
+A shadow row still runs the checks a live send makes on the payload before it sends a byte, through
+the connector's `check_send` hook (vault BACKLOG #2829), so a message a live send would refuse is
+dead-lettered in shadow too, at least: a body the outbound's `encoding` cannot carry, a DATABASE body
+that is not a JSON object holding every parameter, a body FHIR's peek or path gates refuse, a body
+that is not a carried DICOM object, a refused per-message REST or FHIR header, a SOAP body-secret
+token that does not appear exactly once, and the MLLP and TCP frame checks. Refusals that need the
+peer, such as a partner's reply or an association's, do not run, since nothing is sent. Shadow
+handles every refusal as live does, so not every one dead-letters. A fault of the connection, such
+as a DIRECT certificate outside its validity window or an EMAIL subject, sender or recipient that
+cannot be encoded, stops the shadow lane and keeps its queue under the default
+`credential_fault_policy`; fix the connection and start the lane. A SOAP WS-* `<Body>` fragment the
+Handler wrote that is not well-formed XML, carries a DOCTYPE, or declares a WS-* namespace or a
+`<Header>` goes to the outbound's `internal_error` policy, which may also stop the lane; fix the
+Handler, then start the lane. The hop guards do not run in shadow, since nothing crosses the hop, so
+on a hop a live send would stop for, shadow judges the payload instead. X12's encode refusal comes
+only after a live send dials, and shadow refuses it at once.
 
 > **TLS** composes with the fail-closed `[egress].allowed_mllp` allowlist (both enforced). A non-loopback
 > MLLP listener **must** set `tls=true` — it is **refused at wiring time** otherwise
@@ -736,7 +753,8 @@ the bytes.
 | `message_burst` | in | = the rate | tokens the bucket holds, i.e. how large a burst passes unpaced before the sustained rate applies. Only meaningful with `max_messages_per_second` set. Floor of 1 so a connection can always make progress. |
 | `connect_timeout` | out | `10.0` | TCP connect timeout (s) |
 | `timeout_seconds` | out | `30.0` | send / await-reply timeout (s) |
-| `persistent` | out | `false` | **(ADR 0067 §9 / BACKLOG #97)** reuse **one** lazily-established TCP connection across deliveries (opt-in; default `false` = connect-per-send, byte-identical). A stale cached connection is redialed once **before any byte is written** (uncharged); any post-write failure discards it (charged, normal retry). Same model as the MLLP `persistent` knob, minus TLS (raw TCP has none). |
+| `persistent` | out | `false` | **(ADR 0067 §9 / BACKLOG #97)** reuse **one** lazily-established TCP connection across deliveries (opt-in; default `false` = connect-per-send, byte-identical). A stale cached connection is redialed once **before any byte is written** (uncharged); any post-write failure discards it (charged, normal retry). Same model as the MLLP `persistent` knob; with `tls=true` each redial handshakes in full. |
+| `tls` and the other `tls_*` settings | out | `false` | **(BACKLOG #311)** TLS to the peer, with `MLLP()`'s outbound settings and rules: `tls_ca_file` (and `tls_ca_pin`), `tls_cert_file`/`tls_key_file`/`tls_key_password` for a client certificate, `tls_verify`, `tls_check_hostname`, `tls_allow_expired` and `tls_ciphers`. See [Outbound TLS on `Tcp()` and `X12()`](#outbound-tls-on-tcp-and-x12). **An inbound refuses every one** (wiring error): a raw-TCP listener has no TLS. |
 | `idle_timeout_seconds` | out | `60.0` | (applies when `persistent=true`) don't reuse a connection idle longer than this — the next send closes it and dials fresh (uncharged). `None`/`0` = never expire on idle. |
 | `max_connection_age_seconds` | out | — (off) | (applies when `persistent=true`) recycle the persistent connection once it is this old (LB/firewall hygiene). `None`/`0` = off. |
 | `expect_reply` | out | `false` | read one framed reply and treat receiving it as confirmation (the reply is **not** parsed). `false` = fire-and-forget after the write. |
@@ -785,6 +803,46 @@ inbound("TCP-IN_PARTNER_X12", Tcp(port=9100, framing="stx_etx",
   are intentionally **not** built. **Length-prefix framing** (a leading byte count instead of an end
   delimiter) is also a follow-up; only delimiter framing is supported by `Tcp(...)` today.
 
+#### Outbound TLS on `Tcp()` and `X12()`
+
+Since BACKLOG #311 a `Tcp(...)` or `X12(...)` **outbound** can wrap its connection in TLS, with the
+settings and rules of an `MLLP(...)` outbound and the same context builder:
+
+```python
+outbound("X12-OUT_PAYER", X12(host="payer.example.org", port=5010,
+                              tls=True, tls_ca_file="C:/pki/payer-ca.pem"))
+```
+
+On the shipped `enforce` posture this hop is refused at build until a `[tls].crl_file` reaches it or
+it declares `tls_revocation_attested` with its reason (the second bullet below).
+
+- The peer's certificate is verified against `tls_ca_file` (or the system trust store, or the
+  `[tls]` internal CA for an internal hop) and its name against `host`. A peer that fails either is
+  refused at the dial, before any payload byte is written, as a retryable delivery error.
+- A verified hop is not a cleartext hop, so it needs no `cleartext_accepted`. Like every verifying
+  outbound it carries the revocation gate in the box at the top of this page: off-box under
+  `[security].enforcement = enforce` it is refused unless `tls_revocation_attested` (with its reason)
+  or a CRL covers it.
+- `tls_verify=false` is refused as on MLLP, unless `MEFOR_ALLOW_INSECURE_TLS` is set on an instance
+  at `[security].enforcement = warn`.
+- A connection test (`test_connection`) handshakes over the same context as a delivery.
+- **A rejected client certificate is not detected at send time over TLS 1.3 when no reply is
+  read.** TLS 1.3 lets the peer refuse the client's certificate after the client's side of the
+  handshake has finished, so a send with `expect_reply = false` (and, on `X12(...)`, no
+  `capture_response` or `ta1_required`) can count as delivered although the peer took nothing.
+  `test_connection` detects it only when the peer refuses within `min(connect_timeout, 1.0 s)`:
+  it waits that long for the peer's verdict and fails when the peer closes without accepting the
+  session. It misses at least a slower verdict (a peer that checks the certificate's revocation
+  online, or a long WAN path), a certificate the peer's application checks after TLS has accepted
+  it, and trust that changes after the test last ran. It can also blame the certificate falsely:
+  a peer that issues no session tickets and closes the test's connection before accepting it
+  reads the same. Set `expect_reply` where a delivery has to be confirmed.
+- **The inbound listeners have no TLS.** At least the client TLS settings the factories take
+  (`tls`, `tls_cert_file`, `tls_key_file`, `tls_key_password`, `tls_ca_file`, `tls_ca_pin`,
+  `tls_verify`, `tls_check_hostname`, `tls_allow_expired`, `tls_ciphers`), set off their defaults on
+  a `Tcp(...)` or `X12(...)` inbound, are a wiring error rather than settings silently ignored. To take TLS from a partner,
+  terminate it in front of the listener and declare `tls_hop_attested` with its reason.
+
 ### X12 EDI — `X12(...)`
 
 A raw-TCP transport (source **and** destination) for **ASC X12 EDI** that frames by the **interchange
@@ -817,6 +875,7 @@ when each interchange is wrapped in a fixed sentinel (STX/ETX, VT/FS). The paylo
 | `capture_response` | out | `false` | **synchronous request/response** (ADR 0016): capture the returned **271/TA1** as a reply (ADR 0013). Implies a reply is read; a **TA1** is classified (below). |
 | `reingress_to` | out | — | route the captured reply into this `Loopback()` inbound; **implies `capture_response=True`** (ADR 0013). Requires `expect_reply=True`. |
 | `ta1_required` | out | `false` | a delivery that reads **no** TA1/business reply within `timeout_seconds` is a `DeliveryError` (retry), for partners who always TA1. Set `true` on RTE feeds. |
+| `tls` and the other `tls_*` settings | out | `false` | **(BACKLOG #311)** as on `Tcp(...)`: TLS to the peer with `MLLP()`'s outbound settings. **An inbound refuses every one** (wiring error): an X12 listener has no TLS. See [Outbound TLS on `Tcp()` and `X12()`](#outbound-tls-on-tcp-and-x12). |
 
 > **Backend support.** `capture_response` and `reingress_to` work on **every** store backend — SQLite,
 > Postgres, **and SQL Server**. See the
@@ -3008,8 +3067,7 @@ opt-out. That is expected, and the table says which they are.
 | `Soap(...)` | `<name>` | yes: client certificate, or OAuth2 |
 | `DICOMweb(...)` | `<name>` | **no** (static bearer or Basic only) |
 | forward-proxy credential on any HTTP connection (`proxy_user`/`proxy_password`; a user or a password in the proxy URL is not listed, because it fails the connection's build, or for `[egress].proxy_url` the config load; nor, at least, a Digest proxy on a connection whose own `url` is `https` or that mints a bearer from literal settings, which the build refuses or never sends through) | `proxy:<name>`, or `proxy:fhir_lookup:<name>` for a lookup, which `FhirLookup()` gives no proxy credential, so it appears only for a pair written into the lookup's settings after the factory ran | **no** (Basic or Digest only) |
-| `MLLP(...)`, `DICOM(...)` outbound | `<name>` | yes: `tls=True` with `tls_cert_file` |
-| `Tcp(...)`, `X12(...)` outbound | `<name>` | **no** (no credential of any kind) |
+| `MLLP(...)`, `DICOM(...)`, `Tcp(...)`, `X12(...)` outbound | `<name>` | yes: `tls=True` with `tls_cert_file` (`Tcp` and `X12` since BACKLOG #311) |
 | `Email(...)`, `Direct(...)` SMTP AUTH | `<name>` | **no** |
 | `Sftp(...)` | `<name>` or `inbound:<name>` | yes: SSH private key |
 | `Ftp(...)` | `<name>` or `inbound:<name>` | **no** |
@@ -4564,11 +4622,10 @@ cleartext_reason   = "vendor firmware predates TLS; segment is not isolated"
 | `cleartext_accepted` | out | bool | `false` | this outbound's hop is cleartext and that is accepted. Yields **WARN, never ALLOW** — the hop crosses, but every construction logs it and records a line naming the connection, the cell, the host and the reason. It does **not** reach a `verify_tls = false` hop (encrypted-but-unauthenticated, not cleartext — that hop keeps the clamped `MEFOR_ALLOW_INSECURE_TLS` escape; on a REST hop that sets `ech_egress` the escape does not reach it either, see the `refuse_verify_off` docstring in [`transports/rest.py`](../messagefoundry/transports/rest.py)), an SMTP `AUTH` over cleartext (refused outright), or a `Rest()`, `Soap()`, `FHIR()`, `DICOMweb()` or `FhirLookup()` credential to a host off this machine, token endpoints and Digest included (refused with no escape, vault BACKLOG #3533 item 4; see [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#no-escape-sends-a-credential-to-an-unverified-peer)) |
 | `cleartext_reason` | out | str | — | **mandatory** when the flag is set (and rejected without it). The engine checks a reason is present and non-blank; it cannot check that it is *true* — a placeholder is a review problem, not a load problem |
 
-**`Tcp()` and `X12()`: the declaration is permanent, not transitional.** Those connectors have **no TLS
-support at all** — no `tls` parameter, no `ssl` import — so there is no `tls = true` for them to migrate
-to. On every other **outbound** transport (`MLLP()`, `Rest()`, `Soap()`, `FHIR()`, `DICOMweb()`,
-`DICOM()`, `Email()`, `Ftp()`, `FhirLookup()`) the declaration should be read as **naming work to be
-done**, and removed when the peer gains TLS. Adding TLS to raw TCP and X12 is tracked as BACKLOG #311.
+**The declaration is transitional on every outbound transport that has TLS.** On `MLLP()`, `Rest()`,
+`Soap()`, `FHIR()`, `DICOMweb()`, `DICOM()`, `Email()`, `Ftp()`, `FhirLookup()`, and since BACKLOG #311
+`Tcp()` and `X12()`, it should be read as **naming work to be done**, and removed when the peer gains
+TLS. The `Tcp()` and `X12()` **inbound** listeners have no TLS.
 
 Three caveats on that list. `Http()` is an **inbound listener only** — it binds rather than dials, so it
 has no hop to declare; inbound binds are governed by the four exposed-gates and

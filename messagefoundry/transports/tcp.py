@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ssl
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -37,7 +38,9 @@ from messagefoundry.config.models import (
     Destination,
     Source,
     flag_from_settings,
+    refuse_listener_tls,
 )
+from messagefoundry.config.tls_policy import RevocationHopGuard, skips_validity_period
 from messagefoundry.proactor_accept import guard_accepts
 from messagefoundry.redaction import safe_exc
 from messagefoundry.transports.admission import FrameClock, ListenerAdmission
@@ -78,8 +81,10 @@ from messagefoundry.transports.mllp import (
     DEFAULT_RECEIVE_TIMEOUT,
     InsecureHopGuard,
     _MessagePacer,
+    _mllp_ssl_context,
     _pacing_settings,
     _peer_host,
+    raw_cleartext_guard,
 )
 
 __all__ = ["TcpSource", "TcpDestination", "check_tcp_frame"]
@@ -203,7 +208,7 @@ class TcpDestination(DestinationConnector):
         self.capture_response: bool = flag_from_settings(s, "capture_response")
         # ADR 0067 §9 (BACKLOG #97): persistent outbound connection — opt-in reuse of ONE lazily-
         # established TCP connection across deliveries (default False = connect-per-send, byte-identical).
-        # Same knobs/semantics as MLLP (ADR 0067) minus TLS (raw TCP has none). Key absent → off; the two
+        # Same knobs/semantics as MLLP (ADR 0067), over TLS when tls is on. Key absent → off; the two
         # freshness knobs follow the receive_timeout convention (None/0 in any spelling = disabled).
         self.persistent: bool = flag_from_settings(s, "persistent")
         self.idle_timeout_seconds: float | None = positive_cap(
@@ -228,25 +233,47 @@ class TcpDestination(DestinationConnector):
         self._closed = False
         #: Reconnects observed (stale-detect, post-error discard, desync guard) — log-only.
         self.reconnects: int = 0
-        # #200 (ADR 0092): raw TCP has NO TLS option, so every off-loopback egress is a cleartext hop.
-        # Refuse it at the enforced construction gate; allow loopback / per-connection-attested hops
-        # (tls_hop_attested for a trusted-segment / proxy-terminated hop), or cross it with a loud,
-        # audited WARN on a `cleartext_accepted` declaration. ADR 0153: no data label relaxes this.
-        self._hop_guard = InsecureHopGuard.capture(
-            host=self.host,
-            port=self.port,
-            cell="TCP outbound",
-            description="cleartext raw-TCP egress",
-            attested=config.tls_hop_attested,
-            attested_reason=config.tls_hop_attested_reason,
-            # ADR 0153 decision 4: raw TCP has NO TLS support at all — no `tls` parameter, no ssl import
-            # — so here `cleartext_accepted` is a PERMANENT, STRUCTURAL declaration, not a transitional
-            # one. There is no `tls = true` for it to migrate to (BACKLOG #311).
-            cleartext_accepted=config.cleartext_accepted,
-            cleartext_reason=config.cleartext_reason,
-            connection=config.name,
+        # BACKLOG #311: MLLP's client TLS, built once here so a bad cert/CA fails at build. With tls
+        # off the hop is cleartext and the #200 (ADR 0092) guard refuses it off-loopback unless it is
+        # attested or declares `cleartext_accepted` (ADR 0153: no data label relaxes this). With tls
+        # on and verifying it owes the revocation guard instead (ADR 0173), as MLLP's does.
+        self._ssl: ssl.SSLContext | None = _mllp_ssl_context(
+            config.settings,
+            server=False,
+            trust_anchor_policy=config.trust_anchor_policy,
+            name=config.name,
+            destination_family="TCP destination",
         )
-        self._hop_guard.enforce_construction()
+        self._hop_guard: InsecureHopGuard | None = (
+            raw_cleartext_guard(
+                config,
+                host=self.host,
+                port=self.port,
+                transport="TCP",
+                description="cleartext raw-TCP egress",
+            )
+            if self._ssl is None
+            else None
+        )
+        # A context that skips validity-period checks (tls_allow_expired) earns no CRL credit, so
+        # the guard is told with expiry_relaxed, as MLLPDestination tells its own.
+        self._revocation_guard: RevocationHopGuard | None = (
+            RevocationHopGuard.capture(
+                host=self.host,
+                cell="TCP outbound",
+                description="verified TCP-over-TLS egress"
+                + ("" if skips_validity_period(self._ssl) else " (no revocation check)"),
+                attested=config.tls_revocation_attested,
+                attested_reason=config.tls_revocation_attested_reason,
+                connection=config.name,
+                context=self._ssl,
+                expiry_relaxed=skips_validity_period(self._ssl),
+            )
+            if self._ssl is not None and self._ssl.verify_mode is not ssl.CERT_NONE
+            else None
+        )
+        if self._revocation_guard is not None:
+            self._revocation_guard.enforce_construction()
 
     def check_frame(self, payload: str, *, rewrite: bool = True) -> None:
         """ADR 0205 rule 1 and ADR 0209 on ``payload`` without sending it, as
@@ -256,7 +283,15 @@ class TcpDestination(DestinationConnector):
 
     async def test_connection(self) -> None:
         # Reachability only: open + close a connection (no frame sent) so a test never delivers.
-        await probe_tcp_reachable(self.host, self.port, self.connect_timeout, "TCP")
+        # Over the delivery's own TLS context, so a tls=true hop is tested as it delivers (#1178).
+        await probe_tcp_reachable(
+            self.host,
+            self.port,
+            self.connect_timeout,
+            "TCP",
+            ssl_context=self._ssl,
+            await_tls13_verdict=True,
+        )
 
     async def send(
         self, payload: str, *, metadata: Mapping[str, str] | None = None
@@ -271,8 +306,9 @@ class TcpDestination(DestinationConnector):
         self._sending = True
         try:
             # Zero-I/O byte-crossing backstop (#200) before the first byte (defense in depth against a
-            # reload routing PHI around the construction gate).
-            self._hop_guard.assert_send()
+            # reload routing PHI around the construction gate). None on a TLS hop.
+            if self._hop_guard is not None:
+                self._hop_guard.assert_send()
             # ADR 0205 rule 1: frame once, before any dial; both paths below only write bytes.
             wire = frame_for_delivery(self.codec, payload, self.encoding, transport="TCP")
             if not self.persistent:
@@ -286,10 +322,23 @@ class TcpDestination(DestinationConnector):
         send in every mode (no internal connect-retry loop; ADR 0067 §9)."""
         try:
             return await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port), self.connect_timeout
+                asyncio.open_connection(
+                    self.host,
+                    self.port,
+                    ssl=self._ssl,
+                    # SNI, and the hostname check when verifying, against the configured peer. A
+                    # reconnect handshakes in full with the same context (ADR 0067 section 2.7).
+                    server_hostname=self.host if self._ssl else None,
+                ),
+                self.connect_timeout,
             )
-        except (TimeoutError, OSError) as exc:
-            raise DeliveryError(f"TCP connect to {self.host}:{self.port} failed: {exc}") from exc
+        except (TimeoutError, OSError) as exc:  # ssl.SSLError is an OSError
+            # A certificate fault names the handshake, as probe_tcp_reachable does, so it does not
+            # read as an unreachable partner; the type keeps a textless timeout from reading blank.
+            stage = "TLS handshake" if isinstance(exc, ssl.SSLError) else "connect"
+            raise DeliveryError(
+                f"TCP {stage} to {self.host}:{self.port} failed: {type(exc).__name__}: {exc}"
+            ) from exc
 
     async def _send_once(self, wire: bytes) -> DeliveryResponse | None:
         """Connect-per-send (``persistent=false``) — byte-identical wire behavior to the pre-#97 code,
@@ -445,7 +494,7 @@ class TcpDestination(DestinationConnector):
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> str | None:
         """Why the cached connection must not be reused, or ``None`` when it looks live — cheap, no I/O
-        round-trip (ADR 0067 §2.3; TLS-free variant)."""
+        round-trip (ADR 0067 §2.3; the same checks as MLLP's, which hold over TLS too)."""
         if writer.is_closing():
             return "socket is closing/closed"
         if getattr(reader, "_buffer", b""):
@@ -497,6 +546,7 @@ class TcpSource(SourceConnector):
 
     def __init__(self, config: Source) -> None:
         s = config.settings
+        refuse_listener_tls(s, transport="TCP")  # BACKLOG #311: only the destination takes TLS
         # The bind interface is injected from the service's [inbound].bind_host (authors never set a
         # host on an inbound). Fall back to loopback for a missing/None value — never bind all
         # interfaces (0.0.0.0) by accident, since raw TCP has no transport auth. See docs/CONNECTIONS.md.
