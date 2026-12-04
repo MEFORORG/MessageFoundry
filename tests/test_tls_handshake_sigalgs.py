@@ -804,6 +804,15 @@ def test_the_minted_ec_api_identity_never_signs_with_pkcs1(tmp_path: Path) -> No
     # The minted key is P-384, so a peer offering the scheme that matches it gets it.
     ecdsa = server_choice(ctx, [ECDSA_SECP384R1_SHA384], ECDHE_ECDSA_AEAD)
     assert ecdsa.chosen == ECDSA_SECP384R1_SHA384, ecdsa
+    # docs/SERVICE.md says a TLS 1.2 peer offering ecdsa_secp256r1_sha256 gets it from the P-384
+    # key, alone or beside ecdsa_secp384r1_sha384, in either order. Pin all three offers.
+    for offer in (
+        [ECDSA_SECP256R1_SHA256],
+        [ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384],
+        [ECDSA_SECP384R1_SHA384, ECDSA_SECP256R1_SHA256],
+    ):
+        reading = server_choice(ctx, offer, ECDHE_ECDSA_AEAD)
+        assert reading.chosen == ECDSA_SECP256R1_SHA256, (offer, reading)
     pkcs1 = server_choice(ctx, [RSA_PKCS1_SHA256], ECDHE_ECDSA_AEAD + ECDHE_RSA_AEAD)
     assert pkcs1.chosen is None and pkcs1.refusal is not None, pkcs1
 

@@ -50,22 +50,10 @@ def test_the_first_run_api_mint_is_p384(tmp_path: Path) -> None:
     _assert_p384_sha384(Path(cert_path).read_bytes(), Path(key_path).read_bytes())
 
 
-@pytest.mark.parametrize(
-    ("version", "wanted"),
-    [(ssl.TLSVersion.TLSv1_2, "TLSv1.2"), (ssl.TLSVersion.TLSv1_3, "TLSv1.3")],
-)
-def test_the_apiclient_handshakes_with_the_minted_p384_certificate(
-    tmp_path: Path, version: ssl.TLSVersion, wanted: str
-) -> None:
-    cert_pem, key_pem = pki.make_self_signed("127.0.0.1", ["localhost"], 365)
-    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
-    cert.write_bytes(cert_pem)
-    key.write_bytes(key_pem)
-    engine = build_api_ssl_context(ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key)))
-    # The apiclient's own context, pinned to the minted certificate as `--cacert` pins it, with
-    # its hostname check on: a verify failure or a refused signature scheme fails the handshake.
-    client = _build_verify_context(str(cert), None, None)
-    client.minimum_version = client.maximum_version = version
+def _handshake(
+    engine: ssl.SSLContext, client: ssl.SSLContext
+) -> tuple[ssl.SSLObject, ssl.SSLObject]:
+    """Drive an in-memory handshake to completion; an alert raises its ``ssl.SSLError``."""
     c_in, c_out, e_in, e_out = (ssl.MemoryBIO() for _ in range(4))
     c = client.wrap_bio(c_in, c_out, server_hostname="127.0.0.1")
     e = engine.wrap_bio(e_in, e_out, server_side=True)
@@ -82,7 +70,42 @@ def test_the_apiclient_handshakes_with_the_minted_p384_certificate(
         if not pending:
             break
     assert not pending, "the handshake did not complete"
+    return c, e
+
+
+def _write_minted(directory: Path) -> tuple[Path, bytes]:
+    directory.mkdir()
+    cert_pem, key_pem = pki.make_self_signed("127.0.0.1", ["localhost"], 365)
+    (directory / "cert.pem").write_bytes(cert_pem)
+    (directory / "key.pem").write_bytes(key_pem)
+    return directory, cert_pem
+
+
+_VERSIONS = [(ssl.TLSVersion.TLSv1_2, "TLSv1.2"), (ssl.TLSVersion.TLSv1_3, "TLSv1.3")]
+
+
+@pytest.mark.parametrize(("version", "wanted"), _VERSIONS)
+def test_the_apiclient_handshakes_with_the_minted_p384_certificate(
+    tmp_path: Path, version: ssl.TLSVersion, wanted: str
+) -> None:
+    served, cert_pem = _write_minted(tmp_path / "served")
+    engine = build_api_ssl_context(
+        ApiSettings(tls_cert_file=str(served / "cert.pem"), tls_key_file=str(served / "key.pem"))
+    )
+    # The apiclient's own context, pinned to the minted certificate as `--cacert` pins it, with
+    # its hostname check on: a verify failure or a refused signature scheme fails the handshake.
+    client = _build_verify_context(str(served / "cert.pem"), None, None)
+    client.minimum_version = client.maximum_version = version
+    c, e = _handshake(engine, client)
     assert c.version() == e.version() == wanted
     peer = c.getpeercert(binary_form=True)
     assert peer is not None
     assert x509.load_der_x509_certificate(peer) == x509.load_pem_x509_certificate(cert_pem)
+
+    # Control: pinned to a DIFFERENT minted certificate, the same client refuses, so the success
+    # above rests on verification and not on a context that checks nothing.
+    other, _ = _write_minted(tmp_path / "other")
+    stranger = _build_verify_context(str(other / "cert.pem"), None, None)
+    stranger.minimum_version = stranger.maximum_version = version
+    with pytest.raises(ssl.SSLCertVerificationError):
+        _handshake(engine, stranger)
