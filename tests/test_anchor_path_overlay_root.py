@@ -309,6 +309,16 @@ def test_host_facts_that_disagree_or_were_not_read_keep_the_finding(
     assert facts.asked == ["/srv/m/a.pem"], change
 
 
+def test_a_trusted_magic_of_another_type_than_the_row_keeps_the_finding() -> None:
+    """Condition e: the magic must be the matched row's own type's. Here the row reads ext4 and
+    the kernel reads xfs's magic, a trusted type's but not the row's."""
+    xfs = ap.POSIX_TRUSTED_FS_MAGIC["xfs"]
+    facts = _Facts(_rows("ext4"), magic=lambda row: xfs)
+    v = _verdict("/srv/m/a.pem", _SRV, _rows("ext4"), facts=facts)
+    assert v.ok is None and _overlay_root_finding(v), v.findings
+    assert facts.asked == ["/srv/m/a.pem"]
+
+
 def test_a_host_reader_that_raises_keeps_the_finding() -> None:
     def broken(_p: str) -> AnchorMountRead:
         raise OSError(5, "I/O error")
