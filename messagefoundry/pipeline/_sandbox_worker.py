@@ -607,18 +607,18 @@ def _encode_sends(result: object) -> object:
 
 
 def _revalidate_state_values(result: object) -> None:
-    """Run ``wiring.validate_state_value`` on the value of every :class:`SetState` in ``result``.
+    """Run ``wiring.recheck_state_value`` on the value of every :class:`SetState` in ``result``.
 
     A result holding an inadmissible item is left alone, as :func:`_encode_sends` leaves it, so the
     codec refuses that item first, in ``_partition``'s order."""
-    from messagefoundry.config.wiring import SetState, handler_item_fault, validate_state_value
+    from messagefoundry.config.wiring import SetState, handler_item_fault, recheck_state_value
 
     items = result if isinstance(result, list) else [result]
     if any(handler_item_fault(item) is not None for item in items):
         return
     for item in items:
         if isinstance(item, SetState):
-            validate_state_value(item.value)
+            recheck_state_value(item.value)
 
 
 #: The builtin setter of ``__context__``/``__cause__``, read off ``BaseException`` so a Handler's own

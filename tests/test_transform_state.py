@@ -340,21 +340,64 @@ def test_setstate_depth_walk_reads_the_real_type_not_a_spoofed_class() -> None:
         SetState("ns", "k", [_Spoof()])
 
 
-def test_setstate_depth_walk_is_linear_on_a_shared_subtree() -> None:
-    """A value that reuses one subtree at every level has 2**depth paths but few containers; the
-    walk measures each container once. 60 levels would be 2**60 paths walked one by one."""
+def test_setstate_depth_walk_stops_at_the_first_path_past_the_cap() -> None:
+    """A value sharing one subtree at every level has 2**depth paths; past the cap the walk returns
+    at the first path that crosses it, rather than walking them all."""
     value: Any = 1
-    for _ in range(60):
+    for _ in range(STATE_VALUE_MAX_DEPTH + 1):
         value = [value, value]
-    assert wiring_module._state_value_too_deep(value) is False
-    for _ in range(STATE_VALUE_MAX_DEPTH - 60 + 1):
-        value = [value, value]
-    assert wiring_module._state_value_too_deep(value) is True
+    with pytest.raises(WiringError, match="nested more than 256"):
+        SetState("ns", "k", value)
+
+
+def test_setstate_depth_walk_reads_tuple_subclass_pairs_as_json_does() -> None:
+    """json takes a dict subclass's ``items()`` entry when it is a tuple of any subclass, so the
+    walk measures that entry too."""
+
+    class _Pair(tuple[Any, ...]):
+        pass
+
+    class _PairDict(dict[str, Any]):
+        def __init__(self, shown: Any) -> None:
+            super().__init__(a=1)
+            self.shown = shown
+
+        def items(self) -> Any:
+            return [_Pair(("MRN-4917", self.shown))]
+
+    with pytest.raises(WiringError, match="nested more than 256"):
+        SetState("ns", "k", _PairDict(_wrap("leaf", STATE_VALUE_MAX_DEPTH)))
+    assert SetState("ns", "k", _PairDict(_wrap("leaf", STATE_VALUE_MAX_DEPTH - 1))).value
+
+
+def test_setstate_depth_walk_reads_a_list_spoofing_dict_as_a_list() -> None:
+    """A list subclass whose ``__class__`` claims ``dict`` is a list to json, and to the walk."""
+
+    class _SpoofList(list[Any]):
+        @property  # type: ignore[misc]
+        def __class__(self) -> type:  # noqa: PLE0237
+            return dict
+
+    value = [_SpoofList([1, 2])]
+    assert SetState("ns", "k", value).value is value
+
+
+def test_a_raise_from_a_subclass_iter_is_the_documented_wiring_error() -> None:
+    """The walk runs a subclass's ``__iter__`` before json does; a ``TypeError`` it raises is
+    converted as json's own would be, with nothing chained."""
+
+    class _Bad(list[Any]):
+        def __iter__(self) -> Any:
+            raise TypeError("iteration refused")
+
+    with pytest.raises(WiringError, match="JSON-serializable .*: iteration refused") as exc:
+        SetState("ns", "k", [_Bad([1])])
+    assert exc.value.__cause__ is None and exc.value.__context__ is None
 
 
 def test_sandbox_codec_depth_cap_clears_the_setstate_cap() -> None:
     """A value at the SetState cap must cross the sandbox codec, or ``mode=subprocess`` would refuse
-    what ``mode=off`` stores. Pinned on the number and on a real round trip of each kind."""
+    what ``mode=off`` stores. Pinned on the numbers and on a real round trip of each kind at the cap."""
     from messagefoundry.pipeline import _sandbox_codec as codec
 
     assert codec._MAX_DEPTH >= STATE_VALUE_MAX_DEPTH

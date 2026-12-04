@@ -47,8 +47,8 @@ from messagefoundry.config.wiring import (
     exact_set_meta,
     handler_item_fault,
     handler_result_items,
+    recheck_state_value,
     send_text,
-    validate_state_value,
 )
 from messagefoundry.parsing import (
     HL7PeekError,
@@ -593,7 +593,9 @@ def transform_one(
     split out (``state_ops``) and applied exactly-once by the store inside the transform handoff (the
     live transform worker passes them to ``transform_handoff(state_ops=...)``). The caller guarantees
     ``hname`` is registered (:func:`route_only` validated it); the live engine's transform worker calls
-    this per routed-stage row.
+    this per routed-stage row. Run in process, each returned ``SetState`` value is checked again
+    (:func:`~messagefoundry.config.wiring.recheck_state_value`), and a value the Handler made too deep
+    or unserializable after building it raises ``WiringError`` naming the Handler.
 
     ``payload`` is an optional pre-built Handler input; ``None`` (the default) self-parses ``raw``, so
     every existing call site is byte-identical. **Only pass a payload that is safe for this handler to
@@ -647,7 +649,7 @@ def transform_one(
         # was rebuilt from the frame and validated by its own constructor, so it is not repeated.
         for op in ops:
             try:
-                validate_state_value(op.value)
+                recheck_state_value(op.value)
             except WiringError as exc:
                 refusal = str(exc)
             else:

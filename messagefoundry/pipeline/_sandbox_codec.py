@@ -65,7 +65,6 @@ from messagefoundry.config.response import CapturedResponse
 from messagefoundry.config.run_context import RunContext
 from messagefoundry.config.snapshot import ConfigSnapshot
 from messagefoundry.config.wiring import (
-    STATE_VALUE_MAX_DEPTH,
     Send,
     SetMeta,
     SetState,
@@ -148,9 +147,9 @@ _MAX_BLOBS: Final = 65536
 #: Own nesting counter for the value grammar, independent of (and below) ``RecursionError``. Each level
 #: is TWO JSON levels (``{"l":[…]}``), so this must stay well under half the recursion limit — but it
 #: must also clear anything ``mode=off`` accepts: at or above ``wiring.STATE_VALUE_MAX_DEPTH``, the
-#: deepest ``SetState`` value, or a value ``mode=off`` stores would be a codec refusal here. Taken
-#: from that constant, so raising it raises this too.
-_MAX_DEPTH: Final = max(256, STATE_VALUE_MAX_DEPTH)
+#: deepest ``SetState`` value, or a value ``mode=off`` stores would be a codec refusal here.
+#: ``tests/test_transform_state.py`` pins that with a round trip at the SetState cap.
+_MAX_DEPTH: Final = 256
 #: Encoder-side POLICY only — a ``str`` at least this long travels out of band. Every ``str`` slot
 #: decodes an inline string or a reference interchangeably, so the two ends cannot disagree.
 _BLOB_MIN: Final = 4096
