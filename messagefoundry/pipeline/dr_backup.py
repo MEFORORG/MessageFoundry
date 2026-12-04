@@ -6687,14 +6687,16 @@ def _restore_blocking(
     finally:
         if published and not completed and not rolled_back:
             # Only where the staging block's own handler did not reach its rollback. What it
-            # leaves at --to is noted on the failure, as the handler's refusal would name it.
+            # leaves at --to is noted on the failure, as the handler notes it on a failure it does
+            # not turn into a refusal: for a caller that reads notes, since no CLI arm prints one.
+            # `_discard_partial_restore` has already logged it at WARNING.
             rolled_back = True
             if _finish_rollback(
                 dest_store_path, store_removed, config_written, spared_item, spared_reason
             ):
                 in_flight = sys.exception()
                 if in_flight is not None:
-                    in_flight.add_note(_kept_store(dest_store_path))
+                    _note_leftover(in_flight, _kept_store(dest_store_path))
         if not completed:
             # After the staging directory's own teardown and the rollback, so each is empty again.
             _remove_made_dirs(made_dirs)

@@ -3709,3 +3709,5 @@ def test_a_rollback_left_to_the_outer_finally_still_names_a_store_it_left(tmp_pa
     assert any(f"partially restored store at {dest} could not be removed" in n for n in notes), (
         notes
     )
+    # Recorded where the module's own reader of a failure's leftovers finds it.
+    assert f"partially restored store at {dest}" in (dr_backup._notes_leftover(excinfo.value) or "")
