@@ -191,6 +191,18 @@ def test_transient_http_errors_are_retried_then_succeed(status: int) -> None:
     assert len(runner.calls) == 3 and len(sleeps) == 2
 
 
+def test_a_connection_failure_before_any_reply_is_retried() -> None:
+    """The first live run met this one on a GraphQL call and, unretried, lost a PR's timeline."""
+    replies = iter(
+        [(1, "", 'Post "https://api.github.com/graphql": net/http: TLS handshake timeout')]
+        + [(0, '{"jobs": [], "total_count": 0}', "")]
+    )
+    runner = FakeRunner(lambda argv: next(replies))
+    sleeps: list[float] = []
+    assert _gh(runner, sleeps).jobs(5) == []
+    assert len(runner.calls) == 2 and len(sleeps) == 1
+
+
 def test_transient_errors_stop_at_the_bound() -> None:
     runner = FakeRunner(lambda argv: (1, "", "gh: HTTP 503: Service Unavailable"))
     sleeps: list[float] = []
@@ -374,8 +386,25 @@ def test_an_unreadable_timeline_is_counted_named_and_left_out_of_both_sides() ->
     r = _report()
     assert r.unread["timeline"] == ["PR 105"]
     assert 105 not in r.prs_timeline_read
-    removed, read = r.removed_pr_rate()
-    assert (removed, read) == (4, 5)
+    ejected, read = r.ejected_pr_rate()
+    assert (ejected, read) == (4, 5)
+
+
+def test_a_merge_is_a_removal_but_never_an_ejection() -> None:
+    """GitHub records a removal with reason 'merged' when a queued PR merges. The first live run
+    counted those as removals of a PR and read 436 of 436 PRs as removed at least once."""
+    source = _scenario()
+    source._removals[101] = [_removal("2026-11-21T10:20:00Z", "merged")]
+    source._removals[106] = [_removal("2026-11-21T10:21:00Z", "MERGED")]
+    source._runs.append(_run(7, 106, "success", "2026-11-21T10:15:00Z"))
+    r = _report(source)
+    assert r.removals_by_reason()["merged"] == 1 and r.removals_by_reason()["MERGED"] == 1
+    assert {e.removal.pr for e in r.ejections} == {100, 102, 103, 104}
+    assert r.ejection_rate() == (4, 6)
+    assert r.ejected_pr_rate() == (4, 6)
+    text = mod.render(r, limit=10)
+    assert "ejections 4 of 6 removals in the window" in text
+    assert "EJECTION PR 101" not in text and "EJECTION PR 106" not in text
 
 
 def test_each_ejection_names_its_failing_job_step_and_tests() -> None:

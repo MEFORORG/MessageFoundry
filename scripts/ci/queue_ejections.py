@@ -19,14 +19,19 @@ WHAT IT READS, all through ``gh api``:
     is counted.
   * REMOVALS: each population PR's ``RemovedFromMergeQueueEvent`` timeline items over GraphQL,
     with GitHub's own ``reason`` string, kept as given. Only removals created inside the window
-    count; the rest are counted as outside it.
-  * THE LINKED RUN: for each removal, the PR's latest ``merge_group`` run in the window created
+    count; the rest are counted as outside it. GitHub also records one, with reason ``merged``,
+    when a queued PR MERGES (measured on this repository's first 14-day run, where every PR read
+    had one), so every removal ends one queue entry, and a merge is one of them.
+  * EJECTIONS: the removals whose reason is anything but ``merged`` (case-insensitive), so a
+    reason GitHub adds later counts as an ejection rather than vanishing. ``manual`` is a person's
+    dequeue and still counts; the by-reason lines let a reader set it aside.
+  * THE LINKED RUN: for each ejection, the PR's latest ``merge_group`` run in the window created
     at or before the removal and after the PR's previous removal. That is the run the queue most
     likely ejected the PR on; it is a rule, not a record GitHub keeps, and it is printed as one.
   * FOR A LINKED RUN THAT FAILED: its jobs, the blamed jobs (flake_census's rule: failed or
     cancelled legs that are not a roll-up or advisory, else the failed roll-up), each blamed job's
     first failed step, and the test ids its log names in pytest's short summary or xdist's crash
-    line. A removal whose linked run did not fail is kept and listed with that run's conclusion:
+    line. An ejection whose linked run did not fail is kept and listed with that run's conclusion:
     another workflow's check, a conflict or a manual dequeue may have removed it, and this script
     does not read which.
 
@@ -39,9 +44,9 @@ queued ahead of it.
 
 NOTHING UNREAD IS DROPPED. Each thing it could not read is counted and named under UNREAD,
 including at least a truncated day, a queue ref that does not parse, a run with no readable time,
-a timeline, a jobs list, a failed run with no job to blame, a job log, and a PR's file list. A
-removal with no linked run is kept as an ejection with no run. Gaps it cannot see are not counted:
-see KNOWN LIMITS.
+a timeline, a jobs list, a failed run with no job to blame, a job log, and a PR's file list. An
+ejection with no linked run is kept, listed with no run. Gaps it cannot see are not counted: see
+KNOWN LIMITS.
 
 KNOWN LIMITS. At least these:
 
@@ -55,8 +60,9 @@ KNOWN LIMITS. At least these:
     pytest summary gives a ``[no test id]`` row keyed by job and step.
 
 EVERY RATE NAMES ITS DENOMINATOR, and both sides come from one population: failed runs of the
-completed merge_group runs created in the window; PRs removed at least once of the population PRs
-whose timeline was read (a PR whose timeline could not be read is left out of both sides).
+completed merge_group runs created in the window; ejections of the removals in the window (each
+removal ends one queue entry); and PRs ejected at least once of the population PRs whose timeline
+was read (a PR whose timeline could not be read is left out of both sides).
 
 ALL TEXT FROM GITHUB IS UNTRUSTED DATA. Reasons, job and step names and test ids are printed
 escaped: control characters, non-ASCII and backslashes become escapes, and long values are cut.
@@ -126,9 +132,19 @@ PR_FILES_CAP = 3000
 #: Attempts per gh call, and the first back-off in seconds (doubled each retry).
 ATTEMPTS = 4
 BACKOFF = 2.0
-#: gh's stderr for a gateway or availability error, which a retry can clear.
-_TRANSIENT = re.compile(r"HTTP 50[234]\b")
+#: gh's stderr for a gateway or availability error, or a connection that failed before any reply
+#: (the first live run met a TLS handshake timeout), which a retry can clear.
+_TRANSIENT = re.compile(
+    r"HTTP 50[234]\b|TLS handshake timeout|i/o timeout|connection reset by peer"
+    r"|unexpected EOF|Client\.Timeout exceeded"
+)
 
+#: GitHub's removal reason when the queued PR merged: a queue exit, never an ejection.
+MERGED_REASON = "merged"
+EJECTION_RULE = (
+    f"ejection = a removal whose reason is not '{MERGED_REASON}' (case-insensitive); a person's "
+    "'manual' dequeue counts, so read the by-reason lines"
+)
 CAUSE_IN_DIFF = "failing test file is in this PR's own diff"
 CAUSE_UNKNOWN = "unknown"
 CAUSE_RULE = (
@@ -194,6 +210,10 @@ def day_slices(since: datetime, until: datetime) -> list[tuple[str, str]]:
         slices.append((_iso(start), _iso(end)))
         start = end
     return slices
+
+
+def is_merge(reason: str) -> bool:
+    return reason.strip().lower() == MERGED_REASON
 
 
 def pr_of(run: Mapping[str, object]) -> int | None:
@@ -446,6 +466,9 @@ class Report:
     prs: set[int] = field(default_factory=set)
     prs_timeline_read: set[int] = field(default_factory=set)
     removals_outside_window: int = 0
+    #: Every removal in the window, merges included: each one ends one queue entry.
+    removals: list[Removal] = field(default_factory=list)
+    #: The removals whose reason is not a merge, with what was read of each.
     ejections: list[Ejection] = field(default_factory=list)
     unread: dict[str, list[str]] = field(default_factory=dict)
 
@@ -457,12 +480,16 @@ class Report:
         return sum(self.conclusions.values())
 
     def removals_by_reason(self) -> Counter[str]:
-        return Counter(e.removal.reason for e in self.ejections)
+        return Counter(r.reason for r in self.removals)
 
-    def removed_pr_rate(self) -> tuple[int, int]:
-        """(PRs removed at least once in the window, population PRs whose timeline was read)."""
-        removed = {e.removal.pr for e in self.ejections} & self.prs_timeline_read
-        return len(removed), len(self.prs_timeline_read)
+    def ejection_rate(self) -> tuple[int, int]:
+        """(ejections in the window, removals in the window): both are queue exits."""
+        return len(self.ejections), len(self.removals)
+
+    def ejected_pr_rate(self) -> tuple[int, int]:
+        """(PRs ejected at least once in the window, population PRs whose timeline was read)."""
+        ejected = {e.removal.pr for e in self.ejections} & self.prs_timeline_read
+        return len(ejected), len(self.prs_timeline_read)
 
     def ranking(self) -> list[RankRow]:
         """One row per test id (or per job and step where none was named), counting each
@@ -479,7 +506,7 @@ class Report:
         return sorted(rows.values(), key=lambda r: (-r.ejections, -len(r.prs), r.key))
 
     def as_json(self) -> dict[str, object]:
-        removed, read = self.removed_pr_rate()
+        ejected, read = self.ejected_pr_rate()
         return {
             "workflow": WORKFLOW,
             "event": "merge_group",
@@ -493,10 +520,12 @@ class Report:
                 "failed_of_completed": [self.conclusions.get(_RED, 0), self.completed],
             },
             "population_prs": len(self.prs),
-            "removed_prs_of_timelines_read": [removed, read],
-            "removals_in_window": len(self.ejections),
+            "ejected_prs_of_timelines_read": [ejected, read],
+            "removals_in_window": len(self.removals),
             "removals_outside_window": self.removals_outside_window,
             "removals_by_reason": dict(self.removals_by_reason()),
+            "ejections_of_removals": list(self.ejection_rate()),
+            "ejection_rule": EJECTION_RULE,
             "link_rule": LINK_RULE,
             "cause_rule": CAUSE_RULE,
             "unread": self.unread,
@@ -615,7 +644,9 @@ def count(source: Source, since: datetime, until: datetime) -> Report:
                 continue
             reason = item.get("reason")
             removal = Removal(pr, at, reason if isinstance(reason, str) else "(none given)")
-            report.ejections.append(_eject(source, removal, by_pr[pr], previous, report))
+            report.removals.append(removal)
+            if not is_merge(removal.reason):
+                report.ejections.append(_eject(source, removal, by_pr[pr], previous, report))
             previous = at
     return report
 
@@ -649,7 +680,8 @@ def render(report: Report, limit: int) -> str:
     c = report.conclusions
     done = report.completed
     failed = c.get(_RED, 0)
-    removed, read = report.removed_pr_rate()
+    ejected, read = report.ejected_pr_rate()
+    ejections, removals = report.ejection_rate()
     others = sum(n for k, n in c.items() if k not in (_RED, "success", "cancelled"))
     lines = [
         f"queue ejections: {WORKFLOW} merge_group runs created {report.since} to {report.until}",
@@ -661,21 +693,23 @@ def render(report: Report, limit: int) -> str:
         f"{_pct(c.get('cancelled', 0), done)}",
         f"population: {len(report.prs)} PRs named by a merge_group run created in the window; "
         f"timelines read for {read}",
-        f"removals: {len(report.ejections)} in the window, {report.removals_outside_window} "
-        "outside it (not counted)",
+        f"removals: {removals} in the window (each ends one queue entry, merges included), "
+        f"{report.removals_outside_window} outside it (not counted)",
     ]
     for reason, n in sorted(report.removals_by_reason().items(), key=lambda kv: (-kv[1], kv[0])):
         lines.append(f"  reason '{escape(reason)}': {n}")
-    lines.append(
-        f"rate: PRs removed at least once in the window: {removed} of {read} PRs whose timeline "
-        f"was read = {_pct(removed, read)}"
-    )
+    lines += [
+        f"rate: ejections {ejections} of {removals} removals in the window = "
+        f"{_pct(ejections, removals)}",
+        f"rate: PRs ejected at least once in the window: {ejected} of {read} PRs whose timeline "
+        f"was read = {_pct(ejected, read)}",
+    ]
     linked = Counter(e.run_conclusion for e in report.ejections)
     lines.append(
-        "linked run conclusion per removal: "
+        "linked run conclusion per ejection: "
         + (", ".join(f"{escape(k)} {n}" for k, n in sorted(linked.items())) or "none")
     )
-    lines += [f"rule: {LINK_RULE}", f"rule: {CAUSE_RULE}"]
+    lines += [f"rule: {EJECTION_RULE}", f"rule: {LINK_RULE}", f"rule: {CAUSE_RULE}"]
     if report.unread:
         lines.append("UNREAD (the counts above are a floor):")
         for category, names in sorted(report.unread.items()):
