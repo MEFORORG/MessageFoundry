@@ -1526,9 +1526,13 @@ count is above `0` (vault BACKLOG #2613).
 ### `[api].tls_min_version = "1.2"` -- the API listener admits TLS 1.2 clients
 > **Conditional** (BACKLOG #8725): named while the engine serves the API hop over TLS. On the
 > plaintext upstream hop the floor governs nothing, and that hop has its own entry above.
-- **What you lose:** a client may negotiate TLS 1.2. A hybrid post-quantum key exchange is defined
-  only for TLS 1.3, so a 1.2 session's recorded traffic stays open to a later quantum break of its
-  classical key exchange.
+- **What you lose:** a client may negotiate TLS 1.2. At TLS 1.3 the API context negotiates a
+  hybrid post-quantum key exchange with a client that offers one: on Python 3.14 with OpenSSL 3.5
+  through OpenSSL's default group list, which holds `X25519MLKEM768`, and once Python 3.15 lets the
+  engine pin `APPROVED_KEX_GROUPS`, through that list. [PHI.md](PHI.md) §4 has the measured groups;
+  an OpenSSL older than 3.5 has no hybrid group in its default. A hybrid is defined only for TLS 1.3,
+  so a 1.2 session never gets one, and its recorded traffic stays open to a later quantum break of
+  its classical key exchange.
 - **When acceptable:** a client that cannot speak TLS 1.3 must reach the API, for example the
   inbox `curl.exe` or Windows PowerShell on a Windows host whose TLS stack has no 1.3 client, or a
   re-encrypting reverse proxy that cannot speak 1.3 to the engine.
