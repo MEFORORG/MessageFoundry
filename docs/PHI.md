@@ -1222,27 +1222,37 @@ per tier which of those its code provides, and an operator carries the rest
   `total_bytes`, the SQL Server store's read raises an error naming the attachment id, rather than
   return a truncated document. That is all this check catches. `total_bytes` is stored in plaintext
   and is not authenticated, so a writer who drops the last chunk and lowers `total_bytes` to match
-  gets the short document served with no error. The download route answers 404 to a refused read.
-  A delivery that needs the document is refused permanently: the row dead-letters at once, whatever
-  its attempt cap, and stays there for replay, since a retry cannot mend the stored copy.
+  gets the short document served with no error. The download route answers a refused read with 404
+  `attachment content unavailable`. Its other 404, `no such attachment for message`, is not a damage
+  verdict: the route leaves out links a child message inherited from its parent, so it gives that
+  answer for a child message even when the copy is healthy. A delivery that needs the document is
+  refused permanently: the row dead-letters at once, whatever its attempt cap, and stays there for
+  replay, since a retry cannot mend the stored copy.
 
   A healthy copy can be refused too. The read fetches the chunks a page at a time, and a retention
-  collection followed by a re-put of the same content between two pages reads as a gap. So read the
-  attachment again before acting, for example through the download route; a copy that then reads
-  whole is not damaged, and its dead-lettered rows can be replayed. If it is still refused, the
-  remedy, in this order:
+  collection followed by a re-put of the same content between two pages reads as a gap. So re-check
+  before acting by replaying the dead-lettered row (`POST /dead-letters/replay` with its channel and
+  destination, which re-queues every dead-lettered row of that outbound, not only this one). If the
+  replay delivers, the copy is not damaged. Do not re-check through the download route: its 404
+  `no such attachment for message` is not a damage verdict, as said above. If the replay is refused
+  the same way again, the remedy, in this order:
   1. List every message that holds the attachment:
-     `SELECT message_id FROM message_attachment WHERE attachment_id = ?`, with the attachment id
-     the error names. Several messages can hold one copy, since the same content dedups onto one
-     content address.
+     `SELECT message_id, inherited FROM message_attachment WHERE attachment_id = ?`, with the
+     attachment id the error names. Several messages can hold one copy, since the same content
+     dedups onto one content address. A row whose `inherited` is 1 is a child message, which took
+     the link from its parent.
   2. Cancel the pending queue rows of every one of those messages, and replay none of their
      dead-lettered rows, so none of them delivers the document after the re-send. Once step 3
      removes its link, an old message no longer holds that attachment, so a row missed here, or a
      later replay, is refused permanently rather than sending the fresh copy.
   3. In one transaction, delete every row for that attachment id: its `message_attachment` links,
      its `attachment_chunk` rows and its `attachment` header.
-  4. Re-send every message step 1 listed, not only the one whose delivery was refused. The first
-     re-send stores a fresh copy. A holder left out stays cancelled and is never delivered.
+  4. Have the sender re-send each listed source message whose pending rows step 2 cancelled, or
+     that has a dead-lettered row. Do not re-send a holder already delivered: its partners have the
+     document, and a re-send would give them a duplicate. For a child holder, have its parent
+     re-sent instead. An engine replay or re-ingress cannot store a fresh copy, since the stored
+     body keeps only a reference to the document. The first re-send stores a fresh copy. A holder
+     that needed a re-send and was left out stays cancelled and is never delivered.
 
   Step 3 must come before the re-send, and must take the links as well as the content. A re-send of
   the same content dedups onto the stored copy while its header exists. An old message's link left

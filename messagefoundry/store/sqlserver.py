@@ -1148,17 +1148,22 @@ _ATTACHMENT_READ_PAGE: Final[int] = _ATTACHMENT_CHUNK_BATCH
 # old messages' message_attachment links go too: retention would otherwise release them later and
 # decref the fresh copy, which shares the content address, until it is collected. Nothing an
 # operator runs releases a message's links on demand; only the retention purges do. Every holder
-# is re-sent, not one: the cancel and the link delete take them all, and any left out would never
-# be delivered. A collection and a re-put landing between two pages of one read look like damage,
-# so the remedy is acted on only once a second read still refuses.
+# the cancel took, or with a dead row, is re-sent by its sender, not one: any left out would never
+# be delivered, and one already delivered is not, so no partner gets a duplicate. A collection and
+# a re-put landing between two pages of one read look like damage, so the remedy is acted on only
+# once a replay of the row is refused again. The re-check comes first so the 200-character cut of
+# last_error keeps it.
 _ATTACHMENT_DAMAGED_REMEDY: Final[str] = (
-    "its chunks skip a seq or do not add up to its header's byte count. Read it again before"
-    " acting: a collection and a re-put between two pages of one read look the same, and a copy"
-    " that then reads whole is not damaged. If it is still refused, retrying cannot read it; list"
-    " every message that holds it (SELECT message_id FROM message_attachment WHERE"
-    " attachment_id = ?), cancel the pending rows of all of them and replay none of their dead"
-    " rows, delete its message_attachment, attachment_chunk and attachment rows in one"
-    " transaction, then re-send every one of those messages (docs/PHI.md, section 3, Integrity)"
+    "replay this row before acting, since a collection and a re-put between two pages of one read"
+    " look like damage, and a copy that then delivers is not damaged; the download route's 404 no"
+    " such attachment for message is not a damage verdict. If the replay is refused the same way,"
+    " its chunks skip a seq or do not add up to its header's byte count and retrying cannot read"
+    " it; list every message that holds it (SELECT message_id, inherited FROM message_attachment"
+    " WHERE attachment_id = ?), cancel the pending rows of all of them and replay none of their"
+    " dead rows, delete its message_attachment, attachment_chunk and attachment rows in one"
+    " transaction, then have the sender re-send each listed source message whose pending rows"
+    " were cancelled or that has a dead row, never one already delivered, and for a child holder"
+    " (inherited 1) have its parent re-sent (docs/PHI.md, section 3, Integrity)"
 )
 # The idempotency claim resend_to and reingress take under their per-key applock; read it with
 # _claim_resend_key, which says why it reports through OUTPUT. Params: key, message id, target,

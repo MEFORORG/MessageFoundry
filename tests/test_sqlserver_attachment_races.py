@@ -197,11 +197,14 @@ async def test_a_read_missing_a_chunk_raises(missing: int) -> None:
     remedy = sqlserver_mod._ATTACHMENT_DAMAGED_REMEDY
     assert remedy in str(refused.value)
     assert "message_attachment" in remedy
-    # Every holder is listed and re-sent, since the cancel and the link delete take them all; the
-    # delete is one transaction; and a second read comes first, since a race reads as damage.
-    assert "every message that holds it" in remedy and "re-send every one" in remedy
+    # Every holder is listed; the sender re-sends the cancelled or dead ones, never a delivered one;
+    # the delete is one transaction; and a replay of the row comes first, since a race reads as
+    # damage, and leads the text, so the cut of last_error keeps it.
+    assert "every message that holds it" in remedy
+    assert "have the sender re-send each listed source message" in remedy
+    assert "never one already delivered" in remedy and "have its parent re-sent" in remedy
     assert "in one transaction" in remedy
-    assert "Read it again before acting" in remedy
+    assert remedy.startswith("replay this row before acting")
 
 
 async def test_a_collection_mid_read_is_not_reported_as_damage(
