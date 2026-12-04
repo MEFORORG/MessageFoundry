@@ -38,6 +38,7 @@ from messagefoundry.parsing.binary import chunk_b64, is_doc_ref, parse_doc_ref
 from messagefoundry.parsing.message import Message
 from messagefoundry.parsing.peek import Peek
 from messagefoundry.pipeline import wiring_runner
+from messagefoundry.pipeline.cluster import SIDE_STEP_CLAMPS
 from messagefoundry.pipeline.wiring_runner import RegistryRunner, _ItemOutcome
 from messagefoundry.store import FailOutcome, MessageStatus, OutboxStatus, Stage
 from messagefoundry.store.cell_tag import message_cell_aad
@@ -3128,7 +3129,7 @@ async def _node_row(store, node_id: str):
 async def _drop_nodes(store) -> None:
     # Clear BOTH lazily-created coordinator tables for a clean slate. `leader_lease` is NOT in the
     # per-test TRUNCATE (_TABLES) — it is created on demand by a coordinator's start() — so without
-    # dropping it here a prior test's lease row (default TTL 30s, > the 10s election wait) survives
+    # dropping it here a prior test's lease row (default TTL 30s, > _CLUSTER_WAIT_SECONDS) survives
     # into the next leader-election test and blocks acquisition, surfacing as "neither node is leader".
     # The next start() recreates both via _ensure_nodes_table, which runs under auto only (#305);
     # the CI leg sets MEFOR_STORE_SCHEMA_MANAGEMENT=auto.
@@ -3137,28 +3138,64 @@ async def _drop_nodes(store) -> None:
         await conn.execute("DROP TABLE IF EXISTS leader_lease")
 
 
-async def _until(pred, *, timeout: float, what: str, interval: float = 0.02) -> None:
+# The cluster tests' coordinator timings, and the wait budget derived from them. A small renew
+# clamp keeps the product's own worst case short: the clamp bounds every maintenance statement
+# (_call_tick), and the beat lane cancels a beat past SIDE_STEP_CLAMPS clamps. The flag a win sets
+# lands at worst after the beat in flight at the win and then the owed beat, each inside that
+# bound, plus one tick. The election waits share the budget: a claim runs under the same clamp.
+_HEARTBEAT_SECONDS = 0.05
+_RENEW_TIMEOUT_SECONDS = 1.0
+_FOLD_WORST_CASE_SECONDS = 2 * SIDE_STEP_CLAMPS * _RENEW_TIMEOUT_SECONDS + _HEARTBEAT_SECONDS
+_CLUSTER_WAIT_SECONDS = 2 * _FOLD_WORST_CASE_SECONDS
+
+
+def _coordinator(store, node_id: str, **kwargs: Any):
+    """A DbCoordinator on the cluster tests' timings, so the wait budget above holds for it."""
+    from messagefoundry.pipeline.cluster import DbCoordinator
+
+    return DbCoordinator(
+        store._pool,
+        node_id,
+        heartbeat_seconds=_HEARTBEAT_SECONDS,
+        lease_renew_timeout_seconds=_RENEW_TIMEOUT_SECONDS,
+        **kwargs,
+    )
+
+
+async def _until(
+    pred,
+    *,
+    what: str,
+    timeout: float = _CLUSTER_WAIT_SECONDS,
+    interval: float = 0.02,
+    final_read: float = 1.0,
+) -> None:
     """Poll the async predicate ``pred`` every ``interval`` until it returns true, and fail naming
     ``what`` once ``timeout`` passes. The cluster tests wait on the coordinator's maintenance ticks,
     which a slow runner overruns, so the budget is a ceiling on a real signal and never a sleep to
-    outlast. A predicate still running at the deadline is cancelled, and the failure chains that
-    cancellation; a read whose unwind waits in an unbounded pool release can still overrun it."""
+    outlast. Once the budget is spent the predicate gets one last read, bounded at ``final_read``,
+    so a condition that came true during the last sleep still counts. A read the bound cancels
+    fails naming ``what`` and chains the cancellation; the predicate's own TimeoutError is raised
+    as is. A read whose unwind waits in an unbounded pool release can still overrun the bound."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    while loop.time() < deadline:
+    while True:
+        last = loop.time() >= deadline
+        bound = asyncio.timeout_at(loop.time() + final_read if last else deadline)
         try:
-            async with asyncio.timeout_at(deadline):
+            async with bound:
                 if await pred():
                     return
         except TimeoutError as exc:
-            if loop.time() < deadline:
+            if not bound.expired():
                 raise  # the predicate's own timeout, not the budget's
             raise AssertionError(f"{what} did not hold within {timeout}s") from exc
+        if last:
+            raise AssertionError(f"{what} did not hold within {timeout}s")
         await asyncio.sleep(min(interval, max(0.0, deadline - loop.time())))
-    raise AssertionError(f"{what} did not hold within {timeout}s")
 
 
-async def _wait_leader(coord, *, want: bool, timeout: float = 10.0) -> None:
+async def _wait_leader(coord, *, want: bool, timeout: float = _CLUSTER_WAIT_SECONDS) -> None:
     """Poll the cheap cached is_leader() gate until it reaches ``want`` (election is acquired on the
     coordinator's maintenance tick, so it is eventually-consistent, not instant after start())."""
 
@@ -3174,7 +3211,7 @@ async def test_db_coordinator_registers_heartbeats_and_deregisters(store) -> Non
     from messagefoundry.pipeline.cluster import DbCoordinator
 
     await _drop_nodes(store)
-    coord = DbCoordinator(store._pool, "node-X", heartbeat_seconds=0.05)
+    coord = _coordinator(store, "node-X")
     try:
         await coord.start()
         assert await _nodes_table_exists(store)
@@ -3243,11 +3280,9 @@ async def test_db_coordinator_single_leader_and_failover(store) -> None:
     """Two coordinators on the same DB (distinct node-ids): exactly ONE becomes leader. When the
     leader stops (releasing its session-level advisory lock), the surviving follower acquires
     leadership on its next maintenance tick."""
-    from messagefoundry.pipeline.cluster import DbCoordinator
-
     await _drop_nodes(store)
-    a = DbCoordinator(store._pool, "node-A", heartbeat_seconds=0.05)
-    b = DbCoordinator(store._pool, "node-B", heartbeat_seconds=0.05)
+    a = _coordinator(store, "node-A")
+    b = _coordinator(store, "node-B")
     try:
         await a.start()
         await b.start()
@@ -3256,7 +3291,7 @@ async def test_db_coordinator_single_leader_and_failover(store) -> None:
         async def one_leader() -> bool:
             return a.is_leader() ^ b.is_leader()
 
-        await _until(one_leader, timeout=10.0, what="exactly one of the two nodes leading")
+        await _until(one_leader, what="exactly one of the two nodes leading")
 
         leader, follower = (a, b) if a.is_leader() else (b, a)
         assert follower.is_leader() is False
@@ -3280,30 +3315,26 @@ async def test_db_coordinator_cluster_members_lists_both_and_derives_leader(stor
     """Track B Step 7: two coordinators on one DB → cluster_members() lists BOTH nodes, exactly one has
     is_leader=true (the advisory-lock holder, whose leadership the heartbeat folds into nodes.is_leader),
     and the derived leader matches. Mirrors the Step-4 two-node election harness + nodes-table cleanup."""
-    from messagefoundry.pipeline.cluster import DbCoordinator
+    from messagefoundry.pipeline.cluster import ClusterMember
 
     await _drop_nodes(store)
-    a = DbCoordinator(store._pool, "node-A", heartbeat_seconds=0.05)
-    b = DbCoordinator(store._pool, "node-B", heartbeat_seconds=0.05)
+    a = _coordinator(store, "node-A")
+    b = _coordinator(store, "node-B")
     try:
         await a.start()
         await b.start()
+        members: list[ClusterMember] = []
 
         # Give both a few ticks to contend AND to fold their leadership into the heartbeat flag. The
         # beat runs in its own lane beside the lease step, so the flag lands a beat AFTER the win, and
         # later still when a beat that started before the win overruns its tick.
+        # The asserts below read the snapshot the wait confirmed, not a second read.
         async def listed_and_folded() -> bool:
+            nonlocal members
             members = await a.cluster_members()
             return len(members) == 2 and sum(1 for m in members if m.is_leader) == 1
 
-        await _until(
-            listed_and_folded,
-            timeout=10.0,
-            what="both nodes listed, one derived leader",
-            interval=0.05,
-        )
-
-        members = await a.cluster_members()
+        await _until(listed_and_folded, what="both nodes listed, one derived leader", interval=0.05)
         # BOTH nodes are listed (stable order by node_id), and the derived leader is the lock holder.
         assert [m.node_id for m in members] == ["node-A", "node-B"]
         leaders = [m.node_id for m in members if m.is_leader]
@@ -3360,21 +3391,19 @@ async def test_db_coordinator_cluster_members_freshness_filters_stale_leader(sto
 
 
 async def test_db_coordinator_cluster_members_failover_overlap_single_live_leader(store) -> None:
-    """Track B Step 7: the failover window. A just-crashed ex-leader's row is STILL fresh (recent but
-    frozen last_seen) and still carries is_leader=true, while a newly-promoted node has already folded
-    is_leader=true into its own (advancing) heartbeat. Both rows are fresh-and-flagged, so a
-    freshness-filter-only derivation would report TWO leaders, and a pick by row order could name a
-    dead node. cluster_members() must instead report EXACTLY ONE leader, the live (freshest) one."""
+    """Track B Step 7: the failover window. Two just-crashed ex-leaders' rows are STILL fresh (recent
+    but frozen last_seen) and still carry is_leader=true, while a newly-promoted node has already
+    folded is_leader=true into its own (advancing) heartbeat. All three rows are fresh-and-flagged,
+    so a freshness-filter-only derivation would report THREE leaders, and a pick by row order could
+    name a dead node. cluster_members() must instead report EXACTLY ONE leader, the live (freshest)
+    one. The test waits for the live node's flag to land first, so it does not cover the window
+    before that, in which the derivation can name a dead node; the lease is authoritative there."""
     import time as _time
-
-    from messagefoundry.pipeline.cluster import DbCoordinator
 
     await _drop_nodes(store)
     # Generous node_timeout so the injected ex-leaders' slightly-old last_seen still counts as fresh
     # (this is the overlap window, not the stale-discard case the previous test covers).
-    coord = DbCoordinator(
-        store._pool, "node-new", heartbeat_seconds=0.05, node_timeout_seconds=30.0
-    )
+    coord = _coordinator(store, "node-new", node_timeout_seconds=30.0)
     try:
         await coord.start()
         # The live node wins the lease. Its nodes.is_leader mirror, which the derivation reads, lags.
@@ -3382,7 +3411,7 @@ async def test_db_coordinator_cluster_members_failover_overlap_single_live_leade
         # Inject two crashed ex-leaders whose flag is still set and whose last_seen is recent enough
         # to be "fresh" but BEHIND the live node's advancing heartbeat. One sorts before 'node-new'
         # and one after, so at least a first-flagged or a last-flagged pick in node_id order fails.
-        injected_at = _time.time()
+        stamp = _time.time()
         async with store._pool.acquire() as conn:
             for node_id, age in (("node-crashed", 5.0), ("node-zombie", 4.0)):
                 await conn.execute(
@@ -3391,10 +3420,12 @@ async def test_db_coordinator_cluster_members_failover_overlap_single_live_leade
                     node_id,
                     "h",
                     999,
-                    injected_at,
-                    injected_at - age,  # recent, so still within the 30s freshness window
+                    stamp,
+                    stamp - age,  # recent, so still within the 30s freshness window
                     "active",
                 )
+        # Sampled once the INSERTs have committed, so a later last_seen is from a later beat.
+        injected_at = _time.time()
 
         # The overlap needs the live node's OWN row fresh-and-flagged too, from a beat issued after
         # the injection, so its heartbeat is shown advancing. The heartbeat folds the flag in one beat
@@ -3408,14 +3439,19 @@ async def test_db_coordinator_cluster_members_failover_overlap_single_live_leade
 
         await _until(
             folded_since_injection,
-            timeout=10.0,
             what="node-new folding is_leader=true into a beat issued after the injection",
             interval=0.05,
         )
         members = {m.node_id: m for m in await coord.cluster_members()}
+        # A demotion after the wait would change the pick; name it rather than blame the derivation.
+        assert coord.is_leader() is True, "node-new lost the lease before the membership read"
         assert set(members) == {"node-new", "node-crashed", "node-zombie"}
-        # Every row is still fresh-and-flagged, so this is the overlap and not the stale-discard case.
+        # Every row is still fresh and still carries the raw flag, so this is the overlap and not the
+        # stale-discard case. ClusterMember.is_leader is the derived pick, so read the raw flags.
         assert all(m.fresh for m in members.values())
+        for node_id in members:
+            raw = await _node_row(store, node_id)
+            assert raw is not None and raw["is_leader"] is True, f"{node_id} lost its raw flag"
         leaders = [n for n, m in members.items() if m.is_leader]
         assert leaders == ["node-new"], (
             "exactly one derived leader, the live (freshest) node, not a still-fresh crashed ex-leader"
@@ -3429,7 +3465,6 @@ async def test_leader_maintenance_sweep_reclaims_expired_lease(store) -> None:
     """The engine's leader sweep path end-to-end against the real store: an inflight row with an
     EXPIRED lease is returned to 'pending' by LeaderMaintenanceRunner.sweep_once() when the
     coordinator is the leader (reusing reclaim_expired_leases semantics)."""
-    from messagefoundry.pipeline.cluster import DbCoordinator
     from messagefoundry.pipeline.leader_tasks import LeaderMaintenanceRunner
 
     await _drop_nodes(store)
@@ -3440,7 +3475,7 @@ async def test_leader_maintenance_sweep_reclaims_expired_lease(store) -> None:
     item = (await store.claim_ready(now=100.0))[0]
     assert (await store.outbox_for(mid))[0]["status"] == OutboxStatus.INFLIGHT.value
 
-    coord = DbCoordinator(store._pool, "node-sweep", heartbeat_seconds=0.05)
+    coord = _coordinator(store, "node-sweep")
     try:
         await coord.start()
         await _wait_leader(coord, want=True)
