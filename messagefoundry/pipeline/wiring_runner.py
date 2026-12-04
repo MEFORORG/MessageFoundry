@@ -3473,11 +3473,24 @@ class RegistryRunner:
             env_values=self._env_values,
         )
         settings = ic.spec.settings
+        target = str(settings["reply_from"])
+        # BACKLOG #6786: check_http_sync_reply reads the ordering the graph declares, but a pooled
+        # lane's consumer is decided once and a reload cannot move it (_resolve_lane_consumer). A
+        # lane reloaded FIFO -> UNORDERED is still dispatcher-drained, so still head-of-line
+        # blocking, which is the outage the FIFO refusal exists to prevent. An undecided lane is
+        # decided from the ordering the check just passed.
+        if self._claim_mode == "pooled" and self._worker_owned.get(target) is False:
+            raise WiringError(
+                f"inbound connection {ic.name!r}: reply_from names {target!r}, which this engine "
+                "still drains as a FIFO lane: its consumer was decided while it was FIFO, and a "
+                "reload cannot move it, so one stuck message would still hold every caller behind "
+                "it. Restart the engine to apply its ordering=UNORDERED"
+            )
         metrics = self._sync_reply_metrics.setdefault(ic.name, SyncReplyMetrics(ic.name))
         return SyncReplyResolverImpl(
             self.store,
             rendezvous,
-            destination=str(settings["reply_from"]),
+            destination=target,
             timeout=reply_seconds(settings, "reply_timeout"),
             content_type=str(settings.get("reply_content_type") or "passthrough"),
             on_timeout=str(settings.get("reply_on_timeout") or "504"),
