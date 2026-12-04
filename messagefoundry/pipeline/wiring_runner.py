@@ -1081,7 +1081,7 @@ class _RefusalLog:
     pair over that cap is counted as held, so a peer cycling its code cannot turn the throttle off.
     Nor can it grow the table without bound (BACKLOG #6775): past :data:`_REFUSAL_LOG_MAX_PAIRS`
     pairs, a held pair whose window has closed gives its count to one folded count, and the next
-    line written, by any pair, reports it.
+    line written, by any pair, reports it; that pair's own next line then no longer does.
 
     Not :class:`messagefoundry.transports.admission.RefusalLog`: that one reports one running total
     across every key, counts one per call, and keeps no per-key count. This line has to say how many
@@ -1170,7 +1170,10 @@ class _RefusalLog:
             message += " (%d more row(s) %s %s on this connection since its last line)"
             args = (*args, held, "dead-lettered at the retry cap" if exhausted else "refused", like)
         if self._overflow:
-            message += " (%d more row(s) on other connections or codes were counted, not logged)"
+            message += (
+                " (%d more row(s) on this or other connections, whose counts were folded to keep"
+                " the table bounded, were counted, not logged)"
+            )
             args = (*args, self._overflow)
             self._overflow = 0
         message += "; more %s in the next %.0f s are counted, not logged"
@@ -4102,9 +4105,12 @@ class RegistryRunner:
         # hang in either leg lands here. Mapped so a Handler that catches FhirLookupError sees it.
         # On 3.11+ a TimeoutError the read itself raised arrives here too, so the future's state
         # decides the wording: done means the read raised it, not the wait.
-        if future.cancelled():
+        # done() read once: a done future's state is final, so a cancel landing after this read
+        # cannot reach future.exception() below as a raw CancelledError (BACKLOG #6777).
+        done = future.done()
+        if done and future.cancelled():
             reason = "the read was cancelled"  # the loop is shutting down
-        elif future.done():
+        elif done:
             if not isinstance(future.exception(), TimeoutError):
                 # The read finished between the wait running out and this check. Its own outcome
                 # stands, a result or its own error. Taken outside the except block, so its error
@@ -7545,7 +7551,9 @@ class RegistryRunner:
         async with self._reload_lock:
             if self._running:
                 return
-            if self._sources or self._workers or self._destinations or self._dispatchers:
+            # has_residual_state, not the four dicts alone: a teardown cut after the dispatchers
+            # cleared can leave only tasks or pools, which this start would overwrite (BACKLOG #6776).
+            if self.has_residual_state:
                 # ADR 0157 D7: a prior teardown raised or was cancelled from outside, so _running is
                 # False (the finally) but the built state survives. Building on top of it would leave
                 # orphaned listeners bound — and _start_inbound_unsafe's `if name in self._sources:

@@ -559,3 +559,27 @@ async def test_a_teardown_cancelled_after_the_dispatchers_reports_its_residual_t
     finally:
         release.set()
         watch.cancel()
+
+
+async def test_start_tears_down_a_residual_task_before_it_builds(tmp_path: pathlib.Path) -> None:
+    """BACKLOG #6776 review round-fe76218d: start()'s own residual guard read the four dicts only,
+    so a teardown that left just a task was built over, and the old task ran on beside the new."""
+    from messagefoundry.store import MessageStore  # noqa: PLC0415
+
+    store = await MessageStore.open(tmp_path / "residual.db")
+    runner = RegistryRunner(Registry(), store, egress=EgressSettings(deny_by_default=False))
+
+    async def _idle() -> None:
+        await asyncio.Event().wait()
+
+    leftover = asyncio.create_task(_idle())
+    runner._conn_event_drainer = leftover
+    try:
+        await runner.start()
+        await asyncio.sleep(0)
+        assert leftover.cancelled()  # torn down first, not overwritten
+        assert runner._conn_event_drainer is not leftover
+    finally:
+        leftover.cancel()
+        await runner.stop()
+        await store.close()

@@ -491,7 +491,7 @@ def test_held_pairs_past_the_cap_do_not_grow_the_table_without_bound(
     assert folded > 0
     now[0] = 60.0
     refusals.warning("b", _nak("AR"), 1, "refused on %s", "b")
-    assert f"({folded} more row(s) on other connections or codes were counted, not logged" in (
+    assert f"({folded} more row(s) on this or other connections" in (
         caplog.records[-1].getMessage()
     )
     assert refusals._overflow == 0  # reported once

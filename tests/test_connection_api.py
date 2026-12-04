@@ -1018,3 +1018,24 @@ def test_build_test_connector_takes_the_side_it_is_asked_for(engine: Engine) -> 
     assert direction == "out" and not isinstance(connector, MLLPSource)
     with pytest.raises(KeyError):
         rr.build_test_connector("NOPE", direction="out")
+
+
+async def test_post_test_answers_when_a_reload_drops_the_resolved_side(
+    engine: Engine, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # BACKLOG #6779 review round-fe76218d: the route resolves the side before its awaits, and a
+    # reload can drop that side before the build. The build's KeyError was a 500 with no outcome
+    # row; it is an answer now, and audited.
+    engine.add_registry(_dual_role_registry(9))
+    rr = engine.registry_runner
+    assert rr is not None
+
+    async def dropped(name: str, direction: str | None = None) -> Any:
+        raise KeyError(name)
+
+    monkeypatch.setattr(rr, "build_test_connector_off_loop", dropped)
+    r = await client.post("/connections/SHARED/test?role=destination")
+    assert r.status_code == 200, r.text
+    assert r.json()["supported"] is False and "no longer declared" in r.json()["detail"]
+    rows = await engine.store.list_audit(limit=20)
+    assert any(row["action"] == "connection_test" for row in rows)

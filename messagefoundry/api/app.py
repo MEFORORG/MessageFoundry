@@ -4923,6 +4923,15 @@ async def _run_connection_test(
         # The build runs off the event loop: it can list folders and read files, such as a
         # DATABASE connector's sslcapath entries (engine PR 2815, hold F2).
         _direction, connector = await rr.build_test_connector_off_loop(name, direction)
+    except KeyError:
+        # A reload between the route's resolution and this build dropped that side of the name
+        # (BACKLOG #6779). An answer, not a 500, so the outcome row is still written.
+        return _result(
+            supported=False,
+            success=False,
+            ms=0.0,
+            detail="connection is no longer declared on that side; a reload removed it",
+        )
     except WiringError as exc:
         # This catch is EXHAUSTIVE only because build_test_connector normalizes every build failure to
         # WiringError; it did not always, and the escape cost more than a 500. The credential route's
@@ -7127,6 +7136,7 @@ def create_app(
     async def connection_test_credential(
         name: ConnectionName,
         request: Request,
+        role: Literal["source", "destination"] | None = None,
         engine: Engine = Depends(_get_engine),
         identity: Identity = Depends(require_paced(Permission.CONNECTIONS_TEST)),
     ) -> ConnectionTestResult:
@@ -7138,12 +7148,15 @@ def create_app(
         connection is a File endpoint with a ``credential_*`` identity configured — so an operator wiring
         an alternate-credential share gets a clear, *targeted* "the credential reaches the share / does
         not" answer rather than the generic connection test. Disjoint from ``/test`` (a separate route);
-        audited as ``connection_credential_test``."""
+        audited as ``connection_credential_test``. ``role`` picks one half of a name declared both
+        ways, as on ``/test`` (BACKLOG #6779)."""
         # Authorize BEFORE disclosing anything about the connection — its existence included (BACKLOG
         # #2551) — so an out-of-scope channel-scoped caller gets a UNIFORM 403 whether the name is a
         # File endpoint with an alt credential (which would otherwise leak via the 400 below), any other
         # connection, or no connection at all. Matches the sibling /test and /metadata routes.
-        rr, direction = await _guarded_direction(engine, identity, name, client_ip(request))
+        rr, direction = await _guarded_direction(
+            engine, identity, name, client_ip(request), role=role
+        )
         conn = rr.registry.inbound[name] if direction == "in" else rr.registry.outbound[name]
         if (
             conn.spec.type is not ConnectorType.FILE
