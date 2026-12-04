@@ -1182,11 +1182,18 @@ class _RefusalLog:
         full, forget the pairs whose window has closed and that do hold a count too, adding those
         counts to :attr:`_overflow` (BACKLOG #6775). What is left is pairs inside their window,
         each of which wrote a line in it, so the cross-pair cap bounds them."""
-        state = {k: v for k, v in self._state.items() if v[1] or now - v[0] < self._window}
-        if len(state) >= self._max_pairs:
-            open_ = {k: v for k, v in state.items() if now - v[0] < self._window}
-            self._overflow += sum(v[1] for k, v in state.items() if k not in open_)
+        open_: dict[tuple[str, str | _EngineCause, bool], tuple[float, int]] = {}
+        held: dict[tuple[str, str | _EngineCause, bool], tuple[float, int]] = {}
+        for k, v in self._state.items():
+            if now - v[0] < self._window:
+                open_[k] = v
+            elif v[1]:
+                held[k] = v
+        if len(open_) + len(held) >= self._max_pairs:
+            self._overflow += sum(v[1] for v in held.values())
             state = open_
+        else:
+            state = open_ | held
         self._state = state
         self._prune_at = max(self._max_pairs, 2 * len(state))
 
@@ -4292,6 +4299,11 @@ class RegistryRunner:
         line = self._failed.get((kind, name))
         return None if line is None else line.reason
 
+    def _failed_names(self, kind: Direction) -> dict[str, str]:
+        """``{name: reason}`` for each ``kind`` lane recorded failed, whether or not the graph
+        runs."""
+        return {n: line.reason for (k, n), line in self._failed.items() if k == kind}
+
     def _filtered_names(self, kind: Direction) -> dict[str, str]:
         """``{name: reason}`` for each ``kind`` lane the DR profile parked, whether or not the graph
         runs."""
@@ -4332,20 +4344,12 @@ class RegistryRunner:
         """Snapshot of ``{inbound: reason}`` for INBOUND connections that failed to bind (ADR 0031).
         Empty when every inbound came up, and once the graph has stopped cleanly
         (:attr:`_reports_lanes`)."""
-        if not self._reports_lanes:
-            return {}
-        return {
-            name: line.reason for (kind, name), line in self._failed.items() if kind == "inbound"
-        }
+        return self._failed_names("inbound") if self._reports_lanes else {}
 
     def degraded_outbound(self) -> dict[str, str]:
         """Snapshot of ``{outbound: reason}`` for OUTBOUND connections that failed to build (ADR 0031).
         Empty when every outbound came up, and once the graph has stopped cleanly."""
-        if not self._reports_lanes:
-            return {}
-        return {
-            name: line.reason for (kind, name), line in self._failed.items() if kind == "outbound"
-        }
+        return self._failed_names("outbound") if self._reports_lanes else {}
 
     def degraded_stages(self) -> dict[str, str]:
         """Snapshot of ``{stage: reason}`` for pooled pipeline stages with a claimer that died and has

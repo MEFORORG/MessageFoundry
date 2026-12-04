@@ -521,6 +521,7 @@ from messagefoundry.pipeline.security_signals import (
 from messagefoundry.pipeline.wiring_runner import (
     DrParkedError,
     NotDeployedError,
+    ProbeSide,
     RegistryRunner,
     RunnerLeaseLostError,
     RunnerNotRunningError,
@@ -4865,7 +4866,7 @@ class _ConnectionTestRun(ConnectionTestResult):
 
 
 async def _run_connection_test(
-    rr: RegistryRunner, name: str, direction: Literal["in", "out"]
+    rr: RegistryRunner, name: str, direction: ProbeSide
 ) -> _ConnectionTestRun:
     """Build a fresh connector for ``name`` and probe its reachability, never disturbing the live one.
     Reports a config (bad ``env()``/egress/settings) or connectivity failure in the result rather than
