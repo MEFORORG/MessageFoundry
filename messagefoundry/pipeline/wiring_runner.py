@@ -347,6 +347,10 @@ enforces uniqueness per table, and the API's ``_dual_role_control`` carries a ``
 disambiguate the pair), so every per-connection map that can hold an entry for either direction
 is keyed by ``(Direction, name)`` rather than by the bare name."""
 
+type ProbeSide = Literal["in", "out"]
+"""Which half of a name a connection test builds, in the API's ``"in"``/``"out"`` words (BACKLOG
+#6779). A name declared in both tables needs it to reach its outbound."""
+
 type _LaneFault = Literal["credential", "configuration"]
 """A connection fault that STOPs an outbound lane and keeps its queue (#109, BACKLOG #2083)."""
 
@@ -4273,18 +4277,37 @@ class RegistryRunner:
         probe = getattr(connector, "waiting_for_reply", None)
         return bool(probe(time.monotonic())) if callable(probe) else False
 
+    @property
+    def _reports_lanes(self) -> bool:
+        """Whether the per-connection failed and filtered reads report this run's records (BACKLOG
+        #6778): while the graph runs, and after a teardown that did not finish, whose listeners may
+        still be live. A clean stop, as on an HA demotion, or an unwound start, leaves the records in
+        place for the next start's once-only alert guards, but no longer names them, as
+        :meth:`degraded_fhir_lookups` stopped naming its own. The engine's own decisions read the
+        records directly, through :meth:`_failed_reason` and :meth:`_filtered_names`."""
+        return self._running or self.has_residual_state
+
+    def _failed_reason(self, kind: Direction, name: str) -> str | None:
+        """The ``kind`` lane ``name``'s recorded failure reason, whether or not the graph runs."""
+        line = self._failed.get((kind, name))
+        return None if line is None else line.reason
+
+    def _filtered_names(self, kind: Direction) -> dict[str, str]:
+        """``{name: reason}`` for each ``kind`` lane the DR profile parked, whether or not the graph
+        runs."""
+        return {n: reason for (k, n), reason in self._filtered.items() if k == kind}
+
     def inbound_failed(self, name: str) -> str | None:
         """The failure reason if the INBOUND of this name failed to build/bind at start, else ``None``
         (ADR 0031). A failed connection is isolated, not fatal: the engine starts the rest of the graph
-        and an operator recovers it (fix the cause, then reload or restart it)."""
-        line = self._failed.get(("inbound", name))
-        return None if line is None else line.reason
+        and an operator recovers it (fix the cause, then reload or restart it). ``None`` once the
+        graph has stopped cleanly (:attr:`_reports_lanes`)."""
+        return self._failed_reason("inbound", name) if self._reports_lanes else None
 
     def outbound_failed(self, name: str) -> str | None:
         """The failure reason if the OUTBOUND of this name failed to build at start, else ``None``
         (ADR 0031) - the outbound half of :meth:`inbound_failed`."""
-        line = self._failed.get(("outbound", name))
-        return None if line is None else line.reason
+        return self._failed_reason("outbound", name) if self._reports_lanes else None
 
     def failed_on_store_fault(self, kind: Direction, name: str) -> bool:
         """Whether the ``kind`` lane ``name`` is recorded failed and its line records the store
@@ -4307,14 +4330,19 @@ class RegistryRunner:
 
     def degraded_inbound(self) -> dict[str, str]:
         """Snapshot of ``{inbound: reason}`` for INBOUND connections that failed to bind (ADR 0031).
-        Empty when every inbound came up."""
+        Empty when every inbound came up, and once the graph has stopped cleanly
+        (:attr:`_reports_lanes`)."""
+        if not self._reports_lanes:
+            return {}
         return {
             name: line.reason for (kind, name), line in self._failed.items() if kind == "inbound"
         }
 
     def degraded_outbound(self) -> dict[str, str]:
         """Snapshot of ``{outbound: reason}`` for OUTBOUND connections that failed to build (ADR 0031).
-        Empty when every outbound came up."""
+        Empty when every outbound came up, and once the graph has stopped cleanly."""
+        if not self._reports_lanes:
+            return {}
         return {
             name: line.reason for (kind, name), line in self._failed.items() if kind == "outbound"
         }
@@ -4339,29 +4367,28 @@ class RegistryRunner:
         failed (ADR 0031) - it was deliberately not started; the two are surfaced as the distinct
         ``status:"filtered"`` vs ``status:"failed"`` so an operator can tell a parked DR feed from a
         broken one. A feed a passive standby parks can hold a failed record as well, for a CA
-        its start-time check refused, and then reads ``failed`` (vault BACKLOG #3263)."""
-        return self._filtered.get(("inbound", name))
+        its start-time check refused, and then reads ``failed`` (vault BACKLOG #3263). ``None`` once
+        the graph has stopped cleanly (:attr:`_reports_lanes`)."""
+        return self._filtered.get(("inbound", name)) if self._reports_lanes else None
 
     def outbound_filtered(self, name: str) -> str | None:
         """The reason the DR run-profile parked this OUTBOUND, else ``None`` (#61, ADR 0048) - the
         outbound half of :meth:`inbound_filtered`."""
-        return self._filtered.get(("outbound", name))
+        return self._filtered.get(("outbound", name)) if self._reports_lanes else None
 
     def filtered_inbound(self) -> dict[str, str]:
         """Snapshot of ``{inbound: reason}`` for INBOUNDs the DR run-profile parked below the priority
         threshold (#61, ADR 0048). Empty unless a DR run-profile is active or the box is a passive
-        standby, which parks every inbound (vault BACKLOG #3140)."""
-        return {
-            name: reason for (kind, name), reason in self._filtered.items() if kind == "inbound"
-        }
+        standby, which parks every inbound (vault BACKLOG #3140). Empty once the graph has stopped
+        cleanly (:attr:`_reports_lanes`)."""
+        return self._filtered_names("inbound") if self._reports_lanes else {}
 
     def filtered_outbound(self) -> dict[str, str]:
         """Snapshot of ``{outbound: reason}`` for OUTBOUNDs the DR run-profile parked below the priority
         threshold (#61, ADR 0048). Empty unless a DR run-profile is active or the box is a passive
-        standby, which parks every deployed outbound (vault BACKLOG #3262)."""
-        return {
-            name: reason for (kind, name), reason in self._filtered.items() if kind == "outbound"
-        }
+        standby, which parks every deployed outbound (vault BACKLOG #3262). Empty once the graph
+        has stopped cleanly."""
+        return self._filtered_names("outbound") if self._reports_lanes else {}
 
     def resolved_priority(self, name: str) -> Priority:
         """The connection's resolved DR / priority tier (#61, ADR 0048): its own ``priority=`` override,
@@ -4630,7 +4657,7 @@ class RegistryRunner:
         """What :meth:`restore_dr_intake` puts back: the DR thresholds, and which inbounds the
         profile parks. The engine reads it before a release parks intake (vault BACKLOG #3140)."""
         return DrIntakeState(
-            self._dr_threshold, self._dr_standby, frozenset(self.filtered_inbound())
+            self._dr_threshold, self._dr_standby, frozenset(self._filtered_names("inbound"))
         )
 
     def restore_dr_intake(self, state: DrIntakeState) -> None:
@@ -4847,18 +4874,28 @@ class RegistryRunner:
             )
         return simulate
 
-    async def check_test_anchor(self, name: str) -> None:
+    def _test_sides(
+        self, name: str, direction: ProbeSide | None
+    ) -> tuple[InboundConnection | None, OutboundConnection | None]:
+        """The inbound and the outbound of ``name`` a connection test may take. ``direction`` keeps
+        only its own side, for a name declared both ways (BACKLOG #6779); ``None`` keeps both, and
+        the callers let the inbound win."""
+        ic = self.registry.inbound.get(name) if direction != "out" else None
+        oc = self.registry.outbound.get(name) if direction != "in" else None
+        return ic, oc
+
+    async def check_test_anchor(self, name: str, direction: ProbeSide | None = None) -> None:
         """Check the dialling CA a connection test is about to read (vault BACKLOG #2371). The route
         awaits it before :meth:`build_test_connector_off_loop`, so a test never dials
         with a CA the lane check would refuse. Raises :class:`WiringError` from the refusal, as
         that method wraps a build failure, so the route's anchor arm reports it. A store that
         stopped the check is neither a refusal nor a failed build, so it is raised through
         :func:`anchor_store_refusal`, for the route's store arm (vault BACKLOG #3746). The same
-        name order: an inbound wins over an outbound."""
+        name order: an inbound wins over an outbound, unless ``direction`` names the side, as it
+        must for the outbound half of a name declared both ways (BACKLOG #6779)."""
         if self._lane_anchor_check is None:
             return
-        ic = self.registry.inbound.get(name)
-        oc = self.registry.outbound.get(name)
+        ic, oc = self._test_sides(name, direction)
         try:
             if ic is not None:
                 if _inbound_lane_reads_ca(ic):
@@ -4876,12 +4913,15 @@ class RegistryRunner:
         except Exception as exc:
             raise WiringError(f"connector build failed: {exc}") from exc
 
-    def build_test_connector(self, name: str) -> tuple[str, SourceConnector | DestinationConnector]:
+    def build_test_connector(
+        self, name: str, direction: ProbeSide | None = None
+    ) -> tuple[str, SourceConnector | DestinationConnector]:
         """Build a **fresh** connector for the named connection so it can be reachability-tested —
         never the live one in ``_sources``/``_destinations`` (probing the live connector would disturb
         running traffic). Resolves ``env()`` and enforces the ``[egress]`` allowlist fail-closed, the
         same as a real build. Returns ``("in", source)`` or ``("out", destination)``. The caller closes
-        the connector (``stop()`` / ``aclose()``) after testing.
+        the connector (``stop()`` / ``aclose()``) after testing. An inbound wins over an outbound of
+        the same name unless ``direction`` names the side (BACKLOG #6779).
 
         Raises :class:`KeyError` if ``name`` isn't a connection, and :class:`WiringError` for EVERY
         build failure — a bad ``env()`` / egress, and anything a connector constructor raises, which is
@@ -4891,16 +4931,16 @@ class RegistryRunner:
         :class:`~messagefoundry.transports.wincred.CredentialUnsupportedError` — a ``ValueError``, raised
         when a File connection carries ``credential_*`` on a non-Windows host — escaped the API's
         ``except WiringError`` as an unhandled 500 (BACKLOG #1824)."""
-        direction, build = self._test_connector_build(name)
+        side, build = self._test_connector_build(name, direction)
         # Stamped as the live builds are (_start_inbound_unsafe, _start_outbound), so each
         # posture-keyed cell decides as it does for the running connector. Unstamped, the
         # inbound CA check enforced under [security].enforcement = warn, and the test reported
         # a listener that was serving as failed (BACKLOG #1142).
         with active_hop_posture(self._hop_posture):
-            return direction, build()
+            return side, build()
 
     async def build_test_connector_off_loop(
-        self, name: str
+        self, name: str, direction: ProbeSide | None = None
     ) -> tuple[str, SourceConnector | DestinationConnector]:
         """:meth:`build_test_connector` for a caller on the event loop: the configuration is
         resolved here, on the loop, and only the build runs in a worker thread
@@ -4911,22 +4951,22 @@ class RegistryRunner:
         item 2). A build the executor never began runs on a thread of its own instead, or on
         the loop when that thread's start raises, as :func:`_build_off_loop` states (Lander
         hold 6730392844, item 3; BACKLOG #5747)."""
-        direction, build = self._test_connector_build(name)
+        side, build = self._test_connector_build(name, direction)
         try:
-            return direction, await _build_off_loop(self._hop_posture, build)
+            return side, await _build_off_loop(self._hop_posture, build)
         except WiringError:
             raise
         except Exception as exc:
             raise WiringError(f"connector build failed: {exc}") from exc
 
     def _test_connector_build(
-        self, name: str
+        self, name: str, direction: ProbeSide | None
     ) -> tuple[str, Callable[[], SourceConnector | DestinationConnector]]:
         """The direction of ``name`` and its build, with the configuration resolved now. The
         resolution and the build each raise :class:`WiringError` for every failure, and an unknown
-        name raises :class:`KeyError` (:meth:`build_test_connector`)."""
-        ic = self.registry.inbound.get(name)
-        oc = self.registry.outbound.get(name)
+        name, or one absent from the side ``direction`` names, raises :class:`KeyError`
+        (:meth:`build_test_connector`)."""
+        ic, oc = self._test_sides(name, direction)
         try:
             if ic is not None:
                 source_cfg = _source_config(
@@ -6506,7 +6546,7 @@ class RegistryRunner:
                 # Not gated on this runner's registry holding the outbound: a namesake a reload
                 # dropped here keeps draining, and can STOP, on the engine shard that owns it.
                 or not self._owns_destination(name)
-                or self.outbound_failed(name) is not None
+                or self._failed_reason("outbound", name) is not None
                 or self.outbound_stop_held(name)
                 or self.outbound_dr_failed(name)
                 or (
@@ -7760,8 +7800,8 @@ class RegistryRunner:
                     "DR standby is passive: %d inbound listener(s) left unbound and %d outbound(s) "
                     "parked with their rows held, until POST /dr/activate, which starts tier %s "
                     "and above",
-                    len(self.filtered_inbound()),
-                    len(self.filtered_outbound()),
+                    len(self._filtered_names("inbound")),
+                    len(self._filtered_names("outbound")),
                     self._dr_standby.value,
                 )
             if failed_lookups:
@@ -9547,7 +9587,7 @@ class RegistryRunner:
             return "add"
         prior = old.outbound.get(name)
         if (
-            self.outbound_failed(name) is not None
+            self._failed_reason("outbound", name) is not None
             or name not in self._destinations
             or prior is None
             or prior.spec != oc.spec
@@ -12256,7 +12296,7 @@ class RegistryRunner:
             # (vault BACKLOG #5147): :meth:`_hold_store_fault_claim`.
             if self._holds_store_fault_claim(name):
                 return _ItemOutcome.PROCESSED, await self._hold_store_fault_claim(name, [item.id])
-            failure = self.outbound_failed(name)
+            failure = self._failed_reason("outbound", name)
             detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
             failed = await self._mark_failed_and_arm(name, item.id, detail, retry)
             self._note_retry_exhausted(
@@ -12824,7 +12864,7 @@ class RegistryRunner:
         if connector is None:
             if self._holds_store_fault_claim(name):  # vault BACKLOG #5147
                 return _ItemOutcome.PROCESSED, await self._hold_store_fault_claim(name, ids)
-            failure = self.outbound_failed(name)
+            failure = self._failed_reason("outbound", name)
             detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
             failed = await self._mark_batch_failed_and_arm(name, ids, detail, retry)
             self._note_retry_exhausted(name, _EngineCause.NO_CONNECTOR, failed, batch=True)
@@ -15508,7 +15548,7 @@ class RegistryRunner:
                 self._store_fault_hold_delay[name] = (line, step, deadline)
         # Recorded as the charging path records it, last_error and a 'failed' event per row, so a
         # held row's history still shows each hold; only the attempt is not spent.
-        failure = self.outbound_failed(name)
+        failure = self._failed_reason("outbound", name)
         detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
         await self.store.reschedule_claimed(ids, deadline, error=detail)
         self._note_released(ids)

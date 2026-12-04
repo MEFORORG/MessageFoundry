@@ -957,3 +957,64 @@ async def test_post_test_not_deployed_inbound_reports_not_deployed(
     body = (await client.post("/connections/IB_ND/test")).json()
     assert body["supported"] is False
     assert "not deployed" in body["detail"]
+
+
+def _dual_role_registry(outbound_port: int) -> Registry:
+    """One name declared as both an inbound listener and an outbound dialler (BACKLOG #6779)."""
+    reg = Registry()
+    reg.add_inbound(
+        InboundConnection("SHARED", ConnectionSpec(ConnectorType.MLLP, {"port": 2575}), router="r")
+    )
+    reg.add_outbound(
+        OutboundConnection(
+            "SHARED",
+            ConnectionSpec(
+                ConnectorType.MLLP,
+                {"host": "127.0.0.1", "port": outbound_port, "connect_timeout": 5.0},
+            ),
+        )
+    )
+    reg.add_router("r", lambda m: ["h"])
+    reg.add_handler("h", lambda m: Send("SHARED", m))
+    return reg
+
+
+async def test_post_test_reaches_the_outbound_half_of_a_dual_role_name(
+    engine: Engine, client: httpx.AsyncClient
+) -> None:
+    # BACKLOG #6779: the test always took the inbound half of a name declared both ways, so the
+    # outbound half could not be tested at all. role=destination picks it, as the control routes'
+    # role does; with no role the inbound still wins, unchanged.
+    server, port = await _listening_port()
+    try:
+        engine.add_registry(_dual_role_registry(port))
+        body = (await client.post("/connections/SHARED/test?role=destination")).json()
+        assert body["direction"] == "out"
+        assert body["supported"] is True and body["success"] is True
+        body = (await client.post("/connections/SHARED/test")).json()
+        assert body["direction"] == "in" and body["supported"] is False
+        body = (await client.post("/connections/SHARED/test?role=source")).json()
+        assert body["direction"] == "in"
+        rows = await engine.store.list_audit(limit=20)
+        directions = [
+            json.loads(row["detail"])["direction"]
+            for row in rows
+            if row["action"] == "connection_test"
+        ]
+        assert sorted(directions) == ["in", "in", "out"]
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+def test_build_test_connector_takes_the_side_it_is_asked_for(engine: Engine) -> None:
+    # BACKLOG #6779, at the seam: a direction picks one half of a dual-role name, and a name absent
+    # from that side is the caller's KeyError, as an unknown name is.
+    engine.add_registry(_dual_role_registry(9))
+    rr = engine.registry_runner
+    assert rr is not None
+    assert rr.build_test_connector("SHARED")[0] == "in"
+    direction, connector = rr.build_test_connector("SHARED", direction="out")
+    assert direction == "out" and not isinstance(connector, MLLPSource)
+    with pytest.raises(KeyError):
+        rr.build_test_connector("NOPE", direction="out")

@@ -1015,7 +1015,7 @@ async def test_a_connection_test_reports_a_stopped_check_as_a_store_fault(
     faulty: Any = _FaultyAuditStore("list_audit")
     check = ta.make_lane_anchor_check(faulty, enforcing=True)
     runner = _runner(store, reg, lane_anchor_check=check)
-    result = await _run_connection_test(runner, name, direction)
+    result = await _run_connection_test(runner, name, "out" if direction == "outbound" else "in")
     assert (result.supported, result.success) == (True, False)
     assert result.detail == _STORE_START
     with pytest.raises(WiringError, match="a trust anchor could not be checked") as err:
@@ -1139,7 +1139,7 @@ async def test_a_connection_test_still_reports_a_failed_build_as_one(store: Mess
     so the store arm did not swallow them. Red under: the store arm catching ``Exception``."""
     reg = _poller_graph(Path("unused.pem"), None)
     runner = _runner(store, reg, lane_anchor_check=_raising(RuntimeError("a lane check bug")))
-    result = await _run_connection_test(runner, _IB, "inbound")
+    result = await _run_connection_test(runner, _IB, "in")
     assert result.detail == "connector build failed: a lane check bug"
 
 
@@ -1201,7 +1201,7 @@ async def test_a_connection_test_of_a_failed_poller_does_not_let_the_next_reload
     try:
         assert "partner endpoint not ready" in (runner.inbound_failed(_IB) or "")
         ca.write_bytes(_block(b"substitute"))
-        result = await _run_connection_test(runner, _IB, "inbound")
+        result = await _run_connection_test(runner, _IB, "in")
         assert result.success is False and result.detail == _ANCHOR_REFUSED_DETAIL
         for _ in range(2):
             with pytest.raises(WiringError, match=_PIN_MISMATCH):

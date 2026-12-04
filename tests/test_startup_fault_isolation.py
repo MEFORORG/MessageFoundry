@@ -729,3 +729,41 @@ async def test_status_reports_failed_inbounds_and_scopes_their_names(tmp_path: P
         assert narrow["channels_failed_names"] == []
     finally:
         await engine.stop()
+
+
+async def test_a_stopped_runner_no_longer_names_its_failed_or_filtered_lanes(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    # BACKLOG #6778: after a clean stop, as on an HA demotion, the failed and filtered reads kept
+    # naming the last run's lanes, so the status of a node that runs nothing read failed rather than
+    # stopped. degraded_fhir_lookups already stopped naming its own. A teardown that did not finish
+    # still names them: its listeners may be live.
+    inbox, missing = tmp_path / "in", tmp_path / "typo"
+    inbox.mkdir()
+    reg = Registry()
+    reg.add_inbound(_file_inbound(inbox))
+    reg.add_outbound(_file_outbound_validate(missing, validate=True))
+    reg.add_router("r", lambda m: ["h"])
+    reg.add_handler("h", lambda m: Send("file_out", m))
+    runner = RegistryRunner(
+        reg, store, poll_interval=0.02, egress=EgressSettings(deny_by_default=False)
+    )
+    await runner.start()
+    try:
+        assert runner.outbound_failed("file_out") is not None  # the premise
+        runner._filtered[("outbound", "parked_out")] = "parked by the DR profile"
+        assert runner.outbound_filtered("parked_out") is not None
+    finally:
+        await runner.stop()
+    assert not runner.running and not runner.has_residual_state
+    assert runner.outbound_failed("file_out") is None
+    assert runner.degraded_outbound() == {} and runner.degraded_inbound() == {}
+    assert runner.outbound_filtered("parked_out") is None and runner.filtered_outbound() == {}
+    # The record itself is kept, for the next start's once-only alert guards.
+    assert ("outbound", "file_out") in runner._failed
+    runner._sources["IB"] = object()  # type: ignore[assignment]  # a teardown that did not finish
+    try:
+        assert runner.outbound_failed("file_out") is not None
+        assert "parked_out" in runner.filtered_outbound()
+    finally:
+        runner._sources.clear()
