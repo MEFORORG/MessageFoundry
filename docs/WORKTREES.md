@@ -745,9 +745,11 @@ pwsh -File scripts\worktree\install-daily-prune.ps1 -At 03:00 -Apply -RemoveFini
 **`-RemoveFinishedClaudeWorktrees` is the one opt-in that reaches `.claude/worktrees`** (owner request,
 2026-11-05). `prune-merged.ps1` still removes nothing there; it lists the trees that look finished under
 `REPORT-ONLY`, and its `-Json` carries them as `reportOnly` rows with `path`, `branch`, `idleHours`,
-`claudeManaged` and `whyFinished`. With the switch, the runner runs `prune-merged.ps1 -Json` a second
-time, after the prune, and takes that fresh list, never an earlier table. It keeps the rows under a
-`.claude/worktrees/` segment and hands them to
+`claudeManaged` and `whyFinished`. With the switch, the runner passes the prune run `-JsonOut <file>`,
+which writes that same receipt to a file, and takes its list from there: the list this run's own
+prune pass made, never an earlier table. (It used to run `prune-merged.ps1 -Json` a second time for the
+list, a second full scan of every worktree; the list only names candidates, and every gate is read
+again below.) It keeps the rows under a `.claude/worktrees/` segment and hands them to
 [`finished-worktree-removal.ps1`](../scripts/worktree/finished-worktree-removal.ps1), which re-checks
 each one immediately before acting; any one failing refuses that tree. **The list of re-checks is
 stated once, in that script's header**; read it there. Cannot-tell refuses, as in `remove.ps1`.
@@ -773,8 +775,8 @@ line with the counts and the drive's free space. The installer sets the deadline
 time limit (`-TimeLimitHours`, default 4); a task registered before either existed keeps its old
 one-hour limit and no deadline until `install-daily-prune.ps1` is run again.
 
-**The deadline bounds both `prune-merged.ps1` runs too**, the prune and the step's listing run. With
-it, each is started as a child process and waited on for the time left. One still running at the
+**The deadline bounds the `prune-merged.ps1` run too.** With
+it, the run is started as a child process and waited on for the time left. One still running at the
 deadline is killed with its whole process tree, `git` included, and logged as `--- prune-merged.ps1
 TIMED OUT after N min, killed at HH:mm:ss ---` after what it printed. The kill is a hard one, the
 same Task Scheduler's limit would make, only earlier and logged. Under `-Apply` it can leave what the
@@ -782,9 +784,12 @@ child was doing half done, and no later run is sure to report it: a worktree par
 deregistered it, a stale git lock file in the primary that refuses later git commands until removed
 by hand, claims left behind, or a truncated orphan ledger. Past the deadline before the prune run,
 nothing is started and the log says `NOT STARTED`. The step is skipped with one `SKIPPED`
-line when the prune run was not started or was killed, when the deadline passed before the listing
-run, or when the listing run was killed. Without a deadline both runs are started with `&`, unbounded,
-as before.
+line when the prune run was not started or was killed, or when the deadline passed before the step
+began. Without a deadline the run is started with `&`, unbounded, as before.
+
+**All three scripts print progress on the console as they run** (owner instruction 2026-12-04):
+each pass's start and end with the elapsed time, a running count every 50 trees, and one line per tree
+removed or refused. The lines go to stderr, start `progress: `, and are kept out of the log.
 
 **A deadline stop exits `4`, DEADLINE, where the run earned no other code**: a killed or unstarted
 run, a skipped step, or a `NOT-REACHED` tree. `4` is the runner's own code, not one `prune-merged.ps1`

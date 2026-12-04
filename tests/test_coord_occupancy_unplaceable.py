@@ -786,3 +786,75 @@ def test_the_unlisted_checkout_and_unusable_cwd_faults_name_a_cause_and_remedy(
         ". Change or remove a named record only when you know its session has ended; otherwise "
         "leave it, because the fence may not see a live session whose record is changed or removed"
     ), occ["Detail"]
+
+
+# --- 2026-12-04: the fence's longest-root match is indexed, and must answer as the scan did -------
+
+#: Normalised worktree roots and cwds the two ways of finding the longest match must agree on: exact
+#: roots, descendants, nested roots, a sibling sharing a prefix, a drive root, a UNC root, doubled
+#: slashes, and cwds that match nothing.
+_MATCH_KEYS = [
+    "c:/code/repo",
+    "c:/code/repo-pins",
+    "c:/code/repo/.claude/worktrees/a",
+    "c:/code/repo/.claude/worktrees/a/.claude/worktrees/b",
+    "c:/code/repo-pins/.claude/worktrees/x",
+    "d:",
+    "//host/share/repo",
+    "c:/code/re",
+]
+_MATCH_CWDS = [
+    "c:/code/repo",
+    "c:/code/repo/src/pkg",
+    "c:/code/repo-pins",
+    "c:/code/repo-pins/x/y",
+    "c:/code/repo-pinsx",
+    "c:/code/repo/.claude/worktrees/a",
+    "c:/code/repo/.claude/worktrees/ab",
+    "c:/code/repo/.claude/worktrees/a/deep/er",
+    "c:/code/repo/.claude/worktrees/a/.claude/worktrees/b/z",
+    "c:/code/repo-pins/.claude/worktrees/x",
+    "c:/code/repo//double/slash",
+    "c:/code/rep",
+    "c:/code/re/x",
+    "d:/anything/at/all",
+    "d:",
+    "//host/share/repo/sub",
+    "//host/share/repox",
+    "e:/elsewhere",
+    "/",
+]
+
+
+def test_the_indexed_longest_match_agrees_with_the_full_scan() -> None:
+    """The fence's longest-root match answers by lookup now; it must name the same worktree.
+
+    Get-LongestWorktreeMatch compared every key for every record, which on ~1,700 worktrees made each
+    fence read slow. With -AsciiKeys it looks up the cwd and each '/'-prefix of it instead. Every cwd
+    here is asked both ways, against the same index, and the two answers must be the same key.
+    """
+    script = (
+        f". '{COORD / 'occupancy.ps1'}'; "
+        "$keys = $env:T_KEYS | ConvertFrom-Json; $cwds = $env:T_CWDS | ConvertFrom-Json; "
+        "$idx = @{}; foreach ($k in $keys) { $idx[$k] = [pscustomobject]@{ Key = $k } }; "
+        "$out = foreach ($c in $cwds) { "
+        "$slow = Get-LongestWorktreeMatch -WtIndex $idx -CwdNorm $c; "
+        "$fast = Get-LongestWorktreeMatch -WtIndex $idx -CwdNorm $c -AsciiKeys; "
+        "[pscustomobject]@{ cwd = $c; slow = $(if ($slow) { $slow.Key } else { $null }); "
+        "fast = $(if ($fast) { $fast.Key } else { $null }) } }; "
+        "ConvertTo-Json -InputObject @($out) -Depth 3"
+    )
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        env={**os.environ, "T_KEYS": json.dumps(_MATCH_KEYS), "T_CWDS": json.dumps(_MATCH_CWDS)},
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    rows = json.loads(proc.stdout)
+    assert len(rows) == len(_MATCH_CWDS), rows
+    # The control: the scan must find matches here, or the agreement below would be vacuous.
+    assert sum(1 for r in rows if r["slow"]) >= 10, rows
+    assert [r for r in rows if r["slow"] != r["fast"]] == [], rows

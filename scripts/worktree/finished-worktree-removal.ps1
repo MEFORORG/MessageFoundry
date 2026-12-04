@@ -141,6 +141,10 @@
     THE REMOVAL IS `git -C <primary> worktree remove <path>`, WITH NO --force, EVER. There is no switch
     to add one. git's own refusal on a locked or dirty tree is then a last fence this step keeps.
 
+    It prints progress on stderr as it goes (worktree-gates.ps1 Write-RunProgress): a start and an end
+    line with the elapsed time, a running count every $PROGRESS_EVERY trees, and one line per tree with
+    its outcome. Progress decides nothing and is not part of the rows.
+
     It never deletes a branch and never releases a coordination claim. A tree that ends ORPHANED
     (deregistered, directory still on disk) is added to prune-merged.ps1's orphan ledger, so every later
     prune-merged.ps1 run re-reports it and exits 3 until a human clears it.
@@ -152,6 +156,16 @@
 
 # Get-AllocationRefusal and Get-TreeClaimsDirs live in worktree-gates.ps1, shared with hygiene-report.ps1
 # (BACKLOG #5647), so the report holds back the same trees this step refuses.
+
+# The first entry of $Worktrees whose normalised path is $Norm, or $null. A foreach that stops at the first
+# match, where a Where-Object pipeline normalised every entry of a ~1,700-entry list for every tree; the
+# list read and the entry chosen are the same.
+function Find-WorktreeEntry([object[]]$Worktrees, [string]$Norm) {
+    foreach ($w in $Worktrees) {
+        if ((ConvertTo-Norm $w.Path) -eq $Norm) { return $w }
+    }
+    return $null
+}
 
 # A tree root that is a junction or symlink: every gate below, and git, would read through it into a
 # directory somewhere else. A root that is not there is left to the gates after this one, which refuse
@@ -233,7 +247,7 @@ function Get-FinishedWorktreeRefusal {
     # The primary is always listed, so an empty list is a failed read, never "not registered".
     $all = @(Get-RepoWorktrees $Primary)
     if ($all.Count -eq 0) { return "could not list the worktrees of $Primary" }
-    $wt = @($all | Where-Object { (ConvertTo-Norm $_.Path) -eq $norm }) | Select-Object -First 1
+    $wt = Find-WorktreeEntry $all $norm
     if (-not $wt) { return 'no longer a registered worktree' }
     if ($wt.Locked) { return $(if ($wt.LockReason) { "locked: $($wt.LockReason)" } else { 'locked' }) }
     if ($wt.Prunable) { return "git reports it prunable ($($wt.Prunable)); that needs a human" }
@@ -268,7 +282,7 @@ function Get-FenceRefusal {
     $occ = Get-WorktreeOccupancy -Repo $Primary -StartSkewMinutes ([int]::MaxValue)
     if (-not $occ.RepoFound) { return "could not list the worktrees of $Primary" }
     if ((ConvertTo-Norm $occ.PrimaryPath) -ne (ConvertTo-Norm $Primary)) { return "$Primary is not the primary checkout git reports ($($occ.PrimaryPath))" }
-    $wt2 = @($occ.Worktrees | Where-Object { (ConvertTo-Norm $_.Path) -eq $norm }) | Select-Object -First 1
+    $wt2 = Find-WorktreeEntry @($occ.Worktrees) $norm
     if (-not $wt2) { return 'no longer a registered worktree' }
     if ($wt2.Locked) { return $(if ($wt2.LockReason) { "locked: $($wt2.LockReason)" } else { 'locked' }) }
     if (-not $occ.Available) { return "the liveness fence is unavailable: $($occ.Detail)" }
@@ -366,12 +380,22 @@ function Invoke-FinishedWorktreeRemoval {
         }
     }
 
-    foreach ($path in @($Paths | Where-Object { $_ })) {
+    # Console progress (worktree-gates.ps1): a start and an end line, a running count, and one line per
+    # tree with its outcome, on stderr, beside the rows this emits. It changes no decision.
+    $todo = @($Paths | Where-Object { $_ })
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $tally = @{}
+    $index = 0
+    Write-RunProgress 'finished-worktree-removal' $clock "started: $($todo.Count) tree(s), $(if ($Apply) { 'APPLY' } else { 'DRYRUN' })$(if ($allRefusal) { "; every tree is refused: $allRefusal" })"
+    foreach ($path in $todo) {
+        $index++
+        if ($index -gt 1 -and ($index - 1) % $PROGRESS_EVERY -eq 0) { Write-RunProgress 'finished-worktree-removal' $clock "checked $($index - 1) of $($todo.Count)" }
         $row = [pscustomobject]@{ Path = $path; Outcome = 'REFUSED'; Reason = ''; Command = "git -C `"$Primary`" worktree remove `"$path`"" }
         # A run-wide refusal still wins: it is the one line saying the setup is broken.
         if (-not $allRefusal -and $null -ne $StopAt -and [DateTime]::UtcNow -ge $StopAt.ToUniversalTime()) {
             $row.Outcome = 'NOT-REACHED'
             $row.Reason = "the run's deadline ($($StopAt.ToLocalTime().ToString('HH:mm:ss'))) passed first; nothing was attempted"
+            Write-RowProgress $clock $row $tally
             $row
             continue
         }
@@ -393,15 +417,24 @@ function Invoke-FinishedWorktreeRemoval {
             elseif ($row.Outcome -eq 'REFUSED') { $row.Reason = "a check could not complete: $($_.Exception.Message)" }
             else { $row.Reason = "$($row.Reason); then an error: $($_.Exception.Message)" }
         }
+        Write-RowProgress $clock $row $tally
         $row
     }
+    $counts = ($tally.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ', '
+    Write-RunProgress 'finished-worktree-removal' $clock "done in $(Format-Elapsed $clock.Elapsed): $(if ($counts) { $counts } else { 'no tree' })"
+}
+
+# One progress line for a decided row, and its outcome counted for the end line.
+function Write-RowProgress([System.Diagnostics.Stopwatch]$Clock, [object]$Row, [hashtable]$Tally) {
+    $Tally[$Row.Outcome] = 1 + [int]$Tally[$Row.Outcome]
+    Write-RunProgress 'finished-worktree-removal' $Clock "$($Row.Outcome) $($Row.Path) -- $($Row.Reason)"
 }
 
 function Invoke-OneRemoval {
     param([string]$Primary, [object]$Row, [double]$IdleHours, [string]$OwnClaimsDir, [string]$AllocDir)
     $path = $Row.Path
     $norm = ConvertTo-Norm $path
-    $wt = @(Get-RepoWorktrees $Primary | Where-Object { (ConvertTo-Norm $_.Path) -eq $norm }) | Select-Object -First 1
+    $wt = Find-WorktreeEntry @(Get-RepoWorktrees $Primary) $norm
     # '' for a detached tree: the ledger's recovery recipe re-adds a BRANCH, and '(detached)' is not one.
     $branch = if ($wt -and -not $wt.Detached) { [string]$wt.Branch } else { '' }
 

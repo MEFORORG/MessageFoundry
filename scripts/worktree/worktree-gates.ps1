@@ -25,9 +25,29 @@
     $CACHE_DATA_NAME_PATTERN, $MYPY_CACHE_DB_PATTERN, Test-MypyCacheFile, Get-NestedHazard,
     Get-InProgressOperation, Get-UnsafeIgnoredEntries, Test-PlainDirectory, Test-PlainDirectoryItem,
     Get-ItemOrThrow, Test-ConfirmedGoneOrThrow, Get-EndStatePresence, Get-StrandableRecords, Test-PlainFile, Test-PlainFileItem, $GIT_REDIRECT_NAMES, Assert-NoGitRedirect,
-    $GIT_CONFIG_CARRIER_PATTERN, Get-GitConfigCarriers, $SEAT_LOCAL_REL, $SCAN_TOKENS_REL and
-    Test-SameAsPrimaryCopy.
+    $GIT_CONFIG_CARRIER_PATTERN, Get-GitConfigCarriers, $SEAT_LOCAL_REL, $SCAN_TOKENS_REL,
+    Test-SameAsPrimaryCopy, $PROGRESS_PREFIX, $PROGRESS_EVERY, Format-Elapsed and Write-RunProgress.
 #>
+
+#: Console progress for the long passes over every worktree (owner instruction 2026-12-04: a run over
+#: about 1,700 worktrees printed nothing for 13 minutes). Written to STDERR, so a -Json receipt on stdout
+#: stays parseable, and every line starts with $PROGRESS_PREFIX, which run-daily-prune.ps1 shows on the
+#: console and keeps out of its log; that file spells the same prefix, and
+#: tests/test_worktree_install_daily_prune.py pins the two equal. Progress changes no decision.
+$PROGRESS_PREFIX = 'progress: '
+#: A running count is printed at least this often, in trees.
+$PROGRESS_EVERY = 50
+
+# Elapsed time as minutes and seconds, the way every progress line prints it.
+function Format-Elapsed([TimeSpan]$Elapsed) {
+    return ('{0}m{1:00}s' -f [int][math]::Floor($Elapsed.TotalMinutes), $Elapsed.Seconds)
+}
+
+# One progress line: who, the wall clock, the time since $Clock started, then the text.
+function Write-RunProgress([string]$Who, [System.Diagnostics.Stopwatch]$Clock, [string]$Text) {
+    $since = if ($Clock) { " +$(Format-Elapsed $Clock.Elapsed)" } else { '' }
+    [Console]::Error.WriteLine("${PROGRESS_PREFIX}[$Who $(Get-Date -Format 'HH:mm:ss')$since] $Text")
+}
 
 #: The variables that falsify a `git -C <path>` reading: the first three point git at another
 #: repository or working tree, and GIT_INDEX_FILE compares the tree against another index, which can make

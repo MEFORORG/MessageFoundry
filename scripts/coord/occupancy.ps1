@@ -124,7 +124,10 @@ function Get-RepoWorktrees([string]$RepoHint) {
     if ($RepoHint) { $gitArgs = @("-C", $RepoHint) }
     $porcelain = & git @gitArgs worktree list --porcelain 2>$null
     if ($LASTEXITCODE -ne 0 -or -not $porcelain) { return @() }
-    $out = @()
+    # A List, not `$out += $cur`: += copies the whole array on every entry, which is quadratic in the
+    # worktree count and was a measurable share of every read on a host with ~1,700 worktrees. The
+    # entries, their order and the returned array are the same.
+    $out = [System.Collections.Generic.List[object]]::new()
     $cur = $null
     foreach ($line in $porcelain) {
         if ($line -like "worktree *") {
@@ -132,7 +135,7 @@ function Get-RepoWorktrees([string]$RepoHint) {
                 Path = $line.Substring(9).Trim(); Branch = ""; Head = ""
                 Bare = $false; Detached = $false; Locked = $false; LockReason = ""; Prunable = ""
             }
-            $out += $cur
+            $out.Add($cur)
         }
         elseif ($line -like "HEAD *" -and $cur) { $cur.Head = $line.Substring(5).Trim() }
         elseif ($line -like "branch *" -and $cur) {
@@ -154,7 +157,7 @@ function Get-RepoWorktrees([string]$RepoHint) {
             $cur.Prunable = if ($line.Length -gt 9) { $line.Substring(9).Trim() } else { "prunable" }
         }
     }
-    return $out
+    return $out.ToArray()
 }
 
 # This repo's SHARED git directory, absolute and normalised, or '' when git cannot say. Every worktree
@@ -256,7 +259,26 @@ function Get-UnplaceableCwdReason {
 
 # The worktree (from $WtIndex, keyed by normalised path) whose root is $CwdNorm or an ancestor of it,
 # the LONGEST such root winning; $null when none is.
-function Get-LongestWorktreeMatch([hashtable]$WtIndex, [string]$CwdNorm) {
+#
+# -AsciiKeys says every key in $WtIndex is printable ASCII (Get-WorktreeOccupancy decides it once per
+# read). With it, and a printable-ASCII $CwdNorm, the answer is found by looking up $CwdNorm and then each
+# prefix of it that ends just before a '/', longest first, instead of comparing every key: the keys that
+# can match are exactly those, so the longest one present is the same worktree the loop below picks. It
+# was the loop that cost: every session record against every worktree, twice per record, on every fence
+# read, and the nightly removal reads the fence for each tree. The guard keeps the culture-sensitive
+# StartsWith below for any non-ASCII spelling, where an ordinal lookup could answer differently.
+function Get-LongestWorktreeMatch([hashtable]$WtIndex, [string]$CwdNorm, [switch]$AsciiKeys) {
+    if ($AsciiKeys -and $CwdNorm -cmatch '\A[\x20-\x7e]*\z') {
+        if ($WtIndex.ContainsKey($CwdNorm)) { return $WtIndex[$CwdNorm] }
+        $i = $CwdNorm.LastIndexOf('/')
+        while ($i -ge 0) {
+            $k = $CwdNorm.Substring(0, $i)
+            if ($WtIndex.ContainsKey($k)) { return $WtIndex[$k] }
+            if ($i -eq 0) { break }
+            $i = $CwdNorm.LastIndexOf('/', $i - 1)
+        }
+        return $null
+    }
     $best = $null
     $bestLen = -1
     foreach ($k in $WtIndex.Keys) {
@@ -413,7 +435,17 @@ function Get-WorktreeOccupancy {
     }
 
     $wtIndex = @{}
-    foreach ($w in $worktrees) { $wtIndex[(ConvertTo-Norm $w.Path)] = $w }
+    # Each worktree's normalised path, in the order of $worktrees, returned as WorktreeNorms so the
+    # per-tree scans below (Get-NestedWorktrees, Get-ContainingWorktrees) normalise each path once per
+    # read rather than once per tree they are asked about.
+    $wtNorms = [System.Collections.Generic.List[string]]::new()
+    $asciiKeys = $true
+    foreach ($w in $worktrees) {
+        $n = ConvertTo-Norm $w.Path
+        $wtNorms.Add($n)
+        $wtIndex[$n] = $w
+        if ($n -cnotmatch '\A[\x20-\x7e]*\z') { $asciiKeys = $false }
+    }
     # The primary (trunk) checkout is the first entry git reports.
     $primaryPath = $worktrees[0].Path
     $primaryNorm = ConvertTo-Norm $primaryPath
@@ -481,8 +513,8 @@ function Get-WorktreeOccupancy {
         # descendant of it -- a session cd'd into a subdirectory is still that worktree's session.
         # LONGEST match wins, or a nested worktree (.claude/worktrees/x) folds into the primary and
         # gets reported as colliding in a checkout it is nowhere near.
-        $match = Get-LongestWorktreeMatch -WtIndex $wtIndex -CwdNorm (ConvertTo-Norm $recCwd)
-        $canonMatch = Get-LongestWorktreeMatch -WtIndex $wtIndex -CwdNorm (ConvertTo-Norm $cwdFull)
+        $match = Get-LongestWorktreeMatch -WtIndex $wtIndex -CwdNorm (ConvertTo-Norm $recCwd) -AsciiKeys:$asciiKeys
+        $canonMatch = Get-LongestWorktreeMatch -WtIndex $wtIndex -CwdNorm (ConvertTo-Norm $cwdFull) -AsciiKeys:$asciiKeys
         $matchKey = if ($match) { ConvertTo-Norm $match.Path } else { '' }
         $canonKey = if ($canonMatch) { ConvertTo-Norm $canonMatch.Path } else { '' }
         if ($matchKey -ne $canonKey) {
@@ -603,7 +635,20 @@ function Get-WorktreeOccupancy {
         RecordsUnplaceable = $faults.Count
         UnplaceableFiles = @($faults | ForEach-Object { "$($_.File) -- $($_.Why)" })
         Worktrees = $worktrees; PrimaryPath = $primaryPath; Sessions = @($sessions)
+        WorktreeNorms = $wtNorms.ToArray()
     }
+}
+
+# ConvertTo-Norm of each $Occupancy.Worktrees path, in order: the WorktreeNorms Get-WorktreeOccupancy
+# returned when it is there and lines up with Worktrees, otherwise computed here, so a caller's own
+# occupancy object (a test's, say) reads the same.
+function Get-WorktreeNormList([object]$Occupancy) {
+    $wts = @($Occupancy.Worktrees)
+    $prop = $Occupancy.PSObject.Properties['WorktreeNorms']
+    if ($prop -and $null -ne $prop.Value -and @($prop.Value).Count -eq $wts.Count) { return , [string[]]@($prop.Value) }
+    $norms = [string[]]::new($wts.Count)
+    for ($i = 0; $i -lt $wts.Count; $i++) { $norms[$i] = ConvertTo-Norm $wts[$i].Path }
+    return , $norms
 }
 
 # The rows that must VETO an action against $Path. Veto-worthy states only; DEAD/STALE are dropped
@@ -621,11 +666,14 @@ function Get-WorktreeOccupants {
         [switch]$IncludeNested
     )
     $norm = ConvertTo-Norm $Path
-    return @($Occupancy.Sessions | Where-Object {
-            $wt = ConvertTo-Norm $_.WorktreePath
-            (Test-OccupancyVeto $_.State) -and
-            ($wt -eq $norm -or ($IncludeNested -and $wt.StartsWith("$norm/")))
-        })
+    # A foreach statement rather than a Where-Object pipeline: the same test on the same rows, in the
+    # same order, at a fraction of the per-row cost, which counts when a pass asks it of every tree.
+    $hits = [System.Collections.Generic.List[object]]::new()
+    foreach ($s in @($Occupancy.Sessions)) {
+        $wt = ConvertTo-Norm $s.WorktreePath
+        if ((Test-OccupancyVeto $s.State) -and ($wt -eq $norm -or ($IncludeNested -and $wt.StartsWith("$norm/")))) { $hits.Add($s) }
+    }
+    return $hits.ToArray()
 }
 
 # Registered worktrees living INSIDE $Path (excluding $Path itself). A worktree that contains another
@@ -638,10 +686,16 @@ function Get-NestedWorktrees {
         [Parameter(Mandatory)][string]$Path
     )
     $norm = ConvertTo-Norm $Path
-    return @($Occupancy.Worktrees | Where-Object {
-            $p = ConvertTo-Norm $_.Path
-            $p -ne $norm -and $p.StartsWith("$norm/")
-        })
+    # Indexed over Get-WorktreeNormList rather than piped through Where-Object, which normalised every
+    # worktree's path again for every tree asked about; the test and the order are unchanged.
+    $wts = @($Occupancy.Worktrees)
+    $norms = Get-WorktreeNormList $Occupancy
+    $hits = [System.Collections.Generic.List[object]]::new()
+    for ($i = 0; $i -lt $wts.Count; $i++) {
+        $p = $norms[$i]
+        if ($p -ne $norm -and $p.StartsWith("$norm/")) { $hits.Add($wts[$i]) }
+    }
+    return $hits.ToArray()
 }
 
 # The inverse: registered worktrees that CONTAIN $Path. A caller enumerating candidates by name prefix
@@ -656,8 +710,13 @@ function Get-ContainingWorktrees {
         [Parameter(Mandatory)][string]$Path
     )
     $norm = ConvertTo-Norm $Path
-    return @($Occupancy.Worktrees | Where-Object {
-            $p = ConvertTo-Norm $_.Path
-            $p -ne $norm -and $norm.StartsWith("$p/")
-        })
+    # As Get-NestedWorktrees: the same test and order, over the normalised list.
+    $wts = @($Occupancy.Worktrees)
+    $norms = Get-WorktreeNormList $Occupancy
+    $hits = [System.Collections.Generic.List[object]]::new()
+    for ($i = 0; $i -lt $wts.Count; $i++) {
+        $p = $norms[$i]
+        if ($p -ne $norm -and $norm.StartsWith("$p/")) { $hits.Add($wts[$i]) }
+    }
+    return $hits.ToArray()
 }

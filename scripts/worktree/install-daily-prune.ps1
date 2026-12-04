@@ -27,7 +27,7 @@
 
     -RemoveFinishedClaudeWorktrees IS THE ONE OPT-IN WIDENING (owner request, 2026-11-05). It forwards
     the same switch to the registered task, so run-daily-prune.ps1 also takes the trees under
-    .claude/worktrees that a fresh prune-merged.ps1 run lists as looking finished, re-checks each one
+    .claude/worktrees that its own prune-merged.ps1 run lists as looking finished, re-checks each one
     immediately before acting, and removes it with a plain `git worktree remove`, never --force.
     finished-worktree-removal.ps1's header lists the re-checks. It follows -Apply like everything else:
     without -Apply the task only logs what it WOULD remove.
@@ -118,6 +118,7 @@ $ErrorActionPreference = 'Stop'
 # before the deadline; 20 was set then and is kept. The only timing on record for a listing run is a bound: the whole
 # 2026-11-16 run, both prune-merged.ps1 runs and 633 listed rows, took 17 minutes. Larger populations
 # have not been timed, so 20 is a judgement on that one figure, not a measurement at today's count.
+# There is no listing run any more (2026-12-04): the step reads the prune run's own list.
 $STOP_MARGIN_MINUTES = 20
 
 # Same refusal its sibling installers carry, and for a stronger reason than either of them. This one

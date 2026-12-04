@@ -3,8 +3,9 @@
 """The opt-in nightly removal of finished ``.claude/worktrees`` trees (owner request, 2026-11-05).
 
 ``prune-merged.ps1`` lists the trees under ``.claude/worktrees`` that look finished and removes none of
-them, by design. ``run-daily-prune.ps1 -RemoveFinishedClaudeWorktrees`` acts on a FRESH copy of that list
-through ``finished-worktree-removal.ps1``, which re-checks every tree immediately before a plain
+them, by design. ``run-daily-prune.ps1 -RemoveFinishedClaudeWorktrees`` acts on the list its own prune run
+wrote (``-JsonOut``) through ``finished-worktree-removal.ps1``, which re-checks every tree immediately
+before a plain
 ``git worktree remove``. These tests pin, at least:
 
 * a dry run removes nothing and says what it would remove;
@@ -13,7 +14,8 @@ through ``finished-worktree-removal.ps1``, which re-checks every tree immediatel
 * a dirty, untracked-file, locked, recently-active, occupied, no-longer-registered, stranded-detached,
   protected or out-of-scope tree is REFUSED, with the reason, and left on disk;
 * no removal command ever carries ``--force``;
-* the runner takes its list from a fresh ``prune-merged.ps1 -Json`` run and logs every outcome.
+* the runner takes its list from its one ``prune-merged.ps1`` run and logs every outcome;
+* the re-checks run in the order the helper's header states, and every script prints progress.
 
 Every test drives the real scripts against a synthetic repo under ``tmp_path``. The liveness fence reads
 ``$env:USERPROFILE\\.claude*\\sessions``, so each run points ``USERPROFILE`` at a fixture home holding one
@@ -49,7 +51,7 @@ pytestmark = [
         shutil.which("pwsh") is None or os.name != "nt",
         reason="the liveness fence needs pwsh on Windows (Process.StartTime)",
     ),
-    # Two prune-merged.ps1 runs plus the removal pass; the subprocess waits below are 300 s.
+    # A prune-merged.ps1 run plus the removal pass; the subprocess waits below are 300 s.
     pytest.mark.timeout(360),
 ]
 
@@ -484,6 +486,99 @@ def test_runner_dry_run_lists_from_a_fresh_prune_merged_run_and_removes_nothing(
     assert code in (0, 2), log
 
 
+def test_every_script_prints_progress_on_the_console_and_none_of_it_reaches_the_log(
+    fx: Fx, tmp_path: Path
+) -> None:
+    """Owner instruction 2026-12-04: a run over ~1,700 worktrees printed nothing for 13 minutes.
+
+    The real scripts, end to end. prune-merged.ps1 prints each pass's start and end; the helper prints
+    its start, one line per tree with the outcome, and its end with the counts; the runner prints its
+    phases. All on stderr with the shared prefix, and none of it in the log, which is unchanged.
+    """
+    log_dir = tmp_path / "logs-progress"
+    proc = run_runner(fx, log_dir, "-RemoveFinishedClaudeWorktrees", claudecode=True)
+    log = sorted(log_dir.glob("prune-*.log"))[-1].read_text(encoding="utf-8")
+    progress = [ln for ln in proc.stderr.splitlines() if ln.startswith("progress: [")]
+    said = "\n".join(progress)
+    for who, text in (
+        ("prune-merged", "report-only pass: started, "),
+        ("prune-merged", "report-only pass: done in "),
+        ("prune-merged", "decision pass: done in "),
+        ("finished-worktree-removal", "started: "),
+        ("finished-worktree-removal", "done in "),
+        ("run-daily-prune", "prune run: started"),
+        ("run-daily-prune", "finished step: done in "),
+    ):
+        assert re.search(rf"\[{who} \d\d:\d\d:\d\d \+\d+m\d\ds\] {re.escape(text)}", said), said
+    for name in FINISHED:
+        assert re.search(rf"\] WOULD-REMOVE \S*{re.escape(name)} -- ", said), said
+    assert re.search(r"\] REFUSED \S*locked -- locked", said), said
+    assert "progress:" not in log, log
+    assert not list(log_dir.glob("prune-finished-*")), "the finished list file was left"
+
+
+def test_a_long_list_prints_a_running_count(fx: Fx) -> None:
+    """At least every 50 trees, a "checked N of M" line, so a long pass is never silent."""
+    paths = [fx.tree("locked")] * 120
+    env = fx.env()
+    env["T_PRIMARY"] = str(fx.primary)
+    env["T_PATHS"] = json.dumps([str(p) for p in paths])
+    command = (
+        f". '{HELPER}'; "
+        "$null = Invoke-FinishedWorktreeRemoval -Primary $env:T_PRIMARY "
+        "-Paths @($env:T_PATHS | ConvertFrom-Json) -IdleHours 72"
+    )
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    counts = re.findall(r"\] checked (\d+) of 120$", proc.stderr, re.MULTILINE)
+    assert counts == ["50", "100"], proc.stderr
+    assert len(re.findall(r"\] REFUSED ", proc.stderr)) == 120, proc.stderr
+    assert re.search(r"\] done in \d+m\d\ds: REFUSED 120$", proc.stderr, re.MULTILINE), proc.stderr
+
+
+def _calls(function: str, until: str) -> list[str]:
+    """The refusal calls in ``function``'s body in the helper, in order, up to the line ``until``."""
+    text = HELPER.read_text(encoding="utf-8")
+    # From the line after the declaration, so the function's own name is not counted.
+    start = text.index("\n", text.index(f"function {function} "))
+    body = text[start : text.index(until, start)]
+    return re.findall(r"Get-\w+Refusal(?: \$\w+ -Late| \$\w+)?|Find-WorktreeEntry", body)
+
+
+def test_the_re_checks_before_each_removal_are_unchanged() -> None:
+    """The speed-up (2026-12-04) changed how lists are read, never which gates run or in what order.
+
+    The first pass: root, registration, content, ownership, fence. The late pass, immediately before
+    the removal: root, ownership, root, content, fence, root. The behaviour tests in this file pin what
+    each gate refuses; this pins that none was dropped or reordered.
+    """
+    first = _calls("Get-FinishedWorktreeRefusal", "\n}\n")
+    assert first == [
+        "Get-TreeRootRefusal $Path",
+        "Find-WorktreeEntry",
+        "Get-ContentRefusal",
+        "Get-OwnershipRefusal",
+        "Get-FenceRefusal",
+    ], first
+    late = _calls("Invoke-OneRemoval", "$Row.Outcome = 'ATTEMPTING'")
+    assert late == [
+        "Find-WorktreeEntry",
+        "Get-TreeRootRefusal $path -Late",
+        "Get-OwnershipRefusal",
+        "Get-TreeRootRefusal $path -Late",
+        "Get-ContentRefusal",
+        "Get-FenceRefusal",
+        "Get-TreeRootRefusal $path -Late",
+    ], late
+
+
 def test_runner_apply_removes_the_finished_trees_and_logs_each(
     fx: Fx, tmp_path: Path, sleeper: int
 ) -> None:
@@ -504,7 +599,7 @@ def test_runner_past_its_deadline_skips_the_step_and_still_writes_its_exit_line(
     """The task's time limit kills the run with nothing written (2026-11-18), so the runner stops first.
 
     A deadline already gone when the run reaches its first prune-merged.ps1 run: neither that run nor
-    the listing run is started, no tree is touched, and the exit line is still written, with 4, DEADLINE.
+    the finished step reads a list, no tree is touched, and the exit line is still written, with 4, DEADLINE.
     """
     code, log = run_logged(
         fx,
@@ -517,7 +612,7 @@ def test_runner_past_its_deadline_skips_the_step_and_still_writes_its_exit_line(
     for name in FINISHED:
         assert fx.tree(name).is_dir(), f"{name} was removed past the deadline: {log}"
     assert "SKIPPED, the run's deadline (stopAfter=" in log, log
-    assert "listed finished:" not in log, "the listing run must not start past the deadline"
+    assert "listed finished:" not in log, "the step must not start past the deadline"
     assert "--- prune-merged.ps1 NOT STARTED, the run's deadline (stopAfter=" in log, log
     assert "--- prune-merged.ps1 running ---" not in log, log
     assert re.search(r"^=== exit 4 \(DEADLINE .*\) at \d\d:\d\d:\d\d ===$", log.splitlines()[-1]), (

@@ -533,13 +533,13 @@ def test_a_hand_run_stopped_part_way_leaves_the_shells_prompt_variables_alone(
 
 
 # A prune-merged.ps1 stand-in that REFUSES the prune (exit 2, nothing attempted) and lists one finished
-# tree for the -RemoveFinishedClaudeWorktrees step.
+# tree for the -RemoveFinishedClaudeWorktrees step, in the -JsonOut file the runner names.
 REFUSING_PRUNE_STUB = (
-    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [switch]$Json, [switch]$SkipGh)\n"
-    "if ($Json) {\n"
+    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [string]$JsonOut)\n"
+    "if ($JsonOut) {\n"
     '  \'{"fence":{"idleHours":24},"counts":{"reportOnlyHeld":0},"reportOnly":['
-    '{"path":"X:/r/.claude/worktrees/a","claudeManaged":true,"branch":"b","whyFinished":"w"}]}\'\n'
-    "  exit 0\n"
+    '{"path":"X:/r/.claude/worktrees/a","claudeManaged":true,"branch":"b","whyFinished":"w"}]}\''
+    " | Set-Content -LiteralPath $JsonOut\n"
     "}\n"
     '"stub refused"\n'
     "exit $(if ($env:T_PRUNE_EXIT) { [int]$env:T_PRUNE_EXIT } else { 2 })\n"
@@ -686,10 +686,9 @@ def test_a_relative_repo_root_resolves_against_the_callers_location(
 
 # A prune-merged.ps1 stand-in that hangs, as one waiting on a git prompt would. It prints a line on each
 # stream, starts a grandchild that holds the output pipes and writes its pid to $env:T_GRANDCHILD, then
-# sleeps. With -Json and $env:T_LIST_ONLY set, only the listing run hangs; the prune run returns at once.
+# sleeps.
 HANGING_PRUNE_STUB = (
-    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [switch]$Json, [switch]$SkipGh)\n"
-    "if ($env:T_LIST_ONLY -and -not $Json) { 'stub prune done'; exit 0 }\n"
+    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [string]$JsonOut)\n"
     "'stub before the hang'\n"
     "[Console]::Error.WriteLine('stub stderr before the hang')\n"
     "$g = Start-Process -FilePath (Get-Process -Id $PID).Path -NoNewWindow -PassThru"
@@ -776,66 +775,24 @@ def test_a_prune_run_past_the_deadline_is_killed_with_its_tree_and_the_run_still
     assert not list((tmp_path / "logs").glob("prune-child-*")), "the logged output files were left"
 
 
-@requires_windows
-@pytest.mark.parametrize(("prune_exit", "expected"), [(0, 4), (2, 2)])
-def test_a_listing_run_past_the_deadline_is_killed_and_the_step_is_skipped(
-    tmp_path: Path, prune_exit: int, expected: int
-) -> None:
-    """The step's listing run is a second prune-merged.ps1 run, and the deadline bounds it too.
-
-    The prune run returns at once; the listing run hangs and is killed. The step attempts no tree. The
-    stop makes a clean prune's 0 into 4, and leaves a refused prune's 2 alone. On origin/main the
-    listing ran 40 seconds.
-    """
-    grandchild = tmp_path / "grandchild.pid"
-    since = time.time() - 1
-    try:
-        proc, text = run_copied_runner(
-            tmp_path,
-            "-RepoRoot",
-            str(tmp_path),
-            "-StopAfterMinutes",
-            "0.2",
-            "-Apply",
-            "-RemoveFinishedClaudeWorktrees",
-            prune_stub=HANGING_PRUNE_STUB.replace(
-                "'stub prune done'; exit 0", f"'stub prune done'; exit {prune_exit}"
-            ),
-            extra={"finished-worktree-removal.ps1": REMOVING_HELPER_STUB},
-            env_extra={"T_GRANDCHILD": str(grandchild), "T_OUTCOME": "REMOVED", "T_LIST_ONLY": "1"},
-        )
-    finally:
-        grandchild_survived = _kill_if_alive(grandchild, since)
-    assert text is not None, proc.stdout + proc.stderr
-    assert grandchild.is_file(), f"the stub never reached its hang, so nothing was tested: {text}"
-    assert not grandchild_survived, f"the kill missed the stub's own child: {text}"
-    assert re.search(rf"^--- prune-merged\.ps1 exit {prune_exit} at ", text, re.MULTILINE), text
-    assert "  stderr: stub stderr before the hang" in text, text
-    assert TIMED_OUT_LINE.search(text), text
-    assert (
-        "=== finished .claude/worktrees: SKIPPED, the listing run was still running at the run's "
-        "deadline"
-    ) in text, text
-    assert "REMOVED" not in text, text
-    assert re.match(rf"=== exit {expected} \(", text.splitlines()[-1]), text
-    assert proc.returncode == expected, proc.stdout + proc.stderr
-    assert not list((tmp_path / "logs").glob("prune-child-*")), "the logged output files were left"
-
-
-# The REFUSING stub's one finished row, with a line on stderr, which must be logged and kept out of the
-# JSON whichever way the listing run was started, and 2,000 rows outside .claude/worktrees. Printed as
-# prune-merged.ps1 prints it, multi-line JSON, so the listing parses only if every line keeps its place.
+# A prune-merged.ps1 stand-in that counts its own runs in $env:T_RUNS, prints a progress line and a
+# plain line on stderr, and writes the -JsonOut receipt the runner names: one finished row and 2,000 rows
+# outside .claude/worktrees, as prune-merged.ps1 writes it, multi-line JSON. Without -JsonOut it writes
+# no receipt, as a run the step did not ask for one.
 NOISY_LISTING_STUB = (
-    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [switch]$Json, [switch]$SkipGh)\n"
-    "if ($Json) {\n"
-    "  [Console]::Error.WriteLine('stub listing warning')\n"
+    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [switch]$Json, [switch]$SkipGh,"
+    " [string]$JsonOut)\n"
+    'Add-Content -LiteralPath $env:T_RUNS -Value "run json=$Json jsonOut=$([bool]$JsonOut)"\n'
+    "[Console]::Error.WriteLine('progress: [prune-merged 00:00:00 +0m00s] report-only pass: checked 50"
+    " of 2001')\n"
+    "[Console]::Error.WriteLine('stub prune warning')\n"
+    "if ($JsonOut) {\n"
     "  $rows = @([pscustomobject]@{ path = 'X:/r/.claude/worktrees/a'; claudeManaged = $true;"
     " branch = 'b'; whyFinished = 'w' })\n"
     '  $rows += 1..2000 | ForEach-Object { [pscustomobject]@{ path = "X:/r/other/$_";'
     " claudeManaged = $false; branch = \"o$_\"; whyFinished = 'w' } }\n"
     "  [pscustomobject]@{ fence = @{ idleHours = 24 }; counts = @{ reportOnlyHeld = 0 };"
-    " reportOnly = $rows } | ConvertTo-Json -Depth 6\n"
-    "  exit 0\n"
+    " reportOnly = $rows } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $JsonOut\n"
     "}\n"
     '"stub refused"\n'
     "exit 2\n"
@@ -844,10 +801,17 @@ NOISY_LISTING_STUB = (
 
 @requires_windows
 @DEADLINES
-def test_a_listing_run_inside_the_deadline_is_read_as_before(
+def test_the_finished_step_reads_the_prune_runs_own_list_and_starts_no_second_scan(
     tmp_path: Path, deadline: list[str]
 ) -> None:
-    """Started either way, the listing's stdout is parsed and its stderr is logged, not parsed."""
+    """The step used to start prune-merged.ps1 AGAIN with -Json for its list: a second full scan.
+
+    Measured 2026-12-04 on ~1,700 worktrees, that second run took another 13 minutes and printed
+    nothing. Now prune-merged.ps1 runs once, with -JsonOut, and the step reads that file. Started
+    either way: exactly one run, never with -Json, the receipt's rows reach the step, the stub's
+    stderr is logged as the prune run's, its progress line is not, and the file is deleted.
+    """
+    runs = tmp_path / "runs.txt"
     proc, text = run_copied_runner(
         tmp_path,
         "-RepoRoot",
@@ -856,16 +820,95 @@ def test_a_listing_run_inside_the_deadline_is_read_as_before(
         *deadline,
         prune_stub=NOISY_LISTING_STUB,
         extra={"finished-worktree-removal.ps1": REMOVING_HELPER_STUB},
-        env_extra={"T_OUTCOME": "WOULD-REMOVE"},
+        env_extra={"T_OUTCOME": "WOULD-REMOVE", "T_RUNS": str(runs)},
     )
     assert text is not None, proc.stdout + proc.stderr
-    assert "  stderr: stub listing warning" in text.splitlines(), text
+    assert runs.read_text(encoding="utf-8").splitlines() == ["run json=False jsonOut=True"], (
+        "the step must not start a second prune-merged.ps1 run"
+    )
+    assert "stub prune warning" in text.splitlines(), text
     assert "WOULD-REMOVE X:/r/.claude/worktrees/a" in text, text
     assert "listed finished: 1 under .claude/worktrees; 2000 elsewhere" in text, text
+    assert "(prune exit 2)" in text, text
+    assert "progress:" not in text, "progress lines belong on the console, not in the log"
+    assert "report-only pass: checked 50 of 2001" in proc.stderr, proc.stderr
     assert "TIMED OUT" not in text, text
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert re.match(r"=== exit 2 \(REFUSED", text.splitlines()[-1]), text
     assert not list((tmp_path / "logs").glob("prune-child-*")), "the logged output files were left"
+    assert not list((tmp_path / "logs").glob("prune-finished-*")), "the finished list was left"
+
+
+# A stub that writes no receipt even when asked, as a prune run that refused in its preamble does.
+SILENT_PRUNE_STUB = (
+    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [string]$JsonOut)\n"
+    '"stub wrote no receipt"\n'
+    "exit 0\n"
+)
+
+
+@requires_windows
+@pytest.mark.parametrize(("apply", "expected"), [(False, 2), (True, 1)], ids=["dry", "apply"])
+def test_a_prune_run_that_left_no_list_skips_the_step(
+    tmp_path: Path, apply: bool, expected: int
+) -> None:
+    """No receipt is an unreadable list: the step attempts no tree and the run is not clean.
+
+    As for the old listing run's unparseable JSON: 2 on a dry run, 1 under -Apply, where the prune may
+    already have removed siblings.
+    """
+    proc, text = run_copied_runner(
+        tmp_path,
+        "-RepoRoot",
+        str(tmp_path),
+        "-RemoveFinishedClaudeWorktrees",
+        *(["-Apply"] if apply else []),
+        prune_stub=SILENT_PRUNE_STUB,
+        extra={"finished-worktree-removal.ps1": REMOVING_HELPER_STUB},
+        env_extra={"T_OUTCOME": "REMOVED"},
+    )
+    assert text is not None, proc.stdout + proc.stderr
+    assert "could not read the prune run's finished list (prune exit 0)" in text, text
+    assert (
+        "=== finished .claude/worktrees: SKIPPED, the finished list could not be read; no "
+        ".claude/worktrees tree was attempted ==="
+    ) in text, text
+    assert "REMOVED " not in text, text
+    assert proc.returncode == expected, proc.stdout + proc.stderr
+
+
+@requires_windows
+@DEADLINES
+def test_the_runner_prints_its_phases_on_the_console_and_keeps_them_out_of_the_log(
+    tmp_path: Path, deadline: list[str]
+) -> None:
+    """Owner instruction 2026-12-04: every script prints progress as it runs.
+
+    The runner prints the start and end of the prune run and of the run, each with the elapsed time,
+    on stderr, with the prefix worktree-gates.ps1 uses; the log is what it was.
+    """
+    proc, text = run_copied_runner(tmp_path, "-RepoRoot", str(tmp_path), *deadline)
+    assert text is not None, proc.stdout + proc.stderr
+    progress = [ln for ln in proc.stderr.splitlines() if ln.startswith("progress: ")]
+    stamp = r"progress: \[run-daily-prune \d\d:\d\d:\d\d \+\d+m\d\ds\] "
+    assert any(re.match(stamp + r"prune run: started", ln) for ln in progress), proc.stderr
+    assert any(re.match(stamp + r"prune run: exit 0 after \d+m\d\ds$", ln) for ln in progress), (
+        proc.stderr
+    )
+    assert any(re.match(stamp + r"done in \d+m\d\ds: exit 0 \(OK\)$", ln) for ln in progress), (
+        proc.stderr
+    )
+    assert "progress:" not in text, text
+
+
+def test_the_runner_and_the_gates_spell_the_progress_prefix_the_same() -> None:
+    """The runner keeps the prune run's progress lines out of the log by this prefix, and it reads it
+    before it has dot-sourced worktree-gates.ps1, so it carries its own copy; the two must agree."""
+    pattern = re.compile(r"^\$PROGRESS_PREFIX = '([^']*)'$", re.MULTILINE)
+    gates = (ROOT / "scripts" / "worktree" / "worktree-gates.ps1").read_text(encoding="utf-8")
+    runner = RUNNER.read_text(encoding="utf-8")
+    assert pattern.findall(gates) == ["progress: "]
+    assert pattern.findall(runner) == pattern.findall(gates)
 
 
 # A stub that prints a line, records its pid in $env:T_STARTED, then waits long enough to be stopped.
