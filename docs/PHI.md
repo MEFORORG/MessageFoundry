@@ -1229,49 +1229,13 @@ per tier which of those its code provides, and an operator carries the rest
   refused permanently: the row dead-letters at once, whatever its attempt cap, and stays there for
   replay, since a retry cannot mend the stored copy.
 
-  A healthy copy can be refused too. The read fetches the chunks a page at a time, and a retention
-  collection followed by a re-put of the same content between two pages reads as a gap. So re-check
-  before acting with a dead-letter replay. There is no per-row replay: `POST /dead-letters/replay`
-  re-queues every dead-lettered row of the channel and outbound it names. So first list that
-  outbound's dead letters (`GET /dead-letters` with the row's `channel_id` and `destination_name`,
-  reading its `total`). If any other row there must not be sent, do not use this re-check. Otherwise
-  replay with the row's channel and always pass `destination_name`: left out, the replay re-queues
-  the dead-lettered rows of every outbound of that channel. If the replay delivers, the copy is not
-  damaged. Do not re-check through the download route: its 404 `no such attachment for message` is
-  not a damage verdict, as said above. If the replay is refused the same way again, the remedy, in
-  this order:
-  1. List every message that holds the attachment:
-     `SELECT message_id, inherited FROM message_attachment WHERE attachment_id = ?`, with the
-     attachment id the error names. Several messages can hold one copy, since the same content
-     dedups onto one content address. A row whose `inherited` is 1 is a child message, which took
-     the link from its parent. The store keeps no parent column. To find a child's parent, open the
-     child (`GET /messages/{id}` with `reveal_errors=true`): its `received` event's detail names
-     the parent, as `edit-resend from <id>`, `edit-resubmit from <id>` or `passthrough from <id>`.
-     That event is written only while `[diagnostics].message_events` is `"all"`, the default.
-  2. Do not cancel or purge. Leave the holders' pending rows: once step 3 deletes the links, any
-     row that needs the document is refused permanently, and a row that does not need it still
-     delivers. Never use the connection purge here: it cancels every queued row of that outbound.
-  3. In one transaction, delete every row for that attachment id: its `message_attachment` links,
-     its `attachment_chunk` rows and its `attachment` header.
-  4. Have the sender re-send each listed source message that is a holder with a row refused or
-     dead-lettered for this attachment. Delivered means delivered to every outbound that needed
-     the document. Do not re-send a holder delivered in that sense: its partners have the
-     document, and a re-send would give them a duplicate. A holder delivered to some of those
-     outbounds and not others still needs the re-send, but a sender re-send goes to every
-     outbound again, so the partners already delivered get a duplicate and must be told. For a
-     child holder (inherited 1), once a re-send has stored a fresh copy, redo the operator's
-     edit-and-resend on the newly received message. Have the parent re-sent only if the parent
-     itself needs a re-send under this step. An engine replay or re-ingress cannot store a fresh
-     copy, since the stored body keeps only a reference to the document. The first re-send stores
-     a fresh copy. A holder that needed a re-send and was left out stays refused and is never
-     delivered.
-
-  Step 3 must come before the re-send, and must take the links as well as the content. A re-send of
-  the same content dedups onto the stored copy while its header exists. An old message's link left
-  in place is released by a later retention purge, which decrefs the fresh copy, since it has the
-  same content address, and can collect it while the re-sent message still needs it. No operator
-  action releases a message's links on demand; only the retention purges do, so delete them. The
-  SQLite and Postgres stores do not run this check yet.
+  What the damage error means: the stored chunks of that attachment skip a `seq` or do not add up
+  to its header's byte count, so the read is refused rather than served. A healthy copy can be
+  refused too: the read fetches the chunks a page at a time, and a retention collection followed by
+  a re-put of the same content between two pages reads as a gap. The delivery row is dead-lettered
+  and kept. Do not delete or purge attachment rows by hand, and do not cancel or purge any
+  connection, because of this error. Report it as a store integrity event. A manual repair
+  procedure is not given here. The SQLite and Postgres stores do not run this check yet.
 - **Confidentiality / access.** `messages.raw` is read through the audited
   `GET /messages/{id}/raw` path under `messages:view_raw` + `require_phi_read` (the PHI-read hop guard +
   per-actor pacing) + per-channel scope. That route writes a `record_view` and a `message_body_view`

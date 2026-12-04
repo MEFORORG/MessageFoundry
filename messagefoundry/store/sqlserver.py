@@ -1143,38 +1143,13 @@ _SQL_INCREF_ATTACHMENT: Final[str] = (
 # buffers a page of sealed chunks at a time, the chunk batch's budget, rather than all of them. It
 # bounds only that buffer: a caller that joins the chunks still holds the whole plaintext.
 _ATTACHMENT_READ_PAGE: Final[int] = _ATTACHMENT_CHUNK_BATCH
-# The remedy a damaged attachment's refusal names (BACKLOG #5728). A re-put of the same content
-# dedups onto the damaged copy, so the rows must go before a re-send can store a fresh one. The
-# old messages' message_attachment links go too: retention would otherwise release them later and
-# decref the fresh copy, which shares the content address, until it is collected. Nothing an
-# operator runs releases a message's links on demand; only the retention purges do. Nothing is
-# cancelled: no per-message cancel exists, and the connection purge cancels every queued row of
-# its outbound. Once the links are gone, a holder's row that needs the document is refused
-# permanently, and one that does not still delivers. Every holder with a row refused or
-# dead-lettered for this attachment is re-sent by its sender: any left out would never be
-# delivered. One delivered to every outbound that needed the document is not re-sent. One
-# delivered to some of them and not others is, and a sender re-send goes to every outbound
-# again, so the partners already delivered get a duplicate and must be told. A collection and a
-# re-put landing between two pages of one read look like damage, so the remedy is acted on only
-# once a dead-letter replay is refused again; that replay re-queues every dead-lettered row of
-# the channel and outbound it names, not this row alone. The re-check comes first and is short,
-# so the two 200-character cuts of last_error keep it in both damage forms.
+# The pointer a damaged attachment's refusal carries (BACKLOG #5728): what the refusal means, that
+# the dead-lettered row is kept, not to delete or purge rows because of it, and where the doc says
+# so. It names no repair procedure. The stored last_error is cut at 200 characters twice, and the
+# attachment id and the damage form come before this text, so only about its first 13 characters
+# survive the byte-count form. Those open with the meaning and that the row is kept.
 _ATTACHMENT_DAMAGED_REMEDY: Final[str] = (
-    "Re-check first. A collection and a re-put between two pages of one read look like damage, so"
-    " before acting list this outbound's dead letters and, only if every one of them may be sent,"
-    " replay them with destination_name set (a replay re-queues every dead-lettered row of that"
-    " channel and outbound); a copy that then delivers is not damaged. The download route's 404"
-    " no such attachment for message is not a damage verdict. If the replay is refused the same"
-    " way, its chunks skip a seq or do not add up to its header's byte count and retrying cannot"
-    " read it; list every message that holds it (SELECT message_id, inherited FROM"
-    " message_attachment WHERE attachment_id = ?), cancel and purge nothing, delete its"
-    " message_attachment, attachment_chunk and attachment rows in one transaction, then have the"
-    " sender re-send each listed source message with a row refused or dead-lettered for this"
-    " attachment, never one delivered to every outbound that needed the document; a holder"
-    " delivered to only some of them is re-sent to every outbound, so tell the partners already"
-    " delivered of the duplicate. For a child holder (inherited 1), once a re-send has stored a"
-    " fresh copy, redo the operator's edit-and-resend on the newly received message"
-    " (docs/PHI.md, section 3, Integrity)"
+    "damaged, kept; do not delete or purge rows (docs/PHI.md, section 3, Integrity)"
 )
 # The idempotency claim resend_to and reingress take under their per-key applock; read it with
 # _claim_resend_key, which says why it reports through OUTPUT. Params: key, message id, target,

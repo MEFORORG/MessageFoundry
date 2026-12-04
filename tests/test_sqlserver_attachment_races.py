@@ -127,8 +127,8 @@ def _cipher() -> AesGcmCipher:
 
 
 _CHUNKS = [f"QUJDRA=={n}::" for n in range(5)]
-# The remedy's opening re-check, which must survive the cuts of the stored last_error.
-_RE_CHECK = "Re-check first."
+# The pointer's opening meaning, which must survive the cuts of the stored last_error.
+_MEANING = "damaged, kept"
 
 
 async def _read(store: SqlServerStore, ref: str) -> list[str]:
@@ -214,24 +214,13 @@ async def test_a_read_missing_a_chunk_raises(missing: int) -> None:
     store = _store(_Cursor(db), cipher)
     with pytest.raises(AttachmentDamagedError) as refused:
         await _read(store, db.ref)
-    # The refusal names its remedy, links included, so an operator can act on it.
+    # The refusal carries the short pointer: its meaning first, so the cut of last_error keeps
+    # it, then not to delete or purge rows, then where the doc says so.
     remedy = sqlserver_mod._ATTACHMENT_DAMAGED_REMEDY
     assert remedy in str(refused.value)
-    assert "message_attachment" in remedy
-    # Every holder is listed; nothing is cancelled or purged; the sender re-sends each holder with
-    # a refused or dead row, never one delivered to every outbound that needed it, and a child's
-    # edit is redone; the delete is one transaction; and the re-check comes first, since a race
-    # reads as damage, and leads the text, so the cut of last_error keeps it. The re-check is a
-    # dead-letter replay of the outbound, which takes every dead row there, never this row alone.
-    assert "every message that holds it" in remedy
-    assert "cancel and purge nothing" in remedy
-    assert "have the sender re-send each listed source message" in remedy
-    assert "with a row refused or dead-lettered for this attachment" in remedy
-    assert "never one delivered to every outbound that needed the document" in remedy
-    assert "redo the operator's edit-and-resend on the newly received message" in remedy
-    assert "in one transaction" in remedy
-    assert remedy.startswith(_RE_CHECK)
-    assert "destination_name" in remedy and "replay this row" not in remedy
+    assert remedy.startswith(_MEANING)
+    assert "do not delete or purge rows" in remedy
+    assert "docs/PHI.md, section 3, Integrity" in remedy
 
 
 async def test_a_collection_mid_read_is_not_reported_as_damage(
@@ -333,11 +322,11 @@ _BIG = ["QUJD" * 75_000] * 40
     ("missing", "names"),
     [(37, "is missing chunk 37:"), (39, "read 11700000 of its 12000000 bytes:")],
 )
-async def test_the_stored_last_error_keeps_the_re_check(
+async def test_the_stored_last_error_keeps_the_meaning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: int, names: str
 ) -> None:
     """The dead-lettered row's last_error is cut at 200 characters twice, once by the refusal
-    and once by the store, so the remedy's re-check must come first and survive both cuts, in
+    and once by the store, so the pointer's meaning must come first and survive both cuts, in
     both damage forms, with a real 64-hex attachment id."""
     cipher = _cipher()
     db = _Db(cipher, _BIG)
@@ -351,7 +340,7 @@ async def test_the_stored_last_error_keeps_the_re_check(
         assert row["status"] == OutboxStatus.DEAD.value
         stored = str(row["last_error"])
         assert names in stored, stored
-        assert _RE_CHECK in stored, stored
+        assert _MEANING in stored, stored
     finally:
         await store.close()
 
