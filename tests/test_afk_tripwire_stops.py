@@ -2385,24 +2385,38 @@ def test_the_detector_records_when_the_stop_pass_cannot_read_its_input(
     assert [_what_is_recorded(r) for r in _records(sb)] == [alone]
 
 
-# The stop pass's last line, which runs it: the seam below goes in front of it.
+# What the seam below relies on in the stop pass, each checked before it is installed: the last
+# line, which runs the pass and which the seam goes in front of; the signature it copies; and the
+# way Invoke-TripwireGit names git and its directory, which is what it matches.
 _STOPS_ENTRY = "if ($Judge) { Invoke-StopJudge } else { Invoke-StopPass $Raw $Detected $Started }"
+_PROCESS_SIGNATURE = (
+    "function Invoke-TripwireProcess([string]$File, [string[]]$ArgList, [datetime]$Deadline, "
+    "[string]$In = '', [switch]$Partial)"
+)
+_GIT_CALL = "Invoke-TripwireProcess 'git' (@('--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', $Dir)"
 
 
-def _git_never_answers_in(sb: Sandbox, directory: Path) -> None:
+def _git_never_answers_in(sb: Sandbox, directory: Path) -> Path:
     """Make every git call the sandbox's stop pass makes in `directory` run out of time.
 
     This wraps Invoke-TripwireProcess, in the sandbox's copy only: a `git -C <directory>` call
-    starts a child that sleeps far past its deadline instead, and the real function kills it there,
-    as it would a git that never answers. Invoke-TripwireGit is untouched, so its own deadline cap
-    and its out-of-time flag are what the tests exercise. Every other call runs as it is. Running
-    out of time is then certain on any runner: a command of 1500 commits used to stand in for this,
-    and a fast runner judged them all within the budget. The hanging call's deadline is at most 1
-    second, so the seam does not use up the time a stop's record needs after the judge.
+    starts a child that sleeps past its deadline instead, and the real function kills it there, as
+    it would a git that never answers. The deadline is the real one or 1 second from the call,
+    whichever is sooner, so the tests exercise Invoke-TripwireGit's out-of-time flag and how the
+    pass reports an unfinished judge, but not the deadline caps themselves. Every other call runs
+    as it is. Running out of time is then certain on any runner: a command of 1500 commits used to
+    stand in for this, and a fast runner judged them all within the budget.
+
+    Returns the file the seam appends a line to each time it stands in for git, so a test can tell
+    that the seam, and not some other failure, left the judge unfinished. Only a test whose judge
+    must already finish real git work in time asserts it: on a starved box the judge is killed at
+    its deadline before its first git call, which is also running out of time, and still says so.
     """
     stops = sb.repo / STOPS.relative_to(ROOT)
+    fired = sb.repo.parent / "git-never-answered.log"
     text = stops.read_text(encoding="utf-8")
-    assert text.count(_STOPS_ENTRY) == 1, f"the stop pass's last line moved: {_STOPS_ENTRY}"
+    for anchor in (_STOPS_ENTRY, _PROCESS_SIGNATURE, _GIT_CALL):
+        assert text.count(anchor) == 1, f"the seam's anchor moved in the stop pass: {anchor}"
     seam = (
         "$script:RealTripwireProcess = ${function:Invoke-TripwireProcess}\n"
         "function Invoke-TripwireProcess {\n"
@@ -2410,18 +2424,23 @@ def _git_never_answers_in(sb: Sandbox, directory: Path) -> None:
         " [switch]$Partial)\n"
         "    $hung = [System.IO.Path]::GetFullPath('TARGET').TrimEnd('\\', '/')\n"
         "    $at = if ($ArgList) { [Array]::IndexOf($ArgList, '-C') } else { -1 }\n"
-        "    if ($File -eq 'git' -and $at -ge 0 -and $at + 1 -lt $ArgList.Count -and\n"
-        "        [System.IO.Path]::GetFullPath($ArgList[$at + 1]).TrimEnd('\\', '/') -eq $hung) {\n"
+        "    $dir = if ($at -ge 0 -and $at + 1 -lt $ArgList.Count) { $ArgList[$at + 1] } else { '' }\n"
+        "    if ($File -eq 'git' -and $dir -and\n"
+        "        [System.IO.Path]::GetFullPath($dir).TrimEnd('\\', '/') -eq $hung) {\n"
+        "        [System.IO.File]::AppendAllText('FIRED', \"git $($ArgList -join ' ')`n\")\n"
         "        $PSBoundParameters['File'] = [Environment]::ProcessPath\n"
         "        $PSBoundParameters['ArgList'] = [string[]]@('-NoProfile', '-NonInteractive',"
-        " '-Command', 'Start-Sleep -Seconds 600')\n"
+        " '-Command', 'Start-Sleep -Seconds 30')\n"
         "        $soon = [DateTime]::UtcNow.AddSeconds(1)\n"
         "        if ($soon -lt $Deadline) { $PSBoundParameters['Deadline'] = $soon }\n"
         "    }\n"
         "    & $script:RealTripwireProcess @PSBoundParameters\n"
         "}\n"
-    ).replace("TARGET", str(directory).replace("'", "''"))
+    )
+    seam = seam.replace("TARGET", str(directory).replace("'", "''"))
+    seam = seam.replace("FIRED", str(fired).replace("'", "''"))
     stops.write_text(text.replace(_STOPS_ENTRY, seam + _STOPS_ENTRY), encoding="utf-8")
+    return fired
 
 
 @pytest.mark.timeout(180)
@@ -2445,9 +2464,10 @@ def test_a_stop_found_before_the_time_ran_out_is_kept(sb: Sandbox, tmp_path: Pat
     other = tmp_path / "other"
     other.mkdir()
     _git(other, "init", "-q")
-    _git_never_answers_in(sb, other)
+    fired = _git_never_answers_in(sb, other)
     command = f"git -C '{first.as_posix()}' commit -m x; git commit -m y"
     out = _run(sb, command, cwd=other, cloud=False)
+    assert fired.is_file()
     assert _denied(out) and ".github/workflows/ci.yml" in _reason(out)
     assert UNFINISHED in _reason(out)
     assert [r["outcome"] for r in _records(sb)] == ["stopped"]
