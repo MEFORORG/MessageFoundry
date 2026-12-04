@@ -21,6 +21,9 @@ Router's peek does not). See ``samples/messages/`` for a synthetic FHIR Patient 
 from messagefoundry import FHIR, ContentType, File, Send, env, handler, inbound, outbound, router
 from messagefoundry.parsing.fhir import FhirPeek, FhirResource
 
+# U+FEFF, spelled by name so a copy of this sample cannot lose the invisible character.
+_BOM = "\N{ZERO WIDTH NO-BREAK SPACE}"
+
 inbound(
     "IB_FHIR_INTAKE",
     File(directory="./in/fhir", pattern="*.json"),
@@ -40,8 +43,13 @@ outbound("OB_FHIR_SERVER", FHIR(url=env("fhir_base_url"), interaction="create"))
 def route(msg):
     # content_type="fhir" → msg is a RawMessage. A body that isn't a FHIR JSON object at all (e.g. a
     # mis-dropped file) is UNROUTED — still counted + logged, never an error. A body that looks like
-    # JSON but is malformed lets FhirPeek.parse raise below → ERROR/dead-letter (count-and-log).
-    if not msg.raw.lstrip().startswith("{"):
+    # JSON but is malformed lets FhirPeek.parse raise below → ERROR/dead-letter (count-and-log). The
+    # test first skips a leading UTF-8 BOM, which an editor may write and FhirPeek.parse also skips,
+    # then any whitespace. So a BOM-led file routes rather than reading as not-JSON, and a body led by
+    # other whitespace (a form feed) still reaches FhirPeek.parse and goes to ERROR. On a live File
+    # inbound, the ingress sniff moves a body led by other characters, such as NBSP, to .error before
+    # routing.
+    if not msg.raw.lstrip(_BOM).lstrip().startswith("{"):
         return []
     peek = FhirPeek.parse(msg.raw)  # cheap shallow read, no [fhir] extra
     if peek.resource_type in ("Patient", "Observation"):

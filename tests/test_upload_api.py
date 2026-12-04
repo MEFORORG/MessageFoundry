@@ -980,16 +980,31 @@ async def test_inject_drops_a_label_too_wide_for_the_narrowest_store_column(
     assert (stored_control, stored_type) == expected
 
 
-async def test_inject_drops_a_summary_an_escape_decoded_to_nul(
+async def test_inject_stores_a_summary_an_escape_decoded_to_nul_escaped(
     engine: Engine, tmp_path: Path
 ) -> None:
-    # The body holds no NUL, so the guard admits it; the summary's unescape makes one, which a
-    # keyless Postgres store would refuse at bind.
+    # The body holds no NUL, so the guard admits it; the unescape makes one, which a keyless
+    # Postgres store would refuse at bind. summarize writes it as its \u0000 escape (vault BACKLOG
+    # #2823), so the summary is stored rather than dropped.
     body = "MSH|^~\\&|S|F|R|RF|20260101||ADT^A01|MSG1|P|2.5.1\rPID|1||AB\\X00\\CD^^^H^MR\r"
-    assert "\x00" in summarize(Peek.parse(body))
+    summary = summarize(Peek.parse(body))
+    assert "\x00" not in summary
     engine.add_registry(_running_registry(tmp_path))
     await engine.start()
-    assert await _inject_fields(engine, body) == ("MSG1", "ADT^A01", None)
+    assert await _inject_fields(engine, body) == ("MSG1", "ADT^A01", summary)
+
+
+async def test_inject_keeps_a_summary_its_control_escapes_would_lift_past_the_cap(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # 1,000 SOH controls: about 1,004 characters before the escape, under the 4,096 cap, and
+    # about 6,000 after it. The cap is held on the unescaped length, so the summary is stored, each
+    # control written as the placeholder U+FFFD, rather than dropped to None.
+    body = f"MSH|^~\\&|S|F|R|RF|20260101||ADT^A01|MSG1|P|2.5.1\rPID|1||\\X{'01' * 1000}\\^^^H^MR\r"
+    engine.add_registry(_running_registry(tmp_path))
+    await engine.start()
+    _control_id, _message_type, summary = await _inject_fields(engine, body)
+    assert summary == "MRN " + "�" * 1000
 
 
 async def test_inject_drops_a_summary_escapes_expanded_and_keeps_the_other_labels(
@@ -1148,7 +1163,7 @@ async def test_inject_survives_a_peek_fault_and_logs_no_body(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     # RuntimeError is outside PEEK_READ_FAULTS, and its text carries the body, as a fault's may.
-    def fault(peek: Peek) -> str:
+    def fault(peek: Peek, *, limit: int | None = None) -> str:
         raise RuntimeError(f"fault over {ADT}")
 
     engine.add_registry(_running_registry(tmp_path))

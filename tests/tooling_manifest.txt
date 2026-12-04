@@ -32,6 +32,7 @@ tests/test_afk_gate.py
 tests/test_afk_kill_switch.py
 tests/test_afk_tripwire.py
 tests/test_afk_tripwire_config_env.py
+tests/test_afk_tripwire_stops.py
 tests/test_ai_provenance_claims.py
 tests/test_announce_hook.py
 tests/test_attribution_trailer_check.py
@@ -214,6 +215,7 @@ tests/test_push_guard.py
 tests/test_pwsh_startup_cache_isolation.py
 tests/test_quality_advisory_invariants.py
 tests/test_quality_record_scope_claims.py
+tests/test_queue_ejections.py
 tests/test_reap_orphans.py
 tests/test_release_member_gate.py
 tests/test_release_member_gate_5470_cli.py

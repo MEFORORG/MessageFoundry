@@ -5,11 +5,20 @@
 Computed once at ingest and stored in its own column (outside the serialized body) so the
 search/list view never reparses HL7. PHI-bearing (MRN, patient name) — see the store's audit
 note. Tolerant: any missing field is simply omitted.
+
+The fields are read unescaped, so an HL7 hex escape such as ``\\X00\\`` arrives as a raw control
+character. Each C0 control and DEL is written as its ``\\uXXXX`` escape before it reaches the
+summary (vault BACKLOG #2823): a NUL is refused by a PostgreSQL text column, and the other controls
+have no place in display text. The escape is applied here, before any store sees the value, so it
+holds on every backend and on every caller's path. It never lifts the summary past the bound the
+expansion budget sets (the raw body plus ``DEFAULT_MAX_MESSAGE_BYTES``): where escaping would,
+each control is written as the one placeholder character U+FFFD instead.
 """
 
 from __future__ import annotations
 
-from messagefoundry.parsing.peek import Peek
+from messagefoundry.controlchars import escape_control_chars
+from messagefoundry.parsing.peek import DEFAULT_MAX_MESSAGE_BYTES, Peek
 
 __all__ = ["summarize"]
 
@@ -24,8 +33,12 @@ def _patient_name(peek: Peek) -> str | None:
     return family
 
 
-def summarize(peek: Peek) -> str:
-    """e.g. ``MRN 100001 · DOE, JANE`` (+ ``· Order 12345 · Acc 67890`` for ORM/ORU)."""
+def summarize(peek: Peek, *, limit: int | None = None) -> str:
+    """e.g. ``MRN 100001 · DOE, JANE`` (+ ``· Order 12345 · Acc 67890`` for ORM/ORU).
+
+    ``limit`` replaces the expansion budget's bound as the length the control escape may not lift
+    the summary past; past it each control is the placeholder U+FFFD, so the summary keeps its
+    unescaped length. A caller that stores a summary only up to a cap passes that cap."""
     parts: list[str] = []
 
     mrn = peek.field("PID-3.1")
@@ -43,4 +56,9 @@ def summarize(peek: Peek) -> str:
         if accession:
             parts.append(f"Acc {accession}")
 
-    return " · ".join(parts)
+    # The escape writes six characters per control, so it is held to the bound the expansion budget
+    # already sets on everything unescaped from this body: the raw text plus the fixed growth
+    # allowance (enforce_expansion_budget). Past it each control becomes the placeholder U+FFFD.
+    if limit is None:
+        limit = len(peek.raw) + DEFAULT_MAX_MESSAGE_BYTES
+    return escape_control_chars(" · ".join(parts), limit=limit)

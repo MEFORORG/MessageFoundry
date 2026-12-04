@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ssl
 import time
 from collections.abc import Callable, Iterator, Mapping
 
@@ -38,7 +39,9 @@ from messagefoundry.config.models import (
     Destination,
     Source,
     flag_from_settings,
+    refuse_listener_tls,
 )
+from messagefoundry.config.tls_policy import RevocationHopGuard, skips_validity_period
 from messagefoundry.parsing.x12.delimiters import (
     DEFAULT_MAX_INTERCHANGE_BYTES,
     ELEMENT_SEP_OFFSETS,
@@ -84,8 +87,10 @@ from messagefoundry.transports.mllp import (
     DEFAULT_RECEIVE_TIMEOUT,
     InsecureHopGuard,
     _MessagePacer,
+    _mllp_ssl_context,
     _pacing_settings,
     _peer_host,
+    raw_cleartext_guard,
 )
 
 __all__ = ["X12Source", "X12Destination"]
@@ -231,7 +236,7 @@ class X12Destination(DestinationConnector):
         )
         # ADR 0067 §9 (BACKLOG #97): persistent outbound connection — opt-in reuse of ONE lazily-
         # established TCP connection across deliveries (default False = connect-per-send, byte-identical).
-        # Same knobs/semantics as MLLP (ADR 0067) minus TLS (X12-over-TCP has none). Key absent → off; the
+        # Same knobs/semantics as MLLP (ADR 0067), over TLS when tls is on. Key absent → off; the
         # two freshness knobs follow the receive_timeout convention (None/0 in any spelling = disabled).
         self.persistent: bool = flag_from_settings(s, "persistent")
         self.idle_timeout_seconds: float | None = positive_cap(
@@ -259,24 +264,47 @@ class X12Destination(DestinationConnector):
         self._inflight: asyncio.StreamWriter | None = None
         #: Reconnects observed (stale-detect, post-error discard, desync guard) — log-only.
         self.reconnects: int = 0
-        # #200 (ADR 0092): X12-over-TCP has NO TLS at all, so every off-loopback egress is a cleartext
-        # hop. Refuse it at the enforced construction gate; allow loopback / per-connection-attested hops
-        # (tls_hop_attested for a trusted-segment / proxy-terminated hop), or cross it with a loud,
-        # audited WARN on a `cleartext_accepted` declaration. ADR 0153: no data label relaxes this.
-        self._hop_guard = InsecureHopGuard.capture(
-            host=self.host,
-            port=self.port,
-            cell="X12 outbound",
-            description="cleartext X12-over-TCP egress",
-            attested=config.tls_hop_attested,
-            attested_reason=config.tls_hop_attested_reason,
-            # ADR 0153 decision 4: X12-over-TCP has NO TLS support at all, so `cleartext_accepted` is a
-            # PERMANENT, STRUCTURAL declaration here — there is no `tls = true` to migrate to (#311).
-            cleartext_accepted=config.cleartext_accepted,
-            cleartext_reason=config.cleartext_reason,
-            connection=config.name,
+        # BACKLOG #311: MLLP's client TLS, built once here so a bad cert/CA fails at build. With tls
+        # off the hop is cleartext and the #200 (ADR 0092) guard refuses it off-loopback unless it is
+        # attested or declares `cleartext_accepted` (ADR 0153: no data label relaxes this). With tls
+        # on and verifying it owes the revocation guard instead (ADR 0173), as MLLP's does.
+        self._ssl: ssl.SSLContext | None = _mllp_ssl_context(
+            config.settings,
+            server=False,
+            trust_anchor_policy=config.trust_anchor_policy,
+            name=config.name,
+            destination_family="X12 destination",
         )
-        self._hop_guard.enforce_construction()
+        self._hop_guard: InsecureHopGuard | None = (
+            raw_cleartext_guard(
+                config,
+                host=self.host,
+                port=self.port,
+                transport="X12",
+                description="cleartext X12-over-TCP egress",
+            )
+            if self._ssl is None
+            else None
+        )
+        # A context that skips validity-period checks (tls_allow_expired) earns no CRL credit, so
+        # the guard is told with expiry_relaxed, as MLLPDestination tells its own.
+        self._revocation_guard: RevocationHopGuard | None = (
+            RevocationHopGuard.capture(
+                host=self.host,
+                cell="X12 outbound",
+                description="verified X12-over-TLS egress"
+                + ("" if skips_validity_period(self._ssl) else " (no revocation check)"),
+                attested=config.tls_revocation_attested,
+                attested_reason=config.tls_revocation_attested_reason,
+                connection=config.name,
+                context=self._ssl,
+                expiry_relaxed=skips_validity_period(self._ssl),
+            )
+            if self._ssl is not None and self._ssl.verify_mode is not ssl.CERT_NONE
+            else None
+        )
+        if self._revocation_guard is not None:
+            self._revocation_guard.enforce_construction()
 
     async def send(
         self, payload: str, *, metadata: Mapping[str, str] | None = None
@@ -297,13 +325,20 @@ class X12Destination(DestinationConnector):
         try:
             # Zero-I/O byte-crossing backstop (#200) before the first byte (defense in depth against a
             # reload routing PHI around the construction gate). A refusal is a lane-stopping
-            # configuration fault, never an internal error (BACKLOG #5718).
-            self._hop_guard.assert_delivery(connector="X12")
+            # configuration fault, never an internal error (BACKLOG #5718). None on a TLS hop.
+            if self._hop_guard is not None:
+                self._hop_guard.assert_delivery(connector="X12")
             if not self.persistent:
                 return await self._send_once(payload)
             return await self._send_persistent(payload)
         finally:
             self._sending = False
+
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The payload refusal :meth:`send` makes, permanently, whatever the peer: an interchange
+        its ``encoding`` cannot carry (vault BACKLOG #2829). The send meets it after the dial, but
+        a retry meets it again, so a shadow outbound refuses it as the live one would."""
+        encode_wire_body(payload, self.encoding, transport="X12")
 
     def _closed_error(self, *, written: bool = False) -> DeliveryError:
         return closed_connector_error("X12", self.host, self.port, written=written)
@@ -313,10 +348,23 @@ class X12Destination(DestinationConnector):
         send in every mode (no internal connect-retry loop; ADR 0067 §9)."""
         try:
             return await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port), self.connect_timeout
+                asyncio.open_connection(
+                    self.host,
+                    self.port,
+                    ssl=self._ssl,
+                    # SNI, and the hostname check when verifying, against the configured peer. A
+                    # reconnect handshakes in full with the same context (ADR 0067 section 2.7).
+                    server_hostname=self.host if self._ssl else None,
+                ),
+                self.connect_timeout,
             )
-        except (TimeoutError, OSError) as exc:
-            raise DeliveryError(f"X12 connect to {self.host}:{self.port} failed: {exc}") from exc
+        except (TimeoutError, OSError) as exc:  # ssl.SSLError is an OSError
+            # As TcpDestination._dial: a certificate fault names the handshake, and the type keeps a
+            # textless timeout from reading blank.
+            stage = "TLS handshake" if isinstance(exc, ssl.SSLError) else "connect"
+            raise DeliveryError(
+                f"X12 {stage} to {self.host}:{self.port} failed: {type(exc).__name__}: {exc}"
+            ) from exc
 
     async def _send_once(self, payload: str) -> DeliveryResponse | None:
         """Connect-per-send (``persistent=false``) — the pre-#97 wire behavior, with the close now
@@ -494,7 +542,15 @@ class X12Destination(DestinationConnector):
 
     async def test_connection(self) -> None:
         # Reachability only: open + close a connection (no interchange sent) so a test never delivers.
-        await probe_tcp_reachable(self.host, self.port, self.connect_timeout, "X12")
+        # Over the delivery's own TLS context, so a tls=true hop is tested as it delivers (#1178).
+        await probe_tcp_reachable(
+            self.host,
+            self.port,
+            self.connect_timeout,
+            "X12",
+            ssl_context=self._ssl,
+            await_tls13_verdict=True,
+        )
 
     async def _read_reply(self, reader: asyncio.StreamReader) -> bytes:
         """Read one returned interchange. A peer-close / frame-size breach is a **read failure** — the
@@ -666,7 +722,7 @@ class X12Destination(DestinationConnector):
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> str | None:
         """Why the cached connection must not be reused, or ``None`` when it looks live — cheap, no I/O
-        round-trip (ADR 0067 §2.3; TLS-free variant)."""
+        round-trip (ADR 0067 §2.3; the same checks as MLLP's, which hold over TLS too)."""
         if writer.is_closing():
             return "socket is closing/closed"
         if getattr(reader, "_buffer", b""):
@@ -723,6 +779,7 @@ class X12Source(SourceConnector):
 
     def __init__(self, config: Source) -> None:
         s = config.settings
+        refuse_listener_tls(s, transport="X12")  # BACKLOG #311: only the destination takes TLS
         # The bind interface is injected from [inbound].bind_host (authors never set a host on an
         # inbound); fall back to loopback for a missing/None value — never bind all interfaces by
         # accident, since raw TCP has no transport auth. See docs/CONNECTIONS.md.

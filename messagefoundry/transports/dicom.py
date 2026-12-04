@@ -101,6 +101,7 @@ from messagefoundry.config.tls_policy import (
     harden_crl_check,
     harden_kex_groups,
     harden_verify_flags,
+    is_loopback_hop_host,
     relax_verify_expiry,
     resolve_trust_anchor,
     skips_validity_period,
@@ -299,11 +300,6 @@ _RJ_RESULT_TRANSIENT = 0x02
 _RJ_SOURCE_PRESENTATION = 0x03
 _RJ_REASON_TEMPORARY_CONGESTION = 0x01
 _RJ_REASON_LOCAL_LIMIT = 0x02
-
-#: Loopback bind interfaces that need no peer controls (the common dev/single-box case). Copied (not
-#: imported) from :data:`messagefoundry.pipeline.wiring_runner._LOOPBACK_HOSTS` to keep the dependency
-#: direction one-way (transports never import pipeline).
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"})
 
 #: A refused peer address earns one WARNING per this many seconds, however often it is refused
 #: (vault BACKLOG #2583). A refused connection costs the peer nothing, so a line per refusal would let
@@ -2170,7 +2166,10 @@ class DicomScpSource(SourceConnector):
         # yet names this half; #2622 holds it until one does.
         mtls_on = flag_from_settings(s, "tls") and bool(s.get("tls_ca_file"))
         allowlist_on = allowlist_restricts(self._source_ip_allowlist)
-        if self._host not in _LOOPBACK_HOSTS and not (allowlist_on or mtls_on):
+        # A loopback bind needs no peer controls (the common dev/single-box case). Judged by the
+        # predicate the runner's listener gates read, so a spelling they pass as loopback is not
+        # refused here as remote (BACKLOG #6027).
+        if not is_loopback_hop_host(self._host) and not (allowlist_on or mtls_on):
             unpaired = (
                 " You set calling_ae_allowlist, but an AE Title is asserted by the caller and cannot be"
                 " verified, so it no longer satisfies this gate alone (BACKLOG #316) — keep it as a"
@@ -3051,6 +3050,25 @@ class DicomScuDestination(DestinationConnector):
             # Zero-I/O byte-crossing backstop (#200) before the association carries any object byte
             # (defense in depth against a reload routing PHI around the construction gate).
             self._hop_guard.assert_send()
+        object_bytes = self._object_bytes(payload)
+        # The pynetdicom association is blocking — keep it off the event loop (the worker awaits this).
+        await asyncio.to_thread(self._c_store, object_bytes)
+        return None  # one-way DIMSE delivery (the C-STORE status is the only reply; no body to capture)
+
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The refusals :meth:`send` makes before it associates (vault BACKLOG #2829): a body that
+        is not a carried DICOM object, one over ``max_object_bytes``, a deflate bomb, an object
+        that does not parse, and one naming a class or syntax that cannot be proposed. The
+        association's own refusals need the peer, so they are not here. A refusal's chain is
+        scrubbed of library text, as :meth:`_c_store` scrubs a live one's."""
+        try:
+            self._prepare_store(self._object_bytes(payload))
+        except DeliveryError as exc:
+            _drop_library_text_from_chain(exc)
+            raise
+
+    def _object_bytes(self, payload: str) -> bytes:
+        """The object :meth:`send` would store, recovered from the carriage and held to the cap."""
         object_bytes = recover_dicom_object_bytes(payload, label="DICOM C-STORE client (SCU)")
         if self._max_object_bytes is not None and len(object_bytes) > self._max_object_bytes:
             # Over the configured cap — a config/Handler issue a retry of the same object won't fix.
@@ -3060,9 +3078,7 @@ class DicomScuDestination(DestinationConnector):
                 code="over-max-object-bytes",
                 permanent=True,
             )
-        # The pynetdicom association is blocking — keep it off the event loop (the worker awaits this).
-        await asyncio.to_thread(self._c_store, object_bytes)
-        return None  # one-way DIMSE delivery (the C-STORE status is the only reply; no body to capture)
+        return object_bytes
 
     def _build_ae(self) -> Any:
         from pynetdicom import AE
@@ -3112,6 +3128,15 @@ class DicomScuDestination(DestinationConnector):
         inflate here too, ahead of ``dcmread``. (The network-facing SCP has its own guard over the
         negotiated transfer syntax in ``_on_c_store``.) A deflate bomb is a permanent dead-letter (a retry
         re-sends the identical bad object)."""
+        dataset, sop_class, sop_instance, ae = self._prepare_store(object_bytes)
+        self._associate_and_store(object_bytes, dataset, sop_class, sop_instance, ae)
+
+    def _prepare_store(self, object_bytes: bytes) -> tuple[Any, str, str, Any]:
+        """The checks :meth:`_store_object` makes before it associates, shared with
+        :meth:`check_send` (vault BACKLOG #2829): the deflate guard, the parse, and the proposal of
+        the object's own class and syntax. Returns the data set, its SOP class, its loggable SOP
+        instance UID, and the application entity holding the proposed context. Blocking and
+        CPU-bound, with no I/O: the caller runs it on a worker thread."""
         _ignore_pydicom_value_warnings()  # ahead of the reads below, which can flag a value
         dcmread = load_dcmread()
         from pydicom.uid import UID
@@ -3159,7 +3184,6 @@ class DicomScuDestination(DestinationConnector):
                 code="bad-object",
                 permanent=True,
             ) from exc
-        logged_class = _loggable_uid(sop_class)
         ae = self._build_ae()
         try:
             ae.add_requested_context(sop_class, transfer_syntax)
@@ -3173,6 +3197,14 @@ class DicomScuDestination(DestinationConnector):
                 code="bad-object",
                 permanent=True,
             ) from exc
+        return dataset, sop_class, sop_instance, ae
+
+    def _associate_and_store(
+        self, object_bytes: bytes, dataset: Any, sop_class: str, sop_instance: str, ae: Any
+    ) -> None:
+        """Blocking: the association, the C-STORE and its classification, for an object
+        :meth:`_prepare_store` has read and proposed."""
+        logged_class = _loggable_uid(sop_class)
         assoc = self._associate(ae)
         if not assoc.is_established:
             # A peer that **answered** but accepted no presentation context for this object (rejected the

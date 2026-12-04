@@ -239,7 +239,7 @@ def test_check_collection_exits_by_what_pytest_collected(
 @pytest.fixture(scope="module")
 def tooling_shards() -> int:
     """ci.yml's tooling shard count, read from its partition guard, which
-    tests/test_ci_tooling_gate.py holds to the windows-2025 legs' `of`. A fixture, so a drifted
+    tests/test_ci_tooling_gate.py holds to every leg's `of`. A fixture, so a drifted
     guard line fails these tests rather than this module's collection."""
     text = (_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     counts = set(re.findall(r"shard_tests\.py --suite tooling --of (\d+) --check-collection", text))

@@ -230,7 +230,10 @@ _TOOLTIPS = {
     TrayState.RUNNING_UNMANAGED: "engine running (not the Windows service)",
     TrayState.STOPPING: "engine stopping…",
     TrayState.WEDGED: "service up, API not responding",
-    TrayState.FOREIGN: "another program answers on this port",
+    # A /health reply in a content coding reads FOREIGN too (BACKLOG #1577); tray.log says which.
+    TrayState.FOREIGN: (
+        "another program answers on this port, or a proxy compresses replies (see tray.log)"
+    ),
     TrayState.UNKNOWN: "status unknown",
 }
 

@@ -86,7 +86,28 @@ class _Rig:
     started: threading.Event = field(default_factory=threading.Event)
 
     def raw(self, name: str = "", **kw: Any) -> RawConn:
+        # A held call on an executor thread returns only when the test sets ``release``. With the
+        # shared fakes' 5 s bound, a runner slower than that between the cancel and the vacuity
+        # check let the statement return first, and the arm failed as vacuous (the 3.14.10 and
+        # 3.15 canaries). The fixture sets ``release`` before it shuts the executor down. A held
+        # call on the loop thread keeps the bound (``RawConn.hold``).
+        kw.setdefault("hold_timeout", None)
         return RawConn(self.log, self.release, self.started, name=name, **kw)
+
+
+async def test_an_unbounded_hold_on_the_loop_thread_keeps_the_wait_bound(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """The rig's negative control: a held close run on the loop thread, as ``AioConn.__del__``
+    runs one under ``gc.collect()``, returns after the fakes' bound rather than parking the loop
+    that alone could release it."""
+    import tests._odbc_cancel_fakes as fakes
+
+    monkeypatch.setattr(fakes, "WAIT", 0.05)
+    raw = rig.raw(block_conn_close=True)
+    raw.close()  # on the loop thread; it would never return without the bound
+    assert rig.log == ["conn.close:start", "conn.close"], rig.log
+    assert not rig.release.is_set()
 
 
 @pytest.fixture
@@ -281,7 +302,9 @@ async def test_a_cancel_while_the_connection_close_waits_for_a_worker_still_clos
     busy = threading.Event()
     log: list[str] = []
     try:
-        executor.submit(busy.wait, WAIT)  # the one worker is taken, so the close queues
+        # The one worker is taken, so the close queues. No bound: the ``finally`` sets ``busy``,
+        # and a bound let a slow runner free the worker before the vacuity check.
+        executor.submit(busy.wait)
         conn = AioConn(RawConn(log, threading.Event(), threading.Event()), executor)
         install_call_gate(conn)
         task = asyncio.create_task(close_one_shot(conn, None))

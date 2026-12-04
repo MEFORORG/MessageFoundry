@@ -3092,9 +3092,11 @@ def _safe_db_error(
     its text a driver's (vault BACKLOG #8153, item 21). ``driver`` is
     :func:`_raised_by_a_driver`'s answer for ``exc`` where the caller already holds it.
     Otherwise, an error whose state :func:`_shown_state`
-    does not name renders as ``<type> [message withheld]``: at least an error that is no known
-    driver's own, a class whose driver test raises, and an asyncpg error whose state was read from
-    its message; and anything else with no SQLSTATE keeps the ``safe_exc``
+    does not name renders as ``<type> [message withheld]`` when no driver raised it, at least an
+    error that is no known driver's own, and as :func:`_withheld` renders it when a driver did, at
+    least a class whose driver test raises and an error whose state was read from its message, so
+    a withheld message never says whether it had a SQLSTATE's shape (vault BACKLOG #1661); and
+    anything else with no SQLSTATE keeps the ``safe_exc``
     rendering, which is the more useful text for a bug or an unreachable host. That is a bound,
     not a guarantee:
     an error a driver raises as a builtin type with any other arguments, or wraps in another
@@ -3119,7 +3121,9 @@ def _safe_db_error(
             return _withheld(exc) if driver else safe_exc(exc)
         shown = _shown_state(state, exc)
         if shown is None:  # its arguments may carry a value: name no state
-            return f"{type(exc).__name__} [message withheld]"
+            # A driver's error reads as it reads with no SQLSTATE at all, so the line does not say
+            # that the message it withholds had a SQLSTATE's shape (vault BACKLOG #1661).
+            return _withheld(exc) if driver else f"{type(exc).__name__} [message withheld]"
         code = _driver_code(str(exc))
     except Exception as failure:  # noqa: BLE001 - see docstring
         return (
@@ -5150,6 +5154,11 @@ class DatabaseDestination(DestinationConnector):
             await _close_and_release(pool, conn, cur, discard=discard)
         return captured
 
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The payload refusal :meth:`send` makes before it borrows a connection: a body that is
+        not a JSON object holding every statement parameter (vault BACKLOG #2829)."""
+        _bind_params(payload, self._param_names)
+
     async def _capture(self, cur: Any) -> DeliveryResponse:
         """Serialize the statement's RETURNING/OUTPUT result-set to a bounded JSON body (ADR 0013).
 
@@ -6104,8 +6113,14 @@ def _lookup_connect_failure(connection: str, exc: Exception) -> str:
 
 def _credential_free_detail(exc: BaseException) -> str:
     """A driver error's SQLSTATE and native number, or its type alone: never its text, which can
-    carry DSN attributes (the rule :func:`_lookup_connect_failure` states)."""
-    return _safe_db_error(exc) if _log_sqlstate(exc) else type(exc).__name__
+    carry DSN attributes (the rule :func:`_lookup_connect_failure` states). An error whose state
+    :func:`_shown_state` does not name takes its type alone, whatever its message's shape, so the
+    text never says whether the withheld message had a SQLSTATE's shape (vault BACKLOG #1661)."""
+    try:
+        named = (state := _log_sqlstate(exc)) is not None and _shown_state(state, exc) is not None
+    except Exception:  # noqa: BLE001 - _safe_db_error renders a fault while rendering as a fixed note
+        named = True
+    return _safe_db_error(exc) if named else type(exc).__name__
 
 
 #: Row ceiling for one ``db_lookup`` call when its ``DatabaseLookup`` sets no ``max_rows``

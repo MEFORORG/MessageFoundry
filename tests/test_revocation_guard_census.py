@@ -236,6 +236,9 @@ _CENSUS: dict[str, Guarded | Exempt] = {
     "messagefoundry/transports/fhir.py::FhirDestination.__init__": Guarded(),
     "messagefoundry/transports/fhir.py::FhirLookupExecutor.__init__": Guarded(),
     "messagefoundry/transports/mllp.py::MLLPDestination.__init__": Guarded(),
+    # BACKLOG #311: the raw-TCP and X12 destinations, which build MLLP's client context.
+    "messagefoundry/transports/tcp.py::TcpDestination.__init__": Guarded(),
+    "messagefoundry/transports/x12.py::X12Destination.__init__": Guarded(),
     "messagefoundry/transports/remotefile.py::_FtpClient.__init__": Guarded(
         by="messagefoundry/transports/remotefile.py::RemoteFileDestination.__init__",
         note="the FTPS upload. The inbound FTPS poll builds the same client, and "
@@ -644,6 +647,8 @@ _RELAXED_HOPS = frozenset(
         "messagefoundry/transports/mllp.py::MLLPDestination.__init__",
         "messagefoundry/transports/remotefile.py::RemoteFileDestination.__init__",
         "messagefoundry/transports/remotefile.py::RemoteFileSource.__init__",
+        "messagefoundry/transports/tcp.py::TcpDestination.__init__",  # BACKLOG #311
+        "messagefoundry/transports/x12.py::X12Destination.__init__",  # BACKLOG #311
         "messagefoundry/transports/rest.py::RestDestination.__init__",
         "messagefoundry/transports/soap.py::SoapDestination.__init__",
     }

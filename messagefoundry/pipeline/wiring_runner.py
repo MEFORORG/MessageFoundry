@@ -23,6 +23,7 @@ Reuses the store, the connector registry, and the ACK builder.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import concurrent.futures
 import contextvars
 import errno
@@ -33,6 +34,7 @@ import math
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from collections.abc import (
     Awaitable,
     Callable,
@@ -135,6 +137,7 @@ from messagefoundry.config.wiring import (
     resolve_env_settings,
     resolve_listener_binding,
     resolved_encoding_problems,
+    unprovisioned_env_settings,
 )
 from messagefoundry.config.wiring import _type_name as _exc_type_name
 from messagefoundry.connection_events import CONNECTION_EVENT_KINDS
@@ -434,13 +437,30 @@ class _IntakeRateLimiter:
     ``429`` **pre-ingress**, where it is not even counted. That is exactly the silent-loss defect this
     design exists to avoid, merely relocated from the per-peer arm to the global one.
 
+    **One limit on that (BACKLOG #6774):** the record of authenticated peers holds at most
+    :data:`_INTAKE_SUCCESS_KEEP_MAX` entries. A peer that authenticates is always recorded: while
+    the record is full of peers still inside their window, the oldest is evicted to make room, and
+    that evicted peer can then get a 429 while the global arm stays spent, because that arm is read
+    before its credential; it is recorded again on its next successful authentication. Forcing
+    that takes that many distinct budget keys each holding a valid credential within one window.
+    Growing without a bound would let the same churn grow memory without limit.
+
     Injected as a synchronous predicate, so ``transports/`` gains no ``auth/`` edge. In-process and
     non-distributed: under HA only the leader binds (so it is effectively global), and under engine
     sharding each shard counts separately, making the effective ceiling N x limit for N shards.
     """
 
-    def __init__(self, *, per_peer: int, glob: int, window_seconds: float = 60.0) -> None:
+    def __init__(
+        self,
+        *,
+        per_peer: int,
+        glob: int,
+        window_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._window = window_seconds
+        #: The success record's clock. The two failed-attempt windows keep their own.
+        self._clock = clock
         self._per_peer = SlidingWindowRateLimiter(
             per_key=per_peer, glob=0, window_seconds=window_seconds
         )
@@ -449,7 +469,9 @@ class _IntakeRateLimiter:
             if glob
             else None
         )
-        self._succeeded: dict[str, float] = {}
+        #: Oldest first: :meth:`note_success` moves a peer it refreshes to the end, so the front is
+        #: always the stalest entry and pruning reads only the front (BACKLOG #6774).
+        self._succeeded: OrderedDict[str, float] = OrderedDict()
 
     def check(self, peer: str) -> bool:
         # would_allow, never allow: consulting must not consume the budget, or a correctly
@@ -469,17 +491,32 @@ class _IntakeRateLimiter:
             self._global.allow(peer)
 
     def note_success(self, peer: str) -> None:
-        now = time.monotonic()
-        if len(self._succeeded) >= _INTAKE_SUCCESS_KEEP_MAX:
-            cutoff = now - self._window
-            self._succeeded = {k: v for k, v in self._succeeded.items() if v > cutoff}
-        self._succeeded[peer] = now
+        """Record ``peer`` as authenticated now. Amortised constant time, and never more than
+        :data:`_INTAKE_SUCCESS_KEEP_MAX` entries (BACKLOG #6774): expired entries are dropped from
+        the front as it goes. A peer already recorded is refreshed. While the record is full of
+        peers still inside their window, the oldest is evicted, so a peer that has just
+        authenticated is always recorded, as it was before the cap."""
+        now = self._clock()
+        succeeded = self._succeeded
+        cutoff = now - self._window
+        while succeeded:
+            oldest = next(iter(succeeded))
+            if succeeded[oldest] > cutoff:
+                break
+            del succeeded[oldest]
+        if peer in succeeded:
+            succeeded.move_to_end(peer)
+        elif len(succeeded) >= _INTAKE_SUCCESS_KEEP_MAX:
+            # Every entry left is live (the prune above), so evict the oldest: the newly
+            # authenticated peer is always recorded, as before the cap.
+            succeeded.popitem(last=False)
+        succeeded[peer] = now
 
     def _authenticated_recently(self, peer: str) -> bool:
         stamp = self._succeeded.get(peer)
         if stamp is None:
             return False
-        if time.monotonic() - stamp > self._window:
+        if self._clock() - stamp > self._window:
             del self._succeeded[peer]
             return False
         return True
@@ -700,6 +737,13 @@ class _ConnectorRetired(Exception):
     back runs after the ``try``, where a store fault cannot reach the internal-error arm."""
 
 
+class _ShadowEnded(Exception):
+    """Raised inside the single-row shadow path's ``try`` when a reload turned ``simulate`` off
+    during its awaits and kept the connector (vault BACKLOG #2829). The lane is live now, so the row
+    is handed back un-charged for it, as after :class:`_ConnectorRetired`, rather than completed
+    unsent."""
+
+
 class _SendGated(Exception):
     """Raised inside the single-row send path's ``try`` when the lane gate
     (:meth:`RegistryRunner._may_send`) refuses the send after the awaits before it: a pause, the
@@ -721,6 +765,13 @@ class SandboxRefusalOvertaken(SandboxSessionClosed, RependWithoutFault):
 # A delivery worker backs off this long after an *unexpected* error (e.g. the store being briefly
 # unavailable) before retrying, so a transient failure logs once and recovers instead of hot-looping.
 _WORKER_ERROR_BACKOFF_SECONDS = 1.0
+
+# The cap on how far a store-fault hold re-dates a connector-less lane's claimed rows (vault BACKLOG
+# #5147). The delay starts at _WORKER_ERROR_BACKOFF_SECONDS and doubles each time a deadline passes,
+# up to this; rows held before a deadline passes share it, so a held lane re-claims about once per
+# deadline however many rows a claim takes. Not the lane's own
+# RetryPolicy: nothing is charged, and a start that builds the connector is what ends the hold.
+_STORE_FAULT_HOLD_MAX_SECONDS = 60.0
 
 
 def _log_overtaken_repend(worker: str, name: str) -> None:
@@ -1395,12 +1446,26 @@ def _header_segment(raw: bytes, encoding: str) -> str:
     Bounded and lenient: nothing past the first segment break is read, and a segment that does not
     decode strictly gives ``""``, so ``build_ack`` falls back to its own header defaults. Strict, not
     ``errors="replace"``: a U+FFFD echoed into the AR would not re-encode under a charset such as
-    ``ascii``, and the reply would then fail to frame after the row was written."""
+    ``ascii``, and the reply would then fail to frame after the row was written.
+
+    Where no break falls inside the scan, the cut may land inside a multibyte character, so the
+    trailing partial character is left out rather than failing the whole echo (BACKLOG #6627 item
+    7). ``UnicodeError``, not only ``UnicodeDecodeError``: a codec such as ``undefined`` raises the
+    bare class, which escaped the refusal and answered ``AE`` (BACKLOG #6627 added item 1)."""
     prefix = raw[:_UNLISTED_SENDER_HEADER_SCAN_BYTES].lstrip()
     breaks = [i for i in (prefix.find(b"\r"), prefix.find(b"\n")) if i >= 0]
     try:
-        return prefix[: min(breaks, default=len(prefix))].decode(encoding)
-    except (LookupError, UnicodeDecodeError):
+        if breaks:
+            return prefix[: min(breaks)].decode(encoding)
+        try:
+            # bytes.decode refuses a codec that is not a text encoding (LookupError), which the
+            # incremental decoder below does not, so it is asked first.
+            return prefix.decode(encoding)
+        except UnicodeDecodeError:
+            if len(raw) <= _UNLISTED_SENDER_HEADER_SCAN_BYTES:
+                raise
+            return codecs.getincrementaldecoder(encoding)("strict").decode(prefix, final=False)
+    except (UnicodeError, LookupError):
         return ""
 
 
@@ -2455,6 +2520,16 @@ class RegistryRunner:
         # operator start builds it. The value says whether a build of it has failed since it left
         # the park (outbound_dr_failed). See _leaves_passive_park and _holds_dr_failed_lane.
         self._dr_unbuilt: dict[str, bool] = {}
+        # Outbounds the operator door held paused because the store stopped their CA check (vault
+        # BACKLOG #3746). Such a lane is down by a fault, so it still pages (vault BACKLOG #5148);
+        # :meth:`_holds_store_fault_lane` reads the rest of the state, so a stale name pages nothing.
+        self._store_fault_held: set[str] = set()
+        # Outbounds whose connector-less claim the store fault is holding (vault BACKLOG #5147),
+        # each as the failed line it holds for, the delay the next deadline adds, and the current
+        # deadline. An entry counts only while the lane's failed line is that same object, so a new
+        # failure, a reload that pops or replaces the line, or a build starts the hold afresh and
+        # logs it again. Removed when the lane sends through a connector or the runner tears down.
+        self._store_fault_hold_delay: dict[str, tuple[FailedLine, float, float]] = {}
         # Two workers per inbound connection (staged pipeline, ADR 0001 Step B): a ROUTER worker drains
         # the ingress stage (Router → routed-stage rows) and a TRANSFORM worker drains the routed stage
         # (handler transform → outbound rows). Both run independently of whether the source is actively
@@ -3090,9 +3165,11 @@ class RegistryRunner:
         What this bounds is the label values, and nothing about the store write that follows, which
         can still fail for its own reasons. A value is dropped to ``None`` when it is wider than
         SQL Server's ``NVARCHAR(256)`` control id or ``NVARCHAR(64)`` type, counted in UTF-16 units
-        as it counts them; when it holds a NUL, which a hex escape can decode into a summary after
-        the guard's NUL check and Postgres refuses; or when a summary is over
-        :attr:`_INJECT_SUMMARY_MAX_CHARS`. The widths apply on every backend, so an inject can store
+        as it counts them; when it holds a NUL, which Postgres refuses (a summary no longer can,
+        since ``summarize`` escapes each control character a hex escape decodes, vault BACKLOG
+        #2823, so the check stays only as a backstop there); or when a summary is over
+        :attr:`_INJECT_SUMMARY_MAX_CHARS` before its control escape, which is passed that cap and
+        writes a placeholder per control where escaping would pass it. The widths apply on every backend, so an inject can store
         ``None`` where a listener on SQLite or Postgres would keep a longer value.
 
         Those checks see a summary only after it is built, so its memory bound is taken first, from
@@ -3156,7 +3233,9 @@ class RegistryRunner:
                 return (
                     storable(peek.control_id, 256, utf16=True),
                     storable(peek.message_type, 64, utf16=True),
-                    storable(summarize(peek) or None, cap) if read_summary else None,
+                    # limit=cap holds the cap on the unescaped length: a summary whose control
+                    # escapes would lift it past the cap gets placeholders instead, and is kept.
+                    storable(summarize(peek, limit=cap) or None, cap) if read_summary else None,
                 )
 
             return await asyncio.to_thread(read)
@@ -5157,6 +5236,8 @@ class RegistryRunner:
         # The OPERATOR now owns this lane's down state — a reload must not resume it (#115/#233): drop any
         # engine-park marker so _unpark_outbound_lane leaves it alone even if the graph says it may run.
         self._gate_parked.discard(name)
+        # And a store-fault hold's pause becomes this stop's, silent as any pause (vault BACKLOG #5148).
+        self._store_fault_held.discard(name)
         self._schedule_parked.discard(name)  # the scheduler's own park re-records it after this
         if already_quiet:
             return
@@ -5315,11 +5396,47 @@ class RegistryRunner:
         reaches it, and builds it before it resumes it."""
         return self._dr_unbuilt.get(name, False)
 
+    def _holds_store_fault_lane(self, name: str) -> bool:
+        """Whether the operator door's store-fault hold keeps outbound ``name`` down (vault BACKLOG
+        #3746, #5148): the door left it paused because the store stopped its CA check, and nothing
+        has changed that since. It is still paused, still failed on a store fault, and still has
+        no connector. An operator stop after the hold makes the pause that stop's; the operator
+        route's restart that still cannot check the CA holds the lane again. A start that resumes
+        or builds the lane ends it. A #122 halt and a schedule's window close skip a lane that is
+        already paused, so a held lane keeps paging through either. A lane the DR run-profile parks
+        is held by design there, so it is silent, as :meth:`_holds_dr_failed_lane` reads it."""
+        return (
+            name in self._store_fault_held
+            and name in self._outbound_paused
+            and name not in self._destinations
+            and ("outbound", name) not in self._filtered
+            and self.failed_on_store_fault("outbound", name)
+        )
+
     def _pages_suppressed(self, name: str) -> bool:
         """Whether outbound ``name``'s buildup, saturation and stall pages are off: it is paused,
         so its queue grows by design. A lane :meth:`_holds_dr_failed_lane` holds is down by a
-        fault, not by design, and still pages (vault BACKLOG #3263)."""
-        return name in self._outbound_paused and not self._holds_dr_failed_lane(name)
+        fault, not by design, and still pages (vault BACKLOG #3263); so is one
+        :meth:`_holds_store_fault_lane` holds (vault BACKLOG #5148)."""
+        return (
+            name in self._outbound_paused
+            and not self._holds_dr_failed_lane(name)
+            and not self._holds_store_fault_lane(name)
+        )
+
+    async def _page_store_fault_held_lanes(self) -> None:
+        """Run the buildup and stall checks of each lane :meth:`_holds_store_fault_lane` holds and
+        this engine shard owns (vault BACKLOG #5148), as :meth:`_page_dr_failed_lanes` does for
+        its lanes: the in-flight watch calls it on its own clock, since a paused lane never
+        reaches the delivery path that runs them."""
+        if not self._store_fault_held:
+            return
+        for name in sorted(self._store_fault_held):
+            try:  # one lane's fault, such as an ownership read, must not skip the rest
+                if self._holds_store_fault_lane(name) and self._owns_destination(name):
+                    await self._delivery_failure_alert_checks(name)
+            except Exception:
+                log.exception("store-fault hold paging failed for outbound %r", name)
 
     async def _page_dr_failed_lanes(self) -> None:
         """Run the buildup and stall checks of each lane :meth:`_holds_dr_failed_lane` holds and
@@ -5952,6 +6069,7 @@ class RegistryRunner:
         self._destinations[name] = outcome
         self._failed.pop(("outbound", name), None)
         self._dr_unbuilt.pop(name, None)
+        self._store_fault_hold_delay.pop(name, None)
         return None
 
     async def _aclose_quietly(self, connector: DestinationConnector | None, name: str) -> None:
@@ -5974,15 +6092,20 @@ class RegistryRunner:
 
         ``hold_on_store_fault`` is for the operator control route alone (vault BACKLOG #3746). When
         the store stopped the lane's CA check it raises the lane's fixed line, for the route to
-        answer, and does not resume the lane: nothing is known against the CA, and a resumed lane
-        with no connector charges each row it claims an attempt, which under a finite
-        ``max_attempts`` would dead-letter it.
+        answer, and does not resume the lane: nothing is known against the CA, and the operator
+        is told so rather than shown a lane that reads running and delivers nothing.
 
         **The hold ends at the lane's next start**, which at least an operator, a schedule or a
-        rule can make. With the default, every other caller resumes the lane as it always has. While a lane
-        is held it sits in ``_outbound_paused``, which suppresses its buildup and stall pages. The
-        raise pauses nothing: a lane that was not paused, such as one that failed at boot on the
-        same fault, keeps claiming with no connector, unless a restart's stop half paused it.
+        rule can make. With the default, every other caller resumes the lane as it always has, and
+        the delivery path's claim hands each row back un-charged while the lane has no connector
+        (:meth:`_hold_store_fault_claim`, vault BACKLOG #5147). So the flag no longer guards the
+        charge, and it stays only because the operator door is the one caller with someone to
+        answer: a window open or a rule's restart that held the lane paused would leave it down
+        as an operator pause nothing automatic lifts. While a lane is held it sits in
+        ``_outbound_paused``, and still pages its buildup and stall (:meth:`_holds_store_fault_lane`,
+        vault BACKLOG #5148). The raise pauses nothing: a lane that was not paused, such as one
+        that failed at boot on the same fault, keeps claiming, unless a restart's stop half
+        paused it.
 
         REFUSES a DR-parked lane with :class:`DrParkedError`, which its public doors raise first;
         this one is the backstop for an internal caller that forgot to ask.
@@ -6016,7 +6139,10 @@ class RegistryRunner:
                 raise check_stopped
             return
         if check_stopped and hold_on_store_fault:
+            if name in self._outbound_paused:
+                self._store_fault_held.add(name)  # pages while held (vault BACKLOG #5148)
             raise check_stopped
+        self._store_fault_held.discard(name)
         self._outbound_paused.discard(name)
         self._schedule_parked.discard(name)
         # The OPERATOR now owns this lane's UP state — the engine park (if any) is spent, and a reload
@@ -6499,27 +6625,14 @@ class RegistryRunner:
         source_cfg = _source_config(
             ic, self._inbound_bind_host, self._env_values, self._trust_anchor_policy
         )
-        # Exposed-gate (ADR 0002 §0 / ADR 0025 §9): refuse a non-loopback MLLP or DICOM SCP listener
-        # without TLS at start, and a non-loopback raw-TCP/X12 listener (plaintext-only — no TLS option)
-        # at start (cleartext PHI on the wire). Each guard no-ops for the other's type.
-        # #200: thread the derived instance posture so --allow-insecure-bind is CLAMPED — a
-        # production-PHI listener refuses cleartext even with the flag (a per-connection
-        # tls_hop_attested is the surgical per-hop opt-in).
-        check_inbound_tls_exposure(
+        # The listener gates, through the one list the offline build check also runs (BACKLOG
+        # #6026). #200: the derived instance posture, so --allow-insecure-bind is CLAMPED.
+        check_inbound_listener_gates(
             source_cfg,
             ic.name,
             allow_insecure_bind=self._allow_insecure_bind,
             posture=self._hop_posture,
         )
-        # #1005: the revocation sibling of the four gates above. Separate because it fires on the
-        # opposite condition -- those refuse a listener with NO TLS, this one refuses a listener
-        # whose TLS is correct but whose client certificates are never checked for revocation.
-        check_inbound_revocation(source_cfg, ic.name, posture=self._hop_posture)
-        # ADR 0154 D7, immediately after its confidentiality sibling and deliberately separate from it:
-        # check_http_tls_exposure returns early whenever tls is truthy, which is exactly the case an
-        # authentication requirement most needs to cover. No allow_insecure_bind is passed — a
-        # cleartext escape hatch does not get to waive authentication.
-        check_http_intake_auth(source_cfg, ic.name, posture=self._hop_posture)
         # BACKLOG #5677: the resolved budgets, before the off-loop build below does any TLS work.
         check_intake_budgets(source_cfg, ic.name, ic.spec.settings)
         # BACKLOG #1729, sited with the gates above because it shares their seam and nothing else does:
@@ -7575,7 +7688,7 @@ class RegistryRunner:
                     # below (backlog drains), exactly like a DR-filtered listener. No-op (byte-identical)
                     # when auto_start is True — every normal connection. Both flags are read through
                     # inbound_listener_starts, the predicate the offline build check uses to pick the
-                    # listeners it runs the exposure gates on (vault BACKLOG #2622 item 1).
+                    # listeners it runs the listener gates on (vault BACKLOG #2622 item 1, #6026).
                     # DR run-profile (#61, ADR 0048): a below-threshold inbound LISTENER is NOT bound
                     # (no source.start) — but its router + transform workers are still spawned below, so
                     # any crash-recovered ingress/routed backlog carried in the (cold-restored) store
@@ -8603,6 +8716,10 @@ class RegistryRunner:
         self._gate_parked.clear()
         self._dr_unbuilt.clear()
         self._schedule_parked.clear()
+        # A store-fault hold is a pause's and a lane's state; neither outlives a teardown (vault
+        # BACKLOG #5147, #5148).
+        self._store_fault_held.clear()
+        self._store_fault_hold_delay.clear()
         # start() re-arms every lane from scratch, so no STOP outlives a full teardown.
         self._stop_held.clear()
         self._stop_hold_logged.clear()
@@ -9334,7 +9451,7 @@ class RegistryRunner:
         ``env_values`` defaults to the runner's own. A dry run passes the values it re-read, so it
         checks them without making them the live graph's (vault BACKLOG #2596).
 
-        ``now`` pins the schedule clock the exposure gates' predicate reads
+        ``now`` pins the schedule clock the listener gates' predicate reads
         (:meth:`listener_bind_predicate`); ``None`` reads the clock.
 
         Synchronous, for a caller that is not on a serving event loop; one that is awaits
@@ -9391,7 +9508,7 @@ class RegistryRunner:
             posture=self._hop_posture,
             trust_anchor_policy=self._trust_anchor_policy,
             allow_insecure_bind=self._allow_insecure_bind,
-            # The exposure gates run on the listeners this runner would bind, read against its live
+            # The listener gates run on the listeners this runner would bind, read against its live
             # state. A reload calls this under its lock; a dry run does not, and
             # listener_bind_predicate says why that window is accepted (vault BACKLOG #3063 item 5).
             exposure_gated=lambda ic: ic.name in gated,
@@ -12292,6 +12409,10 @@ class RegistryRunner:
             # outbound failed to build at start (ADR 0031) and its lane is degraded. Either
             # way RETRY the row (never strand/drop it) — it self-heals when a reload/restart
             # builds the connector — and alert on the growing backlog of a failed lane.
+            # A lane the store stopped from building is held here instead, at no charge
+            # (vault BACKLOG #5147): :meth:`_hold_store_fault_claim`.
+            if self._holds_store_fault_claim(name):
+                return _ItemOutcome.PROCESSED, await self._hold_store_fault_claim(name, [item.id])
             failure = self.outbound_failed(name)
             detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
             failed = await self._mark_failed_and_arm(name, item.id, detail, retry)
@@ -12300,10 +12421,16 @@ class RegistryRunner:
             )
             await self._delivery_failure_alert_checks(name)
             return _ItemOutcome.PROCESSED, failed.retry_at
+        if self._store_fault_hold_delay:
+            # A connector is here, however it was built (a reload builds without
+            # _install_lane_destination), so a later hold starts afresh and logs (vault BACKLOG
+            # #5147).
+            self._store_fault_hold_delay.pop(name, None)
         # The payload handed to connector.send, for forget_payload once a transient failure
         # dead-letters the row at the retry cap. None until a live send is attempted.
         sent: str | None = None
         retired = False  # a reload retired `connector` before the send (_connector_retired)
+        shadow_ended = False  # a reload turned simulate off during a shadow row (_ShadowEnded)
         gated = False  # the lane gate refused the send (_may_send, BACKLOG #5906)
         try:
             if self._simulate.get(name, False):
@@ -12313,40 +12440,95 @@ class RegistryRunner:
                 # = None → mark_done → the message finalizes PROCESSED, and the would-send
                 # outbound payload is retained on the done row for parity comparison. (A
                 # capturing/reingress_to outbound therefore captures nothing in simulate.)
-                # ADR 0205 rule 1 lives in send(), which shadow skips, so run its check here: a
-                # payload a live MLLP/TCP send would dead-letter dead-letters in shadow too. On the
-                # hydrated payload, as a live send sees it: an explicit TCP codec may use a byte of
-                # the base64 alphabet a re-attached document carries. A connector that does not
-                # frame keeps the default no-op, so it pays no hydration.
+                # The refusals a live send makes before it sends a byte live in send(), which
+                # shadow skips, so run the connector's pre-send hook here (vault BACKLOG #2829): a
+                # payload a live send would dead-letter dead-letters in shadow too. The hook is
+                # check_send, whose default is the frame check (ADR 0205 rule 1, MLLP and TCP); each
+                # other family carries its own, such as an encoding the body cannot take or a body
+                # its format refuses. On the hydrated payload, as a live send sees it: an explicit
+                # TCP codec may use a byte of the base64 alphabet a re-attached document carries.
+                # The message's metadata goes to a connector that reads it, as the live send below
+                # passes it. A connector with neither hook keeps the default no-op, so it pays no
+                # hydration.
                 # check_frame runs the same delimiter rewrite send() does, so on this single-row
                 # path a re-encode refusal (permanent, code "reencode": ADR 0204, ADR 0206)
                 # dead-letters in shadow as it would live. A shadow BATCH does not: it checks each
                 # member with rewrite=False and never rewrites the envelope. A retryable hydration
                 # failure (a DeliveryError) is not a refusal, so it stays what shadow made it before,
-                # a completed delivery. A shadow outbound that does not frame never hydrates, so it
+                # a completed delivery. A shadow outbound with no hook never hydrates, so it
                 # completes the row. A store read fault is not a hydration failure: it re-pends, as
                 # live (vault #2756).
-                if _frames(connector):
+                if _checks_send(connector):
                     try:
                         framed = await self._hydrate_payload(item.payload, item.message_id)
-                        # BACKLOG #5906: the hydrate is an await, so the same gate as the live
-                        # send's below, before the frame check can dead-letter the row or the row
-                        # is marked done. Inside the try only so a hydrate fault keeps its arm.
+                        consumes = getattr(connector, "consumes_metadata", False)
+                        metadata = (
+                            await self._user_metadata_for(item.message_id) if consumes else None
+                        )
+                        # BACKLOG #5906: the reads are awaits, so the same gate as the live send's
+                        # below, before the check runs. Inside the try only so a hydrate fault keeps
+                        # its arm.
                         if not self._may_send(name):
                             raise _SendGated
-                        connector.check_frame(framed)
+                        # A reload during those reads retired the connector: no check runs on it,
+                        # as no live send would (BACKLOG #5718).
+                        if self._connector_retired(name, connector):
+                            raise _ConnectorRetired
+                        # A family's own checks can scale with the payload (a parse, a screen, an
+                        # encode), so they run on a worker thread; a check that is one long C call
+                        # can still hold the loop while it runs. The frame check alone stays
+                        # inline, as it ran before the hook. Whatever the check raises is held until
+                        # the lane has been read again after that await: a refusal, or an error for
+                        # the internal-error arm, is acted on only on a node that may still send,
+                        # only on the connector still in the lane, and only while the lane is still
+                        # a shadow one. Otherwise the row goes back un-charged, as a live send's
+                        # does after a reload (BACKLOG #5718): a reload that turned simulate off
+                        # keeps the connector, and must not see the row completed unsent.
+                        held: Exception | None = None
+                        try:
+                            if _overrides_check_send(connector):
+                                await asyncio.to_thread(_check_send, connector, framed, metadata)
+                            else:
+                                _check_send(connector, framed, metadata)
+                        except Exception as exc:  # noqa: BLE001 - held, then re-raised below
+                            held = exc
+                        lane_closed = not self._may_send(name)
+                        handed_back = lane_closed or self._connector_retired(name, connector)
+                        if not handed_back and not self._simulate.get(name, False):
+                            handed_back = True
+                        if handed_back and held is not None:
+                            log.debug(
+                                "delivery worker %r: shadow pre-send check result set aside "
+                                "for a hand-back (%s)",
+                                name,
+                                type(held).__name__,
+                            )
+                        if lane_closed:
+                            raise _SendGated
+                        if self._connector_retired(name, connector):
+                            raise _ConnectorRetired
+                        if handed_back:
+                            raise _ShadowEnded
+                        if held is not None:
+                            raise held
                     except NegativeAckError:
                         raise
                     except DeliveryError as exc:
                         log.debug(
-                            "delivery worker %r: shadow frame check skipped (%s)",
+                            "delivery worker %r: shadow pre-send check skipped (%s)",
                             name,
                             type(exc).__name__,
                         )
-                    # The same gate again, for a hydrate fault the arm above logged: its await ran
-                    # too, and the row is marked done below.
+                    # The same reads again, for a hydrate fault the arm above logged: its await ran
+                    # too, and the row is marked done below. A reload in that await that retired
+                    # the connector, or turned simulate off and left the lane live, hands the row
+                    # back un-charged rather than completing it unsent.
                     if not self._may_send(name):
                         raise _SendGated
+                    if self._connector_retired(name, connector):
+                        raise _ConnectorRetired
+                    if not self._simulate.get(name, False):
+                        raise _ShadowEnded
                 response = None
             else:
                 # PHASE (a): the connector send->ACK round-trip. On a real cross-box outbound this is
@@ -12385,6 +12567,8 @@ class RegistryRunner:
                     self._delivery_phase_stats.record_send_ack(time.perf_counter_ns() - _send_t0)
         except _ConnectorRetired:
             retired = True
+        except _ShadowEnded:
+            shadow_ended = True
         except _SendGated:
             gated = True
         except NegativeAckError as exc:
@@ -12622,8 +12806,8 @@ class RegistryRunner:
                 self._delivery_phase_stats.maybe_emit(stage="outbound")
         if gated:
             return await self._refuse_claimed(name, [item.id])
-        if retired:
-            return await self._release_retired(name, [item.id])
+        if retired or shadow_ended:
+            return await self._release_retired(name, [item.id], shadow_ended=shadow_ended)
         return _ItemOutcome.PROCESSED, retry_until
 
     async def _process_delivery_batch(
@@ -12795,12 +12979,16 @@ class RegistryRunner:
         retired = sending = False  # a reload retired `connector` (_connector_retired); the send ran
         connector = self._destinations.get(name)
         if connector is None:
+            if self._holds_store_fault_claim(name):  # vault BACKLOG #5147
+                return _ItemOutcome.PROCESSED, await self._hold_store_fault_claim(name, ids)
             failure = self.outbound_failed(name)
             detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
             failed = await self._mark_batch_failed_and_arm(name, ids, detail, retry)
             self._note_retry_exhausted(name, _EngineCause.NO_CONNECTOR, failed, batch=True)
             await self._delivery_failure_alert_checks(name)
             return _ItemOutcome.PROCESSED, failed.retry_at
+        if self._store_fault_hold_delay:
+            self._store_fault_hold_delay.pop(name, None)  # as the single-row path does
         # Frame + send inside ONE try so a FRAMING error (an unparseable / non-HL7 head member — MLLP is
         # payload-agnostic, ADR 0004, so a non-hl7v2 feed can reach here) routes to the internal-error
         # policy below (dead-letter / STOP) instead of stranding every claimed row INFLIGHT forever with
@@ -15214,6 +15402,7 @@ class RegistryRunner:
                 log.exception("in-flight watch check failed; the next tick retries")
             # Its own guard: it logs its own faults, so a strand-check failure must not skip it.
             await self._page_dr_failed_lanes()
+            await self._page_store_fault_held_lanes()  # vault BACKLOG #5148; guards each lane
 
     async def _check_inflight_strands(self, now: float | None = None) -> None:
         """Page on a row held in flight past the lane's age threshold (BACKLOG #1611 part B, P3-03).
@@ -15424,7 +15613,7 @@ class RegistryRunner:
         return self._destinations.get(name) is not connector
 
     async def _release_retired(
-        self, name: str, ids: list[str]
+        self, name: str, ids: list[str], *, shadow_ended: bool = False
     ) -> tuple[_ItemOutcome, float | None]:
         """Hand claimed rows of ``name`` back un-errored, with no attempt spent and their due time
         kept, because a reload retired the connector they were meant for
@@ -15432,11 +15621,14 @@ class RegistryRunner:
         if one did, at once: the pooled dispatcher gets a retry due now, not a park. Under a halt or
         on a demoted node they resolve as :meth:`_refuse_claimed` resolves gated rows. The partner
         may have received a send that failed late, so this can deliver one twice, which
-        at-least-once allows."""
+        at-least-once allows. ``shadow_ended`` says the reload instead turned ``simulate`` off and
+        kept the connector (:class:`_ShadowEnded`), and the line says so."""
+        cause = "a reload turned simulate off" if shadow_ended else "a reload retired the connector"
         log.info(
-            "delivery worker %r: a reload retired the connector under %d claimed row(s); handed "
-            "back un-errored (no attempt spent)",
+            "delivery worker %r: %s under %d claimed row(s); handed back un-errored (no attempt "
+            "spent)",
             name,
+            cause,
             len(ids),
         )
         if self._delivery_halted or not self._coordinator.is_leader():
@@ -15444,6 +15636,64 @@ class RegistryRunner:
         await self.store.release_claimed(ids)
         self._note_released(ids)
         return _ItemOutcome.PROCESSED, time.time()
+
+    async def _hold_store_fault_claim(self, name: str, ids: list[str]) -> float:
+        """Hand back claimed rows of ``name``, a lane with no connector because the store stopped its
+        CA check (:meth:`failed_on_store_fault`), one backoff ahead with no attempt spent, and
+        return that deadline (vault BACKLOG #5147). Nothing is known against the CA, so a charge
+        here would dead-letter a row under a finite ``max_attempts`` for a fault that is not the
+        row's.
+
+        The rule is here, at the claim, so it holds whichever door resumed the lane: at least a
+        boot that failed on the fault, a scheduler window open, an alert rule's restart on the
+        ``connection_stopped`` the failure raised, the calendar's resume and an operator start.
+        A start that builds the connector ends it. A lane whose CA was checked and refused is not
+        held here and is charged as before, and so is a lane a reload dropped, which no start can
+        build (:meth:`_holds_store_fault_claim`). The buildup and stall checks run, as on the
+        charging path, so a lane that stays down pages.
+
+        The rows are re-dated to a deadline whose distance starts at
+        ``_WORKER_ERROR_BACKOFF_SECONDS`` and doubles to ``_STORE_FAULT_HOLD_MAX_SECONDS`` each time
+        a deadline passes, so a store that stays down is re-read less and less often. Rows held
+        before the current deadline passes share it, so an unordered lane's batch does not double
+        the delay per row. A lane a per-lane worker drains gets one wake per new deadline, as
+        :meth:`_arm_retry` gives a re-pended row; the pooled dispatcher parks on the deadline
+        returned. Each held row gets ``last_error`` and a ``failed`` event, as a charged one does."""
+        line = self._failed.get(("outbound", name))
+        now = time.time()
+        entry = self._store_fault_hold_delay.get(name)
+        if entry is None or line is None or entry[0] is not line:
+            log.warning(
+                "delivery worker %r: the store stopped this outbound's CA check and it has no "
+                "connector; handing claimed rows back un-charged until a start builds it",
+                name,
+            )
+            entry = None
+        if entry is not None and now < entry[2]:
+            deadline, new = entry[2], False
+        else:
+            delay = _WORKER_ERROR_BACKOFF_SECONDS if entry is None else entry[1]
+            deadline, new = now + delay, True
+            if line is not None:
+                step = min(delay * 2, _STORE_FAULT_HOLD_MAX_SECONDS)
+                self._store_fault_hold_delay[name] = (line, step, deadline)
+        # Recorded as the charging path records it, last_error and a 'failed' event per row, so a
+        # held row's history still shows each hold; only the attempt is not spent.
+        failure = self.outbound_failed(name)
+        detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
+        await self.store.reschedule_claimed(ids, deadline, error=detail)
+        self._note_released(ids)
+        if new and self._per_lane_delivery(name) and self._per_lane_wake:
+            wake = max(0.0, deadline - now) + _RETRY_WAKE_SLACK_SECONDS
+            asyncio.get_running_loop().call_later(wake, self._wake_lane, Stage.OUTBOUND, name)
+        await self._delivery_failure_alert_checks(name)
+        return deadline
+
+    def _holds_store_fault_claim(self, name: str) -> bool:
+        """Whether a connector-less claim on outbound ``name`` is held rather than charged (vault
+        BACKLOG #5147): its failed line records the store stopping its CA check, and the graph
+        still declares it, so a start can build it."""
+        return name in self.registry.outbound and self.failed_on_store_fault("outbound", name)
 
     async def _release_for_new_leader(self, name: str, ids: list[str]) -> None:
         """Release claimed, unsent OUTBOUND rows of ``name`` on a node that has lost leadership
@@ -15868,6 +16118,32 @@ def _frames(connector: object) -> bool:
     defined the hook counts as not framing."""
     hook = getattr(type(connector), "check_frame", None)
     return hook is not None and hook is not DestinationConnector.check_frame
+
+
+def _checks_send(connector: object) -> bool:
+    """Whether ``connector`` overrides :meth:`DestinationConnector.check_send` or, through its
+    default, :meth:`DestinationConnector.check_frame`: whether a shadow row has a pre-send check
+    to run (vault BACKLOG #2829). Read off the class, as :func:`_frames` is, so a connector with
+    neither costs a shadow row no hydration, and a duck-typed test double that never defined the
+    hook counts as having none."""
+    return _frames(connector) or _overrides_check_send(connector)
+
+
+def _overrides_check_send(connector: object) -> bool:
+    """Whether ``connector``'s class carries its own :meth:`DestinationConnector.check_send`,
+    rather than the default that runs only the frame check."""
+    hook = getattr(type(connector), "check_send", None)
+    return hook is not None and hook is not DestinationConnector.check_send
+
+
+def _check_send(connector: object, payload: str, metadata: Mapping[str, str] | None) -> None:
+    """Run ``connector``'s pre-send hook on ``payload``, as :func:`_checks_send` judged it has one.
+    A duck-typed double that defines only ``check_frame`` is judged by that, as before the hook."""
+    hook = getattr(connector, "check_send", None)
+    if hook is None:
+        connector.check_frame(payload)  # type: ignore[attr-defined]
+    else:
+        hook(payload, metadata=metadata)
 
 
 def _hl7_batch_timestamp(created_at: float | None) -> str:
@@ -16612,7 +16888,8 @@ def build_check_registry(
     the engine already accepted; ``messagefoundry check`` has no such flag and passes the
     setting half alone. The default ``False`` is the strict side: it refuses, never admits.
 
-    ``exposure_gated`` picks the inbound listeners those four gates run on. ``None`` means
+    ``exposure_gated`` picks the inbound listeners those four gates run on, and with them the
+    revocation and HTTP peer-control gates (BACKLOG #6026). ``None`` means
     :func:`inbound_listener_starts`, the deployed-and-auto-start test engine start applies, which is
     all an offline caller (``check``, ``connection``) can know. A live runner passes
     :meth:`RegistryRunner.listener_bind_predicate`. A listener the gates skip meets
@@ -16708,7 +16985,7 @@ def _build_check_connectors(
 
     This skip IS the feature. This loop is the one place that build-checks EVERY connection with no
     lifecycle filter (``auto_start`` / DR-park / simulate all dodge it by never reaching a build), the
-    four inbound exposure gates excepted (the last paragraph),
+    inbound listener gates excepted (the last paragraph),
     and it is reached from ``messagefoundry check`` (the required commit/CI gate), from every live reload
     and promote, and from every ``connection upsert``/``remove`` (the GUI write path — where one
     unresolvable connection currently blocks edits to EVERY OTHER connection). Without the skip, a
@@ -16717,8 +16994,10 @@ def _build_check_connectors(
     one still raises here, which is exactly the promote-time gate ("a graph whose env keys aren't defined
     for the target never goes live").
 
-    The four inbound exposure gates are the one lifecycle-filtered step: they run only on a listener
-    ``exposure_gated`` says would be bound (:func:`build_check_registry` says why)."""
+    The inbound listener gates are the one lifecycle-filtered step: the four exposure gates and the
+    revocation gate run only on a listener ``exposure_gated`` says would be bound
+    (:func:`build_check_registry` says why). The HTTP peer-control gate runs on every deployed
+    inbound, bound or parked."""
     # ADR 0154 D4: normalise the graph BEFORE validating it, so the passthrough content-type rule
     # below sees the implied header rather than refusing the ADR's own headline shape. Idempotent.
     apply_sync_reply_capture_implication(registry)
@@ -16730,31 +17009,27 @@ def _build_check_connectors(
         # ADR 0154 D4's cross-registry arm: reply_from's target must exist, be deployed, capture
         # responses, and resolve to a lane that can actually serve concurrent callers.
         check_http_sync_reply(ic, registry, delivery=delivery, env_values=env_values)
-        # Vault BACKLOG #2622 item 1: the four inbound exposure gates, through the one function
-        # _start_inbound_unsafe also calls. Before this they ran only at start, so
-        # `messagefoundry check` passed a cleartext off-loopback listener that serve then refused.
-        # Same posture (the one active_hop_posture stamped) and the caller's own escape value. The
-        # revocation gate that follows them at start, check_inbound_revocation, is NOT run here.
-        # Only on a listener the caller's start or reload would bind: refusing a reload or a DR
-        # activation for one that stays down would be worse than start, which never sees it.
+        # The listener gates _start_inbound_unsafe runs before its bind, in its order: the four
+        # exposure gates (vault BACKLOG #2622 item 1), the revocation gate, then ADR 0154 D7's
+        # peer-control gate. Same posture (the one active_hop_posture stamped) and the caller's own
+        # escape value. Without them `messagefoundry check` passed a listener serve then refused.
+        # All of them on a listener the caller's start or reload would bind (BACKLOG #6026).
         if listener_starts(ic):
             try:
-                check_inbound_tls_exposure(
+                check_inbound_listener_gates(
                     source_cfg,
                     ic.name,
                     allow_insecure_bind=allow_insecure_bind,
                     posture=current_hop_posture(),
+                    binding=False,
                 )
             except WiringError as exc:
                 raise WiringError(f"{exc} {_build_check_exposure_tail(ic.name)}") from exc
-        # ADR 0154 D7's parallel offline arm. The runner-side call in _start_inbound_unsafe does NOT
-        # fire at `messagefoundry check`, so without this a config that refuses to start would pass
-        # the commit/CI gate and only fail at serve. Same predicate, and posture-keyed the same way:
-        # the ADR describes this arm as running "without a posture", but that is not true of the
-        # source — build_check_registry takes one and `messagefoundry check` passes the real derived
-        # posture, which active_hop_posture has stamped around this whole loop. Warning-only here
-        # would leave this gate weaker at check time than every posture-keyed neighbour.
-        check_http_intake_auth(source_cfg, ic.name, posture=current_hop_posture())
+        else:
+            # A parked listener still meets ADR 0154 D7's peer-control gate here, as it always has:
+            # a deployed HTTP intake with no peer control is refused at check, reload and connection
+            # edit whether or not it binds now, so parking it is never how a config passes.
+            check_http_intake_auth(source_cfg, ic.name, posture=current_hop_posture())
         check_intake_budgets(source_cfg, ic.name, ic.spec.settings)  # BACKLOG #5677, as at start
         build_source(source_cfg, egress=egress)
     # The whole config's Loopback inbounds — NOT just this process's. Under engine sharding (ADR 0073)
@@ -16807,7 +17082,7 @@ def _build_check_connectors(
     # posture, so weakened TLS that every sync would refuse fails check and a reload, dry run included,
     # rather than only surfacing as a failed sync after start. The egress allowlist stays at sync; the
     # read-only statement test runs here and again at sync (BACKLOG #2617). Builds no pool and opens
-    # no socket. A source whose env() values do not resolve here is left to its sync, as before, so
+    # no socket. A source with an env() key not provisioned here is left to its sync, as before, so
     # one unprovisioned set does not refuse the whole graph.
     # Every source kind, and before the unresolved-env skip below: this refusal needs no value. The
     # same call Engine.start makes (vault BACKLOG #3139).
@@ -16820,9 +17095,25 @@ def _build_check_connectors(
         literal_statement = isinstance(rspec.source.settings.get("statement"), str)
         if literal_statement:
             _check_reference_statement(rspec.source.settings, rname)
+        # Only a key with no value and no default is "not provisioned yet" (BACKLOG #6026 item 1).
+        # Every other env() reference is still read, so a value that fails its cast, a blank pin or
+        # an unusable default is refused here rather than skipped as though it were unprovisioned.
+        unprovisioned = unprovisioned_env_settings(rspec.source.settings, env_values)
+        provisioned = {k: v for k, v in rspec.source.settings.items() if k not in unprovisioned}
+        refused: str | None = None
         try:
-            rsettings = resolve_env_settings(rspec.source.settings, env_values)
-        except WiringError:
+            rsettings = resolve_env_settings(provisioned, env_values)
+        except WiringError as exc:
+            # Raised outside the handler, so no chain: resolve_env_settings withholds values and
+            # raises unchained for that reason.
+            refused = str(exc)
+        if refused is not None:
+            raise WiringError(
+                f"reference set {rname!r}: {refused}. Until it is fixed, check, reload, promote and "
+                "every connection edit are refused; only a key with no value and no default is "
+                "left to the set's sync."
+            )
+        if unprovisioned:
             continue
         if not literal_statement:
             _check_reference_statement(rsettings, rname)
@@ -16932,7 +17223,17 @@ def refuse_reference_hop_flags(registry: Registry) -> None:
         refuse_bool_literals(rspec.source.settings, f"reference set {rname!r}")
 
 
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"})
+def _listener_bind_host(source: Source) -> str:
+    """The host an inbound listener binds, as the four exposure gates and the HTTP peer-control
+    gate judge it (BACKLOG #6027): its ``host`` setting, or the listeners' own ``127.0.0.1`` when
+    that is unset, blank or null, the default each listener applies itself (``host or
+    "127.0.0.1"``). Each gate then asks
+    :func:`~messagefoundry.config.tls_policy.is_loopback_hop_host`, so one spelling cannot pass one
+    gate and be refused by another: all of ``127.0.0.0/8``, ``::1`` and their IPv4-mapped forms,
+    plus ``localhost`` in any case, are local; a spelling it cannot prove local, such as
+    ``localhost.`` or one with surrounding space, is judged remote by every gate alike."""
+    return str(source.settings.get("host") or DEFAULT_BIND_HOST)
+
 
 #: How the four inbound bind refusals below end, after "... on a trusted, firewalled network ".
 #: The flag's caveat first: an enforcing instance ignores it (:func:`_inbound_insecure_bind_permitted`).
@@ -17182,10 +17483,11 @@ def _inbound_revocation_gap_permitted(*, posture: HopPosture | None) -> bool:
 
 
 def check_inbound_revocation(
-    source: Source, name: str, *, posture: HopPosture | None = None
+    source: Source, name: str, *, posture: HopPosture | None = None, binding: bool = True
 ) -> None:
     """Exposed-gate sibling (BACKLOG #1005, ASVS 12.1.4 band B1): refuse an mTLS listener that
-    verifies client certificates but checks NO revocation, on an enforcing production-PHI instance.
+    verifies client certificates but checks NO revocation, on an enforcing instance
+    (``[security].enforcement = enforce``); otherwise it warns.
 
     **Measured on this tree**: the three server builders load a CA, set ``CERT_REQUIRED`` and finish
     with ``harden_verify_flags`` -- strict RFC 5280 path validation, NOT revocation -- so a client
@@ -17204,8 +17506,8 @@ def check_inbound_revocation(
     revocation-checking PKI outside the engine covers these certificates.
 
     Applies only where an mTLS listener exists: MLLP (which also serves the inbound HTTP listener),
-    HTTP and DIMSE. Raw TCP/X12 have no TLS option at all, so they cannot have a client certificate
-    to revoke."""
+    HTTP and DIMSE. Raw TCP/X12 listeners have no TLS (their outbound alone takes it, BACKLOG #311),
+    so they cannot have a client certificate to revoke."""
     if source.type not in (ConnectorType.MLLP, ConnectorType.HTTP, ConnectorType.DIMSE):
         return
     settings = source.settings
@@ -17219,8 +17521,10 @@ def check_inbound_revocation(
         # Nothing to warn about: the operator took responsibility. AUDIT only the crossing the
         # attestation actually bought (an enforcing instance would otherwise have refused), the
         # condition RevocationHopGuard.enforce_construction audits on the outbound side. The Source
-        # validator guarantees the reason is present.
-        if posture is not None and posture.enforcing:
+        # validator guarantees the reason is present. Only where the listener binds: the build
+        # check (``binding=False``) binds nothing, so recording a crossing there would count binds
+        # that never happened (BACKLOG #6026).
+        if binding and posture is not None and posture.enforcing:
             log_attested_crossing(
                 log,
                 crossing="mTLS listener that checks no client-certificate revocation bound",
@@ -17243,8 +17547,8 @@ def check_inbound_revocation(
         return
     raise WiringError(
         f"inbound connection {name!r} requires and verifies a client certificate (mTLS) but checks "
-        "no revocation, on an enforcing production-PHI instance; a partner certificate revoked "
-        "today would keep authenticating to this interface until its notAfter. Set tls_crl_file "
+        "no revocation, on an enforcing instance; a revoked partner certificate would keep "
+        "authenticating to this interface until its notAfter. Set tls_crl_file "
         "(a PEM file holding a CRL from each CA in the client chain) on the connection, or set "
         "tls_revocation_attested=true with a tls_revocation_attested_reason if a "
         "revocation-checking PKI covers these certificates outside the engine. An HTTP proxy can "
@@ -17256,8 +17560,9 @@ def check_inbound_revocation(
 def inbound_listener_starts(ic: InboundConnection) -> bool:
     """Whether engine start binds ``ic``'s listener, by its declared lifecycle flags: deployed
     (#233, ADR 0111) and auto-start (#115). :meth:`RegistryRunner.start` applies it before the DR
-    filter, and the offline build check runs the inbound exposure gates only where it holds (vault
-    BACKLOG #2622 item 1). An operator can still start an ``auto_start = false`` listener at run time,
+    filter, and the offline build check runs the inbound listener gates only where it holds: the
+    exposure gates (vault BACKLOG #2622 item 1), the revocation gate and the HTTP peer-control gate
+    (BACKLOG #6026). An operator can still start an ``auto_start = false`` listener at run time,
     and that start runs the same gates."""
     return ic.deployed and ic.auto_start
 
@@ -17273,12 +17578,14 @@ class _ListenerSkip(Enum):
 
 
 def _build_check_exposure_tail(name: str) -> str:
-    """What the build check adds to an inbound exposure refusal (vault BACKLOG #2622 item 1). Start
-    isolates the one listener and brings the rest up (ADR 0031); the build check refuses the whole
-    config, so a reload, promote, connection edit or DR activation stops on this one listener.
+    """What the build check adds to an inbound listener gate's refusal: an exposure refusal (vault
+    BACKLOG #2622 item 1), a revocation refusal or an HTTP peer-control refusal (BACKLOG #6026).
+    Start isolates the one listener and brings the rest up (ADR 0031); the build check refuses the
+    whole config, so a reload, promote, connection edit or DR activation stops on this one listener.
 
-    It follows the gate's own text, which names ``serve --allow-insecure-bind``; ``check`` and
-    ``connection`` key their note on that flag. What each setting does when the listener is
+    It follows the gate's own text. An exposure refusal's names ``serve --allow-insecure-bind``, and
+    ``check`` and ``connection`` key their note on that flag; the other two name no flag, so that
+    note does not follow them. What each setting does when the listener is
     started is the meaning ``docs/SECURITY.md`` Table B gives (vault BACKLOG #3063 item 10)."""
     return (
         f"The build check refuses the whole config while {name!r} would be bound; engine start "
@@ -17286,8 +17593,38 @@ def _build_check_exposure_tail(name: str) -> str:
         "or set auto_start = false and stop it if it is running. An operator start of an "
         "auto_start = false listener meets the same refusal. A deployed = false listener cannot be "
         "started; the reload that deploys it meets the refusal if the engine would then bind it, "
-        "and otherwise its first start does."
+        "and otherwise its first start does. An HTTP peer-control refusal is the exception: the "
+        "build check runs that gate on every deployed listener, so auto_start = false does not "
+        "clear it. Give the listener a peer control, or set deployed = false on it."
     )
+
+
+def check_inbound_listener_gates(
+    source: Source,
+    name: str,
+    *,
+    allow_insecure_bind: bool,
+    posture: HopPosture | None,
+    binding: bool = True,
+) -> None:
+    """Run every inbound listener gate, in order: the four exposure gates, the revocation gate,
+    then ADR 0154 D7's HTTP peer-control gate. The one list listener start and the offline build
+    check both run (BACKLOG #6026), so a gate added here reaches both and the two cannot drift
+    apart. ``binding=False`` is the build check, which binds nothing, so the revocation gate
+    records no attested crossing there.
+
+    * The exposure gates refuse a listener with no TLS off loopback (cleartext on the wire).
+    * The revocation gate (#1005) fires on the opposite condition: TLS is right, but client
+      certificates are never checked for revocation.
+    * The peer-control gate stays separate from its confidentiality sibling: the HTTP exposure
+      gate returns early whenever ``tls`` is truthy, exactly the case an authentication
+      requirement most needs to cover. It takes no ``allow_insecure_bind``: a cleartext escape
+      does not get to waive authentication."""
+    check_inbound_tls_exposure(
+        source, name, allow_insecure_bind=allow_insecure_bind, posture=posture
+    )
+    check_inbound_revocation(source, name, posture=posture, binding=binding)
+    check_http_intake_auth(source, name, posture=posture)
 
 
 def check_inbound_tls_exposure(
@@ -17315,8 +17652,8 @@ def check_mllp_tls_exposure(
     and TLS-on binds pass unconditionally. MLLP only (raw-TCP/X12 TLS is out of ADR-0002 scope)."""
     if source.type is not ConnectorType.MLLP:
         return
-    host = str(source.settings.get("host", "127.0.0.1"))
-    if host in _LOOPBACK_HOSTS or source.settings.get("tls"):
+    host = _listener_bind_host(source)
+    if is_loopback_hop_host(host) or source.settings.get("tls"):
         return
     if _inbound_insecure_bind_permitted(
         allow_insecure_bind=allow_insecure_bind, attested=source.tls_hop_attested, posture=posture
@@ -17351,8 +17688,8 @@ def check_http_tls_exposure(
     Loopback binds and TLS-on binds pass unconditionally."""
     if source.type is not ConnectorType.HTTP:
         return
-    host = str(source.settings.get("host", "127.0.0.1"))
-    if host in _LOOPBACK_HOSTS or source.settings.get("tls"):
+    host = _listener_bind_host(source)
+    if is_loopback_hop_host(host) or source.settings.get("tls"):
         return
     if _inbound_insecure_bind_permitted(
         allow_insecure_bind=allow_insecure_bind, attested=source.tls_hop_attested, posture=posture
@@ -17548,8 +17885,8 @@ def check_http_intake_auth(source: Source, name: str, *, posture: HopPosture | N
 
     **A separate function, never folded into :func:`check_http_tls_exposure`.** That gate returns early
     the moment ``tls`` is truthy — precisely the case an authentication requirement most needs to
-    cover. ``Http(port=..., tls=True, tls_cert_file=...)`` on ``0.0.0.0`` therefore binds a PHI intake
-    socket today with no peer identity requirement at all, and passes every gate.
+    cover. Without this gate, ``Http(port=..., tls=True, tls_cert_file=...)`` on ``0.0.0.0`` would
+    bind an intake socket with no peer identity requirement at all and pass every exposure gate.
 
     **The composition rule, stated once: TLS is confidentiality; intake auth is authentication.**
     Enabling auth is never an argument for relaxing the exposed gate, and TLS being on is never a
@@ -17566,10 +17903,9 @@ def check_http_intake_auth(source: Source, name: str, *, posture: HopPosture | N
     if source.type is not ConnectorType.HTTP:
         return
     # A blank host binds HttpSource's own default, so the gate judges that address: the shared
-    # predicate does not take "" as loopback (BACKLOG #5512).
-    host = str(source.settings.get("host", DEFAULT_BIND_HOST)) or DEFAULT_BIND_HOST
-    # CIDR-aware. Reused rather than minting another _LOOPBACK_HOSTS frozenset; the tree already
-    # carries five same-named copies across two distinct contents.
+    # predicate does not take "" as loopback (BACKLOG #5512). The same reading the four exposure
+    # gates take (BACKLOG #6027).
+    host = _listener_bind_host(source)
     if is_loopback_hop_host(host):
         return
     if _has_effective_peer_control(source.settings):
@@ -17608,8 +17944,8 @@ def check_dimse_tls_exposure(
     cleartext even with it (``posture``-keyed). Loopback binds and TLS-on binds pass unconditionally."""
     if source.type is not ConnectorType.DIMSE:
         return
-    host = str(source.settings.get("host", "127.0.0.1"))
-    if host in _LOOPBACK_HOSTS or source.settings.get("tls"):
+    host = _listener_bind_host(source)
+    if is_loopback_hop_host(host) or source.settings.get("tls"):
         return
     if _inbound_insecure_bind_permitted(
         allow_insecure_bind=allow_insecure_bind, attested=source.tls_hop_attested, posture=posture
@@ -17646,8 +17982,8 @@ def check_tcp_tls_exposure(
     Loopback binds pass unconditionally; the guard no-ops for any non-TCP/X12 type."""
     if source.type not in (ConnectorType.TCP, ConnectorType.X12):
         return
-    host = str(source.settings.get("host", "127.0.0.1"))
-    if host in _LOOPBACK_HOSTS:
+    host = _listener_bind_host(source)
+    if is_loopback_hop_host(host):
         return
     if _inbound_insecure_bind_permitted(
         allow_insecure_bind=allow_insecure_bind, attested=source.tls_hop_attested, posture=posture

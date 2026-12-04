@@ -424,19 +424,17 @@ def test_acceptance_and_attestation_are_distinguishable_in_the_trail(caplog) -> 
     assert not any("operator attestation" in m for m in accepted_records)
 
 
-def test_tcp_and_x12_acceptance_is_permanent_not_transitional() -> None:
-    """ADR 0153 decision 4: Tcp()/X12() have NO TLS support, so there is no `tls = true` to migrate to.
-
-    Pinned as a test so a future reader cannot mistake the standing declaration for unfinished
-    migration work: neither factory accepts a `tls` argument (BACKLOG #311 tracks adding one)."""
+def test_tcp_and_x12_acceptance_is_transitional() -> None:
+    """ADR 0153 decision 4 called the declaration permanent on Tcp()/X12(), which had no TLS.
+    BACKLOG #311 gave both outbounds ``tls = true``, so it is transitional there, as on MLLP; a
+    TLS hop is covered in ``tests/test_rawtcp_tls_outbound.py``."""
     import inspect
 
     from messagefoundry.config.wiring import X12, Tcp
 
-    assert "tls" not in inspect.signature(Tcp).parameters
-    assert "tls" not in inspect.signature(X12).parameters
-    # ...and without the declaration the hop simply refuses under ENFORCE — there is no other escape
-    # short of an attestation, which would be a false statement about a plaintext-only transport.
+    assert "tls" in inspect.signature(Tcp).parameters
+    assert "tls" in inspect.signature(X12).parameters
+    # ...and a cleartext hop without the declaration still refuses under ENFORCE.
     with active_hop_posture(PROD_PHI), pytest.raises(InsecureHopRefused):
         X12Destination(x12_cfg(REMOTE))
     with active_hop_posture(PROD_PHI):

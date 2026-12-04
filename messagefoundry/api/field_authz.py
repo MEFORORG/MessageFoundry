@@ -26,6 +26,7 @@ at the endpoint, by the coarser whole-body ``messages:view_raw`` gate — not by
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TypeVar
@@ -229,9 +230,19 @@ def _mask_part(part: str) -> str:
     return _MASK
 
 
+#: The ``\\uXXXX`` escape the summary stores for a C0 control or DEL (vault BACKLOG #2823). Six
+#: characters stand for one, so a short value carrying one would pass the length test below and
+#: show its real characters in the kept tail.
+_STORED_CONTROL_ESCAPE = re.compile(r"\\u00[01][0-9a-f]|\\u007f")
+
+
 def _mask_tail(value: str) -> str:
-    """Keep the last :data:`_KEEP_TAIL` characters; mask the rest at fixed width."""
-    return f"{_MASK}{value[-_KEEP_TAIL:]}" if len(value) > _KEEP_TAIL else _MASK
+    """Keep the last :data:`_KEEP_TAIL` characters; mask the rest at fixed width. A value carrying
+    a stored control escape is masked whole: its length no longer says how many real characters
+    it holds."""
+    if len(value) <= _KEEP_TAIL or _STORED_CONTROL_ESCAPE.search(value):
+        return _MASK
+    return f"{_MASK}{value[-_KEEP_TAIL:]}"
 
 
 def _mask_name(name: str) -> str:

@@ -7,7 +7,7 @@
 # by hand (BACKLOG #1220) - so a newly rendered DTO is covered with nobody editing a list.
 
 ## ENGINE_UI_SEAM
-955191cd49e25c20
+95183db8e6f17738
 
 ## dataclass messagefoundry.api._ui_seam.UiDeps
 engine_seam
@@ -332,7 +332,7 @@ messagefoundry.api.models.ResendRequest: idempotency_key, source, to
 messagefoundry.api.models.SearchPresetCreateRequest: criteria, name
 messagefoundry.api.models.SearchPresetCriteria: channel_id, content, control_id, field_path, field_value, limit, message_type, status, target
 messagefoundry.api.models.SecurityLoosening: risk, switch
-messagefoundry.api.models.SecurityPosture: allow_unencrypted_phi, backend, client_address_monoculture, client_denied_last, client_network_denials, encryption_enabled, enforcement, environment, fips_mode, interpreter, kex_groups, key_id, key_source, loosenings, loosenings_scope, memory_encryption_note, memory_encryption_operator_declared, memory_encryption_readout_contradicts_declaration, memory_encryption_readout_source, memory_encryption_self_reported_active, memory_encryption_self_reported_capability, memory_encryption_self_reported_mechanism, openssl_version, plaintext_columns, production, require_encryption, security, static_credential_hops, static_credential_hops_scope, store_privilege, transit_bound_attestation, undeclared_route_refusals
+messagefoundry.api.models.SecurityPosture: allow_unencrypted_phi, backend, client_address_monoculture, client_denied_last, client_network_denials, encryption_enabled, enforcement, environment, fips_mode, interpreter, kex_groups, key_id, key_source, loosenings, loosenings_scope, memory_encryption_note, memory_encryption_operator_declared, memory_encryption_readout_contradicts_declaration, memory_encryption_readout_source, memory_encryption_self_reported_active, memory_encryption_self_reported_capability, memory_encryption_self_reported_mechanism, openssl_version, plaintext_columns, production, require_encryption, security, static_credential_hops, static_credential_hops_scope, store_privilege, transit_bound_attestation, undeclared_route_refusals, vault_privilege
 messagefoundry.api.models.ServiceStatusInfo: enabled, service_name, state
 messagefoundry.api.models.StartupCodeItemView: expected, kind, owner, path, verdict
 messagefoundry.api.models.StaticCredentialHopView: accepted, compliant_kind, credential, detail, name
@@ -348,6 +348,8 @@ messagefoundry.api.models.UploadedFileList: files, limit, offset, scope, total
 messagefoundry.api.models.UploadedMessageSearchRequest: content, control_id, field_path, field_value, limit, message_type, offset, target
 messagefoundry.api.models.UploadedMessageSummary: control_id, index, message_type, size
 messagefoundry.api.models.UploadedMessagesResult: file_id, filename, matched, messages, scanned, total_messages, truncated
+messagefoundry.api.models.VaultPrivilegeHopView: detail, hop, partial, refusing, refusing_count, state, unexcused
+messagefoundry.api.models.VaultPrivilegeView: hops, scope, status
 
 ## enum members reachable from those DTOs
 messagefoundry.config.ai_policy.SecurityEnforcement: ENFORCE, WARN

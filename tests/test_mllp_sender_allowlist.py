@@ -1001,6 +1001,27 @@ async def test_a_header_the_charset_cannot_decode_still_gets_its_ar(
     assert [r["status"] for r in await _rows(store)] == [MessageStatus.ERROR.value]
 
 
+async def test_a_codec_that_raises_a_bare_unicode_error_still_gets_its_ar(
+    tmp_path: Path, store: MessageStore
+) -> None:
+    """BACKLOG #6627 added item 1: the ``undefined`` codec raises ``UnicodeError``, not
+    ``UnicodeDecodeError``. The header echo must give way to ``build_ack``'s defaults rather than
+    let it escape the refusal, which answered ``AE`` where this permanent refusal needs ``AR``."""
+    named, other = _ca("Partner CA"), _ca("Other CA")
+    settings = {
+        **_settings(tmp_path, [named[0], other[0]], {_issuer(named): [SUBJECT]}),
+        "encoding": "undefined",
+    }
+    source = await _wired(settings, store)
+    body = b"MSH|^~\\&|ACME|FAC|MF|FAC|20260101||ADT^A01|CTRL4907|P|2.5\rPID|1\r"
+    try:
+        got = await _send_raw(source, _bundle(tmp_path, other), b"\x0b" + body + b"\x1c\r")
+    finally:
+        await source.stop()
+    assert b"MSA|AR|" in got, got
+    assert [r["status"] for r in await _rows(store)] == [MessageStatus.ERROR.value]
+
+
 # --- held to the HTTP listener's posture: budget, audit row, connection event ----------------------
 
 
@@ -1309,6 +1330,39 @@ async def test_the_runner_wires_the_allowlist_seams_at_start(
         assert source.on_intake_audit is None
     finally:
         await asyncio.wait_for(runner.stop(), timeout=10.0)
+
+
+class _UnrenderableCertWriter:
+    """A peer whose ``getpeercert()`` raises ``error``: by default the ``ssl.SSLError`` of a verified
+    certificate ``ssl`` cannot render (a long Registered ID OID). Shared with the HTTP listener's
+    cases in ``tests/test_intake_gates_check_serve_parity.py``."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self._error = error or ssl.SSLError("unsupported name in certificate")
+
+    def get_extra_info(self, name: str) -> Any:
+        if name != "ssl_object":
+            return None
+        error = self._error
+
+        class _Ssl:
+            def getpeercert(self, binary_form: bool = False) -> object:
+                raise error
+
+        return _Ssl()
+
+
+def test_a_certificate_ssl_cannot_render_is_unlisted(tmp_path: Path) -> None:
+    """BACKLOG #6627 item 2: the error is a refusal through the charged, audited path, never an
+    exception escaping into the per-connection handler."""
+    named = _ca("Partner CA")
+    source = MLLPSource(
+        Source(
+            type=ConnectorType.MLLP,
+            settings=_settings(tmp_path, [named[0]], {_issuer(named): [SUBJECT]}),
+        )
+    )
+    assert source._sender_listed(_UnrenderableCertWriter()) is False  # type: ignore[arg-type]
 
 
 def test_the_allowlist_refuses_tls_renegotiation(tmp_path: Path) -> None:
