@@ -127,6 +127,8 @@ def _cipher() -> AesGcmCipher:
 
 
 _CHUNKS = [f"QUJDRA=={n}::" for n in range(5)]
+# The remedy's opening re-check, which must survive the cuts of the stored last_error.
+_RE_CHECK = "Re-check first."
 
 
 async def _read(store: SqlServerStore, ref: str) -> list[str]:
@@ -170,17 +172,36 @@ async def test_a_collection_between_pages_raises(monkeypatch: pytest.MonkeyPatch
         await _read(store, db.ref)
 
 
-async def test_a_collection_after_a_whole_read_is_not_a_fault(
+async def test_a_collection_after_the_last_full_page_is_the_retryable_race(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A document that fills its last page exactly has been read whole once its bytes match the
-    header, so a collection after that page does not fail the read."""
+    """The read ends only on a short page, since a byte count reaching the header's is no proof
+    of the end. A document that fills its last page exactly reads one page more, so a collection
+    after that page fails the read with the plain KeyError of a race, never the damage refusal."""
     monkeypatch.setattr(sqlserver_mod, "_ATTACHMENT_READ_PAGE", 2)
     cipher = _cipher()
     db = _Db(cipher, _CHUNKS[:4])
     db.after_statement[2] = db.collect
     store = _store(_Cursor(db), cipher)
-    assert await _read(store, db.ref) == _CHUNKS[:4]
+    with pytest.raises(KeyError) as raised:
+        await _read(store, db.ref)
+    assert not isinstance(raised.value, AttachmentDamagedError)
+
+
+async def test_a_lowered_byte_count_never_ends_the_read_early(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A full page whose bytes reached the header's count ended the read, so a header whose
+    total_bytes was lowered to a page boundary served the document cut short with no error. The
+    read now stops only on a short page, and the bytes past the header's count are refused."""
+    monkeypatch.setattr(sqlserver_mod, "_ATTACHMENT_READ_PAGE", 2)
+    cipher = _cipher()
+    db = _Db(cipher, _CHUNKS)
+    assert db.header is not None
+    db.header["total_bytes"] = len("".join(_CHUNKS[:2]).encode("utf-8"))
+    store = _store(_Cursor(db), cipher)
+    with pytest.raises(AttachmentDamagedError):
+        await _read(store, db.ref)
 
 
 @pytest.mark.parametrize("missing", [2, 4])
@@ -197,14 +218,20 @@ async def test_a_read_missing_a_chunk_raises(missing: int) -> None:
     remedy = sqlserver_mod._ATTACHMENT_DAMAGED_REMEDY
     assert remedy in str(refused.value)
     assert "message_attachment" in remedy
-    # Every holder is listed; the sender re-sends the cancelled or dead ones, never a delivered one;
-    # the delete is one transaction; and a replay of the row comes first, since a race reads as
-    # damage, and leads the text, so the cut of last_error keeps it.
+    # Every holder is listed; nothing is cancelled or purged; the sender re-sends each holder with
+    # a refused or dead row, never one delivered to every outbound that needed it, and a child's
+    # edit is redone; the delete is one transaction; and the re-check comes first, since a race
+    # reads as damage, and leads the text, so the cut of last_error keeps it. The re-check is a
+    # dead-letter replay of the outbound, which takes every dead row there, never this row alone.
     assert "every message that holds it" in remedy
+    assert "cancel and purge nothing" in remedy
     assert "have the sender re-send each listed source message" in remedy
-    assert "never one already delivered" in remedy and "have its parent re-sent" in remedy
+    assert "with a row refused or dead-lettered for this attachment" in remedy
+    assert "never one delivered to every outbound that needed the document" in remedy
+    assert "redo the operator's edit-and-resend on the newly received message" in remedy
     assert "in one transaction" in remedy
-    assert remedy.startswith("replay this row before acting")
+    assert remedy.startswith(_RE_CHECK)
+    assert "destination_name" in remedy and "replay this row" not in remedy
 
 
 async def test_a_collection_mid_read_is_not_reported_as_damage(
@@ -239,13 +266,17 @@ class _Sender:
 
 
 async def _deliver_through(
-    tmp_path: Path, db: _Db, cipher: AesGcmCipher, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    db: _Db,
+    cipher: AesGcmCipher,
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[str] = _CHUNKS,
 ) -> tuple[MessageStore, str, _Sender, float | None]:
     """Deliver one message that holds ``db``'s document, under retry-forever, reading the document
     through the SQL Server read over ``db``. Returns the store, the message id, the sender and
     the retry time the delivery set (None when it did not re-pend). The caller closes the store."""
     store = await MessageStore.open(tmp_path / "damaged.db")
-    ref = await store.put_attachment(_CHUNKS, "application/pdf")
+    ref = await store.put_attachment(chunks, "application/pdf")
     assert ref == db.ref
     await store.attachment_incref(ref)
     skeleton = (
@@ -290,6 +321,37 @@ async def test_a_damaged_attachment_dead_letters_its_delivery_for_replay(
         row = (await store.outbox_for(mid))[0]
         assert row["status"] == OutboxStatus.DEAD.value
         assert await store.count_dead(allowed_channels=None) == 1
+    finally:
+        await store.close()
+
+
+# Forty chunks of 300,000 base64 bytes: a two-digit chunk number and eight-digit byte counts.
+_BIG = ["QUJD" * 75_000] * 40
+
+
+@pytest.mark.parametrize(
+    ("missing", "names"),
+    [(37, "is missing chunk 37:"), (39, "read 11700000 of its 12000000 bytes:")],
+)
+async def test_the_stored_last_error_keeps_the_re_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: int, names: str
+) -> None:
+    """The dead-lettered row's last_error is cut at 200 characters twice, once by the refusal
+    and once by the store, so the remedy's re-check must come first and survive both cuts, in
+    both damage forms, with a real 64-hex attachment id."""
+    cipher = _cipher()
+    db = _Db(cipher, _BIG)
+    assert len(db.ref) == 64
+    del db.chunks[missing]
+    store, mid, _sender, _retry = await _deliver_through(
+        tmp_path, db, cipher, monkeypatch, chunks=_BIG
+    )
+    try:
+        row = (await store.outbox_for(mid))[0]
+        assert row["status"] == OutboxStatus.DEAD.value
+        stored = str(row["last_error"])
+        assert names in stored, stored
+        assert _RE_CHECK in stored, stored
     finally:
         await store.close()
 

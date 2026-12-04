@@ -1147,23 +1147,34 @@ _ATTACHMENT_READ_PAGE: Final[int] = _ATTACHMENT_CHUNK_BATCH
 # dedups onto the damaged copy, so the rows must go before a re-send can store a fresh one. The
 # old messages' message_attachment links go too: retention would otherwise release them later and
 # decref the fresh copy, which shares the content address, until it is collected. Nothing an
-# operator runs releases a message's links on demand; only the retention purges do. Every holder
-# the cancel took, or with a dead row, is re-sent by its sender, not one: any left out would never
-# be delivered, and one already delivered is not, so no partner gets a duplicate. A collection and
-# a re-put landing between two pages of one read look like damage, so the remedy is acted on only
-# once a replay of the row is refused again. The re-check comes first so the 200-character cut of
-# last_error keeps it.
+# operator runs releases a message's links on demand; only the retention purges do. Nothing is
+# cancelled: no per-message cancel exists, and the connection purge cancels every queued row of
+# its outbound. Once the links are gone, a holder's row that needs the document is refused
+# permanently, and one that does not still delivers. Every holder with a row refused or
+# dead-lettered for this attachment is re-sent by its sender: any left out would never be
+# delivered. One delivered to every outbound that needed the document is not re-sent. One
+# delivered to some of them and not others is, and a sender re-send goes to every outbound
+# again, so the partners already delivered get a duplicate and must be told. A collection and a
+# re-put landing between two pages of one read look like damage, so the remedy is acted on only
+# once a dead-letter replay is refused again; that replay re-queues every dead-lettered row of
+# the channel and outbound it names, not this row alone. The re-check comes first and is short,
+# so the two 200-character cuts of last_error keep it in both damage forms.
 _ATTACHMENT_DAMAGED_REMEDY: Final[str] = (
-    "replay this row before acting, since a collection and a re-put between two pages of one read"
-    " look like damage, and a copy that then delivers is not damaged; the download route's 404 no"
-    " such attachment for message is not a damage verdict. If the replay is refused the same way,"
-    " its chunks skip a seq or do not add up to its header's byte count and retrying cannot read"
-    " it; list every message that holds it (SELECT message_id, inherited FROM message_attachment"
-    " WHERE attachment_id = ?), cancel the pending rows of all of them and replay none of their"
-    " dead rows, delete its message_attachment, attachment_chunk and attachment rows in one"
-    " transaction, then have the sender re-send each listed source message whose pending rows"
-    " were cancelled or that has a dead row, never one already delivered, and for a child holder"
-    " (inherited 1) have its parent re-sent (docs/PHI.md, section 3, Integrity)"
+    "Re-check first. A collection and a re-put between two pages of one read look like damage, so"
+    " before acting list this outbound's dead letters and, only if every one of them may be sent,"
+    " replay them with destination_name set (a replay re-queues every dead-lettered row of that"
+    " channel and outbound); a copy that then delivers is not damaged. The download route's 404"
+    " no such attachment for message is not a damage verdict. If the replay is refused the same"
+    " way, its chunks skip a seq or do not add up to its header's byte count and retrying cannot"
+    " read it; list every message that holds it (SELECT message_id, inherited FROM"
+    " message_attachment WHERE attachment_id = ?), cancel and purge nothing, delete its"
+    " message_attachment, attachment_chunk and attachment rows in one transaction, then have the"
+    " sender re-send each listed source message with a row refused or dead-lettered for this"
+    " attachment, never one delivered to every outbound that needed the document; a holder"
+    " delivered to only some of them is re-sent to every outbound, so tell the partners already"
+    " delivered of the duplicate. For a child holder (inherited 1), once a re-send has stored a"
+    " fresh copy, redo the operator's edit-and-resend on the newly received message"
+    " (docs/PHI.md, section 3, Integrity)"
 )
 # The idempotency claim resend_to and reingress take under their per-key applock; read it with
 # _claim_resend_key, which says why it reports through OUTPUT. Params: key, message id, target,
@@ -13735,9 +13746,10 @@ class SqlServerStore(ServerCipherWalk):
             for plaintext, size in await self._open_chunks(ref, chunks):
                 seen += size
                 yield plaintext
-            # A full page that reaches the header's byte count is the end: reading on would only
-            # meet an empty page, or a collection since, which is not a fault of this read.
-            if len(chunks) < page or seen == total:
+            # Only a short page is the end. Bytes reaching the header's count are not: total_bytes
+            # is not authenticated, so a lowered count would end the read early on a document cut
+            # short. The read goes on to a short page, and the check below then refuses it.
+            if len(chunks) < page:
                 break
         if seen != total:
             raise AttachmentDamagedError(
