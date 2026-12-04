@@ -296,8 +296,8 @@ def probe_ui(client: httpx.Client) -> UiProbe:
 #: ``apiclient/client.py`` keeps one: ADR 0113 keeps ``tray/`` to stdlib plus httpx, and
 #: ``tests/test_dependency_boundaries.py`` refuses a tray that loads ``messagefoundry.config``.
 #: ``tests/test_tls_default_suites.py`` pins this copy equal to the engine tuple, order included.
-#: The engine's API listener offers exactly these by default, so the probe refuses nothing a stock
-#: engine speaks.
+#: The engine's API listener offers exactly these at its "1.2" floor (its default 1.3 floor offers
+#: no TLS 1.2 suite), so the probe refuses nothing a stock engine speaks.
 _APPROVED_TLS12_SUITES = (
     "ECDHE-ECDSA-AES256-GCM-SHA384",
     "ECDHE-RSA-AES256-GCM-SHA384",

@@ -11368,9 +11368,9 @@ def security_loosenings(
     (#2489), an ``[approvals].operations`` list that leaves out a default operation (vault BACKLOG
     #3123), any ``[api].trusted_proxies`` entry covering more than one address, with its own
     wording where the entries together cover every peer of a family (#1131),
-    ``[api].plaintext_upstream_hop_acknowledged`` (#1179), ``[api].tls_min_version = "1.2"``
-    while the engine serves that hop over TLS (BACKLOG #8725), ``[api].expose_docs`` (vault BACKLOG
+    ``[api].plaintext_upstream_hop_acknowledged`` (#1179), ``[api].expose_docs`` (vault BACKLOG
     #2385, which also put the ``[api]`` bools under a floor of their own in the same test file),
+    ``[api].tls_min_version = "1.2"`` while the engine serves the API hop over TLS (BACKLOG #8725),
     ``[backup].allow_unencrypted`` (vault BACKLOG #2302),
     ``[store].vault_revocation_attested`` and ``[secrets].vault_revocation_attested`` (vault BACKLOG
     #2983), ``[alerts].email_tls_revocation_attested`` and
