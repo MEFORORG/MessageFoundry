@@ -15,19 +15,20 @@ out what to scan, never the scanner's detectors.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 import pytest
 from _bash_resolver import probe_env, require_bash
 
-from tests._proc_tree import kill_all, tree_of
+from messagefoundry import proctree
 from tests._workflow_contexts import jobs_of, load_workflow
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -46,20 +47,27 @@ _MARKER = "SYNTHETIC-LEAK-MARKER"
 #: test_worktree_remove.py, whose fixtures' git calls carry no timeout or 120 s, waited it out and
 #: passed; this module's 60 s guard on ``git init`` fired and failed the leg. Nor did that guard end
 #: the wait: the row took 111.94 s, because after the kill ``subprocess.run`` waits, with no timeout,
-#: for the pipes that Git for Windows' launcher's child still holds. ``_spawn`` kills the whole tree,
-#: so the guard ends the call on every platform. It is no tighter than the old 60 s and 120 s guards.
-_HANG_GUARD = 90
+#: for the pipes that Git for Windows' launcher's child still holds. So the guard sits above that
+#: stall and above the old 60 s and 120 s guards, and ``_spawn`` holds no pipe a descendant can keep.
+_HANG_GUARD = 150
+
+#: How long ``_spawn`` waits for the killed process to be reaped before it says the kill failed.
+_KILL_BOUND = 10
 
 #: The slowest row's own work, setup included, with room for a loaded runner. MEASURED locally on
 #: Windows under -n 4: the first row's setup (bash probe and template) took up to 17.7 s, and the
 #: slowest row's call up to 29.8 s, so about 48 s.
 _ROW_WORK = 100
 
-# This module's own per-test watchdog, above the guard plus the row's own work, so a hang fails its
-# own row by name through ``_spawn``'s TimeoutExpired, before the thread watchdog would end the
-# xdist worker. A marker wins over the command line's --timeout. Pinned by
-# test_the_hang_guard_fires_before_the_module_watchdog.
-pytestmark = pytest.mark.timeout(240)
+# This module's own per-test watchdog, derived so a hang in a row's last helper process, after the
+# row's own work, still fails that row by name through ``_spawn``'s TimeoutExpired before the thread
+# watchdog would end the xdist worker. A marker wins over the command line's --timeout.
+#
+# THE TRADE-OFF: the tooling tier's ``faulthandler_timeout=150`` (ci.yml) is meant to sit above the
+# per-test timeout, and here it cannot, as the guard alone is 150 s. faulthandler only dumps stacks
+# and never kills, so a row past 150 s gets a native stack dump in the log before its own failure
+# names it. Keeping the guard under 150 s would leave a stall like the measured one less margin.
+pytestmark = pytest.mark.timeout(_ROW_WORK + _HANG_GUARD + _KILL_BOUND + 20)
 
 #: Reports each scanned file holding the marker, by its path relative to the scan root it came from,
 #: and exits 1 on any hit. Every call's arguments are logged so a row can tell the tip scan from the
@@ -132,31 +140,63 @@ def _spawn(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """``subprocess.run`` with captured output, whose ``_HANG_GUARD`` ends the call on Windows too.
+    """``subprocess.run`` with captured output, whose ``_HANG_GUARD`` ends the call on every platform.
 
-    On a timeout it kills the process and every descendant, read before the kill, so no launcher
-    child is left holding the pipes, then raises ``TimeoutExpired`` naming the command. ``stdin`` is
-    sent as bytes, since text mode on Windows would write CRLF."""
-    with subprocess.Popen(
-        argv,
-        stdin=subprocess.PIPE if stdin is not None else None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        cwd=cwd,
-        env=env,
-    ) as proc:
+    Output goes to files, not pipes, so no descendant can hold the wait open. The child runs in its
+    own kill-on-close job on Windows and its own process group elsewhere (``messagefoundry.proctree``),
+    so on a timeout, or any other exception, the whole tree is killed, descendants started later
+    included. A timeout raises ``TimeoutExpired`` naming the command and carrying the output so far.
+    ``stdin`` is sent as bytes, since text mode on Windows would write CRLF."""
+    with (
+        tempfile.TemporaryFile() as inp,
+        tempfile.TemporaryFile() as out,
+        tempfile.TemporaryFile() as err,
+    ):
+        if stdin is not None:
+            inp.write(stdin)
+            inp.seek(0)
+        proc = subprocess.Popen(
+            argv,
+            stdin=inp if stdin is not None else None,
+            stdout=out,
+            stderr=err,
+            cwd=cwd,
+            env=env,
+            creationflags=proctree.ADOPT_CREATIONFLAGS,
+            start_new_session=proctree.ADOPT_NEW_SESSION,
+        )
+        job: int | None = None
         try:
-            out, err = proc.communicate(stdin, timeout=_HANG_GUARD)
-        except subprocess.TimeoutExpired:
-            kill_all(tree_of(proc.pid))
-            # Bounded: should a descendant outlive the kill, the timeout below still fails the row.
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.communicate(timeout=10)
-            raise subprocess.TimeoutExpired(argv, _HANG_GUARD) from None
-    done = subprocess.CompletedProcess(argv, proc.returncode, _text(out), _text(err))
+            job = proctree.resume_into_job(proc.pid, who="branch-leak scan test")
+            proc.wait(timeout=_HANG_GUARD)
+        except BaseException as exc:
+            if job is not None:
+                proctree.terminate_job(job)
+                job = None
+            proctree.kill_process_group(proc.pid, started_as_leader=True)
+            proc.kill()
+            try:
+                proc.wait(timeout=_KILL_BOUND)
+            except subprocess.TimeoutExpired as stuck:
+                raise RuntimeError(f"{argv} survived its kill for {_KILL_BOUND}s") from stuck
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise subprocess.TimeoutExpired(
+                    argv, _HANG_GUARD, output=_read(out), stderr=_read(err)
+                ) from None
+            raise
+        finally:
+            if job is not None:
+                # Closing a kill-on-close job ends whatever the finished child left running.
+                proctree.terminate_job(job)
+        done = subprocess.CompletedProcess(argv, proc.returncode, _read(out), _read(err))
     if check:
         done.check_returncode()
     return done
+
+
+def _read(stream: IO[bytes]) -> str:
+    stream.seek(0)
+    return _text(stream.read())
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -514,15 +554,6 @@ def test_a_committed_real_token_list_is_a_hit(bash: str, repo: _Repo, tmp_path: 
     after = _commit(repo.path, "undo", {"scripts/security/scan-tokens.local.txt": None})
     rc, out, _ = _run(bash, repo.path, tmp_path, repo.main, after)
     assert rc == 1 and "scan-tokens.local.txt" in out, f"rc={rc}\n{out}"
-
-
-def test_the_hang_guard_fires_before_the_module_watchdog() -> None:
-    """A hang in a row's last helper process comes after at most ``_ROW_WORK`` of the row's own
-    work, and ``_spawn`` ends it ``_HANG_GUARD`` later, so both must fit inside this module's
-    watchdog for the row to fail by name. This pins only that sum against the module's mark; the
-    work figure is the measured one in ``_ROW_WORK``'s comment, not read at run time."""
-    (limit,) = pytestmark.args
-    assert limit > _HANG_GUARD + _ROW_WORK, (_HANG_GUARD, _ROW_WORK, limit)
 
 
 def test_checkout_fetches_full_history() -> None:
