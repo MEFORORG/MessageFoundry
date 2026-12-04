@@ -29,6 +29,7 @@ from typing import Any, NamedTuple
 
 import pytest
 
+from tests import _spawn_lock
 from tests._spawn_lock import run_single, single_spawn
 
 GATE = Path(__file__).resolve().parents[1] / "scripts" / "hooks" / "worktree_gate.ps1"
@@ -64,6 +65,9 @@ pytestmark = pytest.mark.skipif(
 #: ~15s. NOTE FOR ANYONE GREPPING CI HISTORY: failures before this change read ``after 60 seconds``.
 GATE_TIMEOUT_S = 45
 
+#: The bound on ``_pwsh_identity``'s version probe, named so ``_launch_budget`` can charge it.
+_IDENTITY_PROBE_S = 15
+
 
 def _pwsh_identity() -> str:
     """Which ``pwsh`` this run actually launched, for the next BACKLOG #1304 occurrence.
@@ -88,7 +92,7 @@ def _pwsh_identity() -> str:
             ],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=_IDENTITY_PROBE_S,
         )
         version = (probe.stdout or probe.stderr or "").strip() or "no output"
     except Exception as probe_failure:  # noqa: BLE001 - diagnostic only, never mask the real failure
@@ -1016,14 +1020,37 @@ ZWSP = chr(0x200B)  # E2 80 8B
 _windows_only = pytest.mark.skipif(
     sys.platform != "win32", reason="console code pages are a Windows concept"
 )
-#: Each console case makes two launches, and each can wait in single_spawn before it starts, so the
-#: suite's --timeout=60 would fire before the labelled diagnostic in _run_gate_in_console could.
-_two_launch_budget = pytest.mark.timeout(300)
+#: Fixture setup on a contended runner. The hijack fixture's eight git calls took 18.24s on the
+#: windows-2025 tooling leg of run 47213267249, against about 3s on an idle box.
+_SETUP_MARGIN_S = 60.0
+#: The bound ``_spawn_lock._interpreter_version`` puts on a native-crash retry's version probe.
+_RETRY_PROBE_S = 15
+
+
+def _launch_budget(launches: int) -> pytest.MarkDecorator:
+    """A per-test timeout that ``launches`` gate launches cannot overrun except by hanging.
+
+    The per-test clock charges what each launch's own ``GATE_TIMEOUT_S`` clock does not: the
+    ``single_spawn`` wait before it (``tests/_spawn_lock.py`` states why, beside ``_SINGLE_WAIT_S``)
+    and a native-crash retry's second launch and version probe after it. Under the tooling tier's
+    ``--timeout=120`` a two-launch test can be killed while it is only waiting: the thread timeout
+    method ends the worker with ``os._exit``, xdist reports ``worker 'gwN' crashed`` with no stack,
+    and the labelled ``PWSH LAUNCH TIMED OUT`` diagnostic never fires. Run 47213267249 recorded that
+    signature for a two-launch test here after an 18.24s setup. The log holds no stack, so it is
+    consistent with this mechanism rather than proof of it. Each term is derived from its constant,
+    so raising one moves the budget; ``_pwsh_identity`` runs at most once, since its timeout raises.
+    """
+    retry = GATE_TIMEOUT_S + _RETRY_PROBE_S
+    per_launch = _spawn_lock._SINGLE_WAIT_S + GATE_TIMEOUT_S + retry
+    return pytest.mark.timeout(_SETUP_MARGIN_S + _IDENTITY_PROBE_S + launches * per_launch)
+
+
+#: Each console case makes two launches; ``_run_gate_in_console``'s kill-and-dump path after a timeout
+#: (30s + 10s) fits inside the retry term ``_launch_budget`` already charges per launch.
+_two_launch_budget = _launch_budget(2)
 #: The ordinal section's tests make up to five launches: the premise probe (once per worker), the
-#: shipped gate, one or two controls, and a further shipped run. Each is bounded by GATE_TIMEOUT_S and
-#: can wait in single_spawn first, so the suite's --timeout=60 would fire before any labelled
-#: diagnostic could. 300s is the console budget, kept rather than re-derived.
-_multi_launch_budget = pytest.mark.timeout(300)
+#: shipped gate, one or two controls, and a further shipped run.
+_multi_launch_budget = _launch_budget(5)
 
 
 def _rebuilt_gate(dst: Path, old: str, new: str, why: str, *more: tuple[str, str]) -> Path:
@@ -1434,6 +1461,7 @@ def prefix_gate(tmp_path: Path) -> Path:
     )
 
 
+@_launch_budget(2)
 @pytest.mark.parametrize(("verb", "args"), CLASS_B_VERBS)
 def test_a_head_moving_verb_aimed_at_another_sessions_worktree_is_denied(
     hijack_repo: HijackRepo, hijack_repos_file: Path, prefix_gate: Path, verb: str, args: str
@@ -1481,6 +1509,7 @@ def test_a_head_moving_verb_naming_the_sessions_own_worktree_explicitly_is_allow
     assert run_gate(bash(cmd, cwd=hijack_repo.mine), hijack_repos_file) is None
 
 
+@_launch_budget(2)
 def test_a_head_move_from_a_subdirectory_of_the_sessions_own_worktree_is_allowed(
     hijack_repo: HijackRepo, hijack_repos_file: Path
 ) -> None:
@@ -1500,6 +1529,7 @@ def test_a_head_move_from_a_subdirectory_of_the_sessions_own_worktree_is_allowed
     )
 
 
+@_launch_budget(2)
 @pytest.mark.parametrize(("verb", "args"), NON_HEAD_MOVING_VERBS)
 def test_a_verb_that_does_not_move_head_stays_allowed_on_another_worktree(
     hijack_repo: HijackRepo, hijack_repos_file: Path, verb: str, args: str
@@ -1516,6 +1546,7 @@ def test_a_verb_that_does_not_move_head_stays_allowed_on_another_worktree(
     assert run_gate(bash(cmd, cwd=hijack_repo.mine), hijack_repos_file) is None
 
 
+@_launch_budget(2)
 def test_class_a_still_denies_a_switch_inside_the_sessions_own_worktree(
     hijack_repo: HijackRepo, hijack_repos_file: Path
 ) -> None:
@@ -1533,6 +1564,7 @@ def test_class_a_still_denies_a_switch_inside_the_sessions_own_worktree(
     assert run_gate(bash("git rebase main", cwd=hijack_repo.mine), hijack_repos_file) is None
 
 
+@_launch_budget(2)
 def test_class_a_is_unchanged_when_aimed_at_another_sessions_worktree(
     hijack_repo: HijackRepo, hijack_repos_file: Path, prefix_gate: Path
 ) -> None:
@@ -1548,6 +1580,7 @@ def test_class_a_is_unchanged_when_aimed_at_another_sessions_worktree(
     assert before == after
 
 
+@_launch_budget(2)
 def test_a_head_moving_verb_aimed_at_an_ungoverned_repository_is_allowed(
     tmp_path: Path, hijack_repo: HijackRepo, hijack_repos_file: Path
 ) -> None:
@@ -1595,6 +1628,7 @@ TOOL_AGREEMENT_SHAPES = [
 ]
 
 
+@_launch_budget(2)
 @pytest.mark.parametrize(
     ("label", "cwd_attr", "template", "expected"),
     TOOL_AGREEMENT_SHAPES,
@@ -1659,6 +1693,7 @@ def _printed_route(reason: str, fresh: Path) -> list[str]:
     return filled
 
 
+@_launch_budget(2)
 def test_the_class_B_deny_teaches_the_compose_then_create_route(
     hijack_repo: HijackRepo, hijack_repos_file: Path, tmp_path: Path
 ) -> None:
@@ -1688,6 +1723,7 @@ def test_the_class_B_deny_teaches_the_compose_then_create_route(
     assert_denied(run_gate(bash(poisoned, cwd=hijack_repo.mine), hijack_repos_file))
 
 
+@_launch_budget(2)
 @pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
 def test_every_route_line_the_deny_PRINTS_is_allowed_and_the_merge_still_is_not(
     hijack_repo: HijackRepo, hijack_repos_file: Path, tmp_path: Path, tool: str
