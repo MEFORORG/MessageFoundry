@@ -310,6 +310,20 @@ def test_an_unexpected_frame_check_fault_falls_back_to_no_check(
     assert "DOE" not in caplog.text
 
 
+def test_a_frame_helper_import_fault_falls_back_to_no_check(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The frame helpers are imported lazily; an import that fails falls back the same way."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "messagefoundry.transports.tcp", None)
+    with caplog.at_level(logging.WARNING, logger="messagefoundry"):
+        result = dry_run(_registry(FS_PAYLOAD), ADT_A01)
+    assert result.disposition is MessageStatus.RECEIVED
+    assert [(d.to, d.refused) for d in result.deliveries] == [("out", False)]
+    assert "ModuleNotFoundError" in caplog.text
+
+
 def test_an_unusable_encoding_in_an_unvalidated_registry_does_not_raise() -> None:
     """A hand-built registry skips the load-time charset check; the preview still returns."""
     reg = _registry(

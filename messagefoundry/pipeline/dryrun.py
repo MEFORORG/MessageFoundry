@@ -1039,11 +1039,21 @@ def _frame_refusal(
         return None
     settings = oc.spec.settings
     # Imported here: the transports pull in the listener stack, which a preview of a graph with no
-    # framing outbound never needs.
-    from messagefoundry.transports.base import NegativeAckError
-    from messagefoundry.transports.framing import _refuse_more_than_one_message
-    from messagefoundry.transports.mllp import check_mllp_frame
-    from messagefoundry.transports.tcp import check_tcp_frame
+    # framing outbound never needs. In a try of their own, so an import fault falls back as any
+    # other unexpected fault below does, while the except clauses below can still name
+    # NegativeAckError.
+    try:
+        from messagefoundry.transports.base import NegativeAckError
+        from messagefoundry.transports.framing import _refuse_more_than_one_message
+        from messagefoundry.transports.mllp import check_mllp_frame
+        from messagefoundry.transports.tcp import check_tcp_frame
+    except Exception as exc:  # noqa: BLE001 - any fault falls back to no check
+        log.warning(
+            "dry-run: frame check of outbound %r raised %s; previewing the delivery unchecked",
+            delivery.to,
+            type(exc).__name__,
+        )
+        return None
 
     try:
         if any(isinstance(settings.get(key), EnvRef) for key in keys):
