@@ -901,12 +901,15 @@ _GUARD_ALLOW_EXIT = "\n    exit 0\n} catch {"
 #: clock inside a keyword text's views, one unit, the bash mask of the whole-command text, took about
 #: 1450 ms of a 13 to 19 s control locally, and hosted runs on 2026-12-02 and 2026-12-03 overran the
 #: 2000 ms budget by 519 to 946 ms on windows-2025 and ubuntu (run 47171882525 among them). Measured
-#: 2026-12-03 on Windows after the reads inside the views, the masks, the bounds and Get-SiteTexts'
-#: re-reads: under 90 ms on the quoted shape and about 110 ms on the other, idle. A unit grows with
-#: load as the whole run does, so the bound is a second, or a twentieth of the no-budget control on a
-#: runner slow enough that a twentieth is more.
+#: 2026-12-04 on Windows, the guard's one record of this figure, after the reads inside the views,
+#: the masks, the bounds and Get-SiteTexts' re-reads: 94 and 118 ms idle on the two shapes, and 167
+#: to 919 ms against 13 to 75 s controls under 28 busy loops plus -n 8. A unit grows with load as the
+#: whole run does, so the bound is a second, or a twentieth of the no-budget control on a runner slow
+#: enough that a twentieth is more, but never more than _KEYWORD_UNIT_CEILING_MS.
 _KEYWORD_UNIT_MS = 1000
-_KEYWORD_UNIT_TWENTIETHS = 1
+
+#: The hard ceiling on the unit bound, under the 5000 ms stall the test must fail at any control.
+_KEYWORD_UNIT_CEILING_MS = 2500
 
 #: Room past the budget beyond the longest unit allowed, for noise near expiry.
 _KEYWORD_OVERRUN_MS = 500
@@ -914,7 +917,29 @@ _KEYWORD_OVERRUN_MS = 500
 
 def _keyword_unit_bound_ms(control: int) -> int:
     """The longest unit allowed on a runner whose no-budget run spent ``control`` ms."""
-    return max(_KEYWORD_UNIT_MS, control * _KEYWORD_UNIT_TWENTIETHS // 20)
+    return min(_KEYWORD_UNIT_CEILING_MS, max(_KEYWORD_UNIT_MS, control // 20))
+
+
+def test_the_unit_bound_stays_under_a_5_second_stall_at_any_control() -> None:
+    """A 5000 ms stall must fail the unit bound however slow the runner: the bound is a second up
+    to a 20 s control, a twentieth of it to 50 s, and 2500 ms from there."""
+    assert _keyword_unit_bound_ms(200) == 1000
+    assert _keyword_unit_bound_ms(20_000) == 1000
+    assert _keyword_unit_bound_ms(30_000) == 1500
+    assert _keyword_unit_bound_ms(50_000) == 2500
+    for control in range(200, 2_000_000, 997):
+        assert _keyword_unit_bound_ms(control) < 5000
+
+
+def _least_unit_run(runs: list[tuple[int, int]]) -> tuple[int, int]:
+    """The (control, unit) run whose unit is the least share of its own bound."""
+    return min(runs, key=lambda run: run[1] / _keyword_unit_bound_ms(run[0]))
+
+
+def test_the_gauged_control_judges_a_run_against_its_own_bound() -> None:
+    """A run that failed its own bound must not be judged against a later run's: (21000, 1100)
+    is over its 1050 ms bound, (30000, 1400) is within its 1500, so the second is judged."""
+    assert _least_unit_run([(21_000, 1100), (30_000, 1400)]) == (30_000, 1400)
 
 
 #: The reads in the guard that decide whether the budget is spent: the function every pass calls,
@@ -1046,9 +1071,9 @@ def _least_readings(source: str, command: str, line: int) -> list[int]:
 
 def _gauged_control(source: str, command: str) -> tuple[int, int, list[tuple[int, int]]]:
     """Up to three gauged no-budget runs of ``source`` on ``command``, stopping at the first whose
-    longest unit is within its bound. Return the control and unit of the run with the least unit,
-    and every run's pair. A pause from outside the guard only lengthens a unit, as a stall only
-    adds time to a reading, so the least is judged."""
+    longest unit is within its bound. Return the control and unit of the run whose unit is the
+    least share of its own bound, and every run's pair. A pause from outside the guard only
+    lengthens a unit, as a stall only adds time to a reading, so the least is judged."""
     gauged = _with_unit_gauge(source)
     runs: list[tuple[int, int]] = []
     for _ in range(3):
@@ -1057,7 +1082,7 @@ def _gauged_control(source: str, command: str) -> tuple[int, int, list[tuple[int
         runs.append((control, unit))
         if unit <= _keyword_unit_bound_ms(control):
             break
-    control, unit = min(runs, key=lambda run: run[1])
+    control, unit = _least_unit_run(runs)
     return control, unit, runs
 
 
@@ -1131,7 +1156,8 @@ def test_the_gauge_reads_a_long_unit() -> None:
     )
     _, unit = _keyword_run(_with_unit_gauge(sleeping), "if((1)); then :; fi; find ./src")
     assert unit is not None, "the gauged copy printed no unit"
-    assert unit >= 1500, f"the gauge read {unit} ms across a 1500 ms sleep"
+    # Under 1500 by a margin, since a timer-tick sleep can wake just before the stopwatch's mark.
+    assert unit >= 1400, f"the gauge read {unit} ms across a 1500 ms sleep"
 
 
 #: Signed, unlike ``_KEYWORD_BUDGET_LINE``, so a negative shipped budget fails the check below by
