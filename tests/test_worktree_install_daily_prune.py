@@ -911,6 +911,48 @@ PROGRESS_PRUNE_STUB = (
 )
 
 
+#: Replaces this process's stderr with a writer that throws on every write, and proves that it throws.
+THROWING_STDERR = (
+    "$__w = [System.IO.StreamWriter]::new([System.IO.MemoryStream]::new()); $__w.Dispose(); "
+    "[Console]::SetError($__w); $__threw = $false; "
+    "try { [Console]::Error.WriteLine('probe') } catch { $__threw = $true }; "
+    "if (-not $__threw) { throw 'control: the replaced stderr did not throw' }"
+)
+
+
+@requires_windows
+@DEADLINES
+def test_a_progress_write_that_throws_changes_neither_log_nor_exit_code(
+    tmp_path: Path, deadline: list[str]
+) -> None:
+    """Every progress write is guarded, the echo of the child's lines included: with a stderr that
+    throws on every write, the prune's exit 3 is still the run's code and the log still ends with it."""
+    runner, log_dir, env = copy_runner(tmp_path, PROGRESS_PRUNE_STUB.replace("exit 0", "exit 3"))
+    env.update({"T_RUNNER": str(runner), "T_LOGDIR": str(log_dir), "T_REPO": str(tmp_path)})
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            f"{THROWING_STDERR}; & $env:T_RUNNER -LogDir $env:T_LOGDIR -RepoRoot $env:T_REPO "
+            f"{' '.join(deadline)}; exit $LASTEXITCODE",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        cwd=tmp_path,
+        check=False,
+    )
+    text = read_log(log_dir)
+    assert text is not None, proc.stdout + proc.stderr
+    assert "STOPPED" not in text, text
+    assert "--- prune-merged.ps1 exit 3 at " in text, text
+    assert re.match(r"=== exit 3 \(ORPHANED", text.splitlines()[-1]), text
+    assert proc.returncode == 3, proc.stdout + proc.stderr
+
+
 @requires_windows
 @DEADLINES
 def test_progress_lines_reach_the_console_and_stay_out_of_the_log(

@@ -804,6 +804,32 @@ def test_an_error_after_the_orphaned_verdict_keeps_it(fx: Fx) -> None:
     assert "ledger boom" in rows["clean"]["Reason"]
 
 
+#: Replaces this process's stderr with a writer that throws on every write, and proves that it throws,
+#: so a progress line that is not guarded ends the run here as a broken stderr pipe would.
+THROWING_STDERR = (
+    "$__w = [System.IO.StreamWriter]::new([System.IO.MemoryStream]::new()); $__w.Dispose(); "
+    "[Console]::SetError($__w); $__threw = $false; "
+    "try { [Console]::Error.WriteLine('probe') } catch { $__threw = $true }; "
+    "if (-not $__threw) { throw 'control: the replaced stderr did not throw' }"
+)
+
+
+def test_a_progress_write_that_throws_loses_no_row_and_no_ledger_entry(fx: Fx) -> None:
+    """Every progress write is guarded, so a stderr that throws changes nothing the step decides or
+    records: the REMOVED row, and the ORPHANED row with its orphan-ledger entry, come out as before."""
+    rows = remove(fx, [fx.tree("venv")], apply=True, prelude=THROWING_STDERR)
+    assert rows["venv"]["Outcome"] == "REMOVED", rows["venv"]
+    assert not fx.tree("venv").exists()
+
+    rows = remove(fx, [fx.tree("clean")], apply=True, prelude=f"{THROWING_STDERR}; {_ORPHAN_SHIM}")
+    assert rows["clean"]["Outcome"] == "ORPHANED", rows["clean"]
+    common = Path(
+        _git(fx.primary, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    )
+    ledger = json.loads((common / "prune-merged-orphans.json").read_text(encoding="utf-8"))
+    assert any(Path(e["path"]).name == "clean" for e in ledger), ledger
+
+
 def _junction(link: Path, target: Path) -> None:
     subprocess.run(
         [

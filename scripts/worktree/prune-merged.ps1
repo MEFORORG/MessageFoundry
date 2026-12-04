@@ -380,13 +380,20 @@ function Write-Note([string]$Text, [string]$Colour = 'DarkGray') {
 # CONSOLE PROGRESS, on STDERR in every mode, each line starting `[progress] `. On a repository with
 # ~1,700 worktrees a run took about 13 minutes and printed nothing between its fetch line and its table
 # (2026-12-04). Stderr keeps -Json's stdout one parseable receipt; run-daily-prune.ps1 echoes these lines
-# to its console and keeps them out of its log, so the log reads as it did. A line at each phase start
+# to its console and keeps them out of its log (its header says how that log changed). A line at each phase start
 # and end, a running count every $PROGRESS_EVERY trees, and one line per tree the apply loop handles.
 $PROGRESS_EVERY = 50
 $progressClock = [System.Diagnostics.Stopwatch]::StartNew()
+# A progress write NEVER throws: under ErrorActionPreference Stop a failed stderr write (a closed or
+# broken pipe) would otherwise end the run part way, losing a removal's record, the orphan ledger or the
+# receipt, or changing the exit code. So every failure here is swallowed, deliberately and whatever it
+# is: progress is display only, and nothing the run decides or records depends on it.
 function Write-ProgressLine([string]$Text) {
-    $s = $script:progressClock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture)
-    [Console]::Error.WriteLine("[progress] prune-merged: $Text (+$s s)")
+    try {
+        $s = $script:progressClock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture)
+        [Console]::Error.WriteLine("[progress] prune-merged: $Text (+$s s)")
+    }
+    catch { $null = $_ }
 }
 
 # Writes $Receipt as JSON to -ReceiptPath when one was given. A write that fails is said on stderr and
@@ -395,7 +402,8 @@ function Write-ReceiptFile([object]$Receipt) {
     if (-not $ReceiptPath) { return }
     try { ($Receipt | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $ReceiptPath -Encoding utf8 -ErrorAction Stop }
     catch [System.IO.IOException], [System.UnauthorizedAccessException], [System.Management.Automation.RuntimeException] {
-        [Console]::Error.WriteLine("prune-merged: could not write the receipt to ${ReceiptPath}: $($_.Exception.Message)")
+        # Never throws, for the reason Write-ProgressLine gives.
+        try { [Console]::Error.WriteLine("prune-merged: could not write the receipt to ${ReceiptPath}: $($_.Exception.Message)") } catch { $null = $_ }
         Remove-Item -LiteralPath $ReceiptPath -Force -ErrorAction SilentlyContinue
     }
 }
@@ -411,6 +419,7 @@ if ($IdleHours -lt 0) {
     Write-ReceiptFile @{ error = 'IdleHours must be >= 0'; idleHours = $IdleHours; exitCode = $EXIT_REFUSED }
     if ($Json) { @{ error = 'IdleHours must be >= 0'; idleHours = $IdleHours; exitCode = $EXIT_REFUSED } | ConvertTo-Json -Depth 4 | Write-Output }
     else { Write-Host "REFUSED: -IdleHours $IdleHours is negative, which would disarm the activity veto while appearing to set it." -ForegroundColor Red }
+    Write-ProgressLine "done, exit $EXIT_REFUSED (REFUSED: -IdleHours is negative)"
     exit $EXIT_REFUSED
 }
 
@@ -422,6 +431,7 @@ if (-not $occ.RepoFound) {
     Write-ReceiptFile @{ error = 'not a git repository'; repoRoot = $RepoRoot; exitCode = $EXIT_REFUSED }
     if ($Json) { @{ error = 'not a git repository'; repoRoot = $RepoRoot; exitCode = $EXIT_REFUSED } | ConvertTo-Json -Depth 4 | Write-Output }
     else { Write-Host "REFUSED: $RepoRoot is not inside a git repository." -ForegroundColor Red }
+    Write-ProgressLine "done, exit $EXIT_REFUSED (REFUSED: not a git repository)"
     exit $EXIT_REFUSED
 }
 
@@ -441,6 +451,7 @@ if ((ConvertTo-Norm $RepoRoot) -ne (ConvertTo-Norm $occ.PrimaryPath)) {
         Write-Host "  Sibling worktrees are named after the PRIMARY, so from here the candidate set is" -ForegroundColor Red
         Write-Host "  empty for the wrong reason. Re-run it from the primary." -ForegroundColor Red
     }
+    Write-ProgressLine "done, exit $EXIT_REFUSED (REFUSED: not the primary checkout)"
     exit $EXIT_REFUSED
 }
 
@@ -1686,10 +1697,14 @@ if ($Apply -and $prunable.Count -gt 0) {
     # the loop, because the loop leaves each tree by one of many `continue`s.
     $applyDone = 0
     $applyPrev = $null
+    # Never throws, for the reason Write-ProgressLine gives; the formatting is inside the guard too.
     $writeApplyLine = {
         param($D)
-        $detail = if ($D.OutcomeDetail) { ": $($D.OutcomeDetail)" } else { '' }
-        Write-ProgressLine "apply: $($D.Outcome) $($D.Leaf) [$($D.Branch)] ($applyDone of $($prunable.Count))$detail"
+        try {
+            $detail = if ($D.OutcomeDetail) { ": $($D.OutcomeDetail)" } else { '' }
+            Write-ProgressLine "apply: $($D.Outcome) $($D.Leaf) [$($D.Branch)] ($applyDone of $($prunable.Count))$detail"
+        }
+        catch { $null = $_ }
     }
     foreach ($d in $prunable) {
         if ($null -ne $applyPrev) { & $writeApplyLine $applyPrev }

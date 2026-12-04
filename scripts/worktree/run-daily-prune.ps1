@@ -43,7 +43,10 @@
     CONSOLE PROGRESS goes to stderr, each line starting `[progress] `: this run's phase starts and ends
     with the elapsed time, and the lines prune-merged.ps1 and finished-worktree-removal.ps1 print (a
     running count every 50 trees, one line per tree removed or refused). The child's progress lines are
-    echoed as they arrive, under a deadline too, and are kept out of the log, which reads as it did.
+    echoed as they arrive, under a deadline too, and are kept out of the log. A progress write that
+    fails is swallowed and never changes what the run does or records. The log changed in at least
+    three ways with the single scan: the listed line ends `(prune exit N)` where it said `(listing exit
+    N)`, the listing run's `  stderr: ` lines are gone with that run, and the progress lines are dropped.
 
 .PARAMETER RepoRoot
     The primary checkout to prune. Defaults to the value the shared liveness fence calls the primary --
@@ -70,8 +73,9 @@
     packed-refs.lock) in the primary that refuses later git commands until removed by hand, claims
     left behind, or a truncated orphan ledger. Past the deadline before the prune run, it is not
     started and the log says so.
-    The .claude/worktrees step is skipped with one SKIPPED line when the prune run was not started or
-    was killed, or when the deadline passed before the step.
+    The .claude/worktrees step is skipped with one SKIPPED line in at least these cases: the prune run
+    was not started or was killed; the deadline passed before the step; or the prune run left no
+    readable receipt, because it crashed or its receipt write failed.
     Inside the step, past the deadline no further tree is started, and each one left is logged as
     NOT-REACHED (the next run lists them again). Every one of those stops still writes the exit line.
     A run that stopped at the deadline and earned no other code exits 4, DEADLINE; see $EXIT_DEADLINE
@@ -169,8 +173,15 @@ $receiptFile = $null
 # as they arrive. None of them is written to the log.
 $PROGRESS_PREFIX = '[progress] '
 $runClock = [System.Diagnostics.Stopwatch]::StartNew()
+# A progress write NEVER throws: under ErrorActionPreference Stop a failed stderr write would reach the
+# trap, which can change the exit code, skip the step, or lose a row's log line. Every failure here is
+# swallowed, deliberately and whatever it is, because progress is display only.
+function Write-ProgressText([string]$Line) {
+    try { [Console]::Error.WriteLine($Line) } catch { $null = $_ }
+}
 function Write-RunProgress([string]$Text) {
-    [Console]::Error.WriteLine("$($PROGRESS_PREFIX)run-daily-prune: $Text (+$($runClock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture)) s)")
+    try { Write-ProgressText "$($PROGRESS_PREFIX)run-daily-prune: $Text (+$($runClock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture)) s)" }
+    catch { $null = $_ }
 }
 
 # Writes the exit line (while the log can be written), trims the log directory, and exits.
@@ -178,17 +189,21 @@ function Exit-Run([int]$Code) {
     # Set by every deadline stop, before its log line, so a failed write still carries it here.
     if ($deadlineHit -and $Code -eq 0) { $Code = $EXIT_DEADLINE }
     $meaning = if ($Code -eq $EXIT_DEADLINE) { $EXIT_DEADLINE_MEANING } elseif ($EXIT_MEANING.ContainsKey($Code)) { $EXIT_MEANING[$Code] } else { "UNKNOWN exit code $Code" }
-    Write-RunProgress "done, exit $Code ($(($meaning -split ' -- ')[0]))"
     try { "=== exit $Code ($meaning) at $(Get-Date -Format 'HH:mm:ss') ===" | Add-Content -LiteralPath $log }
     catch [System.Management.Automation.RuntimeException], [System.IO.IOException], [System.UnauthorizedAccessException] {
         Write-Error -Message "exit $Code ($meaning); the log could not take this line: $($_.Exception.Message)" -ErrorAction Continue
     }
-    # Keep the log directory bounded. -ErrorAction SilentlyContinue because a log a human has open must
-    # not turn a successful prune into a failed task run.
-    Get-ChildItem -LiteralPath $LogDir -Filter 'prune-*.log' -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -Skip $KeepLogs |
-        Remove-Item -Force -ErrorAction SilentlyContinue
+    # After the log's exit line, so the record is written first.
+    Write-RunProgress "done, exit $Code ($(($meaning -split ' -- ')[0]))"
+    # Keep the log directory bounded, and the receipts a killed run left beside it. -ErrorAction
+    # SilentlyContinue because a log a human has open must not turn a successful prune into a failed
+    # task run.
+    foreach ($pattern in 'prune-*.log', 'prune-receipt-*.json') {
+        Get-ChildItem -LiteralPath $LogDir -Filter $pattern -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -Skip $KeepLogs |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    }
     exit $Code
 }
 
@@ -214,6 +229,11 @@ function Exit-Run([int]$Code) {
 # line to this run's console (Show-ChildProgress); the log is still written only from the full read
 # after the child ends, less those lines.
 function Show-ChildProgress([string]$Path, [pscustomobject]$State, [switch]$Flush) {
+    # Never throws, for the reason Write-ProgressText gives: the whole read is display only.
+    try { Show-ChildProgressCore $Path $State -Flush:$Flush } catch { $null = $_ }
+}
+
+function Show-ChildProgressCore([string]$Path, [pscustomobject]$State, [switch]$Flush) {
     if (Test-Path -LiteralPath $Path) {
         try {
             $fs = [System.IO.FileStream]::new($Path, 'Open', 'Read', 'ReadWrite, Delete')
@@ -242,7 +262,7 @@ function Show-ChildProgress([string]$Path, [pscustomobject]$State, [switch]$Flus
     if ($Flush -and $State.Partial) { $complete += $State.Partial; $State.Partial = '' }
     foreach ($line in $complete) {
         $line = $line.TrimEnd("`r")
-        if ($line.StartsWith($PROGRESS_PREFIX)) { [Console]::Error.WriteLine($line) }
+        if ($line.StartsWith($PROGRESS_PREFIX)) { Write-ProgressText $line }
     }
 }
 
@@ -430,6 +450,7 @@ try {
         $deadlineHit = $true
         "--- prune-merged.ps1 NOT STARTED, the run's deadline ($($deadlineText.Trim())) had passed ---" | Add-Content -LiteralPath $log
         $stopReason = "the run's deadline ($($deadlineText.Trim())) passed before the prune run"
+        Write-RunProgress "prune run: not started, $stopReason"
     }
     else {
         # A marker on each side of the prune-merged.ps1 run, which prints nothing between its fetch line and
@@ -455,7 +476,7 @@ try {
             # Each `[progress] ` line the child prints goes to this run's console as it arrives, and not
             # into the log; everything else is logged as before.
             & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $prune @pruneArgs *>&1 |
-                ForEach-Object { if ("$_".StartsWith($PROGRESS_PREFIX)) { [Console]::Error.WriteLine("$_") } else { $_ } } |
+                ForEach-Object { if ("$_".StartsWith($PROGRESS_PREFIX)) { Write-ProgressText "$_" } else { $_ } } |
                 Add-Content -LiteralPath $log
             $code = $LASTEXITCODE
         }
@@ -474,6 +495,7 @@ try {
     if ($stopReason) {
         if ($RemoveFinishedClaudeWorktrees) {
             "=== finished .claude/worktrees: SKIPPED, $stopReason; no .claude/worktrees tree was attempted ===" | Add-Content -LiteralPath $log
+            Write-RunProgress "finished step: skipped, $stopReason"
         }
     }
     elseif ($RemoveFinishedClaudeWorktrees) {
@@ -491,6 +513,7 @@ try {
             # refusal is reported as 1, the same rule prune-merged.ps1 applies to its own refusals.
             "=== finished .claude/worktrees: SKIPPED, the finished list could not be read; no .claude/worktrees tree was attempted ===" | Add-Content -LiteralPath $log
             $code = [math]::Max($code, $(if ($Apply) { 1 } else { 2 }))
+            Write-RunProgress 'finished step: skipped, the finished list could not be read'
         }
         else {
             $finished = @($listing.reportOnly | Where-Object { $_.claudeManaged -eq $true })

@@ -4320,6 +4320,58 @@ def test_progress_names_each_tree_the_apply_loop_handles(fx: Fixture, sleeper: i
     assert not fx.sibling("clean").exists()
 
 
+#: Replaces this process's stderr with a writer that throws on every write, and proves that it throws.
+THROWING_STDERR = (
+    "$__w = [System.IO.StreamWriter]::new([System.IO.MemoryStream]::new()); $__w.Dispose(); "
+    "[Console]::SetError($__w); $__threw = $false; "
+    "try { [Console]::Error.WriteLine('probe') } catch { $__threw = $true }; "
+    "if (-not $__threw) { throw 'control: the replaced stderr did not throw' }"
+)
+
+
+def test_a_progress_write_that_throws_changes_neither_receipt_nor_exit_code(
+    fx: Fixture, sleeper: int
+) -> None:
+    """Every progress write is guarded: run in a process whose stderr throws on every write, the
+    script still writes its receipt and exits as the same run does with a working stderr."""
+    live_record(fx, sleeper, fx.primary)
+    _backdate(fx.primary, fx.primary / ".claude" / "worktrees" / "nested", hours=100)
+    control_file = fx.root / "control.json"
+    control = _run_raw(fx, "-ReceiptPath", str(control_file), as_json=False)
+    expected = json.loads(control_file.read_text(encoding="utf-8-sig"))
+
+    broken_file = fx.root / "broken.json"
+    env = {
+        **os.environ,
+        "T_SCRIPT": str(SCRIPT),
+        "T_REPO": str(fx.primary),
+        "T_CFG": str(fx.cfg),
+        "T_RECEIPT": str(broken_file),
+    }
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            f"{THROWING_STDERR}; & $env:T_SCRIPT -RepoRoot $env:T_REPO -SkipFetch -SkipGh "
+            "-ConfigRoot $env:T_CFG -ReceiptPath $env:T_RECEIPT; exit $LASTEXITCODE",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env=env,
+        check=False,
+    )
+    assert broken_file.is_file(), proc.stdout + proc.stderr
+    got = json.loads(broken_file.read_text(encoding="utf-8-sig"))
+    assert proc.returncode == control.returncode, proc.stdout + proc.stderr
+    assert got["exitCode"] == expected["exitCode"]
+    assert got["counts"] == expected["counts"]
+    assert [r["path"] for r in got["reportOnly"]] == [r["path"] for r in expected["reportOnly"]]
+    assert expected["reportOnly"], "anti-vacuity: the control listed nothing"
+
+
 def test_the_report_pass_progress_interval_is_fifty() -> None:
     """A running count at least every 50 trees: the interval is one constant, read by every loop."""
     src = SCRIPT.read_text(encoding="utf-8")

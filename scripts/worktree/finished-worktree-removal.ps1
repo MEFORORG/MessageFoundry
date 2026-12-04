@@ -371,9 +371,13 @@ function Invoke-FinishedWorktreeRemoval {
     # and a running count every 50 trees. Each re-check below is unchanged by it.
     $todo = @($Paths | Where-Object { $_ })
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    # A progress write NEVER throws: under ErrorActionPreference Stop a failed stderr write would end the
+    # run part way and could lose a REMOVED or ORPHANED row. Every failure is swallowed, deliberately and
+    # whatever it is, because progress is display only. Each row is emitted BEFORE its progress line.
     $say = {
         param([string]$Text)
-        [Console]::Error.WriteLine("[progress] finished-worktree-removal: $Text (+$($clock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture)) s)")
+        try { [Console]::Error.WriteLine("[progress] finished-worktree-removal: $Text (+$($clock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture)) s)") }
+        catch { $null = $_ }
     }
     $tally = [ordered]@{}
     $decided = 0
@@ -412,8 +416,8 @@ function Invoke-FinishedWorktreeRemoval {
             else { $row.Reason = "$($row.Reason); then an error: $($_.Exception.Message)" }
         }
         $tally[$row.Outcome] = 1 + [int]$tally[$row.Outcome]
-        & $say "$($row.Outcome) $path ($decided of $($todo.Count)) -- $($row.Reason)"
         $row
+        & $say "$($row.Outcome) $path ($decided of $($todo.Count)) -- $($row.Reason)"
     }
     & $say "done, decided $decided of $($todo.Count) ($(($tally.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" }) -join ', '))"
 }

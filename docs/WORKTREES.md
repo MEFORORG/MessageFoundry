@@ -785,14 +785,18 @@ child was doing half done, and no later run is sure to report it: a worktree par
 deregistered it, a stale git lock file in the primary that refuses later git commands until removed
 by hand, claims left behind, or a truncated orphan ledger. Past the deadline before the prune run,
 nothing is started and the log says `NOT STARTED`. The step is skipped with one `SKIPPED`
-line when the prune run was not started or was killed, or when the deadline passed before the step.
-Without a deadline the run is started with `&`, unbounded, as before.
+line in at least these cases: the prune run was not started or was killed; the deadline passed
+before the step; or the prune run left no readable receipt, because it crashed or its receipt write
+failed. Without a deadline the run is started with `&`, unbounded, as before.
 
 **Progress goes to the console, on stderr, and not to the log.** Each line starts `[progress] ` and
 ends with the elapsed time: the runner's phase starts and ends, and the lines `prune-merged.ps1` and
 `finished-worktree-removal.ps1` print, a running count every 50 trees and one line per tree removed
 or refused. The runner echoes the child's lines as they arrive, under a deadline too, and keeps them
-out of the log, which reads as it did.
+out of the log. A progress write that fails is swallowed and changes nothing the run does or records.
+The log changed in at least three ways with the single scan: the listed line ends `(prune exit N)`
+where it said `(listing exit N)`, the listing run's `  stderr: ` lines are gone with that run, and the
+progress lines are dropped.
 
 **A deadline stop exits `4`, DEADLINE, where the run earned no other code**: a killed or unstarted
 run, a skipped step, or a `NOT-REACHED` tree. `4` is the runner's own code, not one `prune-merged.ps1`
