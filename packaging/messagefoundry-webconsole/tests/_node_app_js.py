@@ -49,7 +49,7 @@ COLD_START_WARN_S = 10
 #: harness at most twice; 60 s of slack lets each subprocess bound fire first. (func_only=True would
 #: keep the call bound tight but leave fixture setup with no watchdog at all.) A cold start past the
 #: step's faulthandler_timeout writes a stack dump to the log; the dump does not end the run.
-MODULE_TIMEOUT_S = 2 * COLD_START_TIMEOUT_S + RUN_TIMEOUT_S + 60
+HARNESS_TEST_TIMEOUT_S = 2 * COLD_START_TIMEOUT_S + RUN_TIMEOUT_S + 60
 
 
 class NodeHarness:
@@ -95,7 +95,7 @@ class NodeHarness:
                 "ok" if proc.returncode == 0 else f"exit {proc.returncode}: {proc.stderr[-500:]}"
             )
         except subprocess.TimeoutExpired:
-            outcome = "still running at the bound, killed; the real cost is longer"
+            outcome = "still running at the bound, killed: a node stall or an app.js hang at load"
         except OSError as exc:
             outcome = f"launch failed: {exc!r}"
         elapsed = time.monotonic() - started
@@ -120,9 +120,17 @@ class NodeHarness:
             )
         try:
             proc = self._launch(args, self._bound)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             self.hung = " ".join(args)
-            raise
+            # Partial output can arrive undecoded, depending on where the timeout fired.
+            stderr = exc.stderr or ""
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            pytest.fail(
+                f"the harness run {self.hung} outlived its {exc.timeout} s bound and was killed; "
+                f"app.js may hang, or node stalled. Its stderr so far:\n{stderr}",
+                pytrace=False,
+            )
         self._bound = RUN_TIMEOUT_S
         if proc.returncode != 0:
             pytest.fail(f"node exited {proc.returncode}:\n{proc.stderr}", pytrace=False)

@@ -19,13 +19,13 @@ from __future__ import annotations
 import json
 
 import pytest
-from _node_app_js import MODULE_TIMEOUT_S, NODE, NodeHarness
+from _node_app_js import HARNESS_TEST_TIMEOUT_S, NODE, NodeHarness
 
 # The run bound, the cold-start warm-up, the hang breaker and this marker are explained once, in
 # _node_app_js.py.
 pytestmark = [
     pytest.mark.skipif(NODE is None, reason="node is not installed"),
-    pytest.mark.timeout(MODULE_TIMEOUT_S),
+    pytest.mark.timeout(HARNESS_TEST_TIMEOUT_S),
 ]
 
 

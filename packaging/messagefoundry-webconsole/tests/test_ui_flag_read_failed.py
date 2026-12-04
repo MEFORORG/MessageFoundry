@@ -16,14 +16,14 @@ import json
 from typing import Any
 
 import pytest
-from _node_app_js import MODULE_TIMEOUT_S, NODE, NodeHarness
+from _node_app_js import HARNESS_TEST_TIMEOUT_S, NODE, NodeHarness
 
 from messagefoundry.api.models import ConnectionRow
 from messagefoundry_webconsole.pages import connections as connection_pages
 
 #: Marks a test that runs the harness. The run bound, the cold-start warm-up, the hang breaker and
 #: this timeout are explained once, in _node_app_js.py; the timeout stays off the tests that do not.
-_cold_start_bound = pytest.mark.timeout(MODULE_TIMEOUT_S)
+_harness_test_timeout = pytest.mark.timeout(HARNESS_TEST_TIMEOUT_S)
 
 
 #: Loads app.js against just enough of a browser for the connections filter and the toolbar, one row
@@ -140,7 +140,9 @@ console.log(JSON.stringify({
 @pytest.fixture(scope="module")
 def harness(tmp_path_factory: pytest.TempPathFactory) -> NodeHarness:
     path = tmp_path_factory.mktemp("flag_read_failed") / "harness.js"
-    return NodeHarness(path, _HARNESS, '["1"]', "true", '["click"]')
+    # No steps: the warm-up loads app.js and clicks nothing, so a hang in a handler under
+    # test is charged to a test's run, not to the cold start.
+    return NodeHarness(path, _HARNESS, '["1"]', "true", "[]")
 
 
 def _run_app_js(
@@ -221,7 +223,7 @@ def test_the_page_says_why_the_flags_are_missing() -> None:
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
-@_cold_start_bound
+@_harness_test_timeout
 def test_flagged_only_hides_only_a_row_known_to_be_unflagged(harness: NodeHarness) -> None:
     """RED when an unknown row is hidden: a failed read then empties the page under Flagged only.
     The ``"0"`` row is the control, so a pass is not a filter that stopped filtering."""
@@ -229,7 +231,7 @@ def test_flagged_only_hides_only_a_row_known_to_be_unflagged(harness: NodeHarnes
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
-@_cold_start_bound
+@_harness_test_timeout
 def test_select_all_under_flagged_only_takes_no_row_of_unknown_flag(harness: NodeHarness) -> None:
     """A failed read keeps an unknown row on screen, so visibility alone would let one transient
     error sweep every connection into a bulk action the operator scoped to flagged rows. RED when
@@ -238,7 +240,7 @@ def test_select_all_under_flagged_only_takes_no_row_of_unknown_flag(harness: Nod
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
-@_cold_start_bound
+@_harness_test_timeout
 def test_select_all_with_flagged_only_off_takes_every_row(harness: NodeHarness) -> None:
     """The control: the skip belongs to the filter. With it off, the flag has no say."""
     assert _run_app_js(harness, flagged_only=False) == {
@@ -250,7 +252,7 @@ def test_select_all_with_flagged_only_off_takes_every_row(harness: NodeHarness) 
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
-@_cold_start_bound
+@_harness_test_timeout
 def test_a_select_all_that_took_nothing_leaves_its_box_clear(harness: NodeHarness) -> None:
     """RED when the box stays ticked: it then claims a selection that holds no row."""
     run = _run_app_js(harness, flagged_only=True, values=("unknown", "unknown"))
@@ -258,7 +260,7 @@ def test_a_select_all_that_took_nothing_leaves_its_box_clear(harness: NodeHarnes
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
-@_cold_start_bound
+@_harness_test_timeout
 @pytest.mark.parametrize(
     ("flagged_only", "values", "steps"),
     [
@@ -288,7 +290,7 @@ def test_a_click_with_no_row_to_take_clears_the_selection(
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
-@_cold_start_bound
+@_harness_test_timeout
 @pytest.mark.parametrize(
     "filtered",
     [{"flagged_only": True}, {"flagged_only": False, "query": "row 1"}],
@@ -307,7 +309,7 @@ def test_a_filtered_select_all_keeps_its_box_ticked_and_the_next_click_clears(
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
-@_cold_start_bound
+@_harness_test_timeout
 def test_a_swap_leaves_a_filtered_select_all_ticked(harness: NodeHarness) -> None:
     """A poll replaces the table every few seconds, and the toolbar's observer runs before the
     filter hides the fresh rows. RED when the box is judged only there: every row then counts as
@@ -322,7 +324,7 @@ def test_a_swap_leaves_a_filtered_select_all_ticked(harness: NodeHarness) -> Non
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
-@_cold_start_bound
+@_harness_test_timeout
 def test_flipping_flagged_only_judges_the_box_again(harness: NodeHarness) -> None:
     """RED when the filter's change event does not reach the box: it then reads the rows from
     before the flip until the next poll. Turned on, the ``"1"`` row is the only one select-all can
@@ -337,7 +339,7 @@ def test_flipping_flagged_only_judges_the_box_again(harness: NodeHarness) -> Non
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
-@_cold_start_bound
+@_harness_test_timeout
 def test_a_part_selection_of_the_rows_it_can_take_reads_as_part(harness: NodeHarness) -> None:
     """The control: ticking the box is earned by every takeable row, not by any one of them."""
     run = _run_app_js(harness, flagged_only=False, steps=({"tick": "1"},))
@@ -347,7 +349,7 @@ def test_a_part_selection_of_the_rows_it_can_take_reads_as_part(harness: NodeHar
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
-@_cold_start_bound
+@_harness_test_timeout
 def test_typing_a_filter_judges_the_box_again(harness: NodeHarness) -> None:
     """RED when only a click or a swap judges the box: it then reads the rows from before the
     filter moved until the next poll. A selected row the filter hides stays selected, so the box
@@ -362,7 +364,7 @@ def test_typing_a_filter_judges_the_box_again(harness: NodeHarness) -> None:
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
-@_cold_start_bound
+@_harness_test_timeout
 def test_a_ticked_box_keeps_its_mark_for_a_selected_row_it_hides(harness: NodeHarness) -> None:
     """RED when the box reads plainly ticked: the operator then has no sign that a bulk action, and
     the next click, also reach a row the filter hides. The mark covers two opposite clicks. The
