@@ -600,13 +600,17 @@ async def test_a_demote_teardown_does_not_wait_past_its_budget_on_a_hung_destina
     )
     release = asyncio.Event()
     hung = _HungCloseDestination(release)
-    runner._destinations["OB_HUNG"] = hung
+    healthy = _HungCloseDestination(asyncio.Event())
+    healthy.release.set()
+    runner._destinations["OB_HUNG"] = hung  # first, so a sequential close would block the next
+    runner._destinations["OB_OK"] = healthy
     runner._running = True
     try:
         await asyncio.wait_for(
             runner._teardown_unsafe(TeardownReason.DEMOTE, budget_seconds=0.1), 5
         )
         assert hung.close_started
+        assert healthy.close_started  # its close did not queue behind the hung one
         assert not runner.running and not runner._destinations
         (abandoned,) = runner._abandoned_lookup_closes
         assert not abandoned.done()  # abandoned, not cancelled

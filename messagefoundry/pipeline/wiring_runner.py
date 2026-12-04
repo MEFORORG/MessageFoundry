@@ -8546,9 +8546,9 @@ class RegistryRunner:
             # this teardown, and with it `_running` and the reload lock, so the node could not be
             # promoted again. The closes join the detached closes the budgeted wait below bounds,
             # and one still running then is abandoned like them, for the next SHUTDOWN to cancel.
-            self._close_retired(
-                list(self._destinations.items()), what="connector the demotion closed"
-            )
+            # One task each, so a hung close does not keep the others from closing in the budget.
+            for item in self._destinations.items():
+                self._close_retired([item], what="connector the demotion closed")
         else:
             for connector in self._destinations.values():
                 await connector.aclose()
