@@ -492,7 +492,7 @@ On Windows Server 2019 or Windows 10 the inbox `curl.exe` cannot reach the API a
 Check with the engine's own Python there:
 
 ```powershell
-& "$env:ProgramFiles\MessageFoundry\engine\Scripts\python.exe" -I -c "import ssl, urllib.request; ctx = ssl.create_default_context(cafile=r'C:\ProgramData\MessageFoundry\api-generated-cert.pem'); print(urllib.request.urlopen('https://127.0.0.1:8765/health', context=ctx).read().decode())"
+& "$env:ProgramFiles\MessageFoundry\engine\Scripts\python.exe" -I -c "import ssl, urllib.request as u; ctx = ssl.create_default_context(cafile=r'C:\ProgramData\MessageFoundry\api-generated-cert.pem'); print(u.build_opener(u.ProxyHandler({}), u.HTTPSHandler(context=ctx)).open('https://127.0.0.1:8765/health').read().decode())"
 ```
 
 Install the release's `requirements.lock` first when its dependencies changed, then reset the
@@ -1343,7 +1343,7 @@ On Windows Server 2019 or Windows 10 the inbox `curl.exe` cannot reach the API a
 Check with the engine's own Python there; `cafile` takes the same certificate as `--cacert`:
 
 ```powershell
-& "<install>\Scripts\python.exe" -I -c "import ssl, urllib.request; ctx = ssl.create_default_context(cafile=r'<DataDir>\api-generated-cert.pem'); print(urllib.request.urlopen('https://127.0.0.1:8765/health', context=ctx).read().decode())"
+& "<install>\Scripts\python.exe" -I -c "import ssl, urllib.request as u; ctx = ssl.create_default_context(cafile=r'<DataDir>\api-generated-cert.pem'); print(u.build_opener(u.ProxyHandler({}), u.HTTPSHandler(context=ctx)).open('https://127.0.0.1:8765/health').read().decode())"
 ```
 
 Send a test message and confirm it flows through:

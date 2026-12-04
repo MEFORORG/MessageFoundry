@@ -143,7 +143,7 @@ On Windows Server 2019 or Windows 10 the inbox `curl.exe` cannot reach the API a
 Check with the engine's own Python there:
 
 ```powershell
-& .venv\Scripts\python.exe -I -c "import ssl, urllib.request; ctx = ssl.create_default_context(cafile=r'.\api-generated-cert.pem'); print(urllib.request.urlopen('https://127.0.0.1:8765/health', context=ctx).read().decode())"
+& .venv\Scripts\python.exe -I -c "import ssl, urllib.request as u; ctx = ssl.create_default_context(cafile=r'.\api-generated-cert.pem'); print(u.build_opener(u.ProxyHandler({}), u.HTTPSHandler(context=ctx)).open('https://127.0.0.1:8765/health').read().decode())"
 ```
 
 ### 4. Scaffold your own config repo

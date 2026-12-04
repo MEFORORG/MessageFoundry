@@ -10,6 +10,7 @@ reaches a TLS 1.3 API listener serving the engine's minted certificate and verif
 from __future__ import annotations
 
 import http.server
+import os
 import re
 import ssl
 import subprocess  # nosec B404 -- fixed argv, the test's own interpreter, no shell
@@ -35,7 +36,7 @@ _SITES = {
     "docs/SYSTEM-REQUIREMENTS.md": 1,
 }
 
-_CODE_RE = re.compile(r'-I -c "(import ssl, urllib\.request; [^"]*)"')
+_CODE_RE = re.compile(r'-I -c "(import ssl, urllib\.request as u; [^"]*)"')
 _CAFILE_RE = re.compile(r"cafile=r'[^']*'")
 _URL_RE = re.compile(r"'https://[^/']+/health'")
 
@@ -110,12 +111,16 @@ def _run(code: str, cafile: Path, port: int) -> subprocess.CompletedProcess[str]
         lambda _: f"'https://127.0.0.1:{port}/health'",
         _CAFILE_RE.sub(lambda _: f"cafile=r'{cafile}'", code),
     )
+    # A proxy that does not exist: the check must not use it (-I does not drop HTTPS_PROXY), or a
+    # host with a proxy configured would send its loopback health check there.
+    env = {**os.environ, "HTTPS_PROXY": "http://127.0.0.1:9", "NO_PROXY": ""}
     return subprocess.run(  # noqa: S603 -- fixed argv, the test's own interpreter, no shell
         [sys.executable, "-I", "-c", filled],
         capture_output=True,
         text=True,
         check=False,
         timeout=30,
+        env=env,
     )
 
 
