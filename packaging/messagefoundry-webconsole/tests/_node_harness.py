@@ -63,8 +63,8 @@ COLD_START_WARN_S = 10
 MAX_RUNS_PER_TEST = 2
 
 #: The cold start is charged to the setup of whichever node test first asks for its module's
-#: harness fixture, which -k or another --dist mode can change, so every node test carries the
-#: timeout mark. Under the CI tiers' per-test --timeout, which today sits below it, pytest-timeout's
+#: harness fixture, which -k or another --dist mode can change, so each node test in a module with
+#: such a fixture carries the timeout mark, through NODE_MARKS or ``needs_node``. Under the CI tiers' per-test --timeout, which today sits below it, pytest-timeout's
 #: thread method would kill the worker before the cold-start bound fires. One cold start plus the
 #: most runs a test makes, plus 60 s of slack, lets each subprocess bound fire first. The cost: a
 #: node test that does not pay the cold start is watched at this bound too, not the leg's; each of
@@ -135,9 +135,18 @@ def _captured(output: str | bytes | None) -> str:
     return output or ""
 
 
+#: How much of node's stderr a failure or warning quotes. Node puts the error and the app.js frames
+#: at the HEAD and its own loader frames at the tail, so a longer stderr keeps its head and only the
+#: last few lines past this. An app.js ReferenceError under the prelude measured about 890 characters.
+STDERR_KEPT = 2000
+
+
 def _node_stderr(stderr: str) -> str:
     # What node itself wrote: the marker is the helper's, not the harness's or app.js's.
-    return stderr.replace(STARTED_MARKER + "\n", "").strip()[-500:]
+    text = stderr.replace(STARTED_MARKER + "\n", "").strip()
+    if len(text) <= STDERR_KEPT:
+        return text
+    return f"{text[: STDERR_KEPT - 300]} [...] {text[-300:]}"
 
 
 def _timed_out(what: str, exc: subprocess.TimeoutExpired) -> tuple[bool, str]:
@@ -177,6 +186,13 @@ def run_harness(harness: Path, *args: str) -> str:
         )
     if proc.returncode != 0:
         pytest.fail(f"node exited {proc.returncode}: {_node_stderr(proc.stderr)}")
+    if STARTED_MARKER not in proc.stderr:
+        # The hang classifier rests on this marker. A harness that stopped loading app.js through
+        # vm.runInContext would read every later hang as a cold start, so it fails here instead.
+        pytest.fail(
+            "node ran the harness without loading app.js through vm.runInContext: no started "
+            f"marker in its stderr, so a hang could not be told from a cold start: {proc.stderr!r}"
+        )
     lines = proc.stdout.strip().splitlines()
     if not lines:
         pytest.fail(f"node exited 0 with no output: {_node_stderr(proc.stderr)}")
@@ -195,7 +211,6 @@ def write_and_warm(directory: Path, source: str, *args: str) -> Path:
     """
     path = directory / "harness.js"
     path.write_text(_PRELUDE_JS + source, encoding="utf-8")
-    _TRIPPED.pop(path, None)
     succeeded = False
     started = time.monotonic()
     try:
