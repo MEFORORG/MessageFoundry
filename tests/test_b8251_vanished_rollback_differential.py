@@ -76,9 +76,9 @@ for _later in _LATER:
     # The earlier rollback reads nothing before its teardown, so a read's blip is a refusal alone:
     # the staged name is dropped, or kept marked rollback-failed, and --to is unlinked by path.
     for _scenario in ("first-read-blip", "retry-read-blip"):
-        _left = [] if _later == "allowed" else _STORE
-        _MEASURED[_scenario, "free", _later] = _m([_S, _DX, _then], _left)
-        _MEASURED[_scenario, "placement", _later] = _m([_SX, _DX, _S, _then], _left)
+        _kept = [] if _later == "allowed" else _STORE
+        _MEASURED[_scenario, "free", _later] = _m([_S, _DX, _then], _kept)
+        _MEASURED[_scenario, "placement", _later] = _m([_SX, _DX, _S, _then], _kept)
         _MEASURED[_scenario, "held", _later] = (
             _m([_SX, _DX, _SX, _SX, _T, _T, _T, _D, _SX, _SX], [*_EMPTIED, _marker("rolled-back")])
             if _later == "allowed"
