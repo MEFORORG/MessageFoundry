@@ -27,6 +27,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -2399,26 +2400,48 @@ def _hanging(tmp_path: Path) -> Path:
     _write(repo, "slow.txt", "seed\n")
     _git(repo, "add", "slow.txt")
     _git(repo, "commit", "-q", "--no-verify", "-m", "seed")
-    # Set after the commit, which it would otherwise hang. The wait outlasts the pass's 5-second git
-    # call by a wide margin, and is bounded so that a filter the hook's kill misses still ends soon.
-    python = Path(sys.executable).as_posix()
-    _git(repo, "config", "filter.hang.clean", f"'{python}' -c 'import time; time.sleep(20)'")
+    # Set after the commit, which it would otherwise hang. The filter leaves a mark, so a test can
+    # tell it ran, then waits: past the pass's 5-second git call by a wide margin, and bounded so
+    # that a filter the hook's kill misses still ends soon.
+    code = f"import pathlib, time; pathlib.Path({_hang_mark(repo).as_posix()!r}).touch(); time.sleep(20)"
+    clean = f"{shlex.quote(Path(sys.executable).as_posix())} -c {shlex.quote(code)}"
+    _git(repo, "config", "filter.hang.clean", clean)
+    # Porcelain diff reads a stat-dirty file's content, through the filter, only while this holds;
+    # a global value of false would leave nothing to hang.
+    _git(repo, "config", "diff.autoRefreshIndex", "true")
     _write(repo, ".git/info/attributes", "slow.txt filter=hang\n")
     # A new size, so the file reads as changed without relying on the clock's resolution.
     _write(repo, "slow.txt", "changed, and longer\n")
     return repo
 
 
-def _run_out_of_time(sb: Sandbox, command: str, cwd: Path, **kw: Any) -> dict[str, Any] | None:
+def _hang_mark(repo: Path) -> Path:
+    return repo.parent / "hang-filter-ran"
+
+
+# Ten commits whose reads each hang: one at a time, the pass's git calls alone would take 50
+# seconds, so only the judge's own budget ends the pass inside _run_out_of_time's ceiling.
+HUNG = "; ".join(f"git commit -a -m {n}" for n in range(10))
+
+
+def _run_out_of_time(sb: Sandbox, command: str, repo: Path, **kw: Any) -> dict[str, Any] | None:
     """``_run`` for a call the stop pass cannot finish, checked to have reached its deadline.
 
-    A git call that cannot start leaves the pass unfinished too, at once. Every deadline the hanging
-    read can meet, its own 5 seconds (Invoke-TripwireGit in STOPS) or the judge's budget, falls at
-    least 5 seconds after this call began, so a shorter call failed rather than ran out of time.
+    The call is ``command`` and then HUNG, run in ``repo`` from ``_hanging``. A git call that cannot
+    start leaves the pass unfinished too, at once. Every deadline the hanging read can meet, its own
+    5 seconds (Invoke-TripwireGit in STOPS) or the judge's budget, falls at least 5 seconds after
+    this call began, so a shorter call failed rather than ran out of time. The ceiling is under the
+    50 seconds HUNG takes with no budget, and about twice what the hook's 15-second share and a slow
+    pwsh start come to. Both are read on the wall clock, which the hook's deadlines use.
     """
-    began = time.monotonic()
-    out = _run(sb, command, cwd=cwd, cloud=False, **kw)
-    assert time.monotonic() - began >= 5, "the pass ended before any deadline it has"
+    mark = _hang_mark(repo)
+    assert not mark.exists()
+    began = time.time()
+    out = _run(sb, f"{command}; {HUNG}" if command else HUNG, cwd=repo, cloud=False, **kw)
+    took = time.time() - began
+    assert mark.exists(), "the work-tree read never reached the filter"
+    assert took >= 5, f"the pass ended after {took:.1f}s, before any deadline it has"
+    assert took < 40, f"the pass took {took:.1f}s: the judge's budget did not end it"
     return out
 
 
@@ -2426,11 +2449,11 @@ def _run_out_of_time(sb: Sandbox, command: str, cwd: Path, **kw: Any) -> dict[st
 def test_the_detector_records_when_the_stop_pass_runs_out_of_time(
     sb: Sandbox, tmp_path: Path
 ) -> None:
-    # A commit whose work-tree read does not answer before the pass's deadline. Acts it does not
+    # Commits whose work-tree reads do not answer before the pass's deadline. Acts it does not
     # reach run, which the session is told.
     repo = _hanging(tmp_path)
     alone = _detector_alone(sb, "git reset --hard", repo)
-    out = _run_out_of_time(sb, "git reset --hard; git commit -a -m y", repo)
+    out = _run_out_of_time(sb, "git reset --hard", repo)
     assert out is not None and not _denied(out)
     assert "this command carries git reset --hard" in out["additionalContext"]
     assert "FAILED OR RAN OUT OF TIME" in out["additionalContext"]
@@ -2441,8 +2464,7 @@ def test_the_detector_records_when_the_stop_pass_runs_out_of_time(
 def test_a_stop_found_before_the_time_ran_out_is_kept(sb: Sandbox, tmp_path: Path) -> None:
     first = _staged(sb)
     other = _hanging(tmp_path)
-    command = f"git -C '{first.as_posix()}' commit -m x; git commit -a -m y"
-    out = _run_out_of_time(sb, command, other)
+    out = _run_out_of_time(sb, f"git -C '{first.as_posix()}' commit -m x", other)
     assert _denied(out) and ".github/workflows/ci.yml" in _reason(out)
     assert "FAILED OR RAN OUT OF TIME" in _reason(out)
     assert [r["outcome"] for r in _records(sb)] == ["stopped"]
@@ -2652,7 +2674,7 @@ def test_an_unreadable_transcript_says_nothing_of_approval_in_record_only_mode(
 def test_a_record_only_pass_that_runs_out_of_time_claims_no_stop(
     sb: Sandbox, tmp_path: Path
 ) -> None:
-    out = _run_out_of_time(sb, "git commit -a -m y", _hanging(tmp_path), switch=None)
+    out = _run_out_of_time(sb, "", _hanging(tmp_path), switch=None)
     assert out is not None and "permissionDecision" not in out
     assert UNFINISHED in out["additionalContext"]
     for words in (*BLOCK_WORDS, "would have stopped"):
