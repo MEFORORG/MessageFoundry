@@ -896,17 +896,20 @@ _KEYWORD_BUDGET_LINE = re.compile(r"^\$KEYWORD_BUDGET_MS = (\d+)$", re.MULTILINE
 #: The guard's last allow. The instrumented copy prints the keyword clock just before it.
 _GUARD_ALLOW_EXIT = "\n    exit 0\n} catch {"
 
-#: The LEAST room past the budget for the one text, or the one view's bounds, a pass is reading when it
-#: expires. Measured locally on 2026-12-02 at a 2000 ms budget, the clock read 2029 to 2060 ms on the
+#: The LEAST room past the budget for the work a pass does between two readings of the clock (the
+#: guard's $KEYWORD_BUDGET_MS comment names what reads it). Measured locally on 2026-12-02 at a 2000 ms budget, the clock read 2029 to 2060 ms on the
 #: quoted shape below and 2023 on the other; with no budget, 13361 to 13689 and 4291. A hosted
 #: ubuntu runner read about 440 ms with no budget on the second, under the real budget, so the
 #: control arm scales its own budget to what the runner measures rather than using the real one.
 _KEYWORD_OVERRUN_MS = 500
 
 #: The most room a slow runner gets. Hosted runs read 2519 to 2661 ms on 2026-12-02, on both shapes,
-#: on changes nowhere near the guard. The unit being read at expiry takes longer on a slower runner,
-#: which likely explains them, so the room follows the no-budget control. The cap keeps an absolute
-#: bound however slow the runner is.
+#: on changes nowhere near the guard, and the room follows the no-budget control. A hosted run read
+#: 2750 to 2847 ms on the quoted shape on 2026-12-03, against a 4540 ms control: there the cause was
+#: the unread site masks the guard's $KEYWORD_BUDGET_MS comment names, and
+#: test_the_keyword_passes_stop_soon_after_a_budget_that_expires_in_the_site_pass pins them. That
+#: cause cannot reach the no-quote shape, which has no quote and no whole-command text, so its
+#: 2026-12-02 readings stay unexplained. The cap keeps an absolute bound however slow the runner is.
 _KEYWORD_OVERRUN_CAP_MS = 1000
 
 
@@ -950,14 +953,15 @@ def _keyword_glued_command(shape: str, limit: int = 65_536) -> str:
     return lead + unit * ((limit - len(lead)) // len(unit))
 
 
-def _keyword_clock_ms(source: str, command: str) -> int:
-    """Run ``source``, a copy of the guard that prints its keyword clock before its last allow, on
-    ``command``, and return the milliseconds that clock read."""
+def _keyword_clock_ms(
+    source: str, command: str, reading: str = "$KeywordClock.ElapsedMilliseconds"
+) -> int:
+    """Run ``source``, a copy of the guard that prints ``reading``, by default its keyword clock,
+    before its last allow, on ``command``, and return the milliseconds it printed."""
     assert source.count(_GUARD_ALLOW_EXIT) == 1, "the guard's last allow moved; re-anchor it"
     printing = source.replace(
         _GUARD_ALLOW_EXIT,
-        '\n    [Console]::Out.Write("keyword-ms=$($KeywordClock.ElapsedMilliseconds)")'
-        + _GUARD_ALLOW_EXIT,
+        f'\n    [Console]::Out.Write("keyword-ms=$({reading})")' + _GUARD_ALLOW_EXIT,
     )
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "guard.ps1"
@@ -970,7 +974,7 @@ def _keyword_clock_ms(source: str, command: str) -> int:
             timeout=180,
         )
     assert proc.returncode == 0, proc.stderr
-    match = re.fullmatch(r"keyword-ms=(\d+)", proc.stdout.strip())
+    match = re.fullmatch(r"keyword-ms=(-?\d+)", proc.stdout.strip())
     assert match, f"the copy did not reach its last allow: {proc.stdout[:300]!r}"
     return int(match.group(1))
 
@@ -1032,6 +1036,72 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(
     assert scaled_spent < control // 2, (
         f"at a {scaled} ms budget the keyword passes ran {scaled_spent} ms, against {control} ms "
         "with none, so the budget did not stop them"
+    )
+
+
+#: Three points in the keyword site pass: its two masks, and the bounds its views add. On the quoted
+#: shape its first text is the whole 64K command, and until 2026-12-03 none of the three read the
+#: clock there.
+_KEYWORD_SITE_POINTS = {
+    "plain": "            $tPlain = Hide-QuotedSpans $t -Plain -Keyword:$kw\n",
+    "bash": "            $tBash = Hide-QuotedSpans $t -Keyword:$kw\n",
+    "bounds": "            $tag = if ($sitePending.Keyword) { 'keyword site' } else { 'site' }\n",
+}
+
+#: The keyword refined pass, turned off in the copies below so each run reaches the site pass without
+#: spending seconds first. Only the site pass's stretch is read.
+_KEYWORD_REFINED_PENDING = "    $keywordRefinedPending = @{ Value = $keywordGlued }\n"
+
+#: The room past a budget that expires at one of those points. Measured here on 2026-12-03, the guard
+#: read 3 ms past the plain mask and 8 to 21 past the bash mask; with the clock read removed from the
+#: one being read, about 140 (plain) and 540 (bash).
+_KEYWORD_EXPIRY_ROOM_MS = 100
+
+
+# Three runs of at most 180 s each, under a cap the marker sets above CI's --timeout.
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("point", sorted(_KEYWORD_SITE_POINTS))
+def test_the_keyword_passes_stop_soon_after_a_budget_that_expires_in_the_site_pass(
+    point: str, record_property: Callable[[str, object], None]
+) -> None:
+    """Expire the keyword budget exactly at one point of the site pass's reading of the whole 64K
+    command, and read how long the keyword passes run past it. The shipped budget expires wherever
+    the runner's speed puts it, so the test above reads a different stretch on each runner; this
+    point is fixed in the code, so every runner reads the same one. The least of up to three
+    readings is judged, since a stall only adds time."""
+    source = GUARD.read_text(encoding="utf-8")
+    anchor = _KEYWORD_SITE_POINTS[point]
+    assert source.count(anchor) == 1, f"the site pass's {point} point moved; re-anchor it"
+    assert source.count(_KEYWORD_REFINED_PENDING) == 1, (
+        "the keyword refined pass moved; re-anchor it"
+    )
+    expiring = (
+        _with_keyword_budget(source, _shipped_keyword_budget(source), "[long]::MaxValue")
+        .replace(_KEYWORD_REFINED_PENDING, "    $keywordRefinedPending = @{ Value = $false }\n")
+        .replace(
+            anchor,
+            "            if ($kw -and $entry.Whole -and $KEYWORD_BUDGET_MS -eq [long]::MaxValue) {\n"
+            "                $script:KEYWORD_BUDGET_MS = $KeywordClock.ElapsedMilliseconds\n"
+            "            }\n" + anchor,
+        )
+    )
+    command = _keyword_glued_command("quoted")
+    readings: list[int] = []
+    for _ in range(3):
+        readings.append(
+            _keyword_clock_ms(
+                expiring, command, "$KeywordClock.ElapsedMilliseconds - $KEYWORD_BUDGET_MS"
+            )
+        )
+        assert readings[-1] >= 0, (
+            f"the keyword site pass never reached its {point} point on the whole command"
+        )
+        if readings[-1] < _KEYWORD_EXPIRY_ROOM_MS:
+            break
+    record_property("keyword_past_site_point_ms", readings)
+    assert min(readings) < _KEYWORD_EXPIRY_ROOM_MS, (
+        f"the keyword passes ran {readings} ms past a budget that expired at the site pass's "
+        f"{point} point, each past {_KEYWORD_EXPIRY_ROOM_MS} ms of room"
     )
 
 
