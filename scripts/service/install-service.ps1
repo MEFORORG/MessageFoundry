@@ -172,7 +172,8 @@ $NssmMirrorUrls = @(
 # pins as $NssmSha256. Both installers check every nssm.exe they copy or run against this value,
 # whichever source it came from - -NssmPath, PATH, an installed copy, or a download (BACKLOG #2364).
 # Only the download used to be checked. The two uninstallers do not run nssm at all. The block also
-# carries the folder check and the registration read-back, which both installers need.
+# carries the folder check, the registration read-back and the nssm argument guards, which both
+# installers need (BACKLOG #6308).
 $NssmExeSha256 = "F689EE9AF94B00E9E3F0BB072B34CAAF207F32DCB4F5782FC9CA351DF9A06C97"
 
 function Get-FilePinProblem {
@@ -278,8 +279,19 @@ function Get-BroadWriteHolders {
     # `[int]"2271478464"` throws "Value was either too large or too small for an Int32" -- which
     # under $ErrorActionPreference = "Stop" aborted this whole check on an ordinary Program Files
     # folder. A string compare answers the only question being asked and cannot overflow.
-    $ownerRid = if ($ownerSid -match '-(\d+)$') { $Matches[1] } else { "" }
-    if (($allowed -notcontains $ownerSid) -and ($ownerRid -notin @("500", "512", "518", "519"))) {
+    #
+    # ONLY INSIDE A MACHINE OR DOMAIN SID (BACKLOG #6184): S-1-5-21, exactly three sub-authorities,
+    # then the RID, the shape wiring.py's _is_well_known_admin_sid takes, and stricter than it: the
+    # sub-authorities must be digits and the RID exactly 500, 512, 518 or 519, so '-0500' is not
+    # one. It keeps that function's recorded limit: any machine's authority passes, not only this
+    # one's or a trusted domain's.
+    # A match on the last group alone also took
+    # an AppContainer or cloud SID that happens to end in 500, and, when GetOwner threw, the owner's
+    # untranslated NAME, such as 'CONTOSO\svc-500'. [0-9], not \d, which matches other scripts'
+    # digits; -cmatch, because a SID's 'S' is upper case; \z, not $, which also matches before a
+    # trailing line feed.
+    $adminOwner = $ownerSid -cmatch '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-(500|512|518|519)\z'
+    if (($allowed -notcontains $ownerSid) -and (-not $adminOwner)) {
         $found += "$($acl.Owner) (owner, so implicitly WRITE_DAC)"
     }
 
@@ -459,6 +471,83 @@ function Disable-RefusedService {
             "start= disabled.")
     }
 }
+
+function Get-NssmHomeProblem {
+    <#
+      Who, other than administrators, could replace $File: through the file itself, its folder, or
+      any folder above that up to, not including, the drive root. "" when nobody.
+
+      $File may name several files, as the engine install check does (vault BACKLOG #2626) and the
+      helper install check does (BACKLOG #6308). Each folder is then read once, however many of the
+      files sit below it, and a holder of a file itself is named with that file's path.
+
+      THE PARENTS COUNT. Whoever can delete or rename a folder's child can move the checked folder
+      aside and put their own in its place. The drive root is left out because Windows lets
+      Authenticated Users create folders there by default, which moves nothing that already exists.
+    #>
+    param([Parameter(Mandatory)][string[]]$File)
+    $found = @()
+    # Case-insensitive keys, as Windows paths are.
+    $read = @{}
+    foreach ($one in $File) {
+        if (Test-Path -LiteralPath $one) {
+            $found += @(Get-BroadWriteHolders -Path $one | ForEach-Object {
+                if ($File.Count -gt 1) { "$_ on '$one'" } else { $_ } })
+        }
+        $dir = Split-Path -Parent $one
+        while ($dir -and (Split-Path -Parent $dir)) {
+            if (-not $read.ContainsKey($dir)) {
+                $read[$dir] = $true
+                $found += @(Get-BroadWriteHolders -Path $dir | ForEach-Object { "$_ on '$dir'" })
+            }
+            $dir = Split-Path -Parent $dir
+        }
+    }
+    return ($found -join "; ")
+}
+
+function Assert-NoNssmExpansion {
+    <#
+      Throw when $Path holds '%'. nssm stores at least the service's arguments, interpreter path,
+      working directory and log paths as expandable strings and expands %NAME% at start, and the
+      SCM expands the image path that names nssm.exe. Either way the service would use a path
+      other than the one this installer checked (vault BACKLOG #2626, #6308).
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
+    if ($Path.Contains('%')) { throw "A path the service is registered with cannot contain '%': $Path" }
+}
+
+function Test-LegacyNativeArgumentPassing {
+    <#
+      Whether this host hands a native program its arguments the old way: Windows PowerShell 5.1,
+      PowerShell 7.0 to 7.2, or a later one set to 'Legacy'. Such a host puts an argument that holds
+      a space inside double quotes and does not escape the double quotes already in it, so the
+      program's parser strips them (vault BACKLOG #2626). PowerShell 7.3 and later escape them for a
+      program such as nssm.exe.
+    #>
+    $mode = Get-Variable -Name PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
+    return (-not $mode) -or ($mode -eq 'Legacy')
+}
+
+function ConvertTo-NativeArgument {
+    <#
+      $Value as one argument that reaches a native program unchanged. With -Legacy (see
+      Test-LegacyNativeArgumentPassing), each double quote is escaped as the program's parser reads
+      it: the backslashes before it are doubled and a backslash goes in front of it. When $Value
+      holds white space, the host adds quotes around it, so its trailing backslashes are doubled
+      as well. Without -Legacy the host escapes, so $Value goes as it is.
+
+      At least Invoke-Nssm, Invoke-EngineBuildStep and Invoke-HelperNssm send every argument through
+      this (BACKLOG #6308). Measured
+      2026-10-11 on Windows PowerShell 5.1.26100: without it, nssm received --config
+      "D:\hl7 cfg\config" as two words with no quotes.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value, [switch]$Legacy)
+    if (-not $Legacy) { return $Value }
+    $escaped = $Value -replace '(\\*)"', '$1$1\"'
+    if ($escaped -match '\s') { $escaped = $escaped -replace '(\\+)$', '$1$1' }
+    return $escaped
+}
 # END pinned-hash check
 
 function Set-AdminOnlyAcl {
@@ -500,40 +589,6 @@ function New-AdminOnlyFolder {
     }
     New-Item -ItemType Directory -Force -Path $Path | Out-Null
     foreach ($dir in $missing) { Set-AdminOnlyAcl -Path $dir }
-}
-
-function Get-NssmHomeProblem {
-    <#
-      Who, other than administrators, could replace $File: through the file itself, its folder, or
-      any folder above that up to, not including, the drive root. "" when nobody.
-
-      $File may name several files, as the engine install check does (vault BACKLOG #2626). Each
-      folder is then read once, however many of the files sit below it, and a holder of a file
-      itself is named with that file's path.
-
-      THE PARENTS COUNT. Whoever can delete or rename a folder's child can move the checked folder
-      aside and put their own in its place. The drive root is left out because Windows lets
-      Authenticated Users create folders there by default, which moves nothing that already exists.
-    #>
-    param([Parameter(Mandatory)][string[]]$File)
-    $found = @()
-    # Case-insensitive keys, as Windows paths are.
-    $read = @{}
-    foreach ($one in $File) {
-        if (Test-Path -LiteralPath $one) {
-            $found += @(Get-BroadWriteHolders -Path $one | ForEach-Object {
-                if ($File.Count -gt 1) { "$_ on '$one'" } else { $_ } })
-        }
-        $dir = Split-Path -Parent $one
-        while ($dir -and (Split-Path -Parent $dir)) {
-            if (-not $read.ContainsKey($dir)) {
-                $read[$dir] = $true
-                $found += @(Get-BroadWriteHolders -Path $dir | ForEach-Object { "$_ on '$dir'" })
-            }
-            $dir = Split-Path -Parent $dir
-        }
-    }
-    return ($found -join "; ")
 }
 
 function Resolve-Nssm {
@@ -2881,17 +2936,6 @@ function Build-EngineInstall {
     Write-Host "Engine installed to $InstallRoot from $(Split-Path -Leaf $Wheel)"
 }
 
-function Assert-NoNssmExpansion {
-    <#
-      Throw when $Path holds '%'. nssm stores at least the service's arguments, interpreter path,
-      working directory and log paths as expandable strings and expands %NAME% at start, and the
-      SCM expands the image path that names nssm.exe. Either way the service would use a path
-      other than the one this installer checked (vault BACKLOG #2626).
-    #>
-    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
-    if ($Path.Contains('%')) { throw "A path the service is registered with cannot contain '%': $Path" }
-}
-
 function Format-QuotedPath {
     <#
       $Path in double quotes for the service's command line. A drive root such as D:\ ends in a
@@ -2904,36 +2948,6 @@ function Format-QuotedPath {
     if ($Path.Contains('"')) { throw "A path on the service's command line cannot contain a double quote: $Path" }
     Assert-NoNssmExpansion $Path
     return '"' + ($Path -replace '\\+$', '$0$0') + '"'
-}
-
-function Test-LegacyNativeArgumentPassing {
-    <#
-      Whether this host hands a native program its arguments the old way: Windows PowerShell 5.1,
-      PowerShell 7.0 to 7.2, or a later one set to 'Legacy'. Such a host puts an argument that holds
-      a space inside double quotes and does not escape the double quotes already in it, so the
-      program's parser strips them (vault BACKLOG #2626). PowerShell 7.3 and later escape them for a
-      program such as nssm.exe.
-    #>
-    $mode = Get-Variable -Name PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
-    return (-not $mode) -or ($mode -eq 'Legacy')
-}
-
-function ConvertTo-NativeArgument {
-    <#
-      $Value as one argument that reaches a native program unchanged. With -Legacy (see
-      Test-LegacyNativeArgumentPassing), each double quote is escaped as the program's parser reads
-      it: the backslashes before it are doubled and a backslash goes in front of it. When $Value
-      holds white space, the host adds quotes around it, so its trailing backslashes are doubled
-      as well. Without -Legacy the host escapes, so $Value goes as it is.
-
-      Invoke-Nssm sends every argument through this. Measured 2026-10-11 on Windows PowerShell
-      5.1.26100: without it, nssm received --config "D:\hl7 cfg\config" as two words with no quotes.
-    #>
-    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value, [switch]$Legacy)
-    if (-not $Legacy) { return $Value }
-    $escaped = $Value -replace '(\\*)"', '$1$1\"'
-    if ($escaped -match '\s') { $escaped = $escaped -replace '(\\+)$', '$1$1' }
-    return $escaped
 }
 
 function Test-ListenHost {

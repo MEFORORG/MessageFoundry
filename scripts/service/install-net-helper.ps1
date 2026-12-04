@@ -91,9 +91,10 @@ param(
     # Install the files and the registration but leave the service stopped.
     [switch]$NoStart,
     # Install even though the folder check came back with something: a principal outside SYSTEM,
-    # Administrators, TrustedInstaller, CREATOR OWNER and OWNER RIGHTS can write to -InstallDir, it
-    # is OWNED by one, or its permissions could not be read at all. Whoever can write there can
-    # replace a binary that runs as SYSTEM, so all three are refused by default.
+    # Administrators, TrustedInstaller, CREATOR OWNER and OWNER RIGHTS can write to -InstallDir, to a
+    # folder above it or to a file already in it, or OWNS one of them; or their permissions, or the
+    # folder's contents, could not be read at all. Whoever can write there can replace a binary that
+    # runs as SYSTEM, so each of these is refused by default, and this switch overrides them all.
     [switch]$AllowBroadAcl
 )
 
@@ -112,7 +113,8 @@ $PSNativeCommandUseErrorActionPreference = $false
 # pins as $NssmSha256. Both installers check every nssm.exe they copy or run against this value,
 # whichever source it came from - -NssmPath, PATH, an installed copy, or a download (BACKLOG #2364).
 # Only the download used to be checked. The two uninstallers do not run nssm at all. The block also
-# carries the folder check and the registration read-back, which both installers need.
+# carries the folder check, the registration read-back and the nssm argument guards, which both
+# installers need (BACKLOG #6308).
 $NssmExeSha256 = "F689EE9AF94B00E9E3F0BB072B34CAAF207F32DCB4F5782FC9CA351DF9A06C97"
 
 function Get-FilePinProblem {
@@ -218,8 +220,19 @@ function Get-BroadWriteHolders {
     # `[int]"2271478464"` throws "Value was either too large or too small for an Int32" -- which
     # under $ErrorActionPreference = "Stop" aborted this whole check on an ordinary Program Files
     # folder. A string compare answers the only question being asked and cannot overflow.
-    $ownerRid = if ($ownerSid -match '-(\d+)$') { $Matches[1] } else { "" }
-    if (($allowed -notcontains $ownerSid) -and ($ownerRid -notin @("500", "512", "518", "519"))) {
+    #
+    # ONLY INSIDE A MACHINE OR DOMAIN SID (BACKLOG #6184): S-1-5-21, exactly three sub-authorities,
+    # then the RID, the shape wiring.py's _is_well_known_admin_sid takes, and stricter than it: the
+    # sub-authorities must be digits and the RID exactly 500, 512, 518 or 519, so '-0500' is not
+    # one. It keeps that function's recorded limit: any machine's authority passes, not only this
+    # one's or a trusted domain's.
+    # A match on the last group alone also took
+    # an AppContainer or cloud SID that happens to end in 500, and, when GetOwner threw, the owner's
+    # untranslated NAME, such as 'CONTOSO\svc-500'. [0-9], not \d, which matches other scripts'
+    # digits; -cmatch, because a SID's 'S' is upper case; \z, not $, which also matches before a
+    # trailing line feed.
+    $adminOwner = $ownerSid -cmatch '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-(500|512|518|519)\z'
+    if (($allowed -notcontains $ownerSid) -and (-not $adminOwner)) {
         $found += "$($acl.Owner) (owner, so implicitly WRITE_DAC)"
     }
 
@@ -399,6 +412,83 @@ function Disable-RefusedService {
             "start= disabled.")
     }
 }
+
+function Get-NssmHomeProblem {
+    <#
+      Who, other than administrators, could replace $File: through the file itself, its folder, or
+      any folder above that up to, not including, the drive root. "" when nobody.
+
+      $File may name several files, as the engine install check does (vault BACKLOG #2626) and the
+      helper install check does (BACKLOG #6308). Each folder is then read once, however many of the
+      files sit below it, and a holder of a file itself is named with that file's path.
+
+      THE PARENTS COUNT. Whoever can delete or rename a folder's child can move the checked folder
+      aside and put their own in its place. The drive root is left out because Windows lets
+      Authenticated Users create folders there by default, which moves nothing that already exists.
+    #>
+    param([Parameter(Mandatory)][string[]]$File)
+    $found = @()
+    # Case-insensitive keys, as Windows paths are.
+    $read = @{}
+    foreach ($one in $File) {
+        if (Test-Path -LiteralPath $one) {
+            $found += @(Get-BroadWriteHolders -Path $one | ForEach-Object {
+                if ($File.Count -gt 1) { "$_ on '$one'" } else { $_ } })
+        }
+        $dir = Split-Path -Parent $one
+        while ($dir -and (Split-Path -Parent $dir)) {
+            if (-not $read.ContainsKey($dir)) {
+                $read[$dir] = $true
+                $found += @(Get-BroadWriteHolders -Path $dir | ForEach-Object { "$_ on '$dir'" })
+            }
+            $dir = Split-Path -Parent $dir
+        }
+    }
+    return ($found -join "; ")
+}
+
+function Assert-NoNssmExpansion {
+    <#
+      Throw when $Path holds '%'. nssm stores at least the service's arguments, interpreter path,
+      working directory and log paths as expandable strings and expands %NAME% at start, and the
+      SCM expands the image path that names nssm.exe. Either way the service would use a path
+      other than the one this installer checked (vault BACKLOG #2626, #6308).
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
+    if ($Path.Contains('%')) { throw "A path the service is registered with cannot contain '%': $Path" }
+}
+
+function Test-LegacyNativeArgumentPassing {
+    <#
+      Whether this host hands a native program its arguments the old way: Windows PowerShell 5.1,
+      PowerShell 7.0 to 7.2, or a later one set to 'Legacy'. Such a host puts an argument that holds
+      a space inside double quotes and does not escape the double quotes already in it, so the
+      program's parser strips them (vault BACKLOG #2626). PowerShell 7.3 and later escape them for a
+      program such as nssm.exe.
+    #>
+    $mode = Get-Variable -Name PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
+    return (-not $mode) -or ($mode -eq 'Legacy')
+}
+
+function ConvertTo-NativeArgument {
+    <#
+      $Value as one argument that reaches a native program unchanged. With -Legacy (see
+      Test-LegacyNativeArgumentPassing), each double quote is escaped as the program's parser reads
+      it: the backslashes before it are doubled and a backslash goes in front of it. When $Value
+      holds white space, the host adds quotes around it, so its trailing backslashes are doubled
+      as well. Without -Legacy the host escapes, so $Value goes as it is.
+
+      At least Invoke-Nssm, Invoke-EngineBuildStep and Invoke-HelperNssm send every argument through
+      this (BACKLOG #6308). Measured
+      2026-10-11 on Windows PowerShell 5.1.26100: without it, nssm received --config
+      "D:\hl7 cfg\config" as two words with no quotes.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value, [switch]$Legacy)
+    if (-not $Legacy) { return $Value }
+    $escaped = $Value -replace '(\\*)"', '$1$1\"'
+    if ($escaped -match '\s') { $escaped = $escaped -replace '(\\+)$', '$1$1' }
+    return $escaped
+}
 # END pinned-hash check
 
 $principal = [Security.Principal.WindowsPrincipal]::new(
@@ -416,15 +506,28 @@ function Resolve-AbsolutePath {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+# EVERY CMDLET HERE THAT READS OR WRITES A PATH TAKES -LiteralPath (BACKLOG #6308). In -Path, '[' and
+# ']' are wildcards, so a folder with a bracket in its name named a different file or none, and the
+# check that read it answered about the wrong file. Join-Path and Split-Path only compute a string
+# and touch no file, so they are left as they are. New-Item has no -LiteralPath, so the folder is
+# made through .NET.
+$RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..")).Path
 $HelperSource = Resolve-AbsolutePath $HelperSource
 $InstallDir = Resolve-AbsolutePath $InstallDir
 if (-not $AppExe) { $AppExe = Join-Path $RepoRoot ".venv\Scripts\messagefoundry.exe" }
 else { $AppExe = Resolve-AbsolutePath $AppExe }
 if ($ServiceConfig) { $ServiceConfig = Resolve-AbsolutePath $ServiceConfig }
 
+# REFUSED BEFORE ANYTHING ACTS (BACKLOG #6308). Every path nssm is given, and the image path the SCM
+# starts, lies in this folder, and both expand %NAME%, so a '%' here would start files other than the
+# ones checked. install-service.ps1 refuses the same for its own paths.
+try { Assert-NoNssmExpansion $InstallDir } catch {
+    throw ("$($_.Exception.Message). Nothing was installed or stopped. Pass -InstallDir a folder " +
+        "whose path holds no '%', such as the default, and re-run.")
+}
+
 $SourceExe = Join-Path $HelperSource "mefor-net-helper.exe"
-if (-not (Test-Path $SourceExe)) {
+if (-not (Test-Path -LiteralPath $SourceExe)) {
     throw ("mefor-net-helper.exe not found in -HelperSource '$HelperSource'. Build it with: " +
         "dotnet publish net-helper\MeforNetHelper.csproj --configuration Release --output " +
         "net-helper\out  (net-helper/README.md 'Build it').")
@@ -437,7 +540,7 @@ if ($helperProblem) {
     throw ("Refusing mefor-net-helper.exe: $helperProblem (-HelperSha256). Take the hash from the " +
         "build that produced this binary, and do not install one you cannot match to it.")
 }
-if (-not (Test-Path $AppExe)) {
+if (-not (Test-Path -LiteralPath $AppExe)) {
     throw ("Engine executable not found at: $AppExe`nPass -AppExe. It is run once, read-only, to " +
         "resolve [cluster.vip]; it does not have to be the copy the service runs.")
 }
@@ -480,6 +583,44 @@ function Resolve-HelperNssm {
             "install-service.ps1 pins; net-helper/README.md 'Prepare the files once' has the steps.")
     }
     return $found
+}
+
+function Get-InstallWriteHolders {
+    <#
+      Who, other than administrators, could replace what this install starts as SYSTEM, as one
+      line, or "" when nobody: Get-NssmHomeProblem over $Files and over everything already in
+      $Folder, so each existing file, $Folder and every folder above it is read.
+
+      THE FILES COUNT AS WELL AS THE FOLDER (BACKLOG #6308). Copying over a file keeps that file's own
+      DACL, so a binary or .conf from an earlier install that others can write stays writable after
+      a reinstall, under a folder that is administrator-only. Every existing item counts, not only
+      the three this install writes: a DLL left beside the helper loads before the system's copy.
+      A file not there yet is NOT read: nothing here reads what the install creates after the copy.
+      A folder whose contents cannot be listed is a finding, never a pass, and the rest is still
+      read, so every finding is reported at once.
+
+      A DRIVE ROOT IS READ HERE, because Get-NssmHomeProblem's walk stops below one: a root as
+      -InstallDir is the folder the binaries sit in, not merely an ancestor.
+    #>
+    param([Parameter(Mandatory)][string]$Folder, [Parameter(Mandatory)][string[]]$Files)
+    $findings = @()
+    $present = @()
+    try {
+        $present = @(Get-ChildItem -LiteralPath $Folder -Recurse -Force -ErrorAction Stop |
+            ForEach-Object { $_.FullName })
+    } catch {
+        $findings += ("the contents of '$Folder' could not be listed ($($_.Exception.Message)), " +
+            "so nothing established who can write them")
+    }
+    if (-not (Split-Path -Parent $Folder)) {
+        $findings += @(Get-BroadWriteHolders -Path $Folder | ForEach-Object { "$_ on '$Folder'" })
+    }
+    # Case-insensitive keys, as Windows paths are, so a target already in the folder is read once.
+    $all = @{}
+    foreach ($one in @($Files) + $present) { $all[$one] = $true }
+    $homeProblem = Get-NssmHomeProblem -File @($all.Keys)
+    if ($homeProblem) { $findings += $homeProblem }
+    return ($findings -join "; ")
 }
 
 function Get-VipSettings {
@@ -565,8 +706,12 @@ function Invoke-HelperNssm {
       code. install-service.ps1's Invoke-Nssm records the per-host measurements behind that rule.
     #>
     param([Parameter(Position = 0, ValueFromRemainingArguments = $true)]$NssmArgs)
+    # Each argument escaped for this host, as Invoke-Nssm does, so a path with a space and a trailing
+    # backslash reaches nssm whole on Windows PowerShell 5.1 too (BACKLOG #6308).
+    $legacy = Test-LegacyNativeArgumentPassing
+    $sent = @($NssmArgs | ForEach-Object { ConvertTo-NativeArgument "$_" -Legacy:$legacy })
     $global:LASTEXITCODE = $null
-    & $NssmPath @NssmArgs
+    & $NssmPath @sent
     $exit = $LASTEXITCODE
     if ($null -eq $exit) {
         throw "nssm $($NssmArgs -join ' ') failed (no exit code: '$NssmPath' did not run)"
@@ -672,22 +817,24 @@ if ($clientSid -eq "S-1-5-18") {
 # --- files ------------------------------------------------------------------------------------------
 
 Write-Host "Installing the helper into '$InstallDir'..."
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-
-$broad = @(Get-BroadWriteHolders -Path $InstallDir)
-if ($broad.Count -gt 0) {
-    $message = ("'$InstallDir' did not come back administrator-only: $($broad -join '; '). Whoever " +
-        "can write there can replace mefor-net-helper.exe, its .conf or nssm.exe - each of which " +
-        "then runs as SYSTEM. Use a folder under Program Files, or fix the permissions, and " +
-        "re-run. Pass -AllowBroadAcl to install anyway.")
-    if (-not $AllowBroadAcl) { throw $message }
-    Write-Warning $message
-}
+[IO.Directory]::CreateDirectory($InstallDir) | Out-Null
 
 $TargetExe = Join-Path $InstallDir "mefor-net-helper.exe"
 $TargetNssm = Join-Path $InstallDir "nssm.exe"
 $ConfPath = Join-Path $InstallDir "mefor-net-helper.conf"
 $LogPath = Join-Path $InstallDir "net-helper.log"
+
+$broad = Get-InstallWriteHolders -Folder $InstallDir -Files @($TargetExe, $TargetNssm, $ConfPath)
+if ($broad) {
+    $message = ("'$InstallDir', a folder above it, or a file already in it did not come back " +
+        "administrator-only: $broad. Whoever can write there can replace mefor-net-helper.exe, its " +
+        ".conf or nssm.exe, or plant a DLL beside them - each of which then runs as SYSTEM - and a " +
+        "file copied over keeps its own permissions. Use a folder under Program Files, or fix the " +
+        "permissions, or stop '$ServiceName' and delete the old file, and re-run. Pass " +
+        "-AllowBroadAcl to install anyway.")
+    if (-not $AllowBroadAcl) { throw $message }
+    Write-Warning $message
+}
 
 # Stopped BEFORE the copy. Windows holds a running image open, so copying over it fails - and a
 # reinstall onto a node that already has the helper is the ordinary case, not the exception.
@@ -721,7 +868,7 @@ if ($serviceExists) {
     }
 }
 
-Copy-Item $SourceExe $TargetExe -Force
+Copy-Item -LiteralPath $SourceExe -Destination $TargetExe -Force
 # SKIPPED WHEN THEY ARE THE SAME FILE. Re-running with -NssmPath pointed at the already-installed
 # copy is the ordinary reinstall, and Copy-Item raises "cannot be copied onto itself" there -- which
 # under $ErrorActionPreference = "Stop" aborts AFTER the service has been stopped, leaving the node
@@ -854,7 +1001,7 @@ try {
 # NotSigned and a gate here would fail every honest install. net-helper/README.md "Signing" has what
 # changes when one does.
 $signature = "unknown"
-try { $signature = (Get-AuthenticodeSignature $TargetExe).Status } catch {
+try { $signature = (Get-AuthenticodeSignature -LiteralPath $TargetExe).Status } catch {
     Write-Warning "Could not read the Authenticode status of '$TargetExe' ($($_.Exception.Message))."
 }
 
