@@ -128,7 +128,7 @@ and unallocated `#N` citations ([CLAUDE.md](../CLAUDE.md) section 5).
 
 ## Reviewing
 
-**R24. Refusals during a review.** R24 governs the reviewer's own conduct and QA lines, not the diff. Apply korus `roles/COMMON.md`, *A refusal stops the act: Q1 and Q3*, and korus `roles/LANDER.md`, *Work a refusal touched*, in full, as they stand at korus `origin/main`; this rule does not restate them, and a brief or seat rule that stops work at any refusal wins over both. Report each refusal you or any agent you start meets, or say there were none. Source: korus `roles/COMMON.md` and `roles/LANDER.md`, the korus playbooks [CLAUDE.md](../CLAUDE.md) section 5 names.
+**R24. Refusals during a review.** R24 governs the reviewer's own conduct and QA lines, not the diff. Apply korus `roles/COMMON.md`, *A refusal stops the act: Q1 and Q3*, and the affected-agent definition and condition 1 report fields of korus `roles/LANDER.md`, *Work a refusal touched*, as they stand at korus `origin/main`; this rule does not restate them, and no brief or rule opens Q1 or Q3. A brief or seat rule that stops work at any refusal binds as well. A reviewer never takes the worktree-guard route: it stops and reports. Report each refusal you or any agent you start meets, or say none was reported to you. Source: korus `roles/COMMON.md` and `roles/LANDER.md`, the korus playbooks [CLAUDE.md](../CLAUDE.md) section 5 names.
 
 ## Enforced on CI -- do not duplicate these exact slices
 
