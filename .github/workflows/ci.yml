@@ -6478,10 +6478,8 @@ jobs:
           # so loopback + in-container traffic is the correct posture for this smoke — no insecure
           # override.
           # GIVEN 1 (ADR 0148): `dev` now derives PHI, so `serve --env dev` runs the secure PHI posture.
-          # This smoke is written to validate PHI+enforce green (not a synthetic opt-out), but since
-          # vault BACKLOG #8390 item 31 it would refuse at start on its overlay root, so no CI job
-          # exercises an enforcing container start until the follow-up in docker/README.md,
-          # "Residuals / gotchas", lands. It provisions a runtime-minted
+          # This smoke validates PHI+enforce green (not a synthetic opt-out); its CA passes the overlay
+          # root under BACKLOG #8509's rule (docker/README.md, "CI"). It provisions a runtime-minted
           # store key (never a committed literal — gitleaks), bounded PHI-body retention windows, and a
           # locked-down egress allowlisting the smoke config's File archive dir (/var/lib/mefor/out/adt).
           storeKey="$(python3 -c 'import base64, os; print(base64.b64encode(os.urandom(32)).decode())')"
@@ -6503,8 +6501,7 @@ jobs:
           # wrong. docker/README.md gives these two commands for a read-only config mount, and the
           # same owner rule applies here: everyone may read, and only root may write. The mode
           # change runs first, while the runner still owns the files. The last line prints the
-          # owner and mode the engine will see. Then read the overlay note in docker/README.md,
-          # "Residuals / gotchas" (vault BACKLOG #8390 item 31), and its "CI" section.
+          # owner and mode the engine will see.
           chmod -R a+rX,go-w "$RUNNER_TEMP/syslog-ca"
           sudo chown -R root:root "$RUNNER_TEMP/syslog-ca"
           stat -c '%u:%g %a %n' "$RUNNER_TEMP/syslog-ca" "$RUNNER_TEMP/syslog-ca"/*
@@ -6531,7 +6528,7 @@ jobs:
             -e MEFOR_RIG_ADMIN_PASSWORD \
             -e MEFOR_STORE_ENCRYPTION_KEY="$storeKey" \
             --entrypoint python messagefoundry:smoke /rig/rigadmin.py provision
-          docker run -d --name mefor \
+          smoke_env=(
             -v "$RUNNER_TEMP/syslog-ca:/syslog-ca:ro" \
             -v mefor-data:/var/lib/mefor -v "$rig_mount" \
             -e MEFOR_SECURITY_REQUIRE_MFA=false \
@@ -6547,12 +6544,27 @@ jobs:
             -e MEFOR_LOGGING_FORWARD_HOST=siem.invalid \
             -e MEFOR_EGRESS_ALLOWED_SYSLOG=siem.invalid \
             -e MEFOR_LOGGING_FORWARD_PROTOCOL=tls \
-            -e MEFOR_LOGGING_FORWARD_TLS_CA_FILE=/syslog-ca/syslog_ca_and_crl.pem \
             -e MEFOR_LOGGING_FORWARD_TLS_CRL_FILE=/syslog-ca/syslog_ca_and_crl.pem \
             -e MEFOR_SECURITY_BLOCK_UNLISTED_OUTBOUND=true \
             -e MEFOR_EGRESS_ALLOWED_FILE_DIRS=/var/lib/mefor \
-            messagefoundry:smoke \
-            serve --config /config --env dev --host 127.0.0.1 --port 8765
+          )
+          serve=(serve --config /config --env dev --host 127.0.0.1 --port 8765)
+          # BACKLOG #8509 NEGATIVE CONTROL: the same start with the CA copied onto the overlay root
+          # must refuse, naming the overlay, or the start below passing proves nothing of the rule.
+          docker create --name mefor-ovl "${smoke_env[@]}" \
+            -e MEFOR_LOGGING_FORWARD_TLS_CA_FILE=/etc/ovl-ca.pem messagefoundry:smoke "${serve[@]}"
+          docker cp "$RUNNER_TEMP/syslog-ca/syslog_ca_and_crl.pem" mefor-ovl:/etc/ovl-ca.pem
+          ovl_rc=0
+          timeout 120 docker start -a mefor-ovl > "$RUNNER_TEMP/ovl.log" 2>&1 || ovl_rc=$?
+          docker rm -f mefor-ovl
+          tail -20 "$RUNNER_TEMP/ovl.log"
+          if [ "$ovl_rc" -eq 0 ] || [ "$ovl_rc" -eq 124 ] || ! grep -q forward_tls_ca_file "$RUNNER_TEMP/ovl.log" || ! grep -qF "(overlay)" "$RUNNER_TEMP/ovl.log"; then
+            echo "FAIL: a CA on the overlay root did not refuse the start naming the overlay (exit $ovl_rc)"
+            exit 1
+          fi
+          docker run -d --name mefor "${smoke_env[@]}" \
+            -e MEFOR_LOGGING_FORWARD_TLS_CA_FILE=/syslog-ca/syslog_ca_and_crl.pem \
+            messagefoundry:smoke "${serve[@]}"
           # THESE PROBES SPEAK https AND PIN THE ENGINE'S OWN CERTIFICATE (BACKLOG #1276 part A, ADR
           # 0172). The engine always serves TLS now and mints a self-signed pair on first run when no
           # operator certificate is configured, so the plaintext probes this step used to make were
@@ -6574,6 +6586,9 @@ jobs:
             docker exec mefor curl -fsS --cacert "$cert" https://127.0.0.1:8765/health >/dev/null 2>&1 && break || sleep 0.5
           done
           docker exec mefor curl -fsS --cacert "$cert" https://127.0.0.1:8765/health
+          # BACKLOG #8509 CONTROL: this start passed the overlay-root rule only if `/` is overlay.
+          docker exec mefor sh -c 'grep -E "^[0-9]+ [0-9]+ [^ ]+ [^ ]+ (/|/syslog-ca) " /proc/self/mountinfo; stat -f -c "%T %n" / /syslog-ca'
+          [ "$(docker exec mefor stat -f -c %T /)" = overlayfs ] || { echo "CONTROL FAILED: / is not overlay"; exit 1; }
           # Send one synthetic ADT^A01 over the in-container MLLP listener (loopback:2575); fails unless MSA-1 is AA or CA.
           docker exec mefor python /smoke/send_adt.py 127.0.0.1 2575
           # Read the disposition via the container's own python, SIGNED IN (`rigadmin get`, stdlib

@@ -217,11 +217,13 @@ spec:
             # - { name: MEFOR_ALERTS_EMAIL_FROM, value: "REPLACE-mefor@example.org" }
             # - { name: MEFOR_ALERTS_EMAIL_TO, value: "REPLACE-mefor-ops@example.org" }
             # Off-box log forwarding: verified TLS to a collector that is not this host (ADR 0200),
-            # on the egress allowlist block_unlisted_outbound requires. Bake the CA and CRL into the
-            # config image under /config, root-owned like the config itself, because the engine
-            # refuses a CA another account could replace. Rebuild the image with a fresh CRL before
-            # the baked one's nextUpdate. Then read the overlay note in docker/README.md,
-            # "Residuals / gotchas".
+            # on the egress allowlist block_unlisted_outbound requires. Mount the CA and CRL from the
+            # mefor-pki Secret at /config/pki (the commented pki volume below, which hides any
+            # /config/pki the image holds), never baked into the image: a
+            # baked file sits on the container's overlay root, which the path check refuses at
+            # enforce for these by-path anchors, while a volume of its own can pass (BACKLOG
+            # #8509). Replace the CRL in the Secret before its nextUpdate. Read the overlay note in
+            # docker/README.md, "Residuals / gotchas".
             # - { name: MEFOR_LOGGING_FORWARD_HOST, value: "REPLACE-siem.example.org" }
             # - { name: MEFOR_LOGGING_FORWARD_PORT, value: "6514" }
             # - { name: MEFOR_LOGGING_FORWARD_PROTOCOL, value: "tls" }
@@ -245,6 +247,7 @@ spec:
             - { name: store, mountPath: /var/lib/mefor }   # PHI store (PVC); WAL writes -wal/-shm siblings here
             - { name: tls, mountPath: /etc/mefor/tls, readOnly: true }   # copy-tls's 0600 copies
             - { name: tmp, mountPath: /tmp }               # writable tmpfs for the read-only root fs
+            # - { name: pki, mountPath: /config/pki, readOnly: true }   # the forwarding CA and CRL
           # /health is tokenless and always 200, but the API port opens only once serve's startup
           # (store open, WAL recovery, engine.start) has finished: uvicorn runs the lifespan before it
           # binds. So with liveness alone (three failures 30s apart), a start slower than roughly 70
@@ -278,6 +281,15 @@ spec:
               - { key: api.key, path: api.key }
         - name: tmp
           emptyDir: { medium: Memory }
+        # The forwarding CA and CRL, from a Secret you create (public material, so 0444). Not
+        # measured on a cluster.
+        # - name: pki
+        #   secret:
+        #     secretName: mefor-pki
+        #     defaultMode: 0444
+        #     items:
+        #       - { key: syslog-ca.pem, path: syslog-ca.pem }
+        #       - { key: syslog-crl.pem, path: syslog-crl.pem }
   volumeClaimTemplates:
     - metadata:
         name: store

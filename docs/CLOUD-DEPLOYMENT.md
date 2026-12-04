@@ -352,7 +352,9 @@ in `forward_tls_ca_file` and a revocation check in `forward_tls_crl_file`) to a 
 on this host, and on the `[egress].allowed_syslog` list.
 The HA manifest names these inputs in its block *what an enforcing start needs*, but ships them
 commented out, so an unedited manifest is refused rather than started with a placeholder collector.
-Uncomment them with your own collector, then read the overlay note under *Residuals / gotchas* in
+Uncomment them with your own collector, mount the CA and CRL from a volume as the manifest's
+commented `pki` volume shows, never baked into the image, then read the overlay note under
+*Residuals / gotchas* in
 [`docker/README.md`](../docker/README.md#residuals--gotchas). The `log-spool` emptyDir holds the records the collector has
 not yet taken, as plaintext on the node's disk. Their redaction is best-effort, so they may hold PHI,
 and the engine's at-rest encryption does not cover them ([`PHI.md`](PHI.md) §2, the spool row).
@@ -370,9 +372,11 @@ and the engine's at-rest encryption does not cover them ([`PHI.md`](PHI.md) §2,
 2. **Build a config-baked image** (`FROM messagefoundry:postgres; COPY config /config`, root-owned files)
    and push it to your private registry. Base it on the `runtime-postgres` variant
    ([`docker/README.md`](../docker/README.md), "Image variants"): the slim default carries no `asyncpg`,
-   so the Postgres store cannot open on it. Bake the syslog CA and CRL and the store CRL the
-   manifest names under `/config/pki/` into the same image, then read the overlay note under
-   *Residuals / gotchas* in [`docker/README.md`](../docker/README.md#residuals--gotchas).
+   so the Postgres store cannot open on it. Do not bake the syslog CA and CRL or the store CRL
+   into the image: a baked file sits on the container's overlay root, which the path check refuses
+   for these anchors at `enforce` (BACKLOG #8509). Put them in a `mefor-pki` Secret and mount it at
+   `/config/pki/`, as the manifest's commented `pki` volume shows, then read the overlay note
+   under *Residuals / gotchas* in [`docker/README.md`](../docker/README.md#residuals--gotchas).
 3. **Create the Secret** ([`docker/k8s/secret.example.yaml`](../docker/k8s/secret.example.yaml)) with
    `store-encryption-key`, `store-password`, `tls-revocation-attested`, and the API TLS cert/key (and
    optional `api-tls-key-password`). Load the store key and the passwords with `--from-file`, never
