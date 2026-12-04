@@ -27,6 +27,7 @@ from __future__ import annotations
 import math
 import random
 import re
+import statistics
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -424,9 +425,9 @@ _WINDOW_BUDGET = 40
 
 #: The absolute ceiling on one window's thread CPU, in seconds, held BESIDE :data:`_WINDOW_BUDGET`
 #: so a slowdown that hits both arms, which the relative bound moves with, still has a line (BACKLOG
-#: #4899). **It is asserted on the LEAST seconds per call over at least three passes**
+#: #4899). **It is asserted on the LEAST seconds per call over at least five passes**
 #: (``_Reading.top_least``), as the earlier wall-clock form of the window test asserted the same
-#: 0.5 s on the best of three wall-clock calls. The relative bound keeps the mean over the passes.
+#: 0.5 s on the best of three wall-clock calls. The relative bound reads the median pass ratio.
 #:
 #: The newest hosted readings when this was written are of ``[json-deep]`` in CI run 46955964551
 #: (head 702d13f), from the junit property ``top_cpu_seconds``. **They are MEANS over the passes,
@@ -492,16 +493,22 @@ def _yardstick() -> int:
 
 @dataclass(frozen=True)
 class _Reading:
-    """One cost reading: ``ratio`` is ``top`` over ``bottom``, each the mean CPU seconds per call
-    over the passes, ``top_least`` is the least ``top`` seconds per call any one pass read, and
-    each span is how many calls of that arm one pass ran in a row."""
+    """One cost reading: ``pass_ratios`` holds each pass's ``top`` seconds per call over its
+    ``bottom`` seconds per call, and :attr:`ratio` is their median; ``top`` and ``bottom`` are each
+    arm's mean CPU seconds per call over the passes, ``top_least`` is the least ``top`` seconds per
+    call any one pass read, and each span is how many calls of that arm one pass ran in a row."""
 
-    ratio: float
     top: float
     top_least: float
     bottom: float
     top_span: int
     bottom_span: int
+    pass_ratios: tuple[float, ...]
+
+    @property
+    def ratio(self) -> float:
+        """The median pass ratio, the figure the bounds are drawn on."""
+        return statistics.median(self.pass_ratios)
 
 
 #: The least time one arm's run in a pass is sized to take: about six ticks of the Windows thread
@@ -510,6 +517,10 @@ class _Reading:
 #: is charged a whole tick or none, and over a window of such runs that read cheap shapes off by up
 #: to about 2x (BACKLOG #4899).
 _RUN_SECONDS = 0.1
+
+#: How many passes a shape arm reads at least: five, so the median pass ratio
+#: (:func:`_cpu_ratio`) holds against a burst that lands on up to two of them.
+_MIN_PASSES = 5
 
 
 def _calls_per_run(work: Callable[[], object]) -> tuple[int, float]:
@@ -537,6 +548,7 @@ def _cpu_ratio(
     top_span: int,
     bottom_span: int,
     min_passes: int,
+    clock: Callable[[], float] = time.thread_time,
 ) -> _Reading:
     """``top``'s CPU time per call over ``bottom``'s, both sampled in every pass on this thread's
     clock (:func:`tests._cpu_clock.lockstep_thread_cpu` says how), each arm its span of calls a
@@ -549,43 +561,70 @@ def _cpu_ratio(
     of that set-up did not reproduce it. The host's time away is charged to neither arm here, and
     the callers size the spans so each pass gives both arms about the same stretch of time, so a
     stretch of load lifts both. That is the design; the readings in the tests' docstrings are what
-    it measured, not a guarantee."""
-    least: dict[str, float] = {}
+    it measured, not a guarantee.
+
+    **The ratio is the MEDIAN over the passes of each pass's own ratio, not the ratio of the two
+    means.** A burst shorter than a pass still lands on one arm only. On a Windows VM the thread
+    clock is charged by the tick, and time the host takes away while this thread holds the CPU can
+    be charged to it: a windows-2025 run (47175028020) read a mean of 0.375 s a call for a large
+    arm whose least pass read 0.109 s, beside a small arm that read 8 times less in every pass, and
+    that one arm's burst made a linear shape read 26.2x against the line of 24. A pass ratio pairs
+    two runs that sit next to each other in time, and the median sets aside a burst on fewer than
+    half the passes. A slowdown in every pass still moves it, as it moved the means.
+    :func:`test_a_burst_on_a_few_passes_does_not_move_the_ratio` reads that run's figures."""
+    runs: dict[str, list[float]] = {}
     per_call = lockstep_thread_cpu(
         {"top": top, "bottom": bottom},
         spans={"top": top_span, "bottom": bottom_span},
         min_passes=min_passes,
-        least=least,
+        clock=clock,
+        runs=runs,
     )
-    top_cpu, bottom_cpu = per_call["top"], per_call["bottom"]
+    # A run shorter than a clock tick can read 0; such a pass reads as unbounded growth.
+    pass_ratios = tuple(
+        high / low if low > 0 else math.inf
+        for high, low in zip(runs["top"], runs["bottom"], strict=True)
+    )
     return _Reading(
-        ratio=top_cpu / bottom_cpu,
-        top=top_cpu,
-        top_least=least["top"],
-        bottom=bottom_cpu,
+        top=per_call["top"],
+        top_least=min(runs["top"]),
+        bottom=per_call["bottom"],
         top_span=top_span,
         bottom_span=bottom_span,
+        pass_ratios=pass_ratios,
     )
 
 
 def _growth(
-    redactor: Callable[[str], object], shape: tuple[str, str], *, min_passes: int = 3
+    redactor: Callable[[str], object], shape: tuple[str, str], *, min_passes: int = _MIN_PASSES
 ) -> _Reading:
     """``redactor``'s cost on 64 KiB of ``shape`` over its cost on 8 KiB. A pass runs the small
-    input eight times as often as the large one, the same work for a linear redactor."""
+    input at least eight times as often as the large one, the same work for a linear redactor, and
+    more where that is still short of a :data:`_RUN_SECONDS` run. **That keeps the small run long
+    where growth is superlinear**: at eight to one, a subject that grows 30x for 8x the input ran
+    its small input for about two ticks of the Windows clock, and its pass ratios read only 24 or
+    32, one of them on the line itself."""
     small, large = _hostile(shape, 8 * 1024), _hostile(shape, 64 * 1024)
-    calls, _ = _calls_per_run(lambda: redactor(large))
+
+    def on_large() -> object:
+        return redactor(large)
+
+    def on_small() -> object:
+        return redactor(small)
+
+    calls, _ = _calls_per_run(on_large)
+    small_calls, _ = _calls_per_run(on_small)
     return _cpu_ratio(
-        lambda: redactor(large),
-        lambda: redactor(small),
+        on_large,
+        on_small,
         top_span=calls,
-        bottom_span=8 * calls,
+        bottom_span=max(8 * calls, small_calls),
         min_passes=min_passes,
     )
 
 
 def _window_cost(
-    redactor: Callable[[str], object], shape: tuple[str, str], *, min_passes: int = 3
+    redactor: Callable[[str], object], shape: tuple[str, str], *, min_passes: int = _MIN_PASSES
 ) -> _Reading:
     """``redactor``'s cost on one window of ``shape``, in :func:`_yardstick` walks. Each arm's
     least wall time per call (:func:`_calls_per_run`) sets the spans, so that both arms take about
@@ -614,7 +653,7 @@ def _record(
     what it read, pass or fail, and which arm moved. The names and ``margin`` follow
     ``_record_reading`` in ``tests/test_redaction.py``: ``margin`` is how many times the reading
     clears ``line``, and ``over`` marks a control held over its line. Each arm's CPU seconds per
-    call (a mean) and its span are added, and the top arm's least pass."""
+    call (a mean) and its span are added, the top arm's least pass, and every pass's ratio."""
     above, below = (reading.ratio, line) if over else (line, reading.ratio)
     record_property("reading", reading.ratio)
     record_property("line", line)
@@ -626,6 +665,7 @@ def _record(
     record_property("bottom_cpu_seconds", reading.bottom)
     record_property("top_span", reading.top_span)
     record_property("bottom_span", reading.bottom_span)
+    record_property("pass_ratios", ",".join(f"{ratio:.2f}" for ratio in reading.pass_ratios))
 
 
 #: The step of :func:`_with_a_quadratic_pass`'s prefixes, in characters.
@@ -665,7 +705,12 @@ def test_each_pass_grows_linearly_in_its_input(
     turn on the wall clock, read over 24 on 22 of 178 readings, up to 102x. This form read at most
     13.1. A draft of it whose runs were not sized to :data:`_RUN_SECONDS` read at most 14.8 over
     256 readings, where the old form read over 24 on 45. The reading goes into this test's junit
-    properties on every run, pass or fail, so a hosted leg records what it read."""
+    properties on every run, pass or fail, so a hosted leg records what it read.
+
+    **Those readings were of the ratio of the two arms' means.** That form read a linear shape at
+    26.2x on windows-2025 (run 47175028020), where one arm's burst lifted its mean alone, so the
+    reading is now the median pass ratio, over :data:`_MIN_PASSES` passes; :func:`_cpu_ratio`
+    says why."""
     reading = _growth(redact, shape)
     _record(record_property, reading, _MAX_GROWTH, over=False, unit="growth_8x")
     assert reading.ratio < _MAX_GROWTH, f"{reading.ratio:.1f}x for 8x the input on {shape!r}"
@@ -677,10 +722,10 @@ def test_the_growth_check_fails_a_quadratic_pass(
 ) -> None:
     """Control: the growth check above must fail :func:`_with_a_quadratic_pass`, or its passes
     prove nothing. It asserts exactly the negation of that test's pass condition, on the same
-    instrument, at ``min_passes=1`` rather than 3, because one run of this subject's large input is
-    about a second of CPU. The floor can still add a pass: eight small calls can fall short of it.
-    In the runs the growth test's docstring describes it read 48x to 65x, and 50x to 71x under the
-    unsized draft."""
+    instrument, at ``min_passes=1`` rather than :data:`_MIN_PASSES`, because one run of this
+    subject's large input is about a second of CPU. The floor can still add a pass: eight small
+    calls can fall short of it. In the runs the growth test's docstring describes it read 48x to
+    65x, and 50x to 71x under the unsized draft."""
     reading = _growth(_with_a_quadratic_pass, _YARDSTICK_SHAPE, min_passes=1)
     _record(record_property, reading, _MAX_GROWTH, over=True, unit="growth_8x")
     assert reading.ratio >= _MAX_GROWTH, (
@@ -714,8 +759,8 @@ def test_a_full_window_of_hostile_structure_stays_affordable(
     and a smaller step with the stray-closer walk (BACKLOG #5814).
 
     **The window must also cost less than :data:`_WINDOW_CPU_CEILING_SECONDS` of thread CPU on its
-    least pass**, of at least three: an absolute line beside the relative one, so neither bound is
-    dropped. The walks above are a ratio of means over the same passes. The newest hosted readings
+    least pass**, of at least five: an absolute line beside the relative one, so neither bound is
+    dropped. The walks above are the median pass ratio over the same passes. The newest hosted readings
     of ``[json-deep]`` in this test when this was written are means too: 0.328 s on windows-2025,
     0.173 s on ubuntu-latest and 0.219 s on windows-2022. The constant's comment gives their run,
     the growth arm's readings beside them, and what the clock's tick can hide. The junit file
@@ -780,9 +825,9 @@ def test_the_window_cpu_ceiling_fails_a_subject_over_it(
 ) -> None:
     """Control: the thread-CPU ceiling in the window test must fail a subject that spends more than
     it, or that half of the test proves nothing. It asserts exactly the negation of that half, on
-    the same reading, ``top_least`` from :func:`_window_cost`, at ``min_passes=1`` rather than 3,
-    because every call of this subject is over the line. So it shows that figure is in absolute
-    seconds and the line can be crossed; :func:`test_a_reading_keeps_its_least_pass_and_its_mean`
+    the same reading, ``top_least`` from :func:`_window_cost`, at ``min_passes=1`` rather than
+    :data:`_MIN_PASSES`, because every call of this subject is over the line. So it shows that
+    figure is in absolute seconds and the line can be crossed; :func:`test_a_reading_keeps_its_least_pass_and_its_mean`
     shows it is the least of several passes. It does not show how :func:`redact`'s own cost sits
     against the line on a given runner; the shape arms record that as ``top_least_cpu_seconds``."""
     reading = _window_cost(_over_the_ceiling, _YARDSTICK_SHAPE, min_passes=1)
@@ -819,7 +864,53 @@ def test_a_reading_keeps_its_least_pass_and_its_mean() -> None:
     )
     assert 0 < reading.top_least < reading.top / 2, reading
     assert 0.1 <= reading.bottom < reading.top, reading
-    assert reading.ratio == reading.top / reading.bottom, reading
+    assert len(reading.pass_ratios) == 3, reading
+
+
+def _charging(now: list[float], *costs: float) -> Callable[[], None]:
+    """An arm whose calls move the stand-in clock ``now[0]`` by ``costs``, one a call, in turn."""
+    left = iter(costs)
+
+    def work() -> None:
+        now[0] += next(left)
+
+    return work
+
+
+def _stand_in_reading(top: list[float], bottom: list[float], *, bottom_span: int) -> _Reading:
+    """:func:`_cpu_ratio` on a stand-in clock, one top call a pass charged ``top`` in turn and
+    ``bottom_span`` bottom calls a pass, each charged its pass's ``bottom`` over the span."""
+    now = [0.0]
+    return _cpu_ratio(
+        _charging(now, *top),
+        _charging(now, *(cost / bottom_span for cost in bottom for _ in range(bottom_span))),
+        top_span=1,
+        bottom_span=bottom_span,
+        min_passes=len(top),
+        clock=lambda: now[0],
+    )
+
+
+def test_a_burst_on_a_few_passes_does_not_move_the_ratio() -> None:
+    """The figures of the windows-2025 reading :func:`_cpu_ratio` describes, on a stand-in clock:
+    a large call whose least pass cost 0.109 s and whose mean was 0.375 s, beside eight small calls
+    that cost 0.1146 s together in every pass, with the whole excess put on one pass of three. As a
+    ratio of means that reads 26.2x, over the line of 24, for a shape that reads 7.6x in every quiet
+    pass; the median pass ratio reads 7.6x. The same burst on two of five passes leaves the median
+    there too. On three of five, a majority, it reads over the line, so the median does not hide a
+    cost that lasts, and that is also why a shape arm runs five passes rather than three."""
+    quiet, small = 0.109, 0.1146
+    burst = 3 * 0.375 - 2 * quiet
+    linear = 8 * quiet / small
+    assert linear < _MAX_GROWTH
+    run = _stand_in_reading([quiet, burst, quiet], [small] * 3, bottom_span=8)
+    assert run.top / run.bottom == pytest.approx(26.2, abs=0.05), run
+    assert run.ratio == pytest.approx(linear), run
+    two_of_five = _stand_in_reading([quiet, burst, quiet, burst, quiet], [small] * 5, bottom_span=8)
+    assert two_of_five.top / two_of_five.bottom > _MAX_GROWTH, two_of_five
+    assert two_of_five.ratio == pytest.approx(linear), two_of_five
+    lasting = _stand_in_reading([quiet, burst, burst, quiet, burst], [small] * 5, bottom_span=8)
+    assert lasting.ratio > _MAX_GROWTH, lasting
 
 
 def _ticking_clock() -> Callable[[], float]:
@@ -863,34 +954,24 @@ def test_the_lockstep_sampler_samples_to_its_floor_past_min_passes() -> None:
     assert len(calls) == 5, len(calls)
 
 
-def test_the_lockstep_sampler_hands_back_its_least_pass() -> None:
-    """``least`` is each arm's cheapest run over its own span, not the mean, and asking for it
-    leaves the means as they were. ``two`` runs two calls a pass and is charged 8, 2 and 5 seconds
-    a run; ``one`` runs one and is charged 9, 12 and 6."""
+def test_the_lockstep_sampler_hands_back_every_pass() -> None:
+    """``runs`` is each arm's seconds per call in every pass, in pass order, its least pass among
+    them, and asking for it leaves the means as they were. ``two`` runs two calls a pass and is
+    charged 8, 2 and 5 seconds a run; ``one`` runs one and is charged 9, 12 and 6."""
 
-    def sample(least: dict[str, float] | None) -> dict[str, float]:
-        now = 0.0
-
-        def arm(*costs: float) -> Callable[[], None]:
-            left = iter(costs)
-
-            def work() -> None:
-                nonlocal now
-                now += next(left)
-
-            return work
-
+    def sample(runs: dict[str, list[float]] | None) -> dict[str, float]:
+        now = [0.0]
         return lockstep_thread_cpu(
-            {"two": arm(4, 4, 1, 1, 2, 3), "one": arm(9, 12, 6)},
+            {"two": _charging(now, 4, 4, 1, 1, 2, 3), "one": _charging(now, 9, 12, 6)},
             spans={"two": 2},
             min_passes=3,
-            clock=lambda: now,
-            least=least,
+            clock=lambda: now[0],
+            runs=runs,
         )
 
-    least: dict[str, float] = {}
-    assert sample(least) == sample(None) == {"two": 2.5, "one": 9.0}
-    assert least == {"two": 1.0, "one": 6.0}
+    runs: dict[str, list[float]] = {}
+    assert sample(runs) == sample(None) == {"two": 2.5, "one": 9.0}
+    assert runs == {"two": [4.0, 1.0, 2.5], "one": [9.0, 12.0, 6.0]}
 
 
 def test_the_lockstep_sampler_refuses_rather_than_spin() -> None:
