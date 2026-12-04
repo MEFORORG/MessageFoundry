@@ -5,7 +5,9 @@
   marker was relabelled `rollback-failed` and the refusal called it a second name for it. The file
   at `--to` is the copy itself, so the staged store is now unspared, as it is where that test
   answers. Where a failed restore's own failure handling raised before its rollback ran, a placed
-  store the later rollback could not remove now rides on that failure as a note, as the refusal
-  names it, rather than going unreported. The restore staging lifecycle moved out of the
+  store the later rollback could not remove is now attached to that failure as an exception note,
+  worded as the refusal names it, for a caller that reads notes. No CLI output prints that note:
+  the operator's signal for a store left at `--to` remains the existing WARNING log line that names
+  the partially restored store it could not remove. The restore staging lifecycle moved out of the
   `mefor-restore-*` row of [PHI.md](../docs/PHI.md) §2 into its own §3 subsection. (`BACKLOG
   #5617`)
