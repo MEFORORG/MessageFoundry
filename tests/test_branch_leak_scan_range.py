@@ -15,18 +15,68 @@ out what to scan, never the scanner's detectors.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _bash_resolver import probe_env, require_bash
 
+from tests._proc_tree import kill_all, tree_of
 from tests._workflow_contexts import jobs_of, load_workflow
 
 _REPO = Path(__file__).resolve().parents[1]
+
+#: Every subprocess here is bounded work, and its timeout is a hang guard, not an assertion. A
+#: Windows tooling leg stalled three workers for about 112 s at once, which put a one-line
+#: ``git init`` past the old 60 s guard. The guard sits above that stall; after it fires, the
+#: call's live process tree is killed and the wait for its pipes is short. Both sit under the
+#: module's per-test timeout, so a real hang fails its own row by name rather than the worker.
+#: The margin over the one measured stall is about 38 s; a longer stall still fails the row.
+_CALL_TIMEOUT_S = 150
+_KILL_WAIT_S = 10
+pytestmark = pytest.mark.timeout(300)
+
+
+def _run_bounded(
+    args: list[str],
+    *,
+    check: bool = False,
+    input: str | bytes | None = None,
+    text: bool = False,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    """``subprocess.run`` with output captured, whose timeout kills the process tree.
+
+    On Windows ``subprocess.run`` kills only the direct child after a timeout and then waits,
+    unbounded, for its pipes, which a grandchild or a stalled kill can hold open. The tree is
+    read while the direct child lives; a grandchild already orphaned is not reached, and the
+    short pipe wait still bounds the call."""
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE if input is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=text,
+        cwd=cwd,
+        env=env,
+    )
+    try:
+        out, err = proc.communicate(input, timeout=_CALL_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        kill_all(tree_of(proc.pid))
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            exc.stdout, exc.stderr = proc.communicate(timeout=_KILL_WAIT_S)
+        raise
+    if check and proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, args, out, err)
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
 
 _WORKFLOW = "branch-leak-scan.yml"
 _STEP = "Scan the pushed tree and every pushed commit for forbidden content"
@@ -95,9 +145,7 @@ def _body(name: str = _STEP) -> str:
 
 
 def _git(repo: Path, *args: str) -> str:
-    out = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, timeout=60
-    )
+    out = _run_bounded(["git", "-C", str(repo), *args], text=True, check=True)
     return out.stdout.strip()
 
 
@@ -168,9 +216,7 @@ def _run_steps(
     env = probe_env(Path(bash), dict(os.environ))
     prefix = stub_dir.as_posix()
     if fail_revlist is not None:
-        real_git = subprocess.run(
-            [bash, "-c", "command -v git"], capture_output=True, text=True, timeout=60, env=env
-        ).stdout.strip()
+        real_git = _run_bounded([bash, "-c", "command -v git"], text=True, env=env).stdout.strip()
         assert real_git, "no git on the bash PATH"
         shim_dir = tmp_path / "gitshim"
         shim_dir.mkdir(exist_ok=True)
@@ -191,15 +237,11 @@ def _run_steps(
     )
     env.update(extra_env or {})
     if fail_revlist is not None:
-        which_git = subprocess.run(
-            [bash, "-c", "command -v git"], capture_output=True, text=True, timeout=60, env=env
-        ).stdout.strip()
+        which_git = _run_bounded([bash, "-c", "command -v git"], text=True, env=env).stdout.strip()
         assert "gitshim" in which_git.replace("\\", "/"), f"the git shim lost to {which_git!r}"
     # The stub must WIN, not merely be first on PATH: Git for Windows' bash can reorder PATH, and a
     # real python here would run a real scanner against nothing (BACKLOG #1216).
-    which = subprocess.run(
-        [bash, "-c", "command -v python"], capture_output=True, text=True, timeout=60, env=env
-    ).stdout.strip()
+    which = _run_bounded([bash, "-c", "command -v python"], text=True, env=env).stdout.strip()
     assert stub_dir.name in which.replace("\\", "/"), f"the python stub lost to {which!r}"
     rcs: list[int] = []
     out = ""
@@ -207,14 +249,7 @@ def _run_steps(
         script = tmp_path / f"step{i}.sh"
         body = _body(name)
         script.write_text(transform(body) if transform else body, encoding="utf-8", newline="\n")
-        proc = subprocess.run(
-            [bash, "-e", script.as_posix()],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            env=env,
-        )
+        proc = _run_bounded([bash, "-e", script.as_posix()], cwd=repo, text=True, env=env)
         rcs.append(proc.returncode)
         out += proc.stdout + proc.stderr
         if i == 0 and between is not None:
@@ -623,12 +658,8 @@ def test_an_unsafe_path_is_refused_and_the_walk_goes_on(
 
 def _plumb(repo: Path, *args: str, stdin: str) -> str:
     # Bytes, not text: text mode on Windows writes CRLF, and each name would gain a CR.
-    out = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        input=stdin.encode("utf-8"),
-        capture_output=True,
-        check=True,
-        timeout=60,
+    out = _run_bounded(
+        ["git", "-C", str(repo), *args], input=stdin.encode("utf-8"), check=True
     ).stdout
     return out.decode("utf-8").strip()
 
