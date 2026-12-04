@@ -47,6 +47,7 @@ from messagefoundry.config.wiring import (
     handler_item_fault,
     handler_result_items,
     send_text,
+    validate_state_value,
 )
 from messagefoundry.parsing import (
     HL7PeekError,
@@ -614,7 +615,8 @@ def transform_one(
         raw = _handler_body(raw, content_type)  # also the body the sandbox child rebuilds from
         payload = _payload(raw, content_type)
     raw_result: HandlerResult
-    if sandbox is not None and sandbox.mode is not SandboxMode.OFF:
+    in_process = sandbox is None or sandbox.mode is SandboxMode.OFF
+    if not in_process:
         raw_result = cast(
             "HandlerResult",
             run_sandboxed(
@@ -635,6 +637,14 @@ def transform_one(
     # Every Send encoded first, whatever its target, as the sandbox worker does (wiring.send_text).
     # Only a Send and a SetMeta are made exact text here; a SetState keeps a str subclass.
     sends = [exact_send(send) for send in sends]
+    if in_process:
+        # Each SetState value again, after the Send encodes, in the sandbox worker's order: the
+        # Handler can have deepened or changed a list or dict value after building the SetState,
+        # and this is the last point before the store encodes it. Under a sandbox the worker ran
+        # the same check, and the SetState here was rebuilt from the frame, validated by its own
+        # constructor, so it is not repeated.
+        for op in ops:
+            validate_state_value(op.value)
     meta = [exact_set_meta(m) for m in meta]
     # Cap the handler's metadata contribution (ADR 0081): a runaway bag would bloat the encrypted
     # column. Over-cap is a transform-time code error → the transform worker dead-letters the row.
