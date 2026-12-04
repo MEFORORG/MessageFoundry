@@ -6494,11 +6494,13 @@ def _restore_blocking(
                         on_placed=_placed,
                     )
                 except BaseException:
-                    if copying and published:
-                        # The file at --to is the copy this placement created, never a second
-                        # name for the staged store, whatever a same-file test that cannot answer
-                        # would keep it as; its marker went before the copy.
-                        spared_item = None
+                    if published:
+                        # How the store was placed is known, so no same-file test decides it: a
+                        # volume can answer one wrongly, or not at all. A copy is never a second
+                        # name for the staged store, and its marker went before the copy; a link
+                        # is one, so the staged name stays spared under the marker written for it.
+                        if copying:
+                            spared_item = None
                     elif not (
                         _still_there(dest_store_path) and _names_same_file(snap, dest_store_path)
                     ):

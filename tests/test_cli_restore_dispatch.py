@@ -3644,9 +3644,10 @@ def test_a_failed_copy_placement_never_labels_its_staged_store_a_second_name(
 ) -> None:
     # A copy placement makes the file at --to a new file, never a second name for the staged
     # store. Where the placement raises after the copy landed and the same-file test cannot answer,
-    # the staged store used to stay spared as a name for the placed store, and once the rollback
-    # could not remove that store it was relabelled `rollback-failed`, a second name for it. It is
-    # the copy's source, so it is unspared, and the file at --to keeps the whole store.
+    # the staged store used to stay spared as a name for the placed store, and once neither the
+    # rollback nor the staged name's own unlink could remove them it was relabelled
+    # `rollback-failed`, a second name for it. It is the copy's source, so it is unspared, and the
+    # file at --to keeps the whole store.
     from messagefoundry.store import store as store_mod
 
     archive, toml = _make_archive(tmp_path, key_b64, capsys)
@@ -3671,16 +3672,58 @@ def test_a_failed_copy_placement_never_labels_its_staged_store_a_second_name(
     (refusal,) = [line for line in _refusal(capsys).splitlines() if line.startswith("error:")]
     assert "a second name for the placed store" not in refusal, refusal
     assert f"partially restored store at {dest} could not be removed" in refusal, refusal
+    assert "extracted_store.db" not in refusal, refusal
     (leftover,) = dest.parent.glob("mefor-restore-*")
     assert not (leftover / "extracted_store.db.mefor-spared").exists()
+    # Unspared, so the teardown empties the copy's source like any other staged file.
+    assert (leftover / "extracted_store.db").stat().st_size == 0
     assert asyncio.run(_read_back(dest, key_b64)) == (1, _RAW_BODY)
+    shutil.rmtree(leftover)
+
+
+def test_a_failed_link_placement_keeps_its_staged_name_spared_whatever_samefile_says(
+    tmp_path, key_b64, capsys
+) -> None:
+    # A link placement makes the staged store a second name for the file at --to. Where the
+    # placement raised after the link landed, the same-file test used to decide whether to keep
+    # it spared, and a volume that answers it wrongly unspared a live name for the placed store:
+    # with the rollback unable to remove --to, the teardown's fail-safe then truncated the store
+    # at --to through it on a volume that hard-links and reports one link. The link is known to
+    # have landed, so the staged name stays spared and the store at --to stays whole.
+    from messagefoundry.store import store as store_mod
+
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+    real_samefile = os.path.samefile
+
+    def wrong(one: Any, other: Any) -> bool:
+        if _is_staged_store(Path(one)) or _is_staged_store(Path(other)):
+            return False
+        return real_samefile(one, other)
+
+    def fails(path: Path, *, dir_grants: object) -> None:
+        raise OSError(5, "synthetic failure after the link")
+
+    with pytest.MonkeyPatch.context() as mp:
+        _restore_staging_that_cannot_be_removed(mp)
+        _hold(mp, lambda p: _is_staged_store(p) or p == dest)
+        mp.setattr(os.path, "samefile", wrong)
+        mp.setattr(store_mod, "_secure_store_file", fails)
+        mp.setattr(dr_backup, "_truncate_unfollowed", _truncate_ignoring_links)
+        assert main(["restore", archive, "--to", str(dest), "--service-config", toml]) == 1
+    (refusal,) = [line for line in _refusal(capsys).splitlines() if line.startswith("error:")]
+    assert "extracted_store.db (a second name for the placed store" in refusal, refusal
+    assert asyncio.run(_read_back(dest, key_b64)) == (1, _RAW_BODY)
+    (leftover,) = dest.parent.glob("mefor-restore-*")
+    assert (leftover / "extracted_store.db.mefor-spared").read_bytes() == b"rollback-failed"
     shutil.rmtree(leftover)
 
 
 def test_a_rollback_left_to_the_outer_finally_still_names_a_store_it_left(tmp_path, capsys) -> None:
     # Where the failure handler raised before its own rollback, the outer `finally` runs it, and
-    # used to drop what it returned: a placed store it could not remove went unreported, though a
-    # retry refuses to overwrite it. It is noted on the failure, as the handler's refusal names it.
+    # used to drop what it returned: a placed store it could not remove, which a retry refuses to
+    # overwrite, was logged at WARNING but recorded nowhere on the failure. It is now noted there,
+    # as the handler notes it on a failure it does not turn into a refusal.
     archive, _toml = _make_archive(tmp_path, None, capsys)
     dest = tmp_path / "restored" / "msg.db"
     real_spare_of = dr_backup._spare_of
