@@ -164,10 +164,12 @@ async def test_the_unbind_at_a_start_into_a_dead_log_retries_a_held_out_stop(
         await runner.stop()
 
 
-async def test_a_dr_release_unbinds_the_rest_past_a_held_out_stop_that_keeps_failing(
+async def test_a_dr_release_retries_a_held_out_stop_and_stops_at_its_failure(
     store: MessageStore, tmp_path: Path
 ) -> None:
-    """Finding 3: the release raised at the held-out inbound and left every later one bound."""
+    """Finding 3, as the Lander's hold narrowed it: the release retries a held-out stop, and a
+    stop that fails ends it there, as on main, so a box that stays active keeps the later
+    inbounds bound rather than refuse all intake."""
     runner = _runner(store, tmp_path, "IA", "IB")
     stuck = await _start_with_held_out(runner, "IA")
     assert runner.inbound_running("IB")
@@ -175,10 +177,33 @@ async def test_a_dr_release_unbinds_the_rest_past_a_held_out_stop_that_keeps_fai
         with pytest.raises(OSError, match="port release failed"):
             await runner.park_intake(Priority.CRITICAL)
         assert stuck.calls >= 2  # the held-out stop was retried
-        assert not runner.inbound_running("IB")  # and the release went on past it
+        assert runner.inbound_running("IB")  # and the release stopped at its failure
     finally:
         stuck.fail = False
         await runner.stop()
+
+
+async def test_a_failed_per_connection_stop_is_recorded_failed_through_a_reload(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Lander hold item 1: a held-out inbound read as stopped with no record or alert, and a
+    reload skipped it silently."""
+    runner = _runner(store, tmp_path, "IB")
+    await runner.start()
+    real = runner._sources["IB"]
+    stuck = _FailingSource()
+    runner._sources["IB"] = stuck  # type: ignore[assignment]
+    try:
+        with pytest.raises(OSError, match="port release failed"):
+            await runner.stop_inbound("IB")
+        assert runner.inbound_failed("IB") is not None
+        await runner.reload()
+        assert not runner.inbound_running("IB")
+        assert runner.inbound_failed("IB") is not None  # it still shows, after the reload
+    finally:
+        stuck.fail = False
+        await runner.stop()
+        await real.stop()
 
 
 async def test_a_start_over_a_held_out_inbound_is_a_wiring_error(

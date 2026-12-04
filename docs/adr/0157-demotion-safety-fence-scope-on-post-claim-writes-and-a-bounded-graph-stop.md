@@ -1563,13 +1563,20 @@ next `stop()` settles them.
 failed-start unwind holds out a failing stop the same way, so the rest of what the start built is
 released, and logs it; the start failure is raised.
 
-**Every other stop path holds a failing stop out too, and none forgets one (N5).** A
+**The per-connection, halt and release stop paths hold a failing stop out too (N5).** A
 per-connection stop or restart whose stop fails holds that inbound out and re-raises the stop's
-own error. The #122 log-write halt, and the unbind at a start into an unwritable log, retry the
-stop of a held-out inbound with the rest. A DR release (`park_intake`) stops the held-out inbounds
-it parks along with the running ones, goes on past a stop that fails, and raises the first
-failure once every park is written. A start of a held-out inbound raises `InboundHeldOutError`,
-a `WiringError`, so the control route answers it with an audited 409. On a single node, a failed
+own error. It is recorded failed with its `connection_stopped` alert, once while the record
+stands, and a reload, which does not bind over it, keeps that record; a stop cut by a cancel is
+held out with no record until a reload, or a reload's rollback, records it. The #122 log-write
+halt, and the unbind at a start into an unwritable log, retry the stop of a held-out inbound with
+the rest. A DR release (`park_intake`) stops the held-out inbounds it parks along with the running
+ones and, as before, ends at the first stop that fails, with the parks written; a box that stays
+active keeps its later inbounds bound. A reload that fails or is cancelled does not rebind a
+held-out inbound in its rollback, so that inbound stays down until a retried stop of it succeeds,
+through a stop or a restart of that inbound; a restart then binds it. **The DEMOTE teardown still
+forgets one:** `_stop_sources_demote` logs a stop that fails and the teardown then clears the
+sources, so a re-promotion can bind over a listener whose demotion stop failed. A start of a
+held-out inbound raises `InboundHeldOutError`, a `WiringError`, so the control route answers it with an audited 409. On a single node, a failed
 first load whose unwind held a source out keeps that runner in the engine's reach: the next first
 load adopts its held-out sources before it starts, and `Engine.stop()` retries whatever is left.
 

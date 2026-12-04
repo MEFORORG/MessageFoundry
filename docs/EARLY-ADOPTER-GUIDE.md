@@ -894,6 +894,7 @@ for a clean drain. Always **drain → stop → back up → change → restart
 | **Full disk / `storage_threshold`** | Free space / tighten `[retention]` / VACUUM → confirm `/status` disk-free recovers. |
 | **Crash / unexpected restart** | Startup auto-recovers in-flight rows → verify `/health`, the "wiring started" banner, and that backlog drains. A `[dr]` box that was activated comes back passive, binds no listener, delivers nothing and raises the critical `dr_restarted_passive` alert with an ERROR log line; it never re-activates itself, so once the operator has confirmed the primary is not serving, the operator re-runs `POST /dr/activate`, or runs a successful `POST /dr/release` to record that it stays passive (BACKLOG #5965). |
 | **Planned maintenance** | Drain-and-stop (graceful), perform the change, restart, verify. |
+| **An inbound reads failed after its stop failed** ("held out") | Its listener may still be live, so the engine does not bind a second one over it: a reload, a DR release and a reload that fails or is cancelled and rolls back all leave it down, recorded failed with a `connection_stopped` alert. A per-connection stop of that inbound retries the stop; a restart retries it and binds the inbound once the stop succeeds (BACKLOG #4684). |
 
 ---
 
