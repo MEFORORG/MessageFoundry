@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
+import types
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from messagefoundry.config import wiring as wiring_module
 from messagefoundry.config.models import ConnectorType, Validation
 from messagefoundry.config.settings import RetentionSettings
 from messagefoundry.config.state import activated as state_activated
@@ -173,19 +176,36 @@ def test_setstate_bounds_each_field_and_the_pair_in_utf16_units() -> None:
         SetState("ns", "\u00e9" * 300, 1)
 
 
-def test_setstate_converts_a_too_deep_value_to_a_wiring_error() -> None:
+def test_setstate_converts_a_too_deep_value_to_a_wiring_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """BACKLOG #4917: ``json.dumps`` raises ``RecursionError`` on a value nested past the
-    interpreter's depth. The Handler sees the documented ``WiringError``, with nothing chained."""
-    deep: list[object] = []
-    node = deep
-    for _ in range(100_000):
-        child: list[object] = []
-        node.append(child)
-        node = child
-    with pytest.raises(WiringError, match="JSON-serializable") as exc:
-        SetState("ns", "k", deep)
+    interpreter's depth. The Handler sees the documented ``WiringError``, with nothing chained and
+    none of json's notes, which can name the value's own keys.
+
+    The serializer raises it here on purpose. Which depth trips it belongs to the interpreter, the
+    platform and the stack, not to this contract: a 100,000-deep list tripped it on 3.14 and did not
+    on the ubuntu 3.15.2 canary, which failed this arm with DID NOT RAISE. The stand-in module is
+    in place only for the SetState call, both as wiring's ``json`` and for an ``import json``."""
+    # The text 3.14.7's json raises, measured; its notes name each container on the way down, and
+    # a dict's name its keys.
+    refusal = RecursionError("Stack overflow (used 2912 kB) while encoding a JSON object")
+    refusal.add_note("when serializing dict item 'MRN-4917'")
+
+    def _too_deep(value: object, *args: object, **kwargs: object) -> str:
+        raise refusal
+
+    stand_in = types.ModuleType("json")
+    stand_in.dumps = _too_deep  # type: ignore[attr-defined]
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "json", stand_in)
+        patch.setattr(wiring_module, "json", stand_in)
+        with pytest.raises(WiringError, match="JSON-serializable .* while encoding a JSON") as exc:
+            SetState("ns", "k", {"MRN-4917": [[]]})
     assert not isinstance(exc.value, StateKeyError)  # a value fault, not a key fault
     assert exc.value.__cause__ is None and exc.value.__context__ is None
+    assert "MRN-4917" not in str(exc.value), exc.value
+    assert not getattr(exc.value, "__notes__", None), exc.value.__notes__
 
 
 # --- write side: applied in the handoff transaction --------------------------
