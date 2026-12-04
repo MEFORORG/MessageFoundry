@@ -379,12 +379,14 @@ async def test_a_cancel_during_the_crl_runner_first_wait_propagates_as_on_main(
         await asyncio.gather(pass_task, return_exceptions=True)
 
 
-async def test_a_cancel_of_engine_stop_during_the_crl_first_wait_leaves_as_on_main(
+async def test_a_cancel_of_engine_stop_during_the_crl_first_wait_still_closes_the_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """As on main, the CRL stop comes before engine.stop()'s guarded teardown, so a cancel there
-    leaves engine.stop() at once and the store is not closed (measured on main 72ac872c9cd). This
-    pins main's behaviour, which this PR keeps; it is not a property to preserve."""
+    """The CRL stop cancels its pass and passes the cancel on, as on main. engine.stop() holds that
+    cancel, closes the store, then raises it: every stop step is guarded (BACKLOG #8190). Before
+    that, a cancel here left engine.stop() at once with the store still open. With a registry
+    runner wired, which this test has not, it still ends the stop before the graph stop and
+    leaves the store open."""
     eng = await _engine(tmp_path)
     runner = CrlReloadRunner(stop_timeout_seconds=30.0)
     pass_task = asyncio.ensure_future(_hangs())
@@ -407,7 +409,7 @@ async def test_a_cancel_of_engine_stop_during_the_crl_first_wait_leaves_as_on_ma
             await stopping
         await asyncio.sleep(0)
         assert pass_task.cancelled()
-        assert closed == []
+        assert closed == [True]
     finally:
         pass_task.cancel()
         await asyncio.gather(pass_task, return_exceptions=True)

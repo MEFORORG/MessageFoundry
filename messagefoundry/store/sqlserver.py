@@ -13014,17 +13014,63 @@ class SqlServerStore(ServerCipherWalk):
                 raise
 
     async def reschedule_claimed(
-        self, ids: Sequence[str], next_attempt_at: float, now: float | None = None
+        self,
+        ids: Sequence[str],
+        next_attempt_at: float,
+        now: float | None = None,
+        *,
+        error: str | None = None,
     ) -> None:
         """Re-pend never-dispatched INFLIGHT rows with a DURABLE backoff — the pooled T17 head-fault
         path (ADR 0070 fix A; see the base protocol for the full contract). Identical to
         :meth:`release_claimed`'s attempts undo (``attempts=IIF(attempts>0,attempts-1,0)``, status
         inflight→pending, owner/lease cleared) but sets ``next_attempt_at`` to the supplied backoff
         deadline so the faulting head reads **not-due** and the sweep arms an exact timer instead of
-        re-readying it ~4×/s. Guarded ``status='inflight'`` — idempotent. Chunked <=500 ids, one commit."""
+        re-readying it ~4×/s. Guarded ``status='inflight'`` — idempotent. Chunked <=500 ids, one commit.
+        An ``error`` is recorded per re-pended row, as the base contract says (vault BACKLOG #5147)."""
         now = time.time() if now is None else now
         id_list = list(dict.fromkeys(ids))
         if not id_list:
+            return
+        if error is not None:
+            error = safe_text(error)  # PHI chokepoint (#120)
+            async with self._acquire() as conn, self._cursor(conn) as cur:
+                try:
+                    for outbox_id in id_list:
+                        # The match is read from the OUTPUT rowset, never cursor.rowcount, for the
+                        # reason _exec_terminal gives.
+                        await cur.execute(
+                            "UPDATE queue SET status=?, attempts=IIF(attempts > 0, attempts - 1, 0),"
+                            " next_attempt_at=?, last_error=?, updated_at=?, owner=NULL,"
+                            " lease_expires_at=NULL"
+                            " OUTPUT inserted.message_id, inserted.destination_name"
+                            " WHERE id=? AND status=?",
+                            (
+                                OutboxStatus.PENDING.value,
+                                next_attempt_at,
+                                await self._aenc(
+                                    error, aad=cell_aad("queue", "last_error", outbox_id)
+                                ),
+                                now,
+                                outbox_id,
+                                OutboxStatus.INFLIGHT.value,
+                            ),
+                        )
+                        matched = await cur.fetchall()
+                        if not matched:
+                            continue
+                        await self._event(
+                            cur,
+                            matched[0][0],
+                            "failed",
+                            matched[0][1],
+                            f"held, attempt not charged: {error}",
+                            now,
+                        )
+                    await self._commit(conn)
+                except Exception:
+                    await conn.rollback()
+                    raise
             return
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:

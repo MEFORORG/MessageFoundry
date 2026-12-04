@@ -563,7 +563,8 @@ class IntakeRateLimiter(Protocol):
         **Read-only**, as :meth:`check` is.
 
         For a source that can tell a listed peer apart before anything is read, as MLLP's
-        ``tls_client_subjects`` can (BACKLOG #4907): it consults this before the compare and the
+        ``tls_client_subjects`` (BACKLOG #4907) and the HTTP listener's ``mtls_subject`` arm
+        (BACKLOG #6627 item 3) can: it consults this before the compare and the
         global arm only once the compare has refused, so refusals from other addresses can never
         close a listed sender unread.
         """
@@ -2115,6 +2116,28 @@ class DestinationConnector(abc.ABC):
         any delimiter rewrite to the whole envelope, not to the member."""
         return None
 
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """Raise what :meth:`send` would raise for ``payload`` and this message's ``metadata``
+        before it sends a byte, without sending it (vault BACKLOG #2829): usually a permanent
+        :class:`NegativeAckError`, though a family whose :meth:`send` raises something else there
+        raises that, and the delivery worker handles it as it would live, a lane stop included.
+        The delivery stage calls it on a simulate (shadow) outbound, where :meth:`send` never runs,
+        so a payload a live send would refuse is refused in shadow too. An override runs on a
+        worker thread, off the loop's own code, though a check that is one long C call can still
+        hold the loop while it runs; the default runs inline, as the frame check did before the
+        hook.
+
+        The default is :meth:`check_frame`. A connector family overrides it with the refusals its
+        :meth:`send` makes on the payload: an encoding the body cannot take, a body its format
+        refuses, a request built from the message that the send would refuse. It must do no I/O,
+        mint no credential and leave the connector's delivery state as it found it, since nothing
+        is sent. The hop guards are not here: they keep a byte from crossing a refused hop, and
+        shadow sends none, so on a hop a live send would stop for, shadow judges the payload
+        instead. A refusal a live send meets only after it dials, such as X12's encode, is here
+        too, since every retry meets it; shadow then refuses at once where live first retries a
+        peer it cannot reach."""
+        self.check_frame(payload)
+
     async def forget_payload(self, payload: str) -> None:
         """Drop any state this connector keeps in memory about ``payload`` across sends. The delivery
         worker calls it once the store has dead-lettered a single row it sent ``payload`` for at the
@@ -2276,6 +2299,58 @@ def build_destination(
     return builder(config)
 
 
+#: The most a connection test waits for a TLS 1.3 peer's verdict on the client's side of the
+#: handshake (:func:`tls13_peer_refusal`). A peer that accepts usually answers at once with a
+#: session ticket, which ends the wait early.
+TLS13_VERDICT_SECONDS = 1.0
+_TLS13_VERDICT_POLL_SECONDS = 0.01
+
+
+async def tls13_peer_refusal(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, timeout: float
+) -> BaseException | None:
+    """For a connection test, a TLS 1.3 peer's closing of the session before it accepted the
+    client's side of the handshake, or ``None`` (BACKLOG #311).
+
+    Under TLS 1.3 the server judges the client's certificate (a missing one, an untrusted one)
+    after the client has already sent its Finished, so ``open_connection`` returns before the
+    server's verdict arrives. This waits, at most ``timeout`` and never past
+    :data:`TLS13_VERDICT_SECONDS`, for whichever comes first:
+
+    - a session ticket, which a server sends only once it has accepted the handshake: ``None``;
+    - the transport failing, which the stream reader holds as its exception: that exception;
+    - the peer closing before any ticket. asyncio can surface a refused handshake as a plain end
+      of stream with no exception (measured on Windows, Python 3.14), so this reads as a closing
+      without acceptance. A peer that issues no tickets and closes an idle connection at once
+      reads the same.
+
+    A peer that sends no ticket and does not close costs the whole wait, and is taken as
+    accepting. It reads no application byte. Not TLS 1.3, or no TLS: ``None`` at once, since an
+    earlier version settles the client's certificate in the handshake.
+
+    Only the connection test calls this. A send does not: a peer that took the payload, issues
+    no tickets and then closes would read the same, so a send failed on it would be retried and
+    delivered twice. A no-reply send over TLS 1.3 therefore does not detect a rejected client
+    certificate; ``docs/CONNECTIONS.md`` states that residual."""
+    ssl_object = writer.get_extra_info("ssl_object")
+    if ssl_object is None or ssl_object.version() != "TLSv1.3":
+        return None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + min(timeout, TLS13_VERDICT_SECONDS)
+    while True:
+        session = ssl_object.session
+        if session is not None and session.has_ticket:
+            return None
+        refusal = reader.exception()
+        if refusal is not None:
+            return refusal
+        if reader.at_eof():
+            return ConnectionAbortedError("end of stream before any session ticket")
+        if loop.time() >= deadline:
+            return None
+        await asyncio.sleep(_TLS13_VERDICT_POLL_SECONDS)
+
+
 async def probe_tcp_reachable(
     host: str,
     port: int,
@@ -2284,6 +2359,7 @@ async def probe_tcp_reachable(
     *,
     ssl_context: ssl.SSLContext | None = None,
     server_hostname: str | None = None,
+    await_tls13_verdict: bool = False,
 ) -> None:
     """Open a connection to ``host:port`` and immediately close it — a no-data reachability probe
     shared by the socket destinations (MLLP/TCP/X12) for ``test_connection``. Raises
@@ -2297,20 +2373,23 @@ async def probe_tcp_reachable(
     cert, an untrusted CA, an expired chain or a hostname mismatch, so it reports the partner
     reachable and the first real delivery finds the break instead.
 
-    ``None`` (the default) keeps the plaintext probe. That is the honest posture for a connector
-    with no TLS to speak — raw TCP and X12 have no ``tls`` parameter at all — where the plaintext
-    socket *is* the hop, gated separately by :class:`InsecureHopGuard` at construction.
+    ``None`` (the default) keeps the plaintext probe. That is the honest posture for a hop with no
+    TLS to speak, such as a raw-TCP or X12 destination with ``tls`` off, where the plaintext socket
+    *is* the hop, gated separately by :class:`InsecureHopGuard` at construction.
 
     It stays a **no-data** probe either way: under TLS the handshake is all that crosses and no
     application byte is ever sent. There is deliberately no plaintext retry when the handshake
     fails — that downgrade is the fall-back ASVS 12.3.1 forbids, and the failure is the finding.
     ``server_hostname`` defaults to ``host``, matching the send path's SNI and hostname-check
-    subject."""
+    subject. ``await_tls13_verdict`` (the raw-TCP and X12 destinations, BACKLOG #311) also waits
+    for a TLS 1.3 peer's verdict on the client's certificate (:func:`tls13_peer_refusal`) and
+    raises when the peer closes without accepting the session, so the test finds a rejected
+    client certificate that a no-reply send does not."""
     # asyncio rejects server_hostname on a plaintext connection, so it is threaded only alongside
     # a context.
     hostname = (server_hostname or host) if ssl_context is not None else None
     try:
-        _reader, writer = await asyncio.wait_for(
+        reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, port, ssl=ssl_context, server_hostname=hostname),
             timeout,
         )
@@ -2320,7 +2399,17 @@ async def probe_tcp_reachable(
         # operator to the firewall for what is a certificate problem.
         stage = "TLS handshake" if isinstance(exc, ssl.SSLError) else "connect"
         raise DeliveryError(f"{label} {stage} to {host}:{port} failed: {exc}") from exc
-    writer.close()
+    try:
+        refusal = await tls13_peer_refusal(reader, writer, timeout) if await_tls13_verdict else None
+    finally:
+        # Closed on every exit, a cancellation during the wait included.
+        writer.close()
+    if refusal is not None:
+        raise DeliveryError(
+            f"{label} TLS to {host}:{port}: the peer closed without accepting the session; a "
+            f"rejected client certificate is the likely cause: {type(refusal).__name__}: "
+            f"{refusal}"
+        ) from refusal
     try:  # noqa: SIM105
         await writer.wait_closed()
     except OSError:

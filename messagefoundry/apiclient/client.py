@@ -133,12 +133,44 @@ _BEARER_PREFIX = "Bearer "
 # package stays engine-free, so it must not import transports/ or parsing/ to share a number.
 MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 
-# Reply headers that describe the ON-THE-WIRE framing of a body we have already read and decoded.
-# They must not ride onto the in-memory replacement response: httpx would try to gunzip an
-# already-gunzipped body (Content-Encoding), or advertise a length that is no longer the body's
-# (Content-Length, Transfer-Encoding). Every other header carries through -- Content-Type, and the
+# Reply headers that describe the ON-THE-WIRE framing of a body we have already read. They must not
+# ride onto the in-memory replacement response, which carries the body as read: it may not
+# advertise a length or a transfer coding that is no longer the body's (Content-Length,
+# Transfer-Encoding). Content-Encoding is dropped too: _buffer_bounded refuses a body in any coding
+# but `identity`, and a 1xx, 204 or 304 it lets through may still name one over its empty body, so
+# a copy must never claim a coding. Every other header carries through -- Content-Type, and the
 # X-MFA-Required / X-Step-Up-Required / X-Step-Up-Action / X-Step-Up-Via headers _request reads.
 _FRAMING_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
+
+# BACKLOG #1577, the residual: the only content coding this client asks for, and the only one it
+# reads. httpx offers gzip and deflate by default and undoes them one network chunk at a time, so
+# under that default a single small compressed chunk could inflate past MAX_RESPONSE_BYTES in one
+# allocation before the bound counted a byte of it. The engine compresses nothing on its API, so
+# asking for identity costs nothing, and a reply coded anyway is refused unread (_buffer_bounded).
+# The engine refuses content codings on its own Vault and egress hops too, each with its own
+# exemptions and framing checks (transports/strict_requests.py, transports/bounded_read.py); this
+# is not a copy of either, and it is written here rather than imported for the ADR 0088 reason
+# above. The tray probe keeps a copy of this one (tray/probe.py).
+_ACCEPT_ENCODING = "identity"
+
+
+def _content_codings(response: httpx.Response) -> set[str]:
+    """Every content coding ``response`` names, across every ``Content-Encoding`` field, folded
+    to lower case, ``identity`` and empty members left out. Empty means the body is as sent.
+
+    Also empty for a ``1xx``, ``204`` or ``304``, which h11 frames as having no body whatever its
+    headers say, so there are no coded bytes to inflate; a ``304`` routinely carries its
+    representation's coding. Keyed on the status alone, never on a ``Content-Length: 0`` header: h11
+    frames a reply that also says ``Transfer-Encoding: chunked`` by the chunks, so that header would
+    let a coded body through. This client sends no ``HEAD``."""
+    if response.status_code < 200 or response.status_code in (204, 304):
+        return set()
+    return {
+        coding.strip(" \t").lower()
+        for field in response.headers.get_list("content-encoding")
+        for coding in field.split(",")
+    } - {"", "identity"}
+
 
 # ASVS 2.3.5 (BACKLOG #1113): the status the engine answers when dual-control holds a gated
 # operation for a second approver instead of running it. Pinned against the engine's own route
@@ -251,10 +283,13 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     than whatever the responder decided to send. Nothing is silently truncated -- a body at or under
     the bound comes back whole, and a body past it raises :class:`ApiError`.
 
-    **The bound counts DECODED bytes**, because ``iter_bytes`` is where a ``Content-Encoding`` is
-    undone. That is the number that matters: it is what would land in the caller's memory. It does
-    leave a compressed responder able to amplify a single network chunk, which is a smaller and
-    different surface from the unbounded read this closes, and is not addressed here.
+    **The bound counts the bytes that arrived, and they are the bytes the caller gets.** The client
+    asks for :data:`_ACCEPT_ENCODING` only, and a reply that names any other content coding is
+    refused here with :class:`ApiError`, carrying no status, before a byte of its body is read.
+    What ``iter_bytes`` yields past that check is undecoded, since the only decoder left is httpx's identity one.
+    Without the check, ``iter_bytes`` undid gzip or deflate one network chunk at a time, so one
+    small compressed chunk could inflate past the bound in a single allocation before the count saw
+    it (the residual BACKLOG #1577 kept open).
 
     **Why a replacement object rather than the original.** httpx has no public way to hand a
     streaming response a body you read yourself, and reaching into ``_content`` would pin this client
@@ -267,6 +302,15 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     pool under the console's repeating background poll, which fails as a hang rather than as an error.
     """
     try:
+        if _content_codings(streaming):
+            # No status, on purpose: a caller reads a 401 or 403 as the engine's answer (a session
+            # already ended, a sign-in refused), and this reply was never read, so what the engine
+            # answered is unknown, which is what a missing status means to every caller.
+            raise ApiError(
+                "engine reply is in a content coding this client did not ask for; refusing to read "
+                "it. A proxy between this client and the engine is compressing replies: have it pass "
+                "Accept-Encoding: identity through, or re-encode its replies as identity"
+            )
         chunks: list[bytes] = []
         total = 0
         for chunk in streaming.iter_bytes():
@@ -914,8 +958,13 @@ class EngineClient:
         # HTTPS_PROXY, ALL_PROXY and the Windows system proxy, and run an https proxy's TLS leg on
         # httpcore's own context rather than `verify`, the same reason tray/probe.py sets it
         # (BACKLOG #300). `verify` is always passed explicitly, so this changes no trust anchor.
+        # BACKLOG #1577: no compressed reply, so the response bound counts what the caller gets.
         return httpx.Client(
-            base_url=self.base_url, timeout=self._timeout, verify=verify, trust_env=False
+            base_url=self.base_url,
+            timeout=self._timeout,
+            verify=verify,
+            trust_env=False,
+            headers={"Accept-Encoding": _ACCEPT_ENCODING},
         )
 
     def _acquire_transport(self) -> httpx.Client:

@@ -32,18 +32,20 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from messagefoundry.config.secretprovider import log_import_failure
 from messagefoundry.config.tls_policy import (
+    VAULT_CLIENT_BUILD_ERRORS,
     InsecureHopRefused,
     assert_hvac_tls_suites,
+    vault_client_build_name,
+    vault_client_build_text,
     vault_client_verify_kwargs,
     vault_hop_refusal_text,
 )
 from messagefoundry.engine_secrets import SecretsDirectoryError, secret_setting
-from messagefoundry.redaction import codec_safe_str, safe_exc
 from messagefoundry.store.keyprovider import KeyProviderError, _split_retired
 
 if TYPE_CHECKING:
@@ -303,22 +305,57 @@ def _build_client(
     return client
 
 
-def _client_build_refusal(exc: BaseException) -> str:
-    """How :meth:`VaultKeyProvider.active_key` words a client build that failed (BACKLOG #3471).
+class KeyProviderValueError(KeyProviderError, ValueError):
+    """A :class:`KeyProviderError` for a ``ValueError`` a Vault client build raised (BACKLOG #4881).
 
-    A hop refusal keeps its text only when it is the hop's marked one, as the mount's handler keeps
-    it. Any other ``ValueError`` keeps its text through ``codec_safe_str``, subclasses too: the
-    engine's own refusals (the length bound, the TLS suite assertion) are that type, the store open
-    printed every one whole before, and ``rotate-key`` prints any one whole (vault BACKLOG #3247).
-    An ``OSError`` or ``re.error`` is rendered by ``safe_exc``, redacted and bounded, as the
-    dispatch floor rendered it for the commands that had no key arm."""
-    if isinstance(exc, InsecureHopRefused):
-        text = vault_hop_refusal_text(exc, _VAULT_TRANSIT_CONNECTOR)
-    elif isinstance(exc, ValueError):
-        text = codec_safe_str(exc)
-    else:
-        text = safe_exc(exc)
-    return f"[store].key_provider={_EXTRA!r}: the Vault client could not be built: {text}"
+    A ``ValueError`` too, so a seam that judges by class, ``base.build_store_cipher`` among them,
+    still reads it as the configuration refusal it read the bare ``ValueError`` as, while a caller
+    with an arm for this module's type now catches it."""
+
+
+def build_client_or_refuse[T](
+    build: Callable[[], T],
+    cell: str,
+    *,
+    keep_value_class: bool = False,
+    name_only: bool = False,
+) -> T:
+    """``build()``, a store Vault client, with any of ``VAULT_CLIENT_BUILD_ERRORS`` from it raised
+    as :class:`KeyProviderError` headed by ``cell``, the setting that selected the build (BACKLOG
+    #3471, #4881).
+
+    Each of those would otherwise leave the provider as itself, so a command with a key arm for
+    this module's type and none for those reached the dispatch floor. Raised as
+    :class:`KeyProviderError`, so it still reads as a configuration refusal and not as a Vault-side
+    failure. A :class:`KeyProviderError` from the build is not caught. The wording is
+    ``vault_client_build_text``'s, shared with the connector-secret provider.
+
+    ``keep_value_class`` is for a build whose caller judges the error by its class
+    (``crypto_transit.build_transit_cipher``, whose one caller is ``base.build_store_cipher``). A
+    ``ValueError`` is then raised as :class:`KeyProviderValueError`, still a ``ValueError``, and an
+    ``InsecureHopRefused`` is not converted at all, since that seam names a hop refusal by its own
+    class. Without it, as :meth:`VaultKeyProvider.active_key` calls it, every one is a plain
+    :class:`KeyProviderError`, as BACKLOG #3471 made it.
+
+    ``name_only`` words the failure with ``vault_client_build_name`` instead, which keeps no
+    library's text, for a build whose refusal ``check-privileges`` prints whole (the Transit
+    cipher's)."""
+    try:
+        return build()
+    except KeyProviderError:
+        raise  # this module's own refusal, KeyProviderValueError included, is not wrapped again
+    except VAULT_CLIENT_BUILD_ERRORS as exc:
+        if keep_value_class and isinstance(exc, InsecureHopRefused):
+            raise
+        made = (
+            KeyProviderValueError
+            if keep_value_class and isinstance(exc, ValueError)
+            else KeyProviderError
+        )
+        word = vault_client_build_name if name_only else vault_client_build_text
+        text = word(exc, _VAULT_TRANSIT_CONNECTOR)
+    # Raised outside the handler, so a codec error's bytes do not ride along as context.
+    raise made(f"{cell}: the Vault client could not be built: {text}")
 
 
 def vault_failure_text(exc: BaseException) -> str:
@@ -631,28 +668,18 @@ class VaultKeyProvider:
         # OUTSIDE the try below on purpose. The TLS suite assertion inside `_build_client` raises
         # ValueError, and the `except Exception` below would relabel it "could not envelope-decrypt
         # the store DEK" — turning a configuration refusal into what reads as a Vault-side failure,
-        # the same mistake ADR 0180 records for the LDAPS site.
-        #
-        # Its own try instead (BACKLOG #3471). At least the outbound length bound and the TLS suite
-        # assertion refuse with a bare ValueError, and an OSError or re.error can come out of the
-        # build too. Each left the provider as itself, so a command with a key arm for this
-        # module's type and none for those reached the dispatch floor. Raised as KeyProviderError,
-        # so it still reads as a configuration refusal. A KeyProviderError from the build is not
-        # caught. How each is worded is `_client_build_refusal`'s.
-        refusal: str | None = None
-        try:
-            client = _build_client(
+        # the same mistake ADR 0180 records for the LDAPS site. Converted by its own wrapper
+        # instead (BACKLOG #3471); `build_client_or_refuse` says what it converts.
+        client = build_client_or_refuse(
+            lambda: _build_client(
                 addr,
                 token,
                 revocation_attested=self._settings.vault_revocation_attested,
                 posture=self._posture,
                 revocation_reason=self._settings.vault_revocation_attested_reason,
-            )
-        except (ValueError, OSError, re.error) as exc:
-            refusal = _client_build_refusal(exc)
-        if refusal is not None:
-            # Raised outside the handler, so a codec error's bytes do not ride along as context.
-            raise KeyProviderError(refusal)
+            ),
+            f"[store].key_provider={_EXTRA!r}",
+        )
         try:
             # BACKLOG #1166. Check the KEK's TYPE before unwrapping under it. Unlike the Transit
             # cipher, this path paid for NO metadata round trip -- measured zero read_key calls at

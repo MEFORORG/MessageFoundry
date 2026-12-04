@@ -235,6 +235,8 @@ from messagefoundry.api.models import (
     UploadedMessageSummary,
     UploadResendRequest,
     UploadResendResult,
+    VaultPrivilegeHopView,
+    VaultPrivilegeView,
 )
 from messagefoundry.api.multipart import (
     MultipartError,
@@ -568,7 +570,12 @@ from messagefoundry.store.content_search import (
     make_spec,
     sends_a_needle,
 )
-from messagefoundry.store.crypto import CipherError, CipherUnavailableError, audit_body_digests
+from messagefoundry.store.crypto import (
+    CipherError,
+    CipherUnavailableError,
+    audit_body_digests,
+    gave_no_verdict,
+)
 from messagefoundry.store.metadata import MetadataTooDeepError, user_metadata
 from messagefoundry.store.privilege import run_store_privilege_preflight
 from messagefoundry.store.row_seal import (
@@ -618,7 +625,11 @@ from messagefoundry.uploads import (
     browse_messages,
     split_uploaded,
 )
-from messagefoundry.vault_preflight import run_vault_privilege_preflight
+from messagefoundry.vault_preflight import (
+    capped_detail,
+    capped_refusing,
+    run_vault_privilege_preflight,
+)
 
 __all__ = ["create_app", "create_managed_app"]
 
@@ -6028,6 +6039,32 @@ def create_app(
                 detail=store_privilege.detail,
             )
         )
+        # Vault BACKLOG #4851: each Vault token as the startup preflight judged it; None means no
+        # preflight ran in this process, which reads as not_probed, never as clean.
+        # A hop's detail and reasons name KV paths, which can name a connection, so a channel-scoped
+        # reader (BACKLOG #3189) is shown each hop's state and counts, never its text. The text is
+        # capped as the audit row caps it, since a server names the policies and paths in it.
+        vault_privilege = getattr(request.app.state, "vault_privilege", None)
+        vault_privilege_view = (
+            VaultPrivilegeView(status=STORE_PRIVILEGE_NOT_PROBED)
+            if vault_privilege is None
+            else VaultPrivilegeView(
+                status="probed",
+                scope=None if visible is None else POSTURE_NARROWED_TO_SCOPE,
+                hops=[
+                    VaultPrivilegeHopView(
+                        hop=h.hop,
+                        state=h.state.value,
+                        refusing=capped_refusing(h) if visible is None else [],
+                        refusing_count=len(h.refusing),
+                        unexcused=list(h.unexcused),
+                        partial=h.partial,
+                        detail=capped_detail(h) if visible is None else "",
+                    )
+                    for h in vault_privilege
+                ],
+            )
+        )
         # FIPS-provider attestation of the interpreter's ssl/_hashlib OpenSSL (report-only, #73 / ADR 0120):
         # metadata (a boolean + version string), never key material, never enforced.
         fips_mode, openssl_version = fips_attestation()
@@ -6075,6 +6112,7 @@ def create_app(
             loosenings=loosenings,
             loosenings_scope=loosenings_scope,
             store_privilege=store_privilege_view,
+            vault_privilege=vault_privilege_view,
             static_credential_hops=static_hops,
             static_credential_hops_scope=static_hops_scope,
             interpreter=interpreter_view,
@@ -10842,10 +10880,19 @@ def create_app(
         if len(ids) > _MAX_PRESET_LAYERS:
             raise HTTPException(400, f"at most {_MAX_PRESET_LAYERS} presets may be layered")
 
-        async def refuse(preset_id: str, refusal: HTTPException, cause: str) -> HTTPException:
+        async def refuse(
+            preset_id: str,
+            refusal: HTTPException,
+            cause: str,
+            *,
+            what: str = "preset",
+            channel_id: str | None = None,
+        ) -> HTTPException:
             # BACKLOG #5523: a refused recall of a stored preset writes the route's own audit row,
             # naming the caller, the preset, the status and the error class, never a cipher text or
-            # a criterion. A drift refusal also has the store's tag-failed row; this one records
+            # a criterion. A refused content scan writes it too, with `preset_id` "scan" and
+            # `what` naming it for the log, under the channel the layers composed. A drift
+            # refusal also has the store's tag-failed row; this one records
             # who asked. The caller raises the refusal, after any except clause has ended. Best
             # effort, as the store's tag-failed row is: on a Vault Transit store the audit MAC is
             # Transit's, so during the outage the 503 arm answers, this write fails too, and the
@@ -10854,6 +10901,7 @@ def create_app(
                 await engine.store.record_audit(
                     "preset.layered_search",
                     actor=identity.username,
+                    channel_id=channel_id,
                     detail=json.dumps(
                         {
                             "presets": len(ids),
@@ -10887,7 +10935,8 @@ def create_app(
                 return refusal
             if _layered_refusal_log.due((preset_id, f"audit:{cause}:{failed}")):
                 _log.error(
-                    "layered search could not audit its refusal of preset %s (%s %s; %s)",
+                    "layered search could not audit its refusal of %s %s (%s %s; %s)",
+                    what,
                     preset_id,
                     str(refusal.status_code),
                     cause,
@@ -11011,15 +11060,65 @@ def create_app(
             criterias.append(criteria)
         spec, meta = _compose_preset_layers(criterias, scan_limit=scan_limit)
         allowed = _scope(identity)
-        result = await engine.store.search_messages(
-            spec,
-            channel_id=meta["channel_id"],
-            status=meta["status"],
-            message_type=meta["message_type"],
-            control_id=meta["control_id"],
-            limit=limit,
-            allowed_channels=allowed,
-        )
+        # (gave no verdict, error class name, cause class name) of a cipher error from the scan.
+        scan_refused: tuple[bool, str, str] | None = None
+        try:
+            result = await engine.store.search_messages(
+                spec,
+                channel_id=meta["channel_id"],
+                status=meta["status"],
+                message_type=meta["message_type"],
+                control_id=meta["control_id"],
+                limit=limit,
+                allowed_channels=allowed,
+            )
+        except CipherError as exc:
+            # BACKLOG #5523 item 3: the scan opens every candidate message, and the store raises a
+            # cipher error there that it does not withhold. That answered 500. Classed as
+            # GET /messages/{id} classes it (`gave_no_verdict`), not as the preset arm does: an
+            # outage, or a plain CipherError from an OSError (a TLS failure, say) or an hvac error
+            # other than Vault's 400 (a 403, a 504), is the key service, so a 503. Only names are
+            # kept, and no local holds the cause past the handler: the cipher's text can echo
+            # fields cut from the stored value or name the key, and its traceback reaches the
+            # store frames that hold opened cells.
+            scan_refused = (
+                gave_no_verdict(exc),
+                type(exc).__name__,
+                "none" if exc.__cause__ is None else type(exc.__cause__).__name__,
+            )
+        if scan_refused is not None:
+            # After the handler, so neither the log nor the refusal chains the cipher's error
+            # (BACKLOG #1796). The error class and the cause class only, once per pair per
+            # interval: the 503 at WARNING, as it is usually the key service's; a 413 can still be
+            # an oversize cell's. Any other at ERROR.
+            no_verdict, scan_cause, cause_class = scan_refused
+            named = f"{scan_cause} (cause {cause_class})"
+            due = _layered_refusal_log.due(("scan", f"{no_verdict}:{named}"))
+            if no_verdict:
+                if due:
+                    _log.warning("layered search answered 503 on its content scan: %s", named)
+                scan_refusal = HTTPException(
+                    503,
+                    "the store's key service could not open the messages this search scans."
+                    " Try again shortly",
+                    headers={"Retry-After": str(TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS)},
+                )
+            else:
+                # The value's, or a fault of the whole store: at least a Vault Transit 400 that is
+                # neither the value's tag nor a key version the store does not hold, which a value
+                # written outside the store can raise.
+                if due:
+                    _log.error("layered search refused its content scan: %s", named)
+                scan_refusal = HTTPException(
+                    423,
+                    "a message this search scans cannot be opened with the store's keys, so the"
+                    " search cannot run; a value written outside the store, or a damaged one, can"
+                    " cause this",
+                )
+            # Audited as a preset refusal is, naming "scan" where a preset id would be.
+            raise await refuse(
+                "scan", scan_refusal, scan_cause, what="the content", channel_id=meta["channel_id"]
+            )
         messages = [_summary(r) for r in result.rows]
         messages = [redact_unauthorized(m, identity) for m in messages]
         await engine.store.record_audit(
@@ -13048,6 +13147,17 @@ _PROBE_FAULT_ALERT_SOURCE = "directory-reconciler-probe-fault"
 #: The source label of the configuration refusal's own ``ad_reconcile_aborted`` instance (BACKLOG
 #: #3010), apart from the others for the same reasons.
 _MISCONFIGURED_ALERT_SOURCE = "directory-reconciler-misconfigured"
+#: The source label of a refused service-account bind's own ``ad_reconcile_aborted`` instance
+#: (BACKLOG #8161), apart from the others for the same reasons, the outage's and the search
+#: refusal's included: it is raised in addition to theirs, never in place of them.
+_SERVICE_BIND_ALERT_SOURCE = "directory-reconciler-service-bind"
+#: What the refused service bind tells the operator. The settings first, for the store's
+#: 200-character reason. The service password is read once, at start.
+_SERVICE_BIND_ALERT_TEXT: Final[str] = (
+    "LDAP service-account bind refused: check [auth].ad_bind_dn, its password, and whether the "
+    "account is locked or its password expired. No refused account is revoked. A new password "
+    "needs a restart."
+)
 #: The source label prefix of a paging refusal's ``ad_reconcile_aborted`` instance (vault BACKLOG
 #: #3696). The account name follows it, so each account is its own instance and throttle, as
 #: ``ad_session_revoked`` is keyed on the account: a second account entering inside the first's
@@ -13119,7 +13229,8 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
     leaves off the returned plan (BACKLOG #3085; ``AuthService._apply_reconcile_revocation`` says
     which are quiet). A whole-directory outage aborts too, but it is audited as
     ``auth.ad_reconcile_skipped``: the accounts are fine, the directory is not, and the pass is
-    fail-open. One such pass pages nothing. A run of ``[auth].ad_reconcile_outage_passes`` of them
+    fail-open. One such pass raises no outage page, though a refused service bind on it still
+    pages under its own source (below). A run of ``[auth].ad_reconcile_outage_passes`` of them
     pages once, as ``ad_reconcile_aborted`` with reason ``directory_unavailable`` under its own
     source label (:data:`_OUTAGE_ALERT_SOURCE`), and the first pass that reaches the directory
     resolves it (BACKLOG #3709; ``AuthService._note_directory_outage`` says when each is set).
@@ -13151,6 +13262,11 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
     such a base read as "not found" for every account, so it tripped the breaker on an estate
     large enough; read as an outage, it would page only once the outage lasted (BACKLOG #3709).
 
+    A service-account bind the directory refused (BACKLOG #8161) also pages on every pass that
+    met one, under :data:`_SERVICE_BIND_ALERT_SOURCE`, in addition to what its code already
+    raises: :func:`_alert_refused_service_bind` says how. It has an inverse, below, because a
+    bind can recover without a restart, as when a lockout ends.
+
     A paging refusal (vault BACKLOG #3696) pages once per account as it enters that state, after
     the revocations and on an outage-shaped pass too, matching its ``auth.ad_reconcile_paging_refused`` row;
     :func:`_alert_paging_refusals` says how. It is a bound the engine set, on an account the
@@ -13176,10 +13292,11 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
     refusal's and an unreached account's (BACKLOG #3100) also gets its inverse, which pages nobody
     and resolves the open instance (BACKLOG #2136): ``ad_reconcile_breaker_cleared`` and
     ``ad_reconcile_hold_released``, and ``ad_reconcile_breaker_cleared`` under the referral's source
-    for the referral's instance, and under the outage's source for the outage's (BACKLOG #3709). The
-    auth service decides when a pass is evidence of a clear (``plan.breaker_clear``,
-    ``plan.hold_clear``, ``plan.referral_clear``, ``plan.outage_clear``; see
-    ``AuthService._mark_reconcile_clears`` and ``AuthService._note_directory_outage``), so
+    for the referral's instance, under the outage's source for the outage's (BACKLOG #3709), and
+    under the refused bind's source for the refused bind's. The auth service decides when a pass is
+    evidence of a clear (``plan.breaker_clear``, ``plan.hold_clear``, ``plan.referral_clear``,
+    ``plan.outage_clear``, ``plan.service_bind_clear``; see ``AuthService._mark_reconcile_clears``,
+    ``AuthService._note_directory_outage`` and ``AuthService._note_service_bind``), so
     the alert and the service read one predicate. An outage or a pass with no signed-in account
     sets none. The inverse is raised on EVERY pass that sets its flag, not once per clear:
     resolving is an idempotent update, and a resolve the notifier failed to write is retried that
@@ -13207,6 +13324,9 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
                 probed=plan.asked,
                 detail=_OUTAGE_ALERT_TEXT.format(passes=plan.outage_passes),
             )
+        # BACKLOG #8161. After the paging refusals', the unreached accounts' and the outage's
+        # pages, so a sink that raises here cannot cost one of them.
+        _alert_refused_service_bind(plan, sink)
         return
     if plan.aborted is not None and not plan.judged_nothing:
         # A breaker trip. A pass that judged nothing is not one: its alerts are the referral's, the
@@ -13258,6 +13378,9 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
             undetermined=plan.undetermined,
             detail=auth.directory_reconcile_hold or HOLD_REASON,
         )
+    # BACKLOG #8161. After every other page of the pass, and before the inverses, so a sink that
+    # raises here cannot cost another page.
+    _alert_refused_service_bind(plan, sink)
     # The inverses LAST: they page nobody, so a sink raising on one cannot cost a page above.
     if plan.breaker_clear:
         sink.ad_reconcile_breaker_cleared("directory-reconciler")
@@ -13267,6 +13390,8 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
         sink.ad_reconcile_breaker_cleared(_REFERRAL_ALERT_SOURCE)
     if plan.outage_clear:
         sink.ad_reconcile_breaker_cleared(_OUTAGE_ALERT_SOURCE)
+    if plan.service_bind_clear:
+        sink.ad_reconcile_breaker_cleared(_SERVICE_BIND_ALERT_SOURCE)
 
 
 #: The prefix of the ``audit_write_failed`` key for a reconcile row the store refused (BACKLOG
@@ -13287,6 +13412,27 @@ def _alert_refused_reconciler_rows(plan: ReconcilePlan, sink: AlertSink) -> None
             _log.exception(
                 "directory reconcile: the audit_write_failed alert for %s failed to emit", action
             )
+
+
+def _alert_refused_service_bind(plan: ReconcilePlan, sink: AlertSink) -> None:
+    """Page a refused service-account bind on every pass that met one (BACKLOG #8161), under
+    :data:`_SERVICE_BIND_ALERT_SOURCE`, on every shape of pass, an outage-shaped one included.
+
+    In addition to whatever else the pass raises, never in place of it: a bind refused with
+    invalidCredentials is still an outage probe, so it still counts toward the lasting outage's
+    page and an account's unreached window, and a bind refused with a configuration code still
+    pages as misconfigured. Two pages for one fault is the accepted cost. Its inverse is
+    ``plan.service_bind_clear`` (``AuthService._note_service_bind``)."""
+    if plan.refused_bind:
+        try:
+            sink.ad_reconcile_aborted(
+                _SERVICE_BIND_ALERT_SOURCE,
+                reason=MISCONFIGURED_ABORT,
+                probed=plan.asked,
+                detail=_SERVICE_BIND_ALERT_TEXT,
+            )
+        except Exception:  # noqa: BLE001 - a sink that breaks its never-raise contract
+            _log.exception("directory reconcile: the refused service bind alert failed to emit")
 
 
 def _alert_paging_refusals(plan: ReconcilePlan, sink: AlertSink) -> None:
@@ -13372,6 +13518,7 @@ _RECONCILE_CLEAR_RESOLVES: Final[Mapping[str, tuple[str, str]]] = {
     "hold_clear": ("directory-reconciler", "ad_reconcile_held"),
     "referral_clear": (_REFERRAL_ALERT_SOURCE, "ad_reconcile_aborted"),
     "outage_clear": (_OUTAGE_ALERT_SOURCE, "ad_reconcile_aborted"),
+    "service_bind_clear": (_SERVICE_BIND_ALERT_SOURCE, "ad_reconcile_aborted"),
 }
 
 
@@ -14025,8 +14172,8 @@ def create_managed_app(
             # server principal), so the default single-node path is a log line and nothing else.
             # BACKLOG #2903 (ADR 0216, ASVS 13.2.2): then probe each Vault token the engine uses, with the
             # probe check-privileges runs and a client from the provider's own constructor, in the same
-            # try and so under the same teardown. Under [security].enforcement=enforce the root policy or any grant
-            # on an administrative path refuses unless [security].allow_over_granted_vault_token accepts
+            # try and so under the same teardown. Under [security].enforcement=enforce a grant in the refusing
+            # class (privilege_check.VAULT_REFUSING_CLASS) refuses unless [security].allow_over_granted_vault_token accepts
             # it (audited), and so does a probe failure that is not a network failure, a timeout or a
             # 403, which the opt-out does not lift; every other finding warns and audits
             # (vault_preflight_outcome). Every finding raises vault_privilege_warning, and a clean read
@@ -14050,7 +14197,8 @@ def create_managed_app(
                 )
             ).posture()
             if static_credential_settings is not None:
-                await run_vault_privilege_preflight(
+                # Vault BACKLOG #4851: kept for GET /security/posture, as the store's is above.
+                app.state.vault_privilege = await run_vault_privilege_preflight(
                     static_credential_settings,
                     store,
                     enforcing=_enforcing,
@@ -14500,7 +14648,7 @@ def create_managed_app(
                         # pages audit_write_failed here when it stops a row, at most once a window.
                         step_up_return_audit_alert=step_up_return_audit_alert(alert_sink),
                         # BACKLOG #2221: a directory sign-in's role-sync row refused twice pages
-                        # audit_write_failed here.
+                        # audit_write_failed here (AlertSink.audit_write_failed says when else).
                         sign_in_audit_alert=directory_sign_in_audit_alert(alert_sink),
                         # BACKLOG #3937: the relying party a passkey must be under to count as a way
                         # past the sign-in lock at the factor-drop gates; None counts none.

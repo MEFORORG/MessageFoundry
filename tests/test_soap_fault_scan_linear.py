@@ -31,9 +31,11 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import math
 import random
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -46,7 +48,7 @@ from messagefoundry.config.wiring import Soap
 from messagefoundry.transports import build_destination, soap
 from messagefoundry.transports.base import DeliveryError, NegativeAckError
 from messagefoundry.transports.soap import SoapDestination, _classify_soap, _fault_code
-from tests._cpu_clock import interleaved_thread_cpu
+from tests._cpu_clock import CPU_SAMPLE_FLOOR_SECONDS, lockstep_thread_cpu
 from tests._growth import _growth_between
 
 # The patterns as they stood at engine origin/main 7051dbc552, before BACKLOG #2827.
@@ -1161,7 +1163,8 @@ def test_random_replies_yield_the_reference_reading() -> None:
 
 #: The time ratio between an input four times as long and the base one. A linear scan gives about
 #: 4 and a quadratic one about 16, so 8 splits them with room for runner noise either way. The same
-#: line and attempt rule as tests/test_ad_group_dn_only.py.
+#: line and attempt rule as tests/test_ad_group_dn_only.py; the clock is not, as
+#: :func:`_attempt_ratio` says.
 _MAX_LINEAR_RATIO = 8.0
 
 #: Replies shaped to make the old tails rescan: many start tags, none of them closed. ``long-prefixes``,
@@ -1237,36 +1240,93 @@ def _collector_off() -> Iterator[None]:
             gc.enable()
 
 
-def _attempt_ratio(scan: Callable[[str], object], small: str, large: str) -> float:
+#: About how long one arm's run lasts in each pass of :func:`_attempt_ratio`, in seconds.
+_RUN_SECONDS = 0.1
+
+
+def _calls_per_run(work: Callable[[], object]) -> int:
+    """How many calls of ``work`` make a run of about :data:`_RUN_SECONDS`, from the least wall
+    time one call took over calls made until that much wall time has passed; at least one call,
+    which also warms it. The least, because load only adds wall time. Load can still size a run
+    short or long, which moves how alike the two arms' stretches are, not what either arm reads."""
+    best = math.inf
+    began = time.perf_counter()
+    while True:
+        started = time.perf_counter()
+        work()
+        finished = time.perf_counter()
+        best = min(best, finished - started)
+        if finished - began >= _RUN_SECONDS:
+            return max(1, math.ceil(_RUN_SECONDS / max(best, 1e-6)))
+
+
+def _attempt_ratio(scan: Callable[[str], object], small: str, large: str, *, floor: float) -> float:
+    """One attempt: thread CPU per call of ``scan`` on ``large`` over that on ``small``, with the
+    collector off. Both arms run in every pass (:func:`tests._cpu_clock.lockstep_thread_cpu` says
+    how), each arm's run sized by :func:`_calls_per_run`, so a stretch of load lifts both arms,
+    until each arm has spent ``floor`` seconds of CPU.
+
+    **The calling thread's CPU clock, not the wall clock, because the wall clock read the runner's
+    load (BACKLOG #4773).** The earlier attempt was :func:`tests._growth._growth_between`: the
+    least wall time of three or so samples per size. A host that takes the core away during every
+    sample of the small reply lowers the ratio. Hosted merge-group runs read the old patterns under
+    the line, which that would explain (:func:`test_the_linear_check_fails_the_old_patterns` gives
+    the runs, and says what was measured and what was inferred).
+    The time the host takes is charged to neither arm here. A shared core still slows each
+    instruction, and the lockstep passes are what spread that across both arms.
+
+    On Windows the clock moves in 15.625 ms ticks, and a loaded host splits a run into slices, so
+    an arm's charge is a count of the ticks that landed in it. That error shrinks with ``floor``:
+    :data:`_LINEAR_FLOOR_SECONDS` and :data:`_CONTROL_FLOOR_SECONDS` say what each caller needs.
+    On Linux the clock is the scheduler's own count, with no tick."""
     with _collector_off():
-        return _growth_between(scan, small, large, rounds=3)
+        small_calls = _calls_per_run(lambda: scan(small))
+        large_calls = _calls_per_run(lambda: scan(large))
+        per_call = lockstep_thread_cpu(
+            {"small": lambda: scan(small), "large": lambda: scan(large)},
+            spans={"small": small_calls, "large": large_calls},
+            floor=floor,
+        )
+    return per_call["large"] / per_call["small"]
+
+
+#: The linear checks' CPU floor per arm and attempt: the sampler's default, about 13 Windows ticks.
+#: A linear reply reads about 4 against the line of 8, so the tick's error has room here.
+_LINEAR_FLOOR_SECONDS = CPU_SAMPLE_FLOOR_SECONDS
+
+#: The control's CPU floor per arm and attempt, three times the linear checks': the control passes
+#: only if every attempt reads at or over the line, so a low reading of the tick costs it a red.
+#: At the default floor, under 64 processes on 32 CPUs of a Windows workstation, the lowest of 60
+#: attempts of ``faultcode-start-tags`` read 9.54x, against a median verdict of 14.0x (BACKLOG
+#: #4773).
+_CONTROL_FLOOR_SECONDS = 3 * CPU_SAMPLE_FLOOR_SECONDS
 
 
 def _scaling_ratios(
-    scan: Callable[[str], object], make: Callable[[int], str], k: int
+    scan: Callable[[str], object],
+    make: Callable[[int], str],
+    k: int,
+    *,
+    floor: float = _LINEAR_FLOOR_SECONDS,
 ) -> list[float]:
     """Time on a ``4 * k`` reply over time on a ``k`` one, re-measured up to three times while a
     reading is at or over the line, so one preemption cannot fake a curve. The lowest is the
-    verdict for both the linear checks and the control."""
+    verdict for both the linear checks and the control. ``floor`` is :func:`_attempt_ratio`'s."""
     small, large = make(k), make(4 * k)
     readings: list[float] = []
     for _ in range(3):
-        readings.append(_attempt_ratio(scan, small, large))
+        readings.append(_attempt_ratio(scan, small, large, floor=floor))
         if readings[-1] < _MAX_LINEAR_RATIO:
             break
     return readings
 
 
-def _cpu_ratio(scan: Callable[[str], object], small: str, large: str) -> float:
-    """The control's two inputs timed again on the calling thread's CPU clock, for the record
-    only; tests/test_ad_group_dn_only.py's ``_cpu_ratio`` says what the reading tells apart
-    (BACKLOG #3452). Each arm takes at least three calls, so one load-skewed call of the large
-    input, about 0.15 s of CPU at the largest ``k``, does not set it alone."""
+def _wall_ratio(scan: Callable[[str], object], small: str, large: str) -> float:
+    """The control's two inputs timed again the way an attempt read them before BACKLOG #4773, on
+    the wall clock by :func:`tests._growth._growth_between`, for the record only. Beside the
+    attempts, a wall reading well under them says the runner took the time."""
     with _collector_off():
-        per_call = interleaved_thread_cpu(
-            {"small": lambda: scan(small), "large": lambda: scan(large)}, min_calls=3
-        )
-    return per_call["large"] / per_call["small"]
+        return _growth_between(scan, small, large, rounds=3)
 
 
 def _attempts(readings: list[float]) -> str:
@@ -1314,36 +1374,129 @@ def test_the_linear_check_fails_the_old_patterns(
     read once at 9.6x and took 1.6 s a run.
 
     ``unterminated-value-tags`` ran at 8,000 until hosted ubuntu merge-group runs read it under
-    the line on 2026-11-24, at 7.98x (one attempt) and at 14.12x, 14.36x, 7.61x. As in
-    tests/test_ad_group_dn_only.py (BACKLOG #3452), the size went up and the rule did not: a low
-    attempt means the linear check would have passed the old patterns on that run. At 16,000 one
-    Windows workstation read 13.7x to 15.3x in 12 attempts, about 1.0 s each (2026-11-24); at
-    8,000 it read 13.4x to 14.7x there. Its CPU readings moved by up to 40% between runs, so none
-    is quoted here. That the low hosted readings are the
-    runner's, and that a longer sample rides them out, is inferred from those local readings, not
-    measured on a hosted runner; the CPU reading below is how a hosted run measures it.
-    ``faultcode-start-tags`` read low in neither hosted run, so it stays at 2,000; on the same
-    workstation it read 14.4x to 15.6x in 12 attempts. Two hosted runs are a small sample, so a
-    low hosted reading of it is the next cue to raise its ``k`` too.
+    the line on 2026-11-24, at 7.98x (one attempt, run 45362071515) and at 14.12x, 14.36x, 7.61x,
+    on the wall clock. Its ``k`` went to 16,000 then (PR 3251). **The clock changed in BACKLOG
+    #4773**, because a wall reading can always be read low by a host that takes the core away
+    during the small reply's samples; :func:`_attempt_ratio` says how the CPU clock answers that.
+    The line, the attempt rule and both ``k`` stayed.
 
-    The wall readings and :func:`_cpu_ratio`'s reading go into the failure message and, as
-    ``wall_ratios`` and ``cpu_ratio``, into this test's junit properties, on a pass too, because a
-    sample taken only on a red is selected on the outcome. ci.yml's engine ``test`` job writes and
-    uploads that file; its ``Upload engine suite junit`` steps say when and for how long."""
+    Measured on one 32-CPU Windows workstation on 2026-12-03, 20 runs of this test's
+    :func:`_scaling_ratios` per shape and setting, each a verdict of three attempts:
+
+    * quiet: ``faultcode-start-tags`` 13.43x to 15.20x (median 14.23x), ``unterminated-value-tags``
+      13.48x to 15.67x (median 14.63x);
+    * beside 64 processes, half spinning and half copying 64 MiB buffers: 12.88x to 15.56x (median
+      14.23x) and 13.09x to 16.77x (median 14.55x). The old wall attempt, taken beside each run
+      under the same load, read as low as 4.72x on ``unterminated-value-tags`` in an earlier set
+      of 20 runs; the CPU verdicts in that set, at the 0.2 s floor, read 9.54x at their lowest,
+      on ``faultcode-start-tags``, which is why :data:`_CONTROL_FLOOR_SECONDS` is three times that.
+
+    That the hosted lows were the runner's, and that the CPU clock rides them out on a hosted
+    ubuntu leg, is inferred from these readings, not measured there; the junit properties below
+    are how a hosted run measures it. A run took about 5 s quiet, and up to 110 s of wall time
+    under that load, whose memory copies starve the process far more than a hosted leg does.
+
+    The CPU attempts and, for the record only, one wall reading (:func:`_wall_ratio`) go into the
+    failure message and, as ``cpu_ratios`` and ``wall_ratio``, into this test's junit properties,
+    on a pass too, because a sample taken only on a red is selected on the outcome. ci.yml's
+    engine ``test`` job writes and uploads that file; its ``Upload engine suite junit`` steps say
+    when and for how long. :func:`test_the_control_fails_the_old_patterns_made_linear` and
+    :func:`test_the_control_passes_only_when_every_attempt_reads_over_the_line` are this test's
+    own controls."""
     monkeypatch.setattr(soap, "_fault_code", _old_fault_code)
     make = _PATHOLOGICAL_REPLIES[shape]
-    readings = _scaling_ratios(_classify_2xx, make, k)
-    record_property("wall_ratios", ",".join(f"{reading:.3f}" for reading in readings))
-    try:
-        cpu = f"{_cpu_ratio(_classify_2xx, make(k), make(4 * k)):.3f}"
-    except RuntimeError as broken:  # interleaved_thread_cpu's spin guard; a reading, not a verdict
-        cpu = f"error: {broken}"
-    record_property("cpu_ratio", cpu)
+    readings = _scaling_ratios(_classify_2xx, make, k, floor=_CONTROL_FLOOR_SECONDS)
+    record_property("cpu_ratios", ",".join(f"{reading:.3f}" for reading in readings))
+    wall = f"{_wall_ratio(_classify_2xx, make(k), make(4 * k)):.3f}"
+    record_property("wall_ratio", wall)
     ratio = min(readings)
     assert ratio >= _MAX_LINEAR_RATIO, (
-        f"the old patterns scaled by only {ratio:.2f}x ({_attempts(readings)}; "
-        f"thread CPU clock {cpu})"
+        f"the old patterns scaled by only {ratio:.2f}x ({_attempts(readings)}; wall clock {wall})"
     )
+
+
+#: The old patterns with tails that stop at the next tag: ``[^<>]*>`` for ``[^>]*>`` and
+#: ``([^<]*)</`` for ``(.*?)</``. Each start tag then costs about its own length, so they are the
+#: old patterns made linear, as dear per start tag on the control's replies.
+_BOUNDED_FAULTCODE_RE = re.compile(r"<\s*(?:[\w.\-]+:)?faultcode\b[^<>]*>([^<]*)</", re.IGNORECASE)
+_BOUNDED_CODEVALUE_RE = re.compile(r"<\s*(?:[\w.\-]+:)?Value\b[^<>]*>([^<]*)</", re.IGNORECASE)
+
+
+def _bounded_fault_code(body: str, fault: object = None) -> str:
+    """:func:`_old_fault_code` over :data:`_BOUNDED_FAULTCODE_RE` and
+    :data:`_BOUNDED_CODEVALUE_RE`."""
+    m = _BOUNDED_FAULTCODE_RE.search(body) or _BOUNDED_CODEVALUE_RE.search(body)
+    return m.group(1) if m else ""
+
+
+@pytest.mark.parametrize(
+    ("shape", "k"), [("faultcode-start-tags", 2_000), ("unterminated-value-tags", 16_000)]
+)
+def test_the_control_fails_the_old_patterns_made_linear(
+    shape: str, k: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control of the control (BACKLOG #4773): with :func:`_bounded_fault_code` patched in where
+    the control patches the old patterns in, the control must fail, or a pass of it would not show
+    that the old patterns' curve is what it reads. Its first attempt reads about 4, so it stops
+    there."""
+    monkeypatch.setitem(globals(), "_old_fault_code", _bounded_fault_code)
+    recorded: dict[str, object] = {}
+
+    def record(name: str, value: object) -> None:
+        recorded[name] = value
+
+    with pytest.raises(AssertionError, match="the old patterns scaled by only"):
+        test_the_linear_check_fails_the_old_patterns(shape, k, monkeypatch, record)
+    assert set(recorded) == {"cpu_ratios", "wall_ratio"}
+
+
+@pytest.mark.parametrize(
+    ("attempts", "spent", "failure"),
+    [
+        ((4.0, 4.0, 4.0), 1, "only 4.00x (attempts: 4.00x; wall clock 15.000)"),
+        ((15.0, 15.0, 4.0), 3, "only 4.00x (attempts: 15.00x, 15.00x, 4.00x; wall clock"),
+        ((8.0, 8.0, 8.0), 3, None),
+        ((15.0, 9.0, 12.0), 3, None),
+    ],
+    ids=["reads-linear", "one-attempt-linear", "at-the-line", "every-attempt-over"],
+)
+def test_the_control_passes_only_when_every_attempt_reads_over_the_line(
+    monkeypatch: pytest.MonkeyPatch, attempts: tuple[float, ...], spent: int, failure: str | None
+) -> None:
+    """Control of the control's rule (BACKLOG #4773). The linear check passes a reply on any
+    attempt under the line, so one attempt under it must fail the control, even after two over
+    it; a reading of exactly 8.0 fails the linear check, so it passes the control. Every attempt
+    is taken at :data:`_CONTROL_FLOOR_SECONDS`, and the readings are recorded pass or fail."""
+    pending = iter(attempts)
+    taken: list[float] = []
+    floors: set[float] = set()
+
+    def read(scan: Callable[[str], object], small: str, large: str, *, floor: float) -> float:
+        assert len(taken) < len(attempts), f"more than {len(attempts)} attempts"
+        floors.add(floor)
+        taken.append(next(pending))
+        return taken[-1]
+
+    monkeypatch.setitem(globals(), "_attempt_ratio", read)
+    monkeypatch.setitem(globals(), "_wall_ratio", lambda scan, small, large: 15.0)
+    recorded: list[tuple[str, object]] = []
+
+    def record(name: str, value: object) -> None:
+        recorded.append((name, value))
+
+    if failure is None:
+        test_the_linear_check_fails_the_old_patterns(
+            "faultcode-start-tags", 2_000, monkeypatch, record
+        )
+    else:
+        with pytest.raises(AssertionError, match=re.escape(failure)):
+            test_the_linear_check_fails_the_old_patterns(
+                "faultcode-start-tags", 2_000, monkeypatch, record
+            )
+    assert taken == list(attempts[:spent])
+    assert floors == {_CONTROL_FLOOR_SECONDS}
+    cpu = ",".join(f"{reading:.3f}" for reading in attempts[:spent])
+    assert recorded == [("cpu_ratios", cpu), ("wall_ratio", "15.000")]
 
 
 # --- the 2xx classification runs off the event loop ---------------------------------------------

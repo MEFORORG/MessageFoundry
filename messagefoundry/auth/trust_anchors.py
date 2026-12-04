@@ -397,6 +397,7 @@ from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS
 from messagefoundry.auth.anchor_path import (
     LINK,
     MISSING_ENTRY,
+    OVERLAY_TYPE,
     PAST_A_FILE,
     PATH,
     TRAILING_AFTER_A_FILE,
@@ -1814,6 +1815,13 @@ def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str
             f"such as a root-owned 755 folder like {_POSIX_FOLDER}, whose whole path is on mounts "
             "the check trusts. That location must still pass every other check."
         )
+    elif _overlay_root(mount):
+        lines += [
+            _OVERLAY_ROOT_ANCHOR_HINT,
+            "A copy left on the overlay clears the missing entry but not the mount finding, and an "
+            "anchor read again by path cannot pass at enforce there.",
+            f"For a copy left on the overlay, {pin}.",
+        ]
     elif mount.path == "/":
         kind = mount.fstype or "unread mount table"
         lines += [
@@ -1844,6 +1852,19 @@ _POSIX_FOLDER = "/etc/messagefoundry/"
 _OVERLAY_NOTE = (
     "the overlay note under 'Residuals / gotchas' in docker/README.md, in the MessageFoundry source"
 )
+#: Where a copy can pass under an overlay '/': the overlay-root rule
+#: ``anchor_path.posix_path_verdict`` states (BACKLOG #8509), in the operator's terms.
+_OVERLAY_ROOT_ANCHOR_HINT = (
+    "An anchor below an overlay '/' can pass only as a regular file on a mount of its own whose "
+    "type the check trusts (ext2, ext3, ext4, xfs, btrfs or tmpfs), such as a volume or a file "
+    "mounted into the container, with nothing but folders on the overlay along its path, and only "
+    "if it passes every other check. A file baked into the image sits on the overlay and does not."
+)
+
+
+def _overlay_root(mount: ChainFinding) -> bool:
+    """Whether ``mount`` is the overlay '/' finding the overlay-root rule may drop."""
+    return mount.path == "/" and mount.fstype == OVERLAY_TYPE
 
 
 def _untrusted_mount(verdict: AnchorVerdict) -> ChainFinding | None:
@@ -1894,9 +1915,11 @@ def _mount_fix(
     no definite finding (``path_ok`` is not ``False``), and not where ``offer_pin`` is off, as for
     a path that continues past a file."""
     kind = mount.fstype or "unread mount table"
+    # Under an overlay '/', an anchor on a trusted mount of its own can still pass (BACKLOG #8509).
+    unsettled = "an anchor on that mount" if _overlay_root(mount) else "any anchor below that mount"
     lines = [
         f"The check cannot vouch for the mount at {mount.path!r} ({kind}), so it cannot settle "
-        "any anchor below that mount.",
+        f"{unsettled}.",
         *fixes,
     ]
     if offer_pin and verdict.path_ok is not False and spec.loads_verified_bytes:
@@ -1909,6 +1932,9 @@ def _mount_fix(
     )
     if mount.path != "/" and mount.fstype:
         lines.append(f"An anchor on a mount the check trusts, outside {mount.path!r}, can pass.")
+    if _overlay_root(mount) and _OVERLAY_ROOT_ANCHOR_HINT not in fixes:
+        # The missing-entry fix carries it already, as where a restored copy can pass.
+        lines.append(_OVERLAY_ROOT_ANCHOR_HINT)
     if mount.fstype == "overlay":
         lines.append(f"For an overlay mount, {_OVERLAY_NOTE}, says more.")
     return lines
@@ -3520,9 +3546,10 @@ def _transient_read_fault(exc: OSError | ValueError) -> bool:
     open whatever the network does. On POSIX a share can read as either, depending on the owners
     and mode bits along its path (:func:`~messagefoundry.auth.anchor_path.anchor_path_verdict`),
     and so can at least a local disk of a type outside
-    :data:`~messagefoundry.auth.anchor_path.POSIX_TRUSTED_FS`, such as ZFS, vfat or exfat, any
-    overlay mount, whatever its layers (vault BACKLOG #8390 item 31), and any host without
-    ``/proc/self/mountinfo``. On Windows a path that reaches a share or a mapped
+    :data:`~messagefoundry.auth.anchor_path.POSIX_TRUSTED_FS`, such as ZFS, vfat or exfat, an
+    overlay mount, whatever its layers (vault BACKLOG #8390 item 31), except under the overlay-root
+    rule :func:`~messagefoundry.auth.anchor_path.posix_path_verdict` states (BACKLOG #8509), and
+    any host without ``/proc/self/mountinfo``. On Windows a path that reaches a share or a mapped
     network drive reads as indeterminate, unless the walk already found an object others can
     write, which reads as insecure; so does at least a local volume that is not NTFS or ReFS.
     So at ``enforce`` this exemption

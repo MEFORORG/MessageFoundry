@@ -25,9 +25,10 @@ the field separator, CR, LF, an MLLP frame byte or NUL, which the engine adapter
 ``Message.set`` refuses too. CR, LF and the frame bytes never reach a field:
 ``normalized_message`` turns CR and LF into segment breaks and strips the frame bytes, so of the
 five only NUL can reach :func:`_whole_field`. Under a rule other than a ``keep``,
-``surrogate_field_recorded`` refuses an undeclared C0 byte in what the surrogate wrote first
-(BACKLOG #5533 item 14), so there a NUL reaches :func:`_whole_field` only when the message
-declares it. A ``keep`` rule passed straight to this adapter skips that shared C0 refusal, and
+``surrogate_field_recorded`` refuses a C0 byte in what the surrogate wrote first: one written raw
+that the message does not declare as its field separator or an MSH-2 separator, and one an escape
+sequence decodes to (BACKLOG #5533 item 14, #5540), so there a NUL reaches :func:`_whole_field`
+only when the message declares it as one of those separators. A ``keep`` rule passed straight to this adapter skips that shared C0 refusal, and
 the kept value is written back, so an undeclared NUL in it reaches :func:`_whole_field`, which
 refuses it. The shared site-code pass that runs after the rules writes no digit the message
 declares as a separator.

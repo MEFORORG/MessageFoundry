@@ -223,11 +223,34 @@ def test_the_postgres_store_hop_names_a_crl(filled: tuple[str, ServiceSettings])
     )
 
 
-def test_the_trust_files_are_baked_into_the_config_image() -> None:
-    """The engine checks who can replace a CA, and /config is the root-owned path both manifests use."""
+#: Where both manifests mount the trust files, from a Secret volume of their own. The same path as
+#: docker/compose.yaml's, which the parity test in test_b532w3_compose_enforce_start_inputs pins.
+_PKI = "/config/pki/"
+
+
+def test_the_trust_files_are_mounted_from_a_volume_not_baked_into_the_image() -> None:
+    """The engine checks who can replace a CA. A file baked into the config image sits on the
+    container's overlay root, where that check refuses these by-path anchors at enforce, while a
+    volume of its own can pass under the overlay-root rule ``posix_path_verdict`` states. This
+    replaces the earlier test that they were baked into the config image under /config, by
+    decision record d20261203T162325304-fbf47f (BACKLOG #8509). Each path is still under /config,
+    now under the commented ``pki`` mount there, which is read-only and from a Secret at mode
+    0444."""
     for name in _MANIFESTS:
         env = _site_entries(name)
-        for key in ("MEFOR_LOGGING_FORWARD_TLS_CA_FILE", "MEFOR_LOGGING_FORWARD_TLS_CRL_FILE"):
-            assert env.get(key, "").startswith("/config/"), f"{name}: {key}"
+        keys = ["MEFOR_LOGGING_FORWARD_TLS_CA_FILE", "MEFOR_LOGGING_FORWARD_TLS_CRL_FILE"]
         if _MANIFESTS[name]:
-            assert env.get("MEFOR_STORE_SSL_CRL_FILE", "").startswith("/config/"), name
+            keys.append("MEFOR_STORE_SSL_CRL_FILE")
+        for key in keys:
+            assert env.get(key, "").startswith(_PKI), f"{name}: {key}"
+        text = (_K8S / name).read_text(encoding="utf-8")
+        mount = f"# - {{ name: pki, mountPath: {_PKI.rstrip('/')}, readOnly: true }}"
+        assert mount in text, f"{name}: no commented read-only pki mount"
+        volume = re.search(
+            r"# - name: pki\n\s*#   secret:\n\s*#     secretName: mefor-pki\n\s*#     defaultMode: 0444\n",
+            text,
+        )
+        assert volume, f"{name}: no commented pki Secret volume at mode 0444"
+        for key in keys:
+            item = posixpath.basename(env[key])
+            assert f"path: {item} }}" in text, f"{name}: the pki volume does not carry {item}"

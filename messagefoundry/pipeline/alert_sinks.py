@@ -338,7 +338,8 @@ _AUTO_RESOLVE: dict[str, str] = {
     # #2136: a reconcile pass that is evidence the breaker is not tripped, or that no hold stands,
     # resolves the open instance of that alert. Both carry the fixed "directory-reconciler" label.
     # #2538: the breaker inverse also resolves the referral's own ad_reconcile_aborted instance,
-    # raised under the "directory-reconciler-referral" label once no referral stands.
+    # raised under the "directory-reconciler-referral" label once no referral stands, and at least
+    # the lasting outage's and the refused service bind's instances under their own labels.
     "ad_reconcile_breaker_cleared": "ad_reconcile_aborted",
     "ad_reconcile_hold_released": "ad_reconcile_held",
     # #2904: a CRL file the reload no longer refuses resolves the open refusal for the same file
@@ -1796,8 +1797,8 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         # step-up return audit budget's backstop `step_up_return:audit_budget:<action>` (BACKLOG
         # #3965). The directory reconciler uses `directory-reconciler:<action>` for a row a
         # completed pass could not write (BACKLOG #3018 step 2), and a directory sign-in
-        # `directory-sign-in:<action>` for a role-sync row refused twice (BACKLOG #2221). The
-        # action name lands in the reason column.
+        # `directory-sign-in:<action>` for a role-sync row refused twice (BACKLOG #2221; the
+        # AlertSink docstring says when else). The action name lands in the reason column.
         # The ERROR log line beside it carries the row's detail on some paths and only the exception
         # on others (docs/SECURITY.md). No PHI.
         self._emit(
@@ -1886,7 +1887,8 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
 
     def ad_reconcile_breaker_cleared(self, name: str) -> None:
         # #2136: the INVERSE -- no page; auto-resolves the open ad_reconcile_aborted via _AUTO_RESOLVE,
-        # the breaker's or, under the referral's label, the referral's (#2538).
+        # the breaker's or, under its own label, at least the referral's (#2538), the lasting
+        # outage's (#3709) or the refused service bind's.
         self._record_state({"type": "ad_reconcile_breaker_cleared", "connection": name}, "info")
 
     def ad_reconcile_hold_released(self, name: str) -> None:

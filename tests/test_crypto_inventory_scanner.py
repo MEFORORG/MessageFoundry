@@ -36,6 +36,7 @@ package (``scripts/`` has no ``__init__``), so load it standalone by file path l
 from __future__ import annotations
 
 import ast
+import gc
 import importlib.util
 import re
 from pathlib import Path
@@ -2499,3 +2500,192 @@ def test_a_weak_call_marked_not_code_names_both_remedies(tmp_path: Path) -> None
     weak = [v for v in gate.check_non_python_randomness(repo)[0] if "WEAK randomness" in v]
     assert len(weak) == 1 and "Math.random (not code)" in weak[0], weak
     assert "THE RESIDUAL" in weak[0] and "only if it is prose, reword" in weak[0], weak
+
+
+# --- The one walk per module behind the crypto-inventory hook's speed ------------------------------
+
+#: A module that needs every entry of ``crypto_operations._NODE_KINDS``: dropping any one entry
+#: changes a token, a mark or an import below (the next two tests check both halves of that).
+_NODE_KIND_FIXTURE = {
+    "messagefoundry/kinds.py": (
+        "import hashlib\nimport ssl\nfrom hmac import compare_digest\n\n\n"
+        "def f(ctx, a, b):\n"
+        "    ctx.verify_mode = ssl.CERT_NONE\n"
+        "    ctx.minimum_version: object = ssl.TLSVersion.TLSv1\n"
+        "    ctx.options |= ssl.OP_NO_TLSv1\n"
+        "    return hashlib.sha1(b''), compare_digest(a, b)\n\n\n"
+        "def g():\n    from mylib import thing as hashlib\n    return hashlib.md5(b'')\n\n\n"
+        "async def h():\n    from mylib import thing as hashlib\n    return hashlib.sha224(b'')\n\n\n"
+        "class C:\n"
+        "    import secrets\n\n"
+        "    def m(self):\n        return secrets.token_hex(1)\n\n"
+        "    lam = lambda: secrets.token_bytes(1)\n"
+        "    lst = [secrets.randbelow(x) for x in ()]\n"
+        "    st = {secrets.randbits(x) for x in ()}\n"
+        "    dc = {x: secrets.choice(x) for x in ()}\n"
+        "    ge = (secrets.token_urlsafe(x) for x in ())\n"
+        "    it = [x for x in secrets.SystemRandom()]\n\n\n"
+        "def setg():\n    global hashlib2\n    import hashlib as hashlib2\n\n\n"
+        "def useg():\n    return hashlib2.sha384(b'')\n\n\n"
+        "def outer():\n    h = None\n\n    def inner():\n        nonlocal h\n"
+        "        import hashlib as h\n\n    inner()\n    return h.sha512(b'')\n\n\n"
+        "def outer2():\n    try:\n        pass\n    except Exception as hh:\n        pass\n\n"
+        "    def middle():\n        def inner():\n            nonlocal hh\n"
+        "            import hashlib as hh\n\n        inner()\n\n    middle()\n"
+        "    return hh.blake2b(b'')\n"
+    )
+}
+_NODE_KIND_JUDGED = frozenset(
+    {
+        "compare:hmac.compare_digest",
+        "csprng:secrets.SystemRandom",
+        "csprng:secrets.choice (out of scope)",
+        "csprng:secrets.randbelow (out of scope)",
+        "csprng:secrets.randbits (out of scope)",
+        "csprng:secrets.token_bytes (out of scope)",
+        "csprng:secrets.token_hex (out of scope)",
+        "csprng:secrets.token_urlsafe (out of scope)",
+        "hash:hashlib.blake2b",
+        "hash:hashlib.md5 (out of scope)",
+        "hash:hashlib.sha1",
+        "hash:hashlib.sha224 (out of scope)",
+        "hash:hashlib.sha384",
+        "hash:hashlib.sha512",
+        "tls_context:.minimum_version = TLSv1",
+        "tls_context:.options |= OP_NO_TLSv1",
+        "tls_context:.verify_mode = CERT_NONE",
+    }
+)
+
+
+def _node_kind_readings(gate: ModuleType) -> tuple[object, object]:
+    ops = gate.crypto_operations
+    modules = ops.parse_sources(_NODE_KIND_FIXTURE)
+    union = ops.discover_operations_in_modules(modules)
+    imports = {m.path: gate.crypto_imports_in_nodes(m.imports) for m in modules}
+    return gate.judge_operations(modules, union), imports
+
+
+def test_the_node_kind_fixture_reads_as_pinned() -> None:
+    # Pinned, so an entry dropped from _NODE_KINDS in the source reds here: the next test shows
+    # that every entry's removal changes this reading.
+    judged, imports = _node_kind_readings(_gate())
+    assert judged == {"messagefoundry/kinds.py": _NODE_KIND_JUDGED}, judged
+    assert imports == {"messagefoundry/kinds.py": {"hashlib", "hmac", "secrets", "ssl"}}, imports
+
+
+def test_each_node_kind_entry_changes_a_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = _gate()
+    kinds = getattr(gate.crypto_operations, "_NODE_KINDS", None)
+    assert kinds, "the one walk's node-kind table is missing"
+    base = _node_kind_readings(gate)
+    unchanged = []
+    for cls in list(kinds):
+        with monkeypatch.context() as patch:
+            patch.delitem(kinds, cls)
+            if _node_kind_readings(gate) == base:
+                unchanged.append(cls.__name__)
+    assert unchanged == [], f"dropping these entries changes no reading: {unchanged}"
+
+
+def test_the_one_walk_keeps_ast_walk_order_and_each_sites_function() -> None:
+    # The walk is depth first; the imports and sites must still come out in ast.walk's
+    # breadth-first order, and each site must carry the module-level function it is inside.
+    gate = _gate()
+    ops = gate.crypto_operations
+    here = _ROOT / "scripts" / "security"
+    sources = {
+        **_NODE_KIND_FIXTURE,
+        **gate._SELF_TEST_SOURCES,
+        **{
+            f"scripts/security/{name}": (here / name).read_text(encoding="utf-8")
+            for name in ("crypto_operations.py", "crypto_inventory_check.py", "js_lexer.py")
+        },
+    }
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    for m in ops.parse_sources(sources):
+        nodes = list(ast.walk(m.tree))
+        imports = [n for n in nodes if isinstance(n, (ast.Import, ast.ImportFrom))]
+        sites = [
+            n for n in nodes if isinstance(n, (ast.Call, ast.Assign, ast.AugAssign, ast.AnnAssign))
+        ]
+        assert [id(n) for n in m.imports] == [id(n) for n in imports], m.path
+        assert [id(n) for n in m.sites] == [id(n) for n in sites], m.path
+        assert [id(n) for n in m.calls] == [id(n) for n in sites if isinstance(n, ast.Call)]
+        owner = {
+            id(n): top.name
+            for top in m.tree.body
+            if isinstance(top, functions)
+            for n in ast.walk(top)
+        }
+        assert m.owner == {id(n): owner[id(n)] for n in sites if id(n) in owner}, m.path
+
+
+def test_each_module_is_walked_once_and_never_by_ast_walk(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A structural cost guard: parsing and both readings walk each module's tree once, in the
+    # module's own walk, and never through ast.walk or ast.iter_child_nodes over the whole tree.
+    gate = _gate()
+    ops = gate.crypto_operations
+    big = "".join(f"def f{i}(x):\n    return [y + {i} for y in x if y]\n\n\n" for i in range(300))
+    sources = {**gate._SELF_TEST_SOURCES, "messagefoundry/big.py": big}
+    nodes = sum(len(list(ast.walk(ast.parse(text)))) for text in sources.values())
+    real_children = ast.iter_child_nodes
+    visits = 0
+
+    def counted_children(node: ast.AST) -> Any:
+        nonlocal visits
+        visits += 1
+        return real_children(node)
+
+    monkeypatch.setattr(ast, "iter_child_nodes", counted_children)
+    # The counter fires: one ast.walk over the fixture counts every node once.
+    for text in sources.values():
+        list(ast.walk(ast.parse(text)))
+    assert visits == nodes
+    visits = 0
+    modules = ops.parse_sources(sources)
+    ops.discover_operations_in_modules(modules)
+    ops.discover_operations_in_modules(modules, scope_aware=True)
+    assert visits < nodes // 10, (visits, nodes)
+    real_walk = getattr(ops, "_walk_module", None)
+    assert real_walk is not None, "the one walk per module is missing"
+    walked: list[str] = []
+
+    def counted_walk(tree: ast.Module, mod: str, is_init: bool) -> Any:
+        walked.append(mod)
+        return real_walk(tree, mod, is_init)
+
+    monkeypatch.setattr(ops, "_walk_module", counted_walk)
+    modules = ops.parse_sources(sources)
+    ops.discover_operations_in_modules(modules)
+    ops.discover_operations_in_modules(modules, scope_aware=True)
+    assert sorted(walked) == sorted(m.mod for m in modules)
+
+
+def test_the_readings_build_no_reference_cycle() -> None:
+    # The command line turns the cyclic garbage collector off for its run, which is safe only while
+    # the readings build no cycle for it to free.
+    gate = _gate()
+    ops = gate.crypto_operations
+    collecting = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        modules = ops.parse_sources({**gate._SELF_TEST_SOURCES, **_NODE_KIND_FIXTURE})
+        union = ops.discover_operations_in_modules(modules)
+        gate.judge_operations(modules, union)
+        del modules, union
+        freed = gc.collect()
+    finally:
+        if collecting:
+            gc.enable()
+    assert freed == 0
+
+
+def test_main_leaves_the_callers_collector_on(tmp_path: Path) -> None:
+    # Only the command line turns the collector off; an in-process caller of main() keeps its own.
+    gate = _gate()
+    (tmp_path / "x.py").write_text("import hashlib\n\nhashlib.sha256(b'')\n", encoding="utf-8")
+    assert gc.isenabled()
+    gate.main(["--package", str(tmp_path)])
+    assert gc.isenabled()

@@ -139,8 +139,10 @@ the dead-letter queue, with a named code.
   return two `Send`s, or use ADR 0082 batching.
 - The check reads the payload twice more per MLLP or TCP delivery, two C-level `str.find` scans
   and no copy; a clean payload scans to its end both times.
-- The dry-run, `messagefoundry check` and the Test Bench do not run `frame_for_delivery`, so such a
-  payload previews as a delivery and dead-letters live. That is the gap ADR 0205 names, vault #2824.
+- The dry-run, `messagefoundry check` and the Test Bench did not run `frame_for_delivery`, so such a
+  payload previewed as a delivery and dead-lettered live, the gap ADR 0205 names. Vault #2824 closed
+  it: the dry run now runs this refusal on each MLLP and TCP delivery, even where a framing setting
+  is an `env()` reference, and reports the message as `ERROR`.
 - A payload led by `FHS` or `BHS` is never read, so a Handler-built envelope with a wrong `BTS-1`
   goes out as written.
 - A line counts when its first three characters are `MSH`, the parser's reading, or when its `MSH`

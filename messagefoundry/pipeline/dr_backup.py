@@ -140,6 +140,7 @@ __all__ = [
     "RestoreResult",
     "VerifyResult",
     "BackupError",
+    "RestoreCleanupError",
     "RESTORE_NEEDS_A_DESTINATION",
     "run_restore",
     "run_restore_verify",
@@ -485,6 +486,17 @@ class RestoreResult:
     #: How many unrevoked sessions the restore ended in the store it placed, expired ones never
     #: purged included (BACKLOG #2614, #5095).
     sessions_revoked: int = 0
+
+
+class RestoreCleanupError(BackupError):
+    """Kind ``cleanup``: the restore completed and is in place, and only its staging teardown
+    failed (BACKLOG #5097). ``result`` is the whole restore's own :class:`RestoreResult`, so the
+    caller can still report what was restored, the audit time, the session count and the re-apply
+    notice, rather than reading the refusal as a failed restore."""
+
+    def __init__(self, message: str, *, result: RestoreResult) -> None:
+        super().__init__("cleanup", message)
+        self.result = result
 
 
 class _HashingReader:
@@ -3052,10 +3064,10 @@ _HELD_MARKER_NAME = ".lock-held"
 _LOCK_UNSUPPORTED = frozenset({errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP})
 
 #: A restore's spare marker, beside a file in its staging directory (BACKLOG #5617): the file's
-#: name plus this suffix, holding one of the reasons below, read by the staging teardown and
-#: sweeps. Held in memory alone, the decision lasted one run, and the next run's sweep of the
-#: leftover handed the file to the fail-safe, which on a volume that hard-links and reports one
-#: link truncated the restored store through it.
+#: name plus this suffix, holding one of the reasons below. The staging teardown reads it, the
+#: one a sweep runs on a leftover included. Held in memory alone, a restore's decision to spare a
+#: file lasted one run, and the next run's sweep of the leftover handed the file to the fail-safe,
+#: which on a volume that hard-links and reports one link truncated the restored store through it.
 _SPARE_SUFFIX = ".mefor-spared"
 #: The file is still a name for the restored store.
 _SPARE_RESTORED = "restored-store"
@@ -3136,8 +3148,8 @@ def _fsync_dir(directory: Path) -> None:
 
 
 def _write_spare_marker(item: Path, reason: str) -> bool:
-    """Write ``item``'s spare marker, holding ``reason``, beside it, read by the staging teardown
-    and sweeps.
+    """Write ``item``'s spare marker, holding ``reason``, beside it. The staging teardown reads
+    the marker, the one a sweep runs included.
     Atomic: written whole to a temporary name and renamed over the marker, so a reader finds the
     old reason or the new one, never part of one. Never raises; ``False``, logged, when it did not
     land."""
@@ -6085,7 +6097,8 @@ def _restore_blocking(
     directory marked for the next sweep. That is a leftover, not a restore to undo -- undoing it would
     delete a placed, verified store to answer a directory that could not be deleted. Where a file in
     it could not be emptied, as the extracted store hard-linked to the placed one cannot be, it raises
-    ``BackupError("cleanup", ...)`` naming the directory, with the store and bundle intact; where
+    :class:`RestoreCleanupError` (kind ``cleanup``) naming the directory and carrying the whole
+    restore's result, with the store and bundle intact; where
     every file was emptied, it returns the result and the teardown logs the empty leftover.
 
     **``dest_store_path`` is ``None`` only for a CONFIG-ONLY archive's bundle (vault BACKLOG #5233).**
@@ -6195,6 +6208,9 @@ def _restore_blocking(
     spared_item: Path | None = None
     spared_reason = _SPARE_RESTORED
     config_written: list[Path] = []
+    # Set where the restore completes, so a teardown that fails after it can still hand the
+    # caller what was restored (BACKLOG #5097).
+    result: RestoreResult | None = None
     try:
         # Stage on the DESTINATION volume, not the system temp dir: the extracted store is then placed
         # by a hard link rather than a second multi-GB copy, and the decrypted PHI never lands on a
@@ -6460,6 +6476,13 @@ def _restore_blocking(
                 nonlocal published
                 published = True
 
+            copying = False
+
+            def _before_copy() -> None:
+                nonlocal copying
+                _unspare_before_copy(snap)
+                copying = True
+
             spared_item = snap
             try:
                 try:
@@ -6467,11 +6490,16 @@ def _restore_blocking(
                         snap,
                         dest_store_path,
                         before_link=lambda: _spare_before_link(snap),
-                        before_copy=lambda: _unspare_before_copy(snap),
+                        before_copy=_before_copy,
                         on_placed=_placed,
                     )
                 except BaseException:
-                    if not (
+                    if copying and published:
+                        # The file at --to is the copy this placement created, never a second
+                        # name for the staged store, whatever a same-file test that cannot answer
+                        # would keep it as; its marker went before the copy.
+                        spared_item = None
+                    elif not (
                         _still_there(dest_store_path) and _names_same_file(snap, dest_store_path)
                     ):
                         spared_item, spared_reason = _unspare(snap)
@@ -6517,6 +6545,20 @@ def _restore_blocking(
                 config_files = _restore_config_members(
                     tar_path, config_dest, written=config_written
                 )
+            result = RestoreResult(
+                archive_path=archive_path,
+                store_path=str(dest_store_path) if dest_store_path is not None else None,
+                store_bytes=store_bytes,
+                row_counts=row_counts,
+                encrypted=encrypted,
+                key_id=key_id,
+                config_dir=str(config_dest) if config_dest is not None else None,
+                config_files=config_files,
+                archive_sha256=archive_sha256,
+                archive_created_at=archive_created_at,
+                last_audit_at=last_audit_at,
+                sessions_revoked=sessions_revoked,
+            )
             # The restore is whole from here. Nothing after this line may roll it back.
             completed = True
         except BaseException as exc:
@@ -6575,10 +6617,7 @@ def _restore_blocking(
                     dest_store_path, store_removed, config_written, spared_item, spared_reason
                 )
             if left_at_dest:
-                kept = (
-                    f"the partially restored store at {dest_store_path} could not be removed: "
-                    "delete it by hand, or a retry refuses to overwrite it"
-                )
+                kept = _kept_store(dest_store_path)
                 leftover = kept if leftover is None else f"{leftover}. Separately, {kept}"
             refusal: BaseException = exc
             if isinstance(exc, OSError):
@@ -6607,11 +6646,13 @@ def _restore_blocking(
         finally:
             # A `finally` rather than an `else`, because the config-only route returns from inside
             # the `try`. On the exception path `release` already ran above and this returns None,
-            # so only a restore that completed reaches the refusal below. The store and bundle are
-            # intact; what is left is the staging directory, which its own remover could not
-            # delete. A BackupError, so the CLI prints a refusal line rather than a traceback, and a
-            # kind of its own, so the line does not read as the restore having failed. The outer
-            # `finally` sees `completed` and leaves the restore alone.
+            # so a restore that completed is what normally reaches the report below. The store and
+            # bundle are intact; what is left is the staging directory, which its own remover
+            # could not delete. A BackupError of a kind of its own, carrying the result, so the
+            # CLI reports what was restored and then the leftover, never a failed restore
+            # (BACKLOG #5097). The outer `finally` sees `completed` and leaves the restore alone.
+            # Where the handler above raised before its own release, this release is the first,
+            # and the restore did not complete: its leftover is noted on that failure instead.
             # The release runs in a `finally` of its own: an interrupt during the retry's sleeps
             # must not skip it, and an unfinished retry leaves the name spared.
             try:
@@ -6619,46 +6660,47 @@ def _restore_blocking(
                     spared_item = None
             finally:
                 leftover = work.release(spared=_spare_of(spared_item, spared_reason))
-            if leftover is not None:
+            if leftover is None:
+                pass
+            elif not completed or result is None:
+                # Not logged again here: the staging teardown already logged this leftover at
+                # ERROR, as it does every one it returns. Noted on the failure for a caller that
+                # reads notes; no CLI arm prints one.
+                in_flight = sys.exception()
+                if in_flight is not None:
+                    _note_leftover(in_flight, leftover)
+            else:
                 intact: list[str] = []
                 if dest_store_path is not None:
                     intact.append(f"the restored store at {dest_store_path}")
                 if config_dest is not None:
                     intact.append(f"the config bundle at {config_dest}")
-                raise BackupError(
-                    "cleanup",
+                raise RestoreCleanupError(
                     join_before_checks(
                         f"the restore completed, but {leftover}",
                         ". ",
                         f"Intact: {', and '.join(intact)}. Do not re-run the restore; the "
                         "destination is now in use.",
                     ),
+                    result=result,
                 )
     finally:
         if published and not completed and not rolled_back:
-            # Only where the staging block's own handler did not reach its rollback.
+            # Only where the staging block's own handler did not reach its rollback. What it
+            # leaves at --to is noted on the failure, as the handler's refusal would name it.
             rolled_back = True
-            _finish_rollback(
+            if _finish_rollback(
                 dest_store_path, store_removed, config_written, spared_item, spared_reason
-            )
+            ):
+                in_flight = sys.exception()
+                if in_flight is not None:
+                    in_flight.add_note(_kept_store(dest_store_path))
         if not completed:
             # After the staging directory's own teardown and the rollback, so each is empty again.
             _remove_made_dirs(made_dirs)
 
-    return RestoreResult(
-        archive_path=archive_path,
-        store_path=str(dest_store_path) if dest_store_path is not None else None,
-        store_bytes=store_bytes,
-        row_counts=row_counts,
-        encrypted=encrypted,
-        key_id=key_id,
-        config_dir=str(config_dest) if config_dest is not None else None,
-        config_files=config_files,
-        archive_sha256=archive_sha256,
-        archive_created_at=archive_created_at,
-        last_audit_at=last_audit_at,
-        sessions_revoked=sessions_revoked,
-    )
+    # Only a completed restore gets here, and the completion set the result.
+    return result
 
 
 def _staging_refusal(parent: Path, anchor: Path, exc: OSError) -> str:
@@ -6667,6 +6709,14 @@ def _staging_refusal(parent: Path, anchor: Path, exc: OSError) -> str:
         f"could not create {parent}, or the restore's staging directory in it ({safe_exc(exc)}). "
         f"The restore stages the decrypted archive there, beside {anchor}, so that directory must "
         "exist or be creatable, and be writable. Nothing was decrypted"
+    )
+
+
+def _kept_store(dest_store_path: Path | None) -> str:
+    """What a failed restore says of a placed store its rollback could not remove."""
+    return (
+        f"the partially restored store at {dest_store_path} could not be removed: delete it by "
+        "hand, or a retry refuses to overwrite it"
     )
 
 
