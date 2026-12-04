@@ -26,7 +26,7 @@ import ast
 import asyncio
 import inspect
 import pathlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import pytest
 
@@ -42,7 +42,13 @@ from messagefoundry.pipeline.cluster import (
 from messagefoundry.pipeline.cluster_sqlserver import SqlServerCoordinator
 from messagefoundry.pipeline.engine import _SupportsDemoteHook
 from messagefoundry.pipeline.wiring_runner import RegistryRunner, TeardownReason
-from messagefoundry.transports.base import InboundHandler, SourceConnector
+from messagefoundry.transports.base import (
+    DeliveryResponse,
+    DestinationConnector,
+    InboundHandler,
+    ReplyBodyDropped,
+    SourceConnector,
+)
 
 _PIPELINE = pathlib.Path(__file__).resolve().parents[1] / "messagefoundry" / "pipeline"
 
@@ -559,6 +565,79 @@ async def test_a_teardown_cancelled_after_the_dispatchers_reports_its_residual_t
     finally:
         release.set()
         watch.cancel()
+
+
+class _HungCloseDestination(DestinationConnector):
+    """An outbound whose ``aclose()`` never returns until released, as one stuck on a peer a
+    network partition cut off."""
+
+    def __init__(self, release: asyncio.Event) -> None:
+        self.release = release
+        self.close_started = False
+
+    async def send(
+        self, payload: str, *, metadata: Mapping[str, str] | None = None
+    ) -> DeliveryResponse | ReplyBodyDropped | None:
+        raise AssertionError("these tests only ever close a destination")
+
+    async def aclose(self) -> None:
+        self.close_started = True
+        await self.release.wait()
+
+
+async def test_a_demote_teardown_does_not_wait_past_its_budget_on_a_hung_destination_close() -> (
+    None
+):
+    """BACKLOG #6782: the DEMOTE teardown awaited each destination's ``aclose()`` with no bound,
+    before ``_running`` cleared and before the reload lock was released, so one hung close kept the
+    node from being promoted again. The close now joins the detached closes the budget bounds, and
+    a close still running is abandoned; the next SHUTDOWN cancels it. Red before the fix: the
+    teardown never returned."""
+    runner = RegistryRunner(
+        Registry(),
+        store=None,  # type: ignore[arg-type]
+        egress=EgressSettings(deny_by_default=False),
+    )
+    release = asyncio.Event()
+    hung = _HungCloseDestination(release)
+    runner._destinations["OB_HUNG"] = hung
+    runner._running = True
+    try:
+        await asyncio.wait_for(
+            runner._teardown_unsafe(TeardownReason.DEMOTE, budget_seconds=0.1), 5
+        )
+        assert hung.close_started
+        assert not runner.running and not runner._destinations
+        (abandoned,) = runner._abandoned_lookup_closes
+        assert not abandoned.done()  # abandoned, not cancelled
+        await runner._teardown_unsafe(TeardownReason.SHUTDOWN)
+        await asyncio.sleep(0)
+        assert abandoned.cancelled()
+    finally:
+        release.set()
+
+
+async def test_a_shutdown_teardown_still_closes_each_destination_before_it_returns() -> None:
+    """The control: SHUTDOWN keeps the unbounded close, so a stop returns only once each destination
+    has closed."""
+    runner = RegistryRunner(
+        Registry(),
+        store=None,  # type: ignore[arg-type]
+        egress=EgressSettings(deny_by_default=False),
+    )
+    release = asyncio.Event()
+    hung = _HungCloseDestination(release)
+    runner._destinations["OB_SLOW"] = hung
+    teardown = asyncio.create_task(runner._teardown_unsafe(TeardownReason.SHUTDOWN))
+    try:
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert hung.close_started and not teardown.done()
+        release.set()
+        await asyncio.wait_for(teardown, 5)
+        assert not runner._destinations
+    finally:
+        release.set()
 
 
 async def test_start_tears_down_a_residual_task_before_it_builds(tmp_path: pathlib.Path) -> None:

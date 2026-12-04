@@ -652,6 +652,43 @@ async def test_an_activation_leaves_a_lane_its_calendar_has_closed_parked(box: _
     await _until_only_row_done(engine, message_id)
 
 
+async def test_a_release_does_not_wait_out_its_drain_on_a_row_its_calendar_holds(
+    box: _Box, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #6781: a row on an outbound whose window is closed cannot drain until the window
+    opens, as a row on a lane the engine parks cannot. ``engine_parked_outbounds`` left the
+    calendar's park out, so the release waited out its whole drain bound on that row and recorded
+    it as not drained. Red before the fix: drained false, held 0."""
+    engine = box.engine
+    await engine.reload_detail(box.tiered)
+    rr = engine.registry_runner
+    assert rr is not None
+    real_drain = engine._drain_pipeline
+
+    async def short_drain() -> tuple[int, int]:
+        return await real_drain(timeout=3.0)
+
+    monkeypatch.setattr(engine, "_drain_pipeline", short_drain)
+    coord = engine.dr_coordinator
+    assert coord is not None
+    await coord.activate(actor="alice")
+    _write_tiered_graph(box.scheduled, box.scheduled.parent, crit_schedule=_NEVER)
+    await engine.reload_detail(box.scheduled)
+
+    async def calendar_parked() -> bool:
+        return "OB_CRIT_ADT" in rr._schedule_parked
+
+    await _until(calendar_parked)  # control: the calendar holds it down
+    assert "OB_CRIT_ADT" in rr.engine_parked_outbounds()
+    message_id = await engine.store.enqueue_message(
+        channel_id=_CRIT, raw=ADT, deliveries=[("OB_CRIT_ADT", ADT)], now=time.time()
+    )
+    released = await coord.release(actor="alice")
+    assert released.drained is True and released.held_on_parked_outbounds == 1
+    (row,) = await engine.store.outbox_for(message_id)
+    assert row["status"] == "pending" and row["attempts"] == 0
+
+
 async def test_a_release_drain_that_times_out_is_not_recorded_as_drained(
     box: _Box, monkeypatch: pytest.MonkeyPatch
 ) -> None:

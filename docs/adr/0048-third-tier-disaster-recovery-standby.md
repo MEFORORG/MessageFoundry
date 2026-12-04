@@ -734,7 +734,9 @@ and listeners are unbound, so there is **no dual-accept window** while the VIP m
    audit row and the response record `depth_left`, the count left, instead of claiming a drain. Rows held on
    an outbound the profile parks cannot drain on this box, so the wait leaves them out: `depth_left` counts
    them, `held_on_parked_outbounds` says how many they are, and `drained` is true once every other row has
-   drained (vault BACKLOG #3067). The
+   drained (vault BACKLOG #3067). At least the outbounds an `auto_start = false` or
+   `deployed = false` gate parks count as held too, and since BACKLOG #6781 so does an outbound
+   whose schedule's window is closed: its rows cannot drain before the window opens. The
    release, like the activation, runs on when the API's request deadline cuts its caller off
    (`api/outlive.py`), and a release cancelled partway stays active and writes `dr_release_failed`.
 3. Primary resumes against the authoritative store. Because the owner-locked seed is **cold**, DR ran on a
