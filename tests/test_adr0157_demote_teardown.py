@@ -538,7 +538,10 @@ async def test_a_teardown_cancelled_after_the_dispatchers_reports_its_residual_t
             except asyncio.CancelledError:
                 continue  # holds the drainer join open until released
 
-    watch = asyncio.create_task(asyncio.Event().wait())
+    async def _idle() -> None:
+        await asyncio.Event().wait()
+
+    watch = asyncio.create_task(_idle())
     runner._conn_event_drainer = asyncio.create_task(_stubborn())
     runner._inflight_watch = watch
     teardown = asyncio.create_task(runner._teardown_unsafe(TeardownReason.SHUTDOWN))
