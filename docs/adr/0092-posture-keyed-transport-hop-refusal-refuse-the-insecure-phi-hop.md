@@ -264,4 +264,6 @@ interpreter to grow the API turns the suite red and forces this amendment, `PHI.
 **Do not re-assert a KEX pin anywhere until `harden_kex_groups` returns non-`None`.**
 `SSLContext.set_ecdh_curve` does exist and genuinely constrains the TLS 1.3 `supported_groups`, but it
 takes exactly one OpenSSL curve short name — it cannot express a preference list, and pinning through it
-would refuse two of the three approved groups. It is a costed hardening option, not a drop-in.
+would refuse every approved group but one, and it rejects the hybrid ML-KEM group names outright
+(`APPROVED_KEX_GROUPS` in [config/tls_policy.py](../../messagefoundry/config/tls_policy.py) holds the
+list; corrected 2026-12-04). It is a costed hardening option, not a drop-in.

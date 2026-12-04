@@ -347,7 +347,7 @@ def live_smoke_ssl_context(*, ca_file: str | None = None) -> ssl.SSLContext:
     ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca_file)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = True
-    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+    harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
     narrow_to_approved_suites(ctx)  # offer what the engine listener serves (BACKLOG #300)
     harden_cipher_suites(ctx, connector="verify live smoke")  # forward secrecy (ASVS 12.1.2)
     harden_verify_flags(ctx)  # strict RFC 5280 validation of the engine cert (ASVS 12.1.4)

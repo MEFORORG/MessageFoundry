@@ -1784,8 +1784,10 @@ class SecurityPosture(BaseModel):
     openssl_version: str | None = None
     # TLS key-exchange groups read-out (report-only, #338 / ASVS 11.6.2). A read of whether the approved
     # KEX groups are PINNED on built contexts or INHERITED from OpenSSL's default group list — today
-    # always inherited, because ``SSLContext.set_groups`` is a Python 3.15 API. Report-only: it reflects,
-    # and changes, NO live TLS behaviour (the TLS 1.2+ floor is the enforced control; see docs/PHI.md §4).
+    # always inherited, because ``SSLContext.set_groups`` is a Python 3.15 API, and inherited is not the
+    # approved list (docs/PHI.md §4 states which groups). Report-only: it reflects, and changes, NO live
+    # TLS behaviour. Forward secrecy is enforced by the TLS 1.2+ floor TOGETHER with the cipher-suite
+    # controls that refuse static-RSA suites, never by the floor alone (docs/PHI.md §4).
     kex_groups: str | None = None
     # Platform memory-encryption READ-OUT (report-only, ADR 0152 Phase 1 / ASVS 11.7.1) + the operator
     # declaration (Phase 2). Named "self_reported" on purpose: these are values the host OS emits
