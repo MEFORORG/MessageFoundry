@@ -333,10 +333,11 @@ def test_sample_carries_each_engine_shards_pid_in_poll_order(
 def test_the_sample_start_is_stamped_before_its_first_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """BACKLOG #4773: the uptime check measures its gap to ``started_s``. A stamp taken too late
-    widens that gap and can fake a restart; one taken too early, or left over from an earlier
-    sample, narrows it and can hide one. So it is bounded on both sides: no earlier than this call,
-    no later than the first engine shard's read, on the same origin as ``elapsed_s``."""
+    """BACKLOG #4773: ``started_s`` brackets, with ``elapsed_s``, when each engine shard read its
+    uptime. No restart verdict reads it: the uptime check keeps main's end-to-end gap. This pins
+    what the stamp records, bounded on both sides: no earlier than this call, no later than the
+    first engine shard's read, on the same origin as ``elapsed_s``, and not left over from an
+    earlier sample."""
     origin = time.perf_counter()
     reads: list[float] = []
     poller = EnginePoller(["http://shard-a", "http://shard-b"], None, origin=origin)

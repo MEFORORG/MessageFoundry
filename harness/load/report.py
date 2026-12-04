@@ -673,8 +673,8 @@ def _reconcile(
     # as a huge intake "loss") or, once the counters regrow past the baseline, look plausible while
     # undercounting. No intake or delivery verdict rests on it (BACKLOG #5574). The whole sample run
     # is read, not only its two ends, so a reset hidden by regrowth is still seen, and each engine
-    # shard's pid and the bracketed uptime are read at every step; `_restart` names what those two
-    # checks miss. The dead-ACK-path signature computed above still proves a loss here.
+    # shard's pid and the uptime are read at every step; `_restart` names at least some of what
+    # those two checks miss. The dead-ACK-path signature computed above still proves a loss here.
     reset = _counter_reset(poller)
     if reset is not None:
         detail = (
@@ -918,63 +918,85 @@ def _counter_reset(poller: EnginePoller) -> str | None:
 
     :func:`_restart` runs on every step and says what its two checks cover and miss. A counter step
     back can still show a restart both checks miss, though not at a step whose earlier sample read
-    0. A counter step back alone is a restart, a stats reset or a purge of counted rows, and the
-    verdict says it cannot tell which; with a restart found, it names the restart."""
+    0. A counter step back is a restart, a stats reset or a purge of counted rows, and the verdict
+    says it cannot tell which, as it did before BACKLOG #4773, even when the uptime check also
+    fires: that check can fire on a late reply alone. Only a changed pid lets it name the restart."""
     for prev, cur in pairwise(poller.samples):
-        restart = _restart(prev, cur)
-        stepped_back = cur.read < prev.read or cur.written < prev.written
-        if restart is None and not stepped_back:
-            continue
-        counters = f"read {prev.read} -> {cur.read}, written {prev.written} -> {cur.written}"
-        if restart is None:
+        if cur.read < prev.read or cur.written < prev.written:
+            counters = f"read {prev.read} -> {cur.read}, written {prev.written} -> {cur.written}"
+            pid = _pid_change(prev, cur)
+            if pid is None:
+                return (
+                    f"engine counters went backwards ({counters}): an engine restart, a stats "
+                    f"reset or a purge"
+                )
             return (
-                f"engine counters went backwards ({counters}): an engine restart, a stats reset "
-                f"or a purge"
+                f"the engine restarted mid-run ({pid}), and its counters went backwards "
+                f"({counters})"
             )
-        backwards = f", and its counters went backwards ({counters})" if stepped_back else ""
-        return f"the engine restarted mid-run ({restart}){backwards}"
+        restart = _restart(prev, cur)
+        if restart is not None:
+            return f"the engine restarted mid-run ({restart})"
     return None
 
 
 def _restart(prev: EngineSample, cur: EngineSample) -> str | None:
     """The evidence that an engine shard restarted between ``prev`` and ``cur``, or None.
 
-    TWO CHECKS LOOK FOR A RESTART, AND EITHER ONE REPORTS IT (BACKLOG #4773); the pid check's
-    evidence comes first, since it names the engine shard.
+    TWO CHECKS LOOK FOR A RESTART, AND EITHER ONE REPORTS IT. The uptime check is the one every
+    run had before BACKLOG #4773, unchanged; the pid check is added on top of it, so this finds
+    every restart the uptime check alone found, and more. The pid check's evidence comes first,
+    since it names the engine shard.
 
-    The pid check. Every sample carries the pid each engine shard's ``/status`` reported, and a pid
-    that differs from the previous sample's for the same engine shard is a new process. No clock
-    enters it, so neither a late reply nor a wall-clock step can fake it, and it names which engine
-    shard restarted. Its blind spot is pid reuse: a restarted engine the OS gave its predecessor's
-    pid, as a container often does, reads as unchanged. An engine shard with no pid on either
-    sample, which only a sample built without one has, a test fake for instance, is not compared.
+    The pid check (BACKLOG #4773). Every sample carries the pid each engine shard's ``/status``
+    reported, and a pid that differs from the previous sample's for the same engine shard is a new
+    process. No clock enters it, so neither a late reply nor a wall-clock step can fake it, and it
+    names which engine shard restarted. Its blind spot is pid reuse: a restarted engine the OS gave
+    its predecessor's pid, as a container often does, reads as unchanged. An engine shard with no
+    pid on either sample, which only a sample built without one has, a test fake for instance, is
+    not compared.
 
     The uptime check. The engine started after the previous sample if its uptime is shorter than
-    the harness's own monotonic time from the previous sample's end (``prev.elapsed_s``) to this
-    one's start (``cur.started_s``, or ``cur.elapsed_s`` without it). Measured to this sample's
-    start, the time this sample's replies took cannot make a running engine look restarted. Its
-    blind spots are the bracketed window and the engine shard count. A restart that began after the
-    previous sample's uptime read, and less than this sample's start-to-uptime-read time after the
-    previous sample ended, is missed; that time covers the requests to every engine shard polled
-    before the one read, so it grows with the engine shard count. The uptime is the max across
-    engine shards, so a restart of one engine shard while another keeps running is missed. Uptime
-    is compared to that gap rather than to the previous uptime because the engine derives it from
-    the wall clock: a clock step back fakes a restart only when it leaves the uptime above 0.0
-    (which the engine clamps to, and which is not read as a restart) but below the gap.
+    the harness's own monotonic time from the previous sample's end to this one's end
+    (``cur.elapsed_s - prev.elapsed_s``). Uptime is compared to that gap rather than to the
+    previous uptime because the engine derives it from the wall clock, so a clock step back is not
+    a restart unless it leaves the uptime above 0.0 (which the engine clamps to, and which is not
+    read as a restart) but below the gap. The uptime is the max across engine shards.
 
-    So a restart is missed by both only when its pid was reused AND it falls in the uptime check's
-    blind spots."""
+    THE UPTIME CHECK STILL RAISES A KNOWN FALSE ALARM, AND THE PID CHECK DOES NOT REMOVE IT. On a
+    freshly started engine, a sample whose replies come back late makes the end-to-end gap longer
+    than the engine's whole uptime, so a running engine with an unchanged pid reads as restarted.
+    Telling that apart from a restart that reused the pid needs a per-start engine identity, which
+    is separate work.
+
+    Both checks miss a restart in at least these cases. Each but the last also needs the restarted
+    engine shard to have reused its pid:
+
+    - a forward wall-clock step, which lifts the uptime above the gap;
+    - a restart of one engine shard while another keeps the max uptime above the gap;
+    - a restart that began before the previous sample ended, after that sample's uptime read,
+      when its uptime at this sample's read is not below the gap;
+    - a restart between the baseline's ``/stats`` and ``/status`` reads, whatever the pid: the
+      baseline already carries the new process's pid and uptime, so no later step differs."""
+    pid = _pid_change(prev, cur)
+    if pid is not None:
+        return pid
+    gap = cur.elapsed_s - prev.elapsed_s
+    if 0.0 < cur.uptime_s < gap:
+        return (
+            f"uptime {cur.uptime_s:.1f}s is shorter than the {gap:.1f}s since the previous sample"
+        )
+    return None
+
+
+def _pid_change(prev: EngineSample, cur: EngineSample) -> str | None:
+    """The first engine shard whose pid differs between ``prev`` and ``cur``, or None; the pid
+    check :func:`_restart` describes (BACKLOG #4773)."""
     shards = len(cur.pids)
     for index, (was, now) in enumerate(zip(prev.pids, cur.pids, strict=False)):
         if was is not None and now is not None and was != now:
             where = f"engine shard {index + 1} of {shards}, " if shards > 1 else ""
             return f"{where}process id {was} -> {now}"
-    cur_start = cur.elapsed_s if cur.started_s is None else cur.started_s
-    gap = cur_start - prev.elapsed_s
-    if 0.0 < cur.uptime_s < gap:
-        return (
-            f"uptime {cur.uptime_s:.1f}s is shorter than the {gap:.1f}s since the previous sample"
-        )
     return None
 
 
