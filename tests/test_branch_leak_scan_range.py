@@ -20,7 +20,6 @@ import os
 import re
 import subprocess
 import sys
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -901,16 +900,13 @@ def test_an_unset_variable_in_a_step_is_a_refusal_not_a_leak(bash: str, tmp_path
     assert "failed internally (exit 1)" in out, out
 
 
-def _ours(pid: int, since: float) -> psutil.Process | None:
-    """The live process ``pid`` names if it started at or after ``since``: a reused PID never reads
-    as the grandchild this module started, and a zombie awaiting its reaper reads as gone."""
+def _running(proc: psutil.Process) -> bool:
+    """Whether ``proc`` still runs. The object is pinned to its process's create time, so a reused
+    PID never reads as it; a zombie awaiting its reaper reads as gone."""
     try:
-        proc = psutil.Process(pid)
-        if proc.create_time() >= since and proc.status() != psutil.STATUS_ZOMBIE:
-            return proc
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
     except psutil.NoSuchProcess:
-        pass
-    return None
+        return False
 
 
 def test_a_timed_out_call_kills_its_tree_and_drains_its_pipes(tmp_path: Path) -> None:
@@ -927,24 +923,25 @@ def test_a_timed_out_call_kills_its_tree_and_drains_its_pipes(tmp_path: Path) ->
         f"os.replace({str(pidfile)!r} + '.tmp', {str(pidfile)!r});"
         "time.sleep(3600)"
     )
-    since = time.time() - 1
     args = [sys.executable, "-c", child]
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    grandchild: psutil.Process | None = None
     try:
         assert wait_until(pidfile.is_file, 240), "the child never started its grandchild"
-        grandchild = int(pidfile.read_text(encoding="utf-8"))
+        # Pinned while the child that started it still runs, so this object names that process
+        # and no later one that reuses its PID.
+        grandchild = psutil.Process(int(pidfile.read_text(encoding="utf-8")))
         exc = subprocess.TimeoutExpired(args, _CALL_TIMEOUT_S)
         _end_timed_out(proc, exc)
         assert not getattr(exc, "__notes__", None), exc.__notes__
         assert exc.stdout is not None and exc.stdout.strip() == b"child ready", exc.stdout
-        assert wait_until(lambda: _ours(grandchild, since) is None, 30), "the grandchild survived"
+        assert wait_until(lambda: not _running(grandchild), 30), "the grandchild survived"
     finally:
         # Only what this row started: the child while it is unreaped, and the grandchild by the
-        # PID it recorded, checked against its start time.
+        # object pinned to it.
         if proc.poll() is None:
             kill_all(tree_of(proc.pid))
             proc.wait(timeout=_KILL_WAIT_S)
-        leftover = _ours(int(pidfile.read_text("utf-8")), since) if pidfile.is_file() else None
-        if leftover is not None:
+        if grandchild is not None and _running(grandchild):
             with contextlib.suppress(psutil.Error):
-                kill_all([leftover, *leftover.children(recursive=True)])
+                kill_all([grandchild, *grandchild.children(recursive=True)])
