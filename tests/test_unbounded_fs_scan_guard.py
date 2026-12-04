@@ -1094,7 +1094,7 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(
 ) -> None:
     """The keyword passes must read their clock at least once every ``_keyword_unit_bound_ms`` of
     work on a 64K keyword-glued command, measured by a gauged no-budget copy, and stop within their
-    budget, that bound and ``_KEYWORD_OVERRUN_MS``.
+    budget, the longest unit that copy measured, and ``_KEYWORD_OVERRUN_MS``.
 
     The real budget's reading alone proves nothing on a runner fast enough to finish under it, so
     the control is scaled to the runner. A copy with no budget measures what the passes spend here;
@@ -1121,12 +1121,14 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(
         f"the keyword passes read for {unit} ms between two clock reads, over the {unit_bound} ms "
         f"bound, in each of {runs} (control, unit) runs with no budget"
     )
-    line = budget + unit_bound + _KEYWORD_OVERRUN_MS
+    # The measured unit, not the bound: past the budget the passes may finish only the unit in
+    # progress, which is at most the longest this runner showed.
+    line = budget + unit + _KEYWORD_OVERRUN_MS
     readings = _least_readings(source, command, line)
     record_property("keyword_budget_readings_ms", readings)
     record_property("keyword_line_ms", line)
     assert min(readings) < line, (
-        f"the keyword passes ran {readings} ms, each past {budget} ms, a {unit_bound} ms unit and "
+        f"the keyword passes ran {readings} ms, each past {budget} ms, a {unit} ms unit and "
         f"{_KEYWORD_OVERRUN_MS} ms of room, against {control} ms with no budget"
     )
     scaled = control // 5

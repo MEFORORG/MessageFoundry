@@ -88,8 +88,9 @@ $KEYWORD_GLUED_ARITHMETIC = [regex]::new(
 # least every 1024 steps of the keyword refined mask, Get-SiteTexts and a keyword text's plain and
 # bash masks, before each of Get-SiteTexts' re-reads, every 1024 bounds a keyword view adds, between
 # the views of a keyword text, and before each bound is judged. How long a unit measures is kept in
-# one place, beside _KEYWORD_UNIT_MS in tests/test_unbounded_fs_scan_guard.py. A wall clock, unlike the step budgets, gives a verdict that can differ
-# between runs; the header's list of misses names the walk that costs.
+# one place, beside _KEYWORD_UNIT_MS in tests/test_unbounded_fs_scan_guard.py. A wall clock, unlike
+# the step budgets, gives a verdict that can differ between runs; the header's list of misses names
+# the walk that costs.
 $KEYWORD_BUDGET_MS = 2000
 $KeywordClock = [System.Diagnostics.Stopwatch]::new()
 # A clock no keyword pass started is never spent, whatever the budget. Every caller today reads it
