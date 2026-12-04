@@ -29,7 +29,7 @@ import psutil
 import pytest
 from _bash_resolver import probe_env, require_bash
 
-from tests._proc_tree import kill_all, tree_of
+from tests._proc_tree import kill_all, tree_of, wait_until
 from tests._workflow_contexts import jobs_of, load_workflow
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -40,7 +40,8 @@ _REPO = Path(__file__).resolve().parents[1]
 #: guard. The guard sits above that stall, by 16 to 38 s; a longer stall still fails the row.
 #: After it fires, the descendants it can see are killed and the wait for the pipes is short.
 #: A hang in a call that starts in a test's first 140 s fails its own row by name, under the
-#: module's per-test timeout; one that starts later is ended by that timeout instead.
+#: module's per-test timeout. One that starts later is ended by that timeout instead, whose
+#: thread method ends the worker and leaves the hung tree running.
 _CALL_TIMEOUT_S = 150
 _KILL_WAIT_S = 10
 pytestmark = pytest.mark.timeout(300)
@@ -74,9 +75,7 @@ def _run_bounded(
     try:
         out, err = proc.communicate(input, timeout=_CALL_TIMEOUT_S)
     except subprocess.TimeoutExpired as exc:
-        kill_all(tree_of(proc.pid))
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            exc.stdout, exc.stderr = proc.communicate(timeout=_KILL_WAIT_S)
+        _end_timed_out(proc, exc)
         raise
     except BaseException:
         # As subprocess.run does: an interrupt never leaves the child running.
@@ -85,6 +84,20 @@ def _run_bounded(
     if check and proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, args, out, err)
     return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
+def _end_timed_out(proc: subprocess.Popen[Any], exc: subprocess.TimeoutExpired) -> None:
+    """Kill ``proc``'s visible tree, then give its pipes a short wait. The output collected goes
+    on ``exc``; a wait that also times out is noted on ``exc``, since something unreached still
+    holds a pipe and the output is lost."""
+    kill_all(tree_of(proc.pid))
+    try:
+        exc.stdout, exc.stderr = proc.communicate(timeout=_KILL_WAIT_S)
+    except subprocess.TimeoutExpired:
+        exc.add_note(
+            f"after the tree kill, a process outside the visible tree still held the output "
+            f"pipe {_KILL_WAIT_S} s later; the output is lost"
+        )
 
 
 _WORKFLOW = "branch-leak-scan.yml"
@@ -888,45 +901,50 @@ def test_an_unset_variable_in_a_step_is_a_refusal_not_a_leak(bash: str, tmp_path
     assert "failed internally (exit 1)" in out, out
 
 
-def _started_since(pid: int, since: float) -> psutil.Process | None:
-    """The process ``pid`` names if it started at or after ``since``, so a reused PID never reads
-    as the grandchild this module started."""
+def _ours(pid: int, since: float) -> psutil.Process | None:
+    """The live process ``pid`` names if it started at or after ``since``: a reused PID never reads
+    as the grandchild this module started, and a zombie awaiting its reaper reads as gone."""
     try:
         proc = psutil.Process(pid)
-        return proc if proc.create_time() >= since else None
+        if proc.create_time() >= since and proc.status() != psutil.STATUS_ZOMBIE:
+            return proc
     except psutil.NoSuchProcess:
-        return None
+        pass
+    return None
 
 
-def test_a_timed_out_call_kills_its_tree_and_returns(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The hang guard's own row. A grandchild holds the output pipe far past this module's per-test
-    timeout, so the call returns only because the timeout killed it; ``subprocess.run`` on Windows
-    would wait for the grandchild. The guard is shortened, never the work: the child needs only to
-    start one process and write one file before it fires."""
-    monkeypatch.setitem(globals(), "_CALL_TIMEOUT_S", 20)
+def test_a_timed_out_call_kills_its_tree_and_drains_its_pipes(tmp_path: Path) -> None:
+    """The hang guard's own row, with no timer: the timeout branch runs on a child that has said it
+    is ready. Its grandchild holds the output pipe for an hour, so the pipes drain only because the
+    branch killed the grandchild too; a direct-child kill, as ``subprocess.run`` does, leaves the
+    pipe held and the output lost."""
     pidfile = tmp_path / "grandchild.pid"
     child = (
-        "import pathlib, subprocess, sys, time;"
-        "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3600)']);"
-        f"pathlib.Path({str(pidfile)!r}).write_text(str(g.pid), encoding='utf-8');"
+        "import os, pathlib, subprocess, sys, time;"
         "print('child ready', flush=True);"
+        "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3600)']);"
+        f"pathlib.Path({str(pidfile)!r} + '.tmp').write_text(str(g.pid), encoding='utf-8');"
+        f"os.replace({str(pidfile)!r} + '.tmp', {str(pidfile)!r});"
         "time.sleep(3600)"
     )
     since = time.time() - 1
+    args = [sys.executable, "-c", child]
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        with pytest.raises(subprocess.TimeoutExpired) as caught:
-            _run_bounded([sys.executable, "-c", child])
-        assert pidfile.is_file(), "the child had not started its grandchild when the guard fired"
+        assert wait_until(pidfile.is_file, 240), "the child never started its grandchild"
         grandchild = int(pidfile.read_text(encoding="utf-8"))
-        assert _started_since(grandchild, since) is None, "the timeout left the grandchild running"
-        assert caught.value.stdout and caught.value.stdout.strip() == b"child ready", (
-            caught.value.stdout
-        )
+        exc = subprocess.TimeoutExpired(args, _CALL_TIMEOUT_S)
+        _end_timed_out(proc, exc)
+        assert not getattr(exc, "__notes__", None), exc.__notes__
+        assert exc.stdout is not None and exc.stdout.strip() == b"child ready", exc.stdout
+        assert wait_until(lambda: _ours(grandchild, since) is None, 30), "the grandchild survived"
     finally:
-        if pidfile.is_file():
-            leftover = _started_since(int(pidfile.read_text(encoding="utf-8")), since)
-            if leftover is not None:
-                with contextlib.suppress(psutil.Error):
-                    kill_all([leftover, *leftover.children(recursive=True)])
+        # Only what this row started: the child while it is unreaped, and the grandchild by the
+        # PID it recorded, checked against its start time.
+        if proc.poll() is None:
+            kill_all(tree_of(proc.pid))
+            proc.wait(timeout=_KILL_WAIT_S)
+        leftover = _ours(int(pidfile.read_text("utf-8")), since) if pidfile.is_file() else None
+        if leftover is not None:
+            with contextlib.suppress(psutil.Error):
+                kill_all([leftover, *leftover.children(recursive=True)])
