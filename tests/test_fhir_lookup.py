@@ -12,6 +12,7 @@ end-to-end dry-run-raises / router-raises behavior. Synthetic data only — neve
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import email.message
 import http.client
 import io
@@ -1273,3 +1274,41 @@ async def test_fhir_lookup_ordinary_read_still_reaches_the_opener() -> None:
     ex, opener = _executor(body=b'{"resourceType": "Patient", "id": "123"}')
     await ex.read("epic", "Patient/123")
     assert len(opener.requests) == 1
+
+
+async def test_a_read_cancelled_on_the_loop_is_a_lookup_error() -> None:
+    # BACKLOG #6777: a stop or reload cancels the read's task on the loop, and the bridge's future
+    # then raises concurrent.futures.CancelledError, which is not a TimeoutError. It reached the
+    # Handler raw; db_lookup's bridge already mapped it.
+    class _Cancelled:
+        async def read(self, *a: object) -> dict[str, Any]:
+            raise asyncio.CancelledError
+
+    runner = types.SimpleNamespace(
+        _fhir_lookup_executor=_Cancelled(), _loop=asyncio.get_running_loop()
+    )
+    with pytest.raises(FhirLookupError) as err:
+        await asyncio.to_thread(
+            RegistryRunner._run_fhir_lookup,
+            runner,  # type: ignore[arg-type]
+            "epic",
+            "Patient/123",
+        )
+    assert str(err.value) == "fhir_lookup on 'epic': the read was cancelled"
+    assert isinstance(err.value.__cause__, concurrent.futures.CancelledError)
+
+
+def test_a_closed_engine_loop_is_a_fhir_lookup_error() -> None:
+    # BACKLOG #6777: run_coroutine_threadsafe on a closed loop raised its RuntimeError into the
+    # Handler raw, and left the read coroutine never awaited.
+    class _Never:
+        async def read(self, *a: object) -> dict[str, Any]:
+            raise AssertionError("never scheduled")
+
+    loop = asyncio.new_event_loop()
+    loop.close()
+    runner = types.SimpleNamespace(_fhir_lookup_executor=_Never(), _loop=loop)
+    with pytest.raises(FhirLookupError) as err:
+        RegistryRunner._run_fhir_lookup(runner, "epic", "Patient/123")  # type: ignore[arg-type]
+    assert str(err.value) == "fhir_lookup on 'epic': the engine loop is closed"
+    assert isinstance(err.value.__cause__, RuntimeError)

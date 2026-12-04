@@ -39,6 +39,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Collection,
+    Coroutine,
     Iterable,
     Mapping,
     Sequence,
@@ -1026,6 +1027,20 @@ def _batch_dead_letter_tail(written: int, members: int) -> str:
     if written == members:
         return _DEAD_LETTERED
     return f"{written} of them {_DEAD_LETTERED}, the rest already settled or gone"
+
+
+def _submit_lookup[T](
+    coro: Coroutine[Any, Any, T], loop: asyncio.AbstractEventLoop, error: Callable[[str], Exception]
+) -> concurrent.futures.Future[T]:
+    """Schedule a Handler's lookup ``coro`` on the engine ``loop`` from its worker thread. A loop
+    that has closed refuses it with a RuntimeError, which reached the Handler raw (BACKLOG #6777):
+    it is raised as ``error(reason)`` instead, the class the Handler catches, and the coroutine is
+    closed so it is not reported as never awaited."""
+    try:
+        return asyncio.run_coroutine_threadsafe(coro, loop)
+    except RuntimeError as exc:
+        coro.close()
+        raise error("the engine loop is closed") from exc
 
 
 class _RefusalLog:
@@ -3767,8 +3782,10 @@ class RegistryRunner:
         loop = self._loop
         if executor is None or loop is None:  # only published when both exist; guard defensively
             raise DbLookupError("db_lookup is unavailable — no lookup connections are configured")
-        future = asyncio.run_coroutine_threadsafe(
-            executor.query(connection, statement, params), loop
+        future = _submit_lookup(
+            executor.query(connection, statement, params),
+            loop,
+            lambda reason: DbLookupError(f"db_lookup on {connection!r}: {reason}"),
         )
         # BACKLOG #2062, the twin of #1980's fhir_lookup arm: both escapes once reached the Handler
         # raw. A TimeoutError here is always the wait's, because query() turns every failure of its
@@ -4057,11 +4074,18 @@ class RegistryRunner:
             raise FhirLookupError(
                 "fhir_lookup is unavailable — no FhirLookup connections are configured"
             )
-        future = asyncio.run_coroutine_threadsafe(executor.read(connection, query, params), loop)
+        future = _submit_lookup(
+            executor.read(connection, query, params),
+            loop,
+            lambda reason: FhirLookupError(f"fhir_lookup on {connection!r}: {reason}"),
+        )
         try:
             return future.result(_LOOKUP_RESULT_TIMEOUT_SECONDS)
         except TimeoutError as exc:
             timed_out = exc
+        except FutureCancelledError as exc:
+            # BACKLOG #6777: a cancel on the loop, at stop or reload, is not a TimeoutError.
+            raise FhirLookupError(f"fhir_lookup on {connection!r}: the read was cancelled") from exc
         # BACKLOG #1980: the wait bounds the WHOLE read, the SMART token mint plus the GET, and each
         # leg has its own 30 s default. No per-leg timeout can keep their sum under this wait, so a
         # hang in either leg lands here. Mapped so a Handler that catches FhirLookupError sees it.

@@ -1207,3 +1207,20 @@ async def test_a_query_cancelled_on_the_loop_is_a_lookup_error() -> None:
         )
     assert str(err.value) == "db_lookup on 'clarity': the query was cancelled"
     assert isinstance(err.value.__cause__, concurrent.futures.CancelledError)
+
+
+def test_a_closed_engine_loop_is_a_lookup_error() -> None:
+    # BACKLOG #6777: a Handler still running as the engine loop closes reached the bridge with a
+    # loop that refuses new work. run_coroutine_threadsafe raised its RuntimeError into the Handler
+    # raw, and left the query coroutine never awaited.
+    class _Never:
+        async def query(self, *a: object) -> list[dict[str, Any]]:
+            raise AssertionError("never scheduled")
+
+    loop = asyncio.new_event_loop()
+    loop.close()
+    runner = types.SimpleNamespace(_lookup_executor=_Never(), _loop=loop)
+    with pytest.raises(DbLookupError) as err:
+        RegistryRunner._run_lookup(runner, "clarity", "SELECT 1", None)  # type: ignore[arg-type]
+    assert str(err.value) == "db_lookup on 'clarity': the engine loop is closed"
+    assert isinstance(err.value.__cause__, RuntimeError)
