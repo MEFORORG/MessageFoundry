@@ -2081,10 +2081,10 @@ def san_names(pem: bytes, name: str, *, ignore_trailing_dot: bool = False) -> bo
 
 
 def make_self_signed(cn: str, sans: list[str], days: int) -> tuple[bytes, bytes]:
-    """Mint a self-signed EC P-256 cert + key, a TLS PLACEHOLDER. Returns ``(cert_pem, key_pem)``.
+    """Mint a self-signed EC P-384 cert + key, a TLS PLACEHOLDER. Returns ``(cert_pem, key_pem)``.
 
-    Self-issued (subject == issuer), SHA-256, basic-constraints CA=false, and a SubjectAlternativeName
-    covering ``cn`` plus every name in ``sans`` (``cn`` first, de-duplicated, order-stable). Valid
+    Self-issued (subject == issuer), ECDSA with SHA-384, basic-constraints CA=false, and a
+    SubjectAlternativeName covering ``cn`` plus every name in ``sans`` (``cn`` first, de-duplicated, order-stable). Valid
     from one minute ago (clock-skew slack) for ``days`` days. The returned key PEM is unencrypted
     PKCS#8 — the caller MUST persist it through the CLI's ``_write_private_key``.
 
@@ -2103,8 +2103,11 @@ def make_self_signed(cn: str, sans: list[str], days: int) -> tuple[bytes, bytes]
     so a DNS-only certificate could not verify against a single one of them (BACKLOG #1179). The
     scheme those clients default to is a separate question that is still moving -- the VS Code
     extension went to ``https://`` under BACKLOG #1695 -- and naming it here would go stale; the HOST
-    is what this paragraph rests on."""
-    key = ec.generate_private_key(ec.SECP256R1())
+    is what this paragraph rests on.
+
+    **P-384 with SHA-384 is the CNSA 1.0 interim choice** (NSA advisory PP-26-4956, December 2026),
+    for a hop where an ML-DSA certificate is not usable yet, as no browser accepts one."""
+    key = ec.generate_private_key(ec.SECP384R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     names = list(dict.fromkeys([cn, *sans]))  # CN first, de-duped, order preserved
     now = datetime.datetime.now(datetime.UTC)
@@ -2118,7 +2121,7 @@ def make_self_signed(cn: str, sans: list[str], days: int) -> tuple[bytes, bytes]
         .not_valid_after(now + datetime.timedelta(days=days))
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(x509.SubjectAlternativeName(_general_names(names)), critical=False)
-        .sign(key, hashes.SHA256())
+        .sign(key, hashes.SHA384())
     )
     return cert_to_pem(cert), key_to_pem(key)
 

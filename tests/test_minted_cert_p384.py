@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""The engine's minted TLS certificate is ECDSA P-384 with SHA-384, the CNSA 1.0 interim choice
+(NSA advisory PP-26-4956) while browsers accept no ML-DSA certificate.
+
+Pins the primitive, the first-run mint the API serves (ADR 0172), and a real handshake between the
+API listener's context and the apiclient's own client context, so the engine's narrowed signature
+schemes and suites still carry a P-384 certificate on TLS 1.2 and TLS 1.3."""
+
+from __future__ import annotations
+
+import ssl
+from pathlib import Path
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from messagefoundry import pki
+from messagefoundry.api.tls import build_api_ssl_context, ensure_api_tls_material
+from messagefoundry.apiclient.client import _build_verify_context
+from messagefoundry.config.settings import ApiSettings
+
+
+def _assert_p384_sha384(cert_pem: bytes, key_pem: bytes) -> None:
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    public = cert.public_key()
+    assert isinstance(public, ec.EllipticCurvePublicKey)
+    assert isinstance(public.curve, ec.SECP384R1)
+    assert cert.signature_algorithm_oid == x509.SignatureAlgorithmOID.ECDSA_WITH_SHA384
+    key = serialization.load_pem_private_key(key_pem, password=None)
+    assert isinstance(key, ec.EllipticCurvePrivateKey)
+    assert key.public_key() == public
+
+
+def test_make_self_signed_mints_p384_signed_with_sha384() -> None:
+    cert_pem, key_pem = pki.make_self_signed("127.0.0.1", ["localhost"], 365)
+    _assert_p384_sha384(cert_pem, key_pem)
+    # Renewal recognises only the engine's own shape; the new curve must still read as it.
+    assert pki.read_self_signed_facts(cert_pem).engine_shaped
+
+
+def test_the_first_run_api_mint_is_p384(tmp_path: Path) -> None:
+    material = ensure_api_tls_material(ApiSettings(), state_dir=tmp_path)
+    assert material is not None
+    cert_path, key_path = material
+    assert key_path is not None
+    _assert_p384_sha384(Path(cert_path).read_bytes(), Path(key_path).read_bytes())
+
+
+@pytest.mark.parametrize(
+    ("version", "wanted"),
+    [(ssl.TLSVersion.TLSv1_2, "TLSv1.2"), (ssl.TLSVersion.TLSv1_3, "TLSv1.3")],
+)
+def test_the_apiclient_handshakes_with_the_minted_p384_certificate(
+    tmp_path: Path, version: ssl.TLSVersion, wanted: str
+) -> None:
+    cert_pem, key_pem = pki.make_self_signed("127.0.0.1", ["localhost"], 365)
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    cert.write_bytes(cert_pem)
+    key.write_bytes(key_pem)
+    engine = build_api_ssl_context(ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key)))
+    # The apiclient's own context, pinned to the minted certificate as `--cacert` pins it, with
+    # its hostname check on: a verify failure or a refused signature scheme fails the handshake.
+    client = _build_verify_context(str(cert), None, None)
+    client.minimum_version = client.maximum_version = version
+    c_in, c_out, e_in, e_out = (ssl.MemoryBIO() for _ in range(4))
+    c = client.wrap_bio(c_in, c_out, server_hostname="127.0.0.1")
+    e = engine.wrap_bio(e_in, e_out, server_side=True)
+    pending = {c, e}
+    for _ in range(20):
+        for end in list(pending):
+            try:
+                end.do_handshake()
+            except ssl.SSLWantReadError:
+                continue
+            pending.discard(end)
+        e_in.write(c_out.read())
+        c_in.write(e_out.read())
+        if not pending:
+            break
+    assert not pending, "the handshake did not complete"
+    assert c.version() == e.version() == wanted
+    peer = c.getpeercert(binary_form=True)
+    assert peer is not None
+    assert x509.load_der_x509_certificate(peer) == x509.load_pem_x509_certificate(cert_pem)

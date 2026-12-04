@@ -237,7 +237,7 @@ _GENERATED_KEY_NAME = "api-generated-key.pem"
 #: it is the whole mechanism (see :func:`_generated_pair_lock`), so the file is only a handle.
 _GENERATED_LOCK_NAME = "api-generated.lock"
 #: How long a starting engine waits for ANOTHER process's mint before it gives up. A mint is one
-#: P-256 key and two small writes, so this is far past any real mint; it bounds only a hung holder.
+#: P-384 key and two small writes, so this is far past any real mint; it bounds only a hung holder.
 _MINT_LOCK_TIMEOUT_S = 60.0
 _MINT_LOCK_POLL_S = 0.05
 #: The generated pair's lifetime, inheriting the ``cert self-signed`` CLI default rather than
