@@ -26,8 +26,9 @@ param(
     [string]$NssmDir = "$env:ProgramFiles\MessageFoundry\nssm",
     # messagefoundry/service_status.py's _SAFE_SERVICE_NAME, the one service-name guard, so this
     # installer cannot register a name the tray, the CLI and the net-helper scripts then refuse.
-    # Pinned by tests/test_net_helper_install_scripts.py (BACKLOG #1680).
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]*\z', Options = 'None')][string]$ServiceName = "MessageFoundry",
+    # Pinned by tests/test_net_helper_install_scripts.py (BACKLOG #1680). At most 255 characters,
+    # the longest registry key name, since the name is the service's key (BACKLOG #5997).
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,254}\z', Options = 'None')][string]$ServiceName = "MessageFoundry",
     # The engine's console-script launcher, e.g. <venv>\Scripts\messagefoundry.exe. It names the
     # INSTALL the service runs from. The service does not run it: it runs the Python interpreter of
     # that install directly, so the interpreter options below reach it (vault BACKLOG #2701).

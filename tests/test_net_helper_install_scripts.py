@@ -69,6 +69,11 @@ _SCRIPTS = (
 )
 _SCRIPTS_PS = ", ".join(_psq(name) for name in _SCRIPTS)
 
+#: The longest service name every script and the Python guard take (BACKLOG #5997). A service's
+#: name is its registry key's name under Services, and a registry key name holds at most 255
+#: characters, one fewer than the SCM's own 256.
+_LONGEST_NAME = 255
+
 
 # ONE pwsh PROCESS FOR THE WHOLE FILE. This test imports the engine, so tests/tooling_manifest.txt
 # correctly leaves it off the path-gated tooling tier and it runs on every engine leg of every code
@@ -115,7 +120,9 @@ foreach ($name in @({_SCRIPTS_PS})) {{
         @{{ key = 'trailing_lf'; value = "MessageFoundry`n" }},
         @{{ key = 'kelvin'; value = "MessageFoundr$([char]0x212A)" }},
         @{{ key = 'wildcard'; value = 'Message*' }},
-        @{{ key = 'bracket'; value = 'MessageFoundr[a-z]' }})) {{
+        @{{ key = 'bracket'; value = 'MessageFoundr[a-z]' }},
+        @{{ key = 'longest'; value = ('M' * {_LONGEST_NAME}) }},
+        @{{ key = 'too_long'; value = ('M' * {_LONGEST_NAME + 1}) }})) {{
       $sb = [scriptblock]::Create("param($($p.Extent.Text))`n`$$pname")
       $splat = @{{ $pname = $probe.value }}
       try {{ $null = & $sb @splat; $row[$probe.key] = $true }}
@@ -325,6 +332,21 @@ def test_every_script_takes_the_same_service_names(ast_report: dict[str, object]
             f"{key} accepts a PowerShell wildcard. Get-Service expands one in -Name, so the "
             "exact-name filter would be the only guard left against another service (BACKLOG #5402)."
         )
+        assert row["too_long"] is False, (
+            f"{key} accepts a name of {_LONGEST_NAME + 1} characters. The name is the service's "
+            "registry key under Services, whose name holds at most 255 (BACKLOG #5997)."
+        )
+        assert row["longest"] is True, (
+            f"CONTROL FAILED: {key} refuses a name of {_LONGEST_NAME} characters, so the refusal "
+            "above may be for another reason than the length bound."
+        )
+
+
+def test_the_python_guard_bounds_the_name_where_the_scripts_do() -> None:
+    """The one definition carries the length bound, so the tray and the CLI refuse what the
+    installer refuses, and the longest name both take is the control (BACKLOG #5997)."""
+    assert svc_status.is_safe_service_name("M" * _LONGEST_NAME)
+    assert not svc_status.is_safe_service_name("M" * (_LONGEST_NAME + 1))
 
 
 @pytest.mark.parametrize("name", _SCRIPTS)
