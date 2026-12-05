@@ -5465,7 +5465,9 @@ def enrolment_code_issue(
 
 def enrolment_code_revoke(now: float) -> UserChange:
     """What ``revoke_enrolment_code`` writes: no code, only where one is held (expired or not), so a
-    revoke of nothing writes nothing and reports so."""
+    revoke of nothing writes nothing and answers ``False``. A ``False`` does not prove no code was
+    held: ADR 0207 Amendment A, *What this amendment changes in the build's cost*, names at least
+    two other cases that answer it, one of which can leave a code held."""
 
     def apply(r: UserAuthzRecord) -> UserAuthzRecord | None:
         if r.row.enrolment_code_digest is None:
@@ -21703,32 +21705,22 @@ class MessageStore:
         # BACKLOG #2290: `username=?` on the old name makes it a compare-and-set; AuthStore says why
         # a second refresh of the same row then writes nothing. The rest of this comment is about
         # the OTHER race, two rows wanting one name, which the compare does not touch.
-        # The NOT EXISTS clause makes a SEQUENTIALLY taken name a no-op instead of the IntegrityError
-        # that UNIQUE(username) would otherwise raise on a background pass.
+        # The guard is the taken-name SELECT below. It makes a SEQUENTIALLY taken name a no-op
+        # instead of the IntegrityError that UNIQUE(username) would otherwise raise on a background
+        # pass, and `self._lock` orders it against every other writer in this process.
         #
-        # ON THIS BACKEND THE GUARD DOES HOLD UNDER CONCURRENCY, unlike PostgreSQL and SQL Server --
-        # and the REASON is not the one an earlier version of this comment gave.
+        # ACROSS PROCESSES IT DOES NOT HOLD, at least for ADR 0037 engine shards sharing one file.
+        # The SELECT runs in autocommit under `_writer_guard`, before `_write_user` takes SQLite's
+        # write lock (`_USER_WRITE_LOCK` says what that lock covers), so two processes can each find
+        # the name free, and the second write would then raise IntegrityError rather than make the
+        # promised no-op, as on PostgreSQL and SQL Server.
         #
-        # MEASURED: 150 concurrent pairs / 300 calls, SEPARATE CONNECTIONS per call, zero exceptions
-        # and 150 clean UPDATE 0s. SQLite serialises WRITERS AT THE FILE LEVEL, so the losing side
-        # BLOCKS until the winner commits and then re-evaluates its NOT EXISTS against committed
-        # data -- which is exactly the no-op the guard promises. Compare postgres.py's copy: there the
-        # loser's snapshot predates the winner's commit, so its guard passes and the write raises.
+        # An earlier version of this comment said the guard held across processes. That rested on
+        # a measurement with separate connections in one process, taken while the guard was a NOT
+        # EXISTS inside the UPDATE itself; BACKLOG #2592 moved it into this separate read.
         #
-        # THE EARLIER COMMENT CREDITED `self._lock` AND SAID THE PROPERTY "would be lost the moment a
-        # second process shared the file". That was wrong, and wrong in the direction that invites
-        # damage: SQLite's locks are per-connection at the OS file level, so the guarantee SURVIVES
-        # the ADR 0037 engine-shard model (N processes, ONE store) rather than dying under it. An
-        # understated guarantee is an invitation to "fix" something that is not broken.
-        # (Caveat from the measurement: separate connections in ONE process, which models separate
-        # processes for SQLite's file locking but is not literally multi-process.)
-        #
-        # The residual is still absorbed at the call site (`_refresh_cached_username`) for every
-        # backend alike -- this store must not be the reason that handler looks unnecessary.
-        #
-        # BACKLOG #2592: the compare and the NOT EXISTS are now a read inside the same writer
-        # transaction, then the sealed write; the lock and SQLite's file-level writer lock still
-        # order it against every other writer as the comment above describes.
+        # The residual is absorbed at the call site (`_refresh_cached_username`) for every backend
+        # alike.
         #
         # BACKLOG #3018 step 7: ``audits`` are appended only when the write landed, before the one
         # commit, so a failed append rolls the rename back (AuthStore says why).

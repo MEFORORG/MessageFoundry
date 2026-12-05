@@ -1054,7 +1054,12 @@ answers the same at least where the account was gone by the write, and where a w
 Transit sealer lost to another process, which can leave a code held; `_USER_WRITE_LOCK` in
 `messagefoundry/store/store.py` states when that loss happens. The MFA reset's issue (section 5)
 is the same conditional issue as the route's and the host command's (`enrolment_code_issue`);
-where its conditions fail the reset stands, no code is shown, and the refusal is logged. The rule above is pinned from both sides, in
+where `admin_reset_mfa` attempts it and catches the refusal the reset stands, no code is shown,
+and the refusal is logged. It does not catch at least a Transit sealer's Outage or Unverifiable
+answer at the issue's write (`TransitSealUnavailableError`, `RowSealUnverifiableError`), which
+`_write_user` raises: that raises out of the reset after its factors are cleared, and the reset's
+notice to the account is not sent. A reset that read the account as disabled does not attempt the
+issue (section 5): no code is shown and nothing is logged for it. The rule above is pinned from both sides, in
 `tests/test_directory_enrolment_code.py`: a non-null value of each column changes the sealed
 fields, and while they are null the sealed fields are exactly those sealed before the columns
 existed.)* The static scan in
