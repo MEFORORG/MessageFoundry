@@ -6,8 +6,9 @@ quality-advisory.yml's `coverage-shard` matrix runs the suite in N jobs and the 
 combines their data. Each shard calls this with its own `--shard`, so the split must be a pure
 function of the tree: every shard computes the same partition without talking to the others.
 
-A FILE GOES TO SHARD `crc32(path) mod N`. The whole file, never part of one, so `--dist loadfile`
-inside a shard keeps its meaning: a module's tests and its module-scoped fixtures stay together.
+A FILE GOES TO TEST SHARD `crc32(path) mod N`, a salted path for the engine and tooling suites
+below. The whole file, never part of one, so `--dist loadfile` inside a test shard keeps its
+meaning: a module's tests and its module-scoped fixtures stay together.
 A new file lands on a shard without anyone editing a list, and no file moves when another is
 added. The balance this buys is measured, not assumed; the workflow's `coverage-shard` header has
 the numbers.
@@ -22,11 +23,14 @@ balance would count files that do not run. The list is tests/tooling_manifest.tx
 own parser.
 
 `--suite engine` IS ci.yml's ENGINE `Tests (pytest)` STEP, split across the `test` job and the
-`test-shards` job's matrix (BACKLOG #5247). It differs from the coverage split in two ways, both constants
-below. It leaves out the web console package, which that step subtracts with `--ignore-glob`
-because the `webconsole` job runs it (BACKLOG #1027), so a shard naming one of its files would run
-it twice. And it holds the connscale smoke in shard 1, because scripts/connscale_harvest.py joins
-the smoke's readings to the `test (...)` jobs, and the herd floor is armed only there.
+`test-shards` job's matrix (BACKLOG #5247). It differs from the coverage split in three ways, all
+constants below. It leaves out the web console package, which that step subtracts with
+`--ignore-glob` because the `webconsole` job runs it (BACKLOG #1027), so a test shard naming one of
+its files would run it twice. It holds the connscale smoke in test shard 1, because
+scripts/connscale_harvest.py joins the smoke's readings to the `test (...)` jobs, and the herd floor
+is armed only there. And every other file's hash is SALTED, as the tooling suite's is below,
+because the unsalted hash made Windows test shard 3 the long pole (BACKLOG #5296 item 2);
+`ENGINE_SALT` holds the measurement. The coverage split stays unsalted.
 
 `--suite tooling` IS ci.yml's `tooling` JOB, THE REPO HARNESS TIER, split across its legs, the
 same 3 test shards on each OS (windows-2025 by owner ruling 2026-11-24).
@@ -69,6 +73,25 @@ _NORECURSE = ("*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "
 ENGINE_EXCLUDE_GLOB = "*messagefoundry-webconsole*"
 #: Held in shard 1 of the engine suite whatever their hash. The module docstring says why.
 ENGINE_SUITE_SHARD_ONE = frozenset({"tests/test_connscale_smoke.py"})
+#: The `--suite engine` salt, for every file the test shard 1 hold leaves to its hash (BACKLOG
+#: #5296 item 2).
+#: Measured on the windows-2022 and windows-2025 junits of merge_group CI runs 47486443508,
+#: 47515428902 and 47547857013, the `test` job's test shard 1 and `test-shards`' 2 and 3, six sets
+#: of three. The unsalted hash put test shard 3 on the long pole in all six, at 5170 to 5810 seconds
+#: of junit test time against 2830 to 4480 for the other two; the worst set, run 47547857013 on
+#: windows-2022, split 4474 / 2829 / 5173, one 32 percent off the mean. This is the smallest
+#: non-negative integer that puts every test shard within 5 percent of its own set's mean on all six:
+#: 4050 to 5080 seconds, the worst 4.5 percent off (4340 / 4287 / 4614 against 4414 on run
+#: 47486443508's windows-2022 set). About 5 percent of salts meet that bar and about 61 percent land
+#: within 15 percent, so a re-pick has room, and 4.5 percent is the best of many fits on those six
+#: sets, not a forecast: expect fresh runs to land wider. RE-PICK IT when a Windows test shard of
+#: the engine suite has a junit test-time sum more than 15 percent off the mean of that OS's three,
+#: by the same search over fresh junits with the hold counted in test shard 1 (ubuntu uses the same
+#: split, and its balance was not measured and did not choose the salt). The salt was fitted for 3
+#: test shards, so a new count re-picks it too. A re-pick moves files between jobs, and only test
+#: shard 1's job sets MEFOR_CONNSCALE_LEG, so check that nothing it moves there runs a profile that
+#: arms the herd floor on its leg.
+ENGINE_SALT = "26"
 
 #: The `--suite tooling` salt. On the windows-2025 tooling junit of CI run 45415735678 (job
 #: 138521635567), 263 files, the largest about 6 percent of the tier's test time, the unsalted hash
@@ -114,13 +137,14 @@ def tooling_files(root: Path = _ROOT) -> set[str]:
     return set(module.entries())
 
 
-def shard_of(path: str, shards: int) -> int:
-    """The 1-based shard a test file belongs to.
+def shard_of(path: str, shards: int, salt: str | None = None) -> int:
+    """The 1-based test shard a test file belongs to, hashing `<salt>:<path>` for a non-empty salt.
 
     CRC-32, not Python's `hash()`, which is salted per process and would give every runner a
     different split. Not a cryptographic hash either: nothing here is secret or adversarial, and the
     crypto-inventory gate rightly asks for an entry for every one."""
-    return zlib.crc32(path.encode("utf-8")) % shards + 1
+    key = f"{salt}:{path}" if salt else path
+    return zlib.crc32(key.encode("utf-8")) % shards + 1
 
 
 def assign(path: str, shards: int, suite: str) -> int | None:
@@ -129,12 +153,13 @@ def assign(path: str, shards: int, suite: str) -> int | None:
     Tooling membership is not decided here, so a number is no claim that the suite runs the file:
     `partition` gives the tooling suite only manifest files and every other suite none of them."""
     if suite == "tooling":
-        return shard_of(f"{TOOLING_SALT}:{path}", shards)
+        return shard_of(path, shards, TOOLING_SALT)
     if suite == "engine":
         if fnmatch.fnmatch(path, ENGINE_EXCLUDE_GLOB):
             return None
         if path in ENGINE_SUITE_SHARD_ONE:
             return 1
+        return shard_of(path, shards, ENGINE_SALT)
     return shard_of(path, shards)
 
 

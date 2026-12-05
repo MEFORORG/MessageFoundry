@@ -1197,9 +1197,12 @@ jobs:
         # the other 10, with a cycle p50 of 34.5 minutes. Every leg takes the third test shard, ubuntu
         # included, so every test shard shares one leg list, one `--of` and one body.
         # scripts/quality/shard_tests.py
-        # `--suite engine` assigns each whole file to one shard, the split quality-advisory.yml's
-        # `coverage-shard` uses; that job's header says why a hash and not a durations table. The file
-        # list reaches pytest as an `@file` argument, so its length never meets the Windows
+        # `--suite engine` assigns each whole file to one test shard by a hash of its path, as
+        # quality-advisory.yml's `coverage-shard` does, and that job's header says why a hash and not
+        # a durations table. Unlike that split it holds the connscale smoke in test shard 1, and its
+        # hash is salted by a constant fitted to measured junit times, to be re-fitted as they drift;
+        # the script's `ENGINE_SALT` says why and when.
+        # The file list reaches pytest as an `@file` argument, so its length never meets the Windows
         # command-line limit. The selector leaves the tooling files out of the list by the same
         # manifest the marker reads, and the console package out by the same glob as this line's.
         #

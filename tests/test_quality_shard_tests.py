@@ -149,17 +149,36 @@ def test_the_engine_suite_leaves_the_console_package_out_and_the_coverage_suite_
 
 def test_the_connscale_smoke_is_held_in_shard_one(mod: ModuleType) -> None:
     """scripts/connscale_harvest.py joins its readings to the `test (...)` jobs, and only that job
-    sets MEFOR_CONNSCALE_LEG. Its hash puts it in shard 3 of 3, so the hold is doing real work.
+    sets MEFOR_CONNSCALE_LEG. The engine suite's salted hash puts it outside test shard 1, so the
+    hold is doing real work.
 
     Falsified by emptying ENGINE_SUITE_SHARD_ONE: RED on the first assertion. Restored."""
     smoke = "tests/test_connscale_smoke.py"
     assert (_ROOT / smoke).is_file()
     assert mod.assign(smoke, _ENGINE_SHARDS, "engine") == 1
-    by_hash = mod.shard_of(smoke, _ENGINE_SHARDS)
+    by_hash = mod.shard_of(smoke, _ENGINE_SHARDS, mod.ENGINE_SALT)
     assert by_hash != 1, "the hold is no longer load-bearing; re-read why it exists"
-    assert mod.assign(smoke, _ENGINE_SHARDS, "coverage") == by_hash, (
+    assert mod.assign(smoke, _ENGINE_SHARDS, "coverage") == mod.shard_of(smoke, _ENGINE_SHARDS), (
         "the hold must not move the coverage split"
     )
+
+
+def test_the_engine_split_is_salted_and_the_salt_moves_it(
+    mod: ModuleType, engine: dict[int, list[str]]
+) -> None:
+    """The salt is what balanced the Windows test shards on the measured junits (ENGINE_SALT holds
+    the numbers). Pinned, as the coverage and tooling splits' values are, so a dropped or changed
+    salt reds here rather than as a slow test shard. A re-pick must update the pin and the comment's
+    numbers together; nothing here checks the numbers. The file is one of the suite's largest and
+    one the salt moves out of the old long pole: test shard 3 unsalted.
+    Falsified by returning `shard_of(path, shards)` for the engine suite: RED on the membership
+    assertion. Restored."""
+    assert _ENGINE_SHARDS == 3, "ENGINE_SALT was fitted for 3 test shards; re-pick it for the count"
+    assert mod.ENGINE_SALT == "26", "a re-pick updates ENGINE_SALT's measurement comment too"
+    path = "tests/test_mfa.py"
+    assert path in engine[2], "the pinned file runs in the engine suite, in salted test shard 2"
+    assert mod.shard_of(path, 3) == 3
+    assert mod.assign(path, 3, "coverage") == 3, "the salt must not move the coverage split"
 
 
 def test_the_collection_reader_takes_node_ids_and_nothing_else(mod: ModuleType) -> None:
