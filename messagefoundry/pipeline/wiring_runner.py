@@ -9086,8 +9086,15 @@ class RegistryRunner:
         hold-and-retry: a store fault is retried while this task holds the lane, so nothing claims
         past the rows and none is dropped. Its fence is the lease the dead task claimed under.
         Only ``STOPPED`` returns without running the loop, leaving the rows for the next start's
-        reset; on every other end the loop runs, as the fault arm's caller goes on. The fault arm's
-        backoff follows a landed re-pend, since ``reschedule_claimed`` dates the rows that far ahead.
+        reset; on every other end the loop runs, as the fault arm's caller goes on.
+
+        Every replacement of a worker that died by an exception, ``dead`` not ``None``, waits one
+        :data:`_WORKER_ERROR_BACKOFF_SECONDS` before its loop runs, whatever the dead task held and
+        whether or not a re-pend was sent (vault BACKLOG #8252 item 27). Main ran the replacement
+        at once, so a death that recurred on every pass respawned in a tight loop; now it recurs
+        once per backoff, still without end and without growing, until a stop. After a landed
+        re-pend this is the fault arm's backoff, since ``reschedule_claimed`` dates the rows that
+        far ahead. A spawn that replaces no dead worker, ``dead`` ``None``, runs at once.
 
         It composes with the worker-death cap: a dying ingress, routed or response row is counted
         in ``worker_deaths``, which ``reschedule_claimed`` does not touch, and dead-lettered at
@@ -9095,12 +9102,13 @@ class RegistryRunner:
         on a per-lane lane, a batch head included, is already re-pended by
         :meth:`_record_worker_death` as a failed send, so its ``attempts`` count survives and the
         lane's own cap applies. A death no row is charged with (one outside the per-item bodies, or
-        one whose count the store failed to write) is counted per worker and lane in this start,
-        and at :data:`_WORKER_DEATH_LIMIT` the dead task's rows are no longer re-pended: they stay
-        in flight for the next start's reset, and the replacement runs after one worker backoff,
-        as on main, which respawned the worker and left the rows in flight, but without main's
-        tight respawn loop on a death that recurs. So such a death is retried at most that many
-        times in a start, never on an endless backoff.
+        one whose count the store failed to write) while the dead task held rows is counted per
+        worker and lane in this start, and at :data:`_WORKER_DEATH_LIMIT` the dead task's rows are
+        no longer re-pended: they stay in flight for the next start's reset, as main left every
+        dead worker's rows. So the re-pend of such a death's rows runs at most ``LIMIT - 1`` times
+        in a start. The respawn itself is not bounded: past the cap the replacement still runs,
+        after the backoff below, and claims past the rows left in flight, as on main. A death
+        while the task held no rows is not counted.
 
         The write is a deferred one for a task that is gone, so it is gated as a retry is, not as
         a fault arm's first write: it is sent only while this node still leads under the lease the
@@ -9109,67 +9117,70 @@ class RegistryRunner:
         or one that leads under another lease, or one that no longer reports ``is_leader``, sends
         nothing: the rows stay in flight for the leader's recovery, as
         :meth:`_release_tail_on_stop` leaves its tail on a node that lost leadership, and the
-        replacement runs at once. With ``NullCoordinator`` this node always leads and keeps no
-        epoch, so the re-pend is always sent."""
-        if dead is not None and dead.ids:
-            if dead.fence is not None and not dead.fence.may_write():
-                log.warning(
-                    "%s worker %r: this node no longer leads under the lease the dead worker "
-                    "claimed its %d held row(s) under; leaving them to the leader's recovery",
-                    worker,
-                    name,
-                    len(dead.ids),
-                )
-                await work(name)
-                return
-            if not dead.charged:
-                key = (worker, name)
-                count = self._uncharged_deaths[key] = self._uncharged_deaths.get(key, 0) + 1
-                if count >= _WORKER_DEATH_LIMIT:
-                    log.error(
-                        "%s worker %r: death %d this start that no row was charged with, the cap "
-                        "of %d; the dead worker's %d held row(s) are left in flight for the next "
-                        "start rather than re-pended",
-                        worker,
-                        name,
-                        count,
-                        _WORKER_DEATH_LIMIT,
-                        len(dead.ids),
-                    )
-                    # The backoff a re-pend is followed by, so a death that recurs outside the
-                    # per-item body is respawned once per backoff, not in a tight loop (vault
-                    # BACKLOG #8252 item 27).
-                    if not await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
-                        await work(name)
-                    return
-            # Taken over by this task first, so a death during the re-pend hands the same rows on.
-            held = self._held_rows()
-            held.ids[:] = dead.ids
-            held.fence = dead.fence
-            log.warning(
-                "%s worker %r: re-pending the %d row(s) the dead worker held (those still in "
-                "flight) before the replacement claims",
-                worker,
-                name,
-                len(held.ids),
-            )
-            ended = await self._repend_claimed_on_fault(
-                worker,
-                name,
-                held.ids,
-                fence=dead.fence,
-                abandon=(lambda: not self._lane_may_deliver(name))
-                if worker == "delivery"
-                else None,
-            )
-            if ended is HoldResult.STOPPED:
+        replacement runs after the backoff. With ``NullCoordinator`` this node always leads and
+        keeps no epoch, so the re-pend is always sent."""
+        if dead is not None:
+            if dead.ids and not await self._repend_dead_rows(worker, name, dead):
                 return  # stopped while holding them: they stay INFLIGHT for the next start
-            # Cleared on every other end, as each fault arm clears: the loop re-stamps the fence
-            # with its own lease, under which a later re-pend of these rows would pass unfenced.
-            held.ids.clear()
+            # Every replacement of a worker that died by an exception waits one backoff, whatever
+            # it held, so a death that recurs on every pass is respawned once per backoff rather
+            # than in a tight loop (vault BACKLOG #8252 item 27). After a landed re-pend it is the
+            # fault arm's backoff, since ``reschedule_claimed`` dates the rows that far ahead.
             if await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
                 return
         await work(name)
+
+    async def _repend_dead_rows(self, worker: str, name: str, dead: _HeldRows) -> bool:
+        """The re-pend half of :meth:`_recover_then_run`, which says what it sends and when it
+        sends nothing. Returns False only when the runner stopped while this task held the rows."""
+        if dead.fence is not None and not dead.fence.may_write():
+            log.warning(
+                "%s worker %r: this node no longer leads under the lease the dead worker "
+                "claimed its %d held row(s) under; leaving them to the leader's recovery",
+                worker,
+                name,
+                len(dead.ids),
+            )
+            return True
+        if not dead.charged:
+            key = (worker, name)
+            count = self._uncharged_deaths[key] = self._uncharged_deaths.get(key, 0) + 1
+            if count >= _WORKER_DEATH_LIMIT:
+                log.error(
+                    "%s worker %r: death %d this start that no row was charged with, the cap "
+                    "of %d; the dead worker's %d held row(s) are left in flight for the next "
+                    "start rather than re-pended",
+                    worker,
+                    name,
+                    count,
+                    _WORKER_DEATH_LIMIT,
+                    len(dead.ids),
+                )
+                return True
+        # Taken over by this task first, so a death during the re-pend hands the same rows on.
+        held = self._held_rows()
+        held.ids[:] = dead.ids
+        held.fence = dead.fence
+        log.warning(
+            "%s worker %r: re-pending the %d row(s) the dead worker held (those still in "
+            "flight) before the replacement claims",
+            worker,
+            name,
+            len(held.ids),
+        )
+        ended = await self._repend_claimed_on_fault(
+            worker,
+            name,
+            held.ids,
+            fence=dead.fence,
+            abandon=(lambda: not self._lane_may_deliver(name)) if worker == "delivery" else None,
+        )
+        if ended is HoldResult.STOPPED:
+            return False
+        # Cleared on every other end, as each fault arm clears: the loop re-stamps the fence
+        # with its own lease, under which a later re-pend of these rows would pass unfenced.
+        held.ids.clear()
+        return True
 
     async def _after_start(self, work: Callable[[], Awaitable[None]]) -> None:
         """Run a per-lane worker once start() has committed to running, or not at all if a stop
@@ -10249,15 +10260,20 @@ class RegistryRunner:
             if rebuild is None:
                 continue  # unchanged & live to leave the worker/connector as-is.
             built = plan.built.pop(name, None)
+            # A halted read judges the lane by its connector, so "add" can name a lane whose
+            # worker is still alive, such as one paused with no connector; that worker is kept,
+            # and only a missing or finished one is respawned (vault BACKLOG #8252 items 14, 22).
+            idle = worker is None or worker.done()
             if built is None:
                 if rebuild == "add" and self._outbound_rebuild(name, oc, old, halted=True) is None:
                     # The halt lifted at this reload's probe, after the prepare read the lane
                     # with it: its worker returned at the claim gate, and its connector is live
                     # and unchanged, so the worker is respawned on it.
-                    self._spawn_worker(name)
+                    if idle:
+                        self._spawn_worker(name)
                 else:
                     self._unbuilt_by_prepare(name, retired)
-                    if rebuild == "add":
+                    if rebuild == "add" and idle:
                         self._spawn_worker(name)
                 continue
             if rebuild == "add":
@@ -10267,7 +10283,8 @@ class RegistryRunner:
                 if stale is not None:
                     retired.append((name, stale))
                 self._failed.pop(("outbound", name), None)
-                self._spawn_worker(name)
+                if idle:
+                    self._spawn_worker(name)
             else:
                 # live worker but a missing/mismatched connector to swap it in place, retire any
                 # old one (build_check above already re-validated the whole new registry).

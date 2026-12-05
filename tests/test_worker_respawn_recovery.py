@@ -718,7 +718,7 @@ async def test_a_death_after_a_row_is_handed_back_does_not_mark_it_failed(
 
 @pytest.mark.parametrize("kind", ["delivery", "router", "transform"])
 async def test_a_spawn_over_a_live_worker_is_refused(
-    tmp_path: Path, store: MessageStore, kind: str
+    tmp_path: Path, store: MessageStore, caplog: pytest.LogCaptureFixture, kind: str
 ) -> None:
     """A spawn door that reaches the lane while its worker is alive must not register a second
     worker over it: the replaced task would keep claiming beside the new one, two claimers on one
@@ -731,12 +731,16 @@ async def test_a_spawn_over_a_live_worker_is_refused(
         workers = runner._workers if kind == "delivery" else runner._inbound_worker_dict(kind)
         live = workers[name]
         assert not live.done()
-        if kind == "delivery":
-            runner._spawn_worker(name)
-        else:
-            runner._spawn_inbound_worker(kind, name)
+        before = asyncio.all_tasks()
+        with caplog.at_level("ERROR", logger=wiring_runner.__name__):
+            if kind == "delivery":
+                runner._spawn_worker(name)
+            else:
+                runner._spawn_inbound_worker(kind, name)
         assert workers[name] is live
         assert not live.done()
+        assert asyncio.all_tasks() == before  # no orphaned second task either
+        assert any("refusing to spawn a second one" in r.getMessage() for r in caplog.records)
     finally:
         await runner.stop()
 
@@ -778,3 +782,29 @@ async def test_the_replacement_at_the_uncharged_cap_still_backs_off(
     assert reschedules == []  # at the cap the rows are left in flight, not re-pended
     assert slept == [wiring_runner._WORKER_ERROR_BACKOFF_SECONDS]
     assert ran == ([] if stopped else ["IB"])
+
+
+@pytest.mark.parametrize("dead", ["none", "empty"])
+async def test_a_replacement_backs_off_only_after_a_death(store: MessageStore, dead: str) -> None:
+    """A worker that died holding no rows is still replaced after one backoff, so a death that
+    recurs before any claim does not respawn in a tight loop; a spawn that replaces no dead worker
+    runs at once (vault BACKLOG #8252 item 27). On the code before this change both run at once."""
+    runner = RegistryRunner(
+        Registry(), store, claim_mode="per_lane", egress=EgressSettings(deny_by_default=False)
+    )
+    slept: list[float] = []
+
+    async def spy_sleep(delay: float) -> bool:
+        slept.append(delay)
+        return False
+
+    runner._stop_or_sleep = spy_sleep  # type: ignore[method-assign]
+    ran: list[str] = []
+
+    async def work(name: str) -> None:
+        ran.append(name)
+
+    held = None if dead == "none" else wiring_runner._HeldRows([])
+    await runner._recover_then_run("router", "IB", held, work)
+    assert ran == ["IB"]
+    assert slept == ([] if dead == "none" else [wiring_runner._WORKER_ERROR_BACKOFF_SECONDS])
