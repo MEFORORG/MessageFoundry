@@ -152,13 +152,9 @@ def read_fixture(
     except OSError as exc:
         # Never the error's own text, which quotes the path: `check` writes this into a CI log,
         # and a fixture's folder or name can be built from a patient value (vault BACKLOG #3340).
-        # A sidecar is named as one, since `.expect` is no suffix the label keeps.
-        what = (
-            f"the .expect sidecar of fixture {safe_name(path.stem)}"
-            if path.suffix == ".expect"
-            else f"fixture {safe_name(path.name)}"
-        )
-        raise ValueError(f"cannot read {what}: {exc.strerror or type(exc).__name__}") from exc
+        raise ValueError(
+            f"cannot read fixture {safe_name(path.name)}: {exc.strerror or type(exc).__name__}"
+        ) from exc
     if len(data) > cap:
         raise ValueError(too_big)
     return data

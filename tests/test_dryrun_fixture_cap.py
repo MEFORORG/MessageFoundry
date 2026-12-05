@@ -156,16 +156,6 @@ def test_an_unreadable_fixture_names_a_label_not_its_path(
     assert "MRN123456789" not in text and "DOE_JANE" not in text
 
 
-def test_an_unreadable_sidecar_is_named_as_one(tmp_path: Path) -> None:
-    """`.expect` is no suffix the label keeps, so the text says it is the sidecar that failed."""
-    sidecar = _mkdir(tmp_path / "MRN123456789_ADT.hl7.expect")
-    with pytest.raises(ValueError) as caught:
-        dryrun.read_fixture(sidecar, 64)
-    label = safe_name("MRN123456789_ADT.hl7")
-    assert str(caught.value).startswith(f"cannot read the .expect sidecar of fixture {label}: ")
-    assert "MRN123456789" not in str(caught.value)
-
-
 def _mkdir(path: Path) -> Path:
     path.mkdir()
     return path

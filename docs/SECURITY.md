@@ -8872,7 +8872,7 @@ again for the row, and only when a send failed. **Still open, at least:**
   `reason: closing` is started for it, except in at least these cases: the notifier has no audit
   store, or the record-task cap in the bullet below holds. The close waits only for the record
   tasks in flight when its last wait begins, and stops waiting even for those if it is cancelled
-  again during that wait. A record started after that wait begins can meet the closed store, and
+  during that wait. A record started after that wait begins can meet the closed store, and
   is then lost like any failed record write.
 - `admin-reset-totp` loses the record of a failed notice in at least these cases: its reopen of
   the store fails, or the write fails. The run being interrupted can lose it too. The command waits
