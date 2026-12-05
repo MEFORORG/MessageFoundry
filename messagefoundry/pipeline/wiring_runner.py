@@ -6835,7 +6835,9 @@ class RegistryRunner:
                 return
             self._ensure_inbound_workers(name)
 
-    async def _stop_inbound_unsafe(self, name: str, *, wants_down: bool | None = None) -> None:
+    async def _stop_inbound_unsafe(
+        self, name: str, *, wants_down: bool | None = None, alert: bool = True
+    ) -> None:
         """stop_inbound body without the reload lock — for callers that already hold it.
 
         A stop that fails holds the source out (BACKLOG #4684) rather than forget it, since its
@@ -6853,7 +6855,10 @@ class RegistryRunner:
         logged at WARNING, with no ``connection_stopped`` alert. ``False`` is a caller that wants it back
         up, :meth:`restart_inbound`'s stop half, and ``None`` a reload's stop: neither marks, and a
         cut stop of either is recorded failed with its alert, as any failed stop is. ``False`` also
-        clears an earlier mark, since the latest intent is up; ``None`` leaves it."""
+        clears an earlier mark, since the latest intent is up; ``None`` leaves it.
+
+        ``alert=False`` records a failed stop without its ``connection_stopped`` alert, for a caller
+        that raises its own alert for the inbound: the #122 log-write halt."""
         source = self._sources.pop(name, None)
         held = source is None
         if source is None:
@@ -6864,7 +6869,7 @@ class RegistryRunner:
             await source.stop()
         except asyncio.CancelledError:
             if not wants_down:
-                self._hold_out_failed_stop(name, source, wants_down)
+                self._hold_out_failed_stop(name, source, wants_down, alert=alert)
                 raise
             self._held_out_sources[name] = source
             self._cut_stops.add(name)
@@ -6878,7 +6883,7 @@ class RegistryRunner:
                 log.warning("%s", reason)
             raise
         except BaseException:
-            self._hold_out_failed_stop(name, source, wants_down)
+            self._hold_out_failed_stop(name, source, wants_down, alert=alert)
             raise
         self._held_out_sources.pop(name, None)
         self._cut_stops.discard(name)
@@ -6887,10 +6892,10 @@ class RegistryRunner:
             self._failed.pop(("inbound", name), None)
 
     def _hold_out_failed_stop(
-        self, name: str, source: SourceConnector, wants_down: bool | None
+        self, name: str, source: SourceConnector, wants_down: bool | None, *, alert: bool = True
     ) -> None:
-        """Hold out a source whose stop failed, record it failed with its alert, and mark it or
-        not by the caller's intent (:meth:`_stop_inbound_unsafe`)."""
+        """Hold out a source whose stop failed, record it failed with its alert (unless ``alert``
+        is False), and mark it or not by the caller's intent (:meth:`_stop_inbound_unsafe`)."""
         self._held_out_sources[name] = source
         if wants_down:
             self._cut_stops.add(name)
@@ -6910,10 +6915,17 @@ class RegistryRunner:
                     "and it is held out; stop or restart it to retry that stop"
                 ),
                 kind="inbound",
+                alert=alert,
             )
 
     def _record_failed(
-        self, name: str, exc: BaseException, *, kind: Direction, store_fault: bool | None = None
+        self,
+        name: str,
+        exc: BaseException,
+        *,
+        kind: Direction,
+        store_fault: bool | None = None,
+        alert: bool = True,
     ) -> None:
         """Isolate a connection that failed to build/bind (ADR 0031): record the reason, log it
         loudly, and alert — the engine keeps the rest of the graph running. Reuses the AlertSink
@@ -6926,7 +6938,10 @@ class RegistryRunner:
 
         The line's class (:class:`FailedLine`) is read off ``exc``'s explicit cause chain, unless
         ``store_fault`` names it for a fixed line recorded with no cause: the passive preflight's,
-        whose cause would put a refusal's traceback in this ERROR (vault BACKLOG #5146)."""
+        whose cause would put a refusal's traceback in this ERROR (vault BACKLOG #5146).
+
+        ``alert=False`` records and logs the line without the alert, for a caller that raises its
+        own alert for this connection (:meth:`_stop_inbound_unsafe`)."""
         fixed = isinstance(exc, TrustAnchorError) and exc.fixed_text
         reason = safe_exc(exc, limit=_ANCHOR_LINE_LIMIT) if fixed else safe_exc(exc)
         if store_fault is None:
@@ -6946,15 +6961,23 @@ class RegistryRunner:
         else:
             recovery = "reload or restart it" if kind == "inbound" else "reload"
         self._log_and_alert_start_failure(
-            f"{kind} connection {name!r}", name, recovery, reason, exc
+            f"{kind} connection {name!r}", name, recovery, reason, exc, alert=alert
         )
 
     def _log_and_alert_start_failure(
-        self, subject: str, alert_name: str, recovery: str, reason: str, exc: BaseException
+        self,
+        subject: str,
+        alert_name: str,
+        recovery: str,
+        reason: str,
+        exc: BaseException,
+        *,
+        alert: bool = True,
     ) -> None:
         """The ADR 0031 signal for one thing that failed to start and was isolated: an ERROR line
         and a ``connection_stopped`` alert. ``reason`` is ``safe_exc(exc)``. Shared by a connection
-        (:meth:`_record_failed`) and a ``FhirLookup`` (:meth:`_record_fhir_lookup_failed`)."""
+        (:meth:`_record_failed`) and a ``FhirLookup`` (:meth:`_record_fhir_lookup_failed`).
+        ``alert=False`` keeps the ERROR line and skips the alert."""
         log.error(
             "%s failed to start — ISOLATED, engine continues (fix the cause, then %s): %s",
             subject,
@@ -6962,6 +6985,8 @@ class RegistryRunner:
             reason,
             exc_info=exc,
         )
+        if not alert:
+            return
         try:
             self._alert_sink.connection_stopped(alert_name, detail=f"failed to start: {reason}")
         except Exception:
@@ -7079,26 +7104,19 @@ class RegistryRunner:
                 for name in self.registry.inbound
                 if self._log_write_stopped or name in stopping or name not in self._sources
             )
-            # An inbound whose stop failed here with no earlier record was just recorded failed by
-            # _record_failed, which alerted it; the halt does not alert it a second time.
-            alerted: set[str] = set()
             for name in inbounds:
-                before = self._failed.get(("inbound", name))
                 try:
-                    await self._stop_inbound_unsafe(name, wants_down=True)
+                    # alert=False: a failed stop is recorded without its own alert, since the halt
+                    # alerts every inbound below, with the cause.
+                    await self._stop_inbound_unsafe(name, wants_down=True, alert=False)
                 except Exception:
                     # One connection refusing to stop must not leave the others running: this is a
                     # fail-closed halt, so a partial stop is strictly better than an abandoned one.
                     log.exception("log-failure stop: inbound %r did not stop cleanly", name)
-                after = self._failed.get(("inbound", name))
-                # A cut stop's new record raised no alert and is in _cut_unalerted; any other new
-                # record came from _record_failed, which alerted.
-                if after is not None and after is not before and name not in self._cut_unalerted:
-                    alerted.add(name)
             self._pause_delivery_lanes(outbounds)
         # Each inbound alerts below, so a park's clear or a later failure need not alert it again.
         self._cut_unalerted.difference_update(inbounds)
-        for name in [n for n in inbounds if n not in alerted] + outbounds:
+        for name in inbounds + outbounds:
             try:
                 # ADR 0014's connection_stopped reports a stop but was never DRIVEN by a log-write
                 # failure (#122's own Nearest-existing-mechanism note). Driving it here is what makes

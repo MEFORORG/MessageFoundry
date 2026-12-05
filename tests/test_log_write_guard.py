@@ -4929,14 +4929,18 @@ class _FailingStopSource:
 
 async def test_a_bound_inbound_whose_halt_stop_fails_alerts_once(store: MessageStore) -> None:
     # A bound inbound with no earlier failed record, whose stop fails under the halt: the failed
-    # stop's own record alerts it, so the halt must not alert it a second time. Main raised one.
+    # stop is recorded without its own alert, so the halt's alert, naming the dead sink, is the
+    # one it gets, as on main.
     sink = _RecordingSink()
     runner, _source = _graph(store, sink)
     runner._sources[INBOUND] = _FailingStopSource()  # type: ignore[assignment]
     await runner._stop_all_for_log_failure(sink="file", reason="disk full")
 
     assert INBOUND in runner._held_out_sources
-    assert [name for name, _ in sink.stopped].count(INBOUND) == 1
+    assert runner.inbound_failed(INBOUND) is not None
+    inbound_alerts = [detail for name, detail in sink.stopped if name == INBOUND]
+    assert len(inbound_alerts) == 1
+    assert "application log sink 'file' is unwritable" in inbound_alerts[0]
     assert [name for name, _ in sink.stopped].count(OUTBOUND) == 1
 
 
