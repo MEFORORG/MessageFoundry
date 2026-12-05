@@ -229,7 +229,7 @@ def values_file_path(base_dir: str | Path, dir_name: str, environment: str) -> P
     import ntpath
 
     # Imported here, so importing this module does not load the settings model.
-    from messagefoundry.config.settings import _ENV_NAME_ALLOWED
+    from messagefoundry.config.settings import _ENV_NAME_ALLOWED, is_valid_environment_name
 
     if _leaves_base(dir_name):
         raise ValueError(
@@ -250,7 +250,7 @@ def values_file_path(base_dir: str | Path, dir_name: str, environment: str) -> P
             "(value withheld)"
         )
     file_name = f"{environment}.toml"
-    if ntpath.isreserved(file_name):
+    if not is_valid_environment_name(environment):
         raise ValueError(
             "the environment name must not be a device name Windows reserves, such as NUL or COM1 "
             "(value withheld)"

@@ -110,9 +110,16 @@ _SAFE_ENV_NAME = re.compile(r"^[A-Za-z0-9._-]+\z")
 
 
 def is_safe_environment(name: str) -> bool:
-    """True if ``name`` is a valid active-environment name (letters, digits, ``.``, ``_``, ``-``)."""
+    """True if ``name`` is a valid active-environment name (letters, digits, ``.``, ``_``, ``-``),
+    and not a device name Windows reserves for ``<name>.toml``, such as ``nul`` or ``com1``: the
+    tests ``config.settings.is_valid_environment_name`` applies, restated here because this module
+    stays stdlib-only for the tray (BACKLOG #8269)."""
     # Not a str is not a name, so an untyped caller gets the ValueError path, not a TypeError.
-    return isinstance(name, str) and _SAFE_ENV_NAME.fullmatch(name) is not None
+    return (
+        isinstance(name, str)
+        and _SAFE_ENV_NAME.fullmatch(name) is not None
+        and not ntpath.isreserved(f"{name}.toml")
+    )
 
 
 def service_state(name: str) -> str:
