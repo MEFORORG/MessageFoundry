@@ -222,7 +222,12 @@ outside `-Config`, a path
 that is a junction, a link or a mounted volume or has one above it, and, inside an existing
 directory, a junction or link, any other reparse point, a file with a name outside the data
 directory (a hard link), whose remedy names every name of the file, for you to remove the one that
-was not made on purpose, or a file whose name count it cannot read. The count is read with `fsutil hardlink list`, which
+was not made on purpose, or a file whose name count it cannot read, or a file or folder inside
+the data directory whose name ends in a dot or a space, or a hard-linked file any of whose names
+has a part of its path, not only the last, ending in a dot or a space. For these two it prints no
+command: Windows tools drop a trailing dot or space from each part, so a command could
+act on another file, such as the store's own. Remove or rename that name with a tool that takes
+the exact name; under the `\\?\` prefix Windows takes a name as written. The count is read with `fsutil hardlink list`, which
 reads only a local NTFS volume, so keep the data directory on a local NTFS volume: on exFAT, FAT
 or a share every file reads as uncounted and the reinstall is refused. Each refusal names its own
 remedy, and prints each command on a line of its own with the path as one single-quoted literal,

@@ -968,6 +968,21 @@ function ConvertTo-PowerShellLiteral {
     return "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value) + "'"
 }
 
+function Test-PathSegmentDotOrSpace {
+    <#
+      $true when any part of $Path ends in a dot or a space. Windows drops a trailing dot or space
+      from each part, so Remove-Item, Get-Item, fsutil and icacls would act on another file than
+      the one named, such as the store's own, and C:\other.\y.db reads as C:\other\y.db. A part
+      that is '.' or '..' ends in a dot and counts too: a name read from disk never has one, so a
+      name that does is not the name it was read as. The volume root (C:, \\?\C:, \\server\share)
+      and empty parts are not tested.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
+    $rest = $Path -replace '^[\\/]{2}[?.][\\/]', ''
+    $rest = $rest -replace '^(UNC[\\/]|[\\/]{2})[^\\/]+[\\/][^\\/]+', '' -replace '^[A-Za-z]:', ''
+    return [bool]@($rest -split '[\\/]' | Where-Object { $_ -match '[. ]$' }).Count
+}
+
 function Get-DataDirProblem {
     <#
       Why $Path must not be the data directory, or "" when it may (BACKLOG #6309, #4594). Read
@@ -1111,8 +1126,10 @@ function Get-DataDirProblem {
                 ((ConvertTo-ComparablePath $child.FullName) -eq $logComparable)
             $named = if ($isLogDir) { "the logs directory '$($child.FullName)'" } else { "'$($child.FullName)'" }
             # Remove-Item, Get-Item, fsutil and icacls drop a trailing dot or space, so a command
-            # naming such an item would act on a sibling, such as the store's own file.
-            if ([System.IO.Path]::GetFileName($child.FullName) -match '[. ]$') {
+            # naming such an item would act on a sibling, such as the store's own file. Only the
+            # last part is tested: each folder below the data directory was tested here before the
+            # walk entered it.
+            if (Test-PathSegmentDotOrSpace ([System.IO.Path]::GetFileName($child.FullName))) {
                 return ("$named ends in a dot or a space. Windows tools read such a name as a " +
                     "different file, so no command is given for it: one could act on another file, " +
                     "such as the store's own. Rename or remove it with a tool that takes the exact " +
@@ -1162,18 +1179,19 @@ function Get-DataDirProblem {
                             "    fsutil hardlink list $literal`n" +
                             "Then re-run")
                     }
+                    # Every part of every name is tested before any name is judged inside or out:
+                    # C:\data.\y.db reads as C:\data\y.db, inside a data directory C:\data.
+                    $odd = @($names | Where-Object { Test-PathSegmentDotOrSpace $_ })
+                    if ($odd) {
+                        return ("$named has a second name (a hard link), and in its name '$($odd[0])' " +
+                            "a part ends in a dot or a space. Windows tools read such a name as a " +
+                            "different file, so no command is given for its names: one could act on " +
+                            "another file, such as the store's own. Rename or remove the name that was " +
+                            "not made on purpose with a tool that takes the exact name, and re-run")
+                    }
                     $outside = @($names | Where-Object {
                             (Get-PathContainment -Path $_ -Root $Path) -ne "inside" })
                     if ($outside) {
-                        $odd = @($names | Where-Object { [System.IO.Path]::GetFileName($_) -match '[. ]$' })
-                        if ($odd) {
-                            return ("$named has a name outside the data directory (a hard link), and " +
-                                "its name '$($odd[0])' ends in a dot or a space. Windows tools read such " +
-                                "a name as a different file, so no command is given for its names: one " +
-                                "could act on another file, such as the store's own. Rename or remove " +
-                                "the name that was not made on purpose with a tool that takes the exact " +
-                                "name, and re-run")
-                        }
                         $removes = @($names | ForEach-Object {
                                 "    Remove-Item -LiteralPath $(ConvertTo-PowerShellLiteral $_)" }) -join "`n"
                         return ("$named has a name outside the data directory (a hard link), and its " +

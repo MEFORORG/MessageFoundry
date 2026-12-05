@@ -51,6 +51,7 @@ _DATA_FNS = [
     "Get-FileLinkState",
     "Get-FileLinkName",
     "ConvertTo-PowerShellLiteral",
+    "Test-PathSegmentDotOrSpace",
     "Get-DataDirProblem",
 ]
 _TREE_FNS = [
@@ -812,6 +813,92 @@ def test_a_trailing_space_name_fsutil_lists_is_refused_with_no_command(
     for token in _REMEDY_TOKENS:
         assert token not in got, (token, got)
     assert not [line for line in got.splitlines() if line.startswith("    ")], got
+
+
+def _listed_problem(tmp_path: Path, data: Path, store: str, second: str, host: str) -> str:
+    """The refusal for one stubbed file $store in $data whose second name, as the real
+    Get-FileLinkName reads it from a stubbed fsutil, is $second."""
+    body = (
+        f"  $data = {_psq(str(data))}\n"
+        + f"  $lines = {_fsutil_lines([store, second])}\n"
+        + "  $file = [pscustomobject]@{ PSIsContainer = $false; "
+        + "Attributes = [System.IO.FileAttributes]'Normal'; LinkType = ''; "
+        + f"FullName = {_psq(store)} }}\n"
+        + "  $p = & {\n"
+        + "    function Get-ChildItem { param($LiteralPath, [switch]$Force) "
+        + "if ($LiteralPath -eq $data) { $file } }\n"
+        + "    function Get-FileLinkState { 'hardlink' }\n"
+        + _FSUTIL_STUB
+        + "    [string](Get-DataDirProblem -Path $data -LogDir (Join-Path $data 'logs') -InstallRoot @())\n"
+        + "  }\n"
+        + "  [ordered]@{ p = $p } | ConvertTo-Json -Compress\n"
+    )
+    return str(_json(_DATA_FNS, body, tmp_path, host)["p"])
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+@pytest.mark.parametrize(
+    "second",
+    [
+        # A middle folder ending in a dot or a space: Windows drops it from each segment, so a
+        # printed Remove-Item would name another file.
+        "elsewhere.\\messagefoundry.db",
+        "elsewhere \\messagefoundry.db",
+        # A sibling folder named like the data directory plus a dot reads as inside it once
+        # normalized, so the check runs before the inside-or-outside test.
+        "MessageFoundry.\\store.db",
+    ],
+)
+def test_a_listed_name_with_a_middle_part_ending_in_a_dot_or_a_space_is_refused(
+    tmp_path: Path, host: str, second: str
+) -> None:
+    """Every part of a name fsutil lists is checked, not only the last, and before the name is
+    judged inside or outside the data directory: the refusal names it and gives no command."""
+    data = tmp_path / "MessageFoundry"
+    data.mkdir()
+    store = str(data / "store.db")
+    hostile = str(tmp_path) + "\\" + second
+    got = _listed_problem(tmp_path, data, store, hostile, host)
+    assert "ends in a dot or a space" in got, got
+    assert "different file" in got and "exact name" in got, got
+    assert f"'{hostile}'" in got, got
+    for token in _REMEDY_TOKENS:
+        assert token not in got, (token, got)
+    assert not [line for line in got.splitlines() if line.startswith("    ")], got
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_the_dot_or_space_test_reads_every_part_but_the_root(tmp_path: Path, host: str) -> None:
+    """The one dot-or-space test: an ordinary path and a bare root pass; a last, middle or first
+    part ending in a dot or a space, or a '.' or '..' part, is caught, in either slash."""
+    table = {
+        "C:\\data\\MessageFoundry\\store.db": False,
+        "C:\\": False,
+        "C:": False,
+        "\\\\?\\C:\\": False,
+        "\\\\server\\share\\": False,
+        "D:/data/store.db": False,
+        "": False,
+        "C:\\data\\store.db.": True,
+        "C:\\data\\store.db ": True,
+        "C:\\other.\\y.db": True,
+        "C:\\other \\y.db": True,
+        "D:/other./y.db": True,
+        "C:\\first.\\b\\c.db": True,
+        "\\\\?\\C:\\first \\c.db": True,
+        "\\\\server\\share\\a.\\b.db": True,
+        "C:\\a\\..\\b.db": True,
+        "C:\\a\\.\\b.db": True,
+        "store.db.": True,
+        "store.db": False,
+    }
+    got = _cases(
+        ["Test-PathSegmentDotOrSpace"],
+        {p: f"Test-PathSegmentDotOrSpace {_psq(p)}" for p in table},
+        tmp_path,
+        host=host,
+    )
+    assert got == {p: str(v) for p, v in table.items()}, got
 
 
 def test_the_post_lockdown_warning_gives_the_preflight_removal_and_no_cmd() -> None:
