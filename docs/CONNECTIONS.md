@@ -1124,6 +1124,14 @@ isolation, not concurrency. Both are read as effective values, so an outbound th
 retry-forever from `[delivery]` is refused too. Setting any `reply_*` knob **without** `reply_from`
 is refused at the factory, since the path is off and the knob would never be read.
 
+One refusal comes only from the running engine, because only it knows the lane's consumer (BACKLOG
+#6786). Under `claim_mode = pooled` an outbound lane keeps the consumer it got when it started, until
+the next engine start: a lane that started FIFO stays on the pooled dispatcher, and blocks its head on
+failure, after a reload declares it UNORDERED. A reload or start whose `reply_from` names such a lane
+is refused, before the reload stops any listener, with a message naming the lane. The remedy is to
+restart the engine, so the lane, now declared UNORDERED, gets its own worker. So under pooled, apply
+the FIFO refusal's own advice (`ordering=UNORDERED`) with a restart, not a reload.
+
 **Not built.** **Routing metadata** (HTTP method / path / headers as Router inputs) is a defined follow-on
 — a Handler sees the body only. **`capture_error_responses` is the headline gap:** a partner error is
 **not** relayed with its own status and body. Most partner `4xx` statuses dead-letter the delivery, and

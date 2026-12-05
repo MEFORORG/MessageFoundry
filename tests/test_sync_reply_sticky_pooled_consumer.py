@@ -17,9 +17,10 @@ from pathlib import Path
 
 import pytest
 
-from messagefoundry.config.models import ContentType, OrderingMode, RetryPolicy
+from messagefoundry.config.models import ConnectorType, ContentType, OrderingMode, RetryPolicy
 from messagefoundry.config.settings import EgressSettings
 from messagefoundry.config.wiring import (
+    ConnectionSpec,
     Http,
     InboundConnection,
     Registry,
@@ -98,6 +99,66 @@ async def test_an_undecided_target_still_passes(store: MessageStore) -> None:
     runner = _runner(reg, store, "pooled")
     assert _TARGET not in runner._worker_owned
     assert runner._make_sync_reply_resolver(ic, runner._reply_rendezvous.scope()) is not None
+
+
+def _reload_graphs(inbox: Path) -> tuple[Registry, Registry]:
+    """The real sequence: a pooled engine starts with the target FIFO and no reply_from inbound;
+    a reload then declares the target UNORDERED and adds an HTTP inbound naming it."""
+
+    def graph(ordering: OrderingMode, with_http: bool) -> Registry:
+        reg = Registry()
+        reg.add_inbound(
+            InboundConnection(
+                "IB_FILE",
+                ConnectionSpec(
+                    ConnectorType.FILE,
+                    {"directory": str(inbox), "pattern": "*.hl7", "poll_seconds": 5.0},
+                ),
+                router="r",
+            )
+        )
+        if with_http:
+            reg.add_inbound(
+                build_inbound_connection(
+                    "IB_HTTP",
+                    Http(port=0, reply_from=_TARGET),
+                    router="r",
+                    content_type=ContentType.JSON,
+                )
+            )
+        reg.add_outbound(
+            build_outbound_connection(
+                _TARGET,
+                Rest(url="https://partner.example/ingest", capture_response=True),
+                ordering=ordering,
+                retry=RetryPolicy(max_attempts=3),
+            )
+        )
+        reg.add_router("r", lambda m: [])
+        apply_sync_reply_capture_implication(reg)
+        return reg
+
+    return graph(OrderingMode.FIFO, False), graph(OrderingMode.UNORDERED, True)
+
+
+async def test_a_reload_refuses_before_it_stops_any_listener(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    inbox = tmp_path / "in"
+    inbox.mkdir()
+    before, after = _reload_graphs(inbox)
+    runner = _runner(before, store, "pooled")
+    await runner.start()
+    try:
+        assert runner._worker_owned.get(_TARGET) is False  # the sticky decision FIFO made
+        source = runner._sources["IB_FILE"]
+        with pytest.raises(WiringError, match="still drained by the pooled OUTBOUND dispatcher"):
+            await runner.reload(after)
+        # Refused before the quiesce: the running listener was never stopped and rebuilt.
+        assert runner._sources["IB_FILE"] is source
+        assert runner.registry is before
+    finally:
+        await runner.stop()
 
 
 async def test_per_lane_mode_has_no_sticky_consumer(store: MessageStore) -> None:

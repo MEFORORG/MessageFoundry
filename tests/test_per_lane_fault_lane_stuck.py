@@ -143,39 +143,151 @@ async def test_a_lane_faulting_every_pass_pages_lane_stuck_once(
     assert "claim_mode per_lane" in detail
 
 
+_EXC = RuntimeError("synthetic")
+_MSG = "delivery worker %r: unexpected error"
+
+
+def _log(pages: list[int], *, after: int = _BOUND, horizon: float = 0.0) -> Any:
+    return wiring_runner._WorkerFaultLog(
+        "delivery", "OB", stuck_after=after, stuck_horizon=horizon, on_stuck=pages.append
+    )
+
+
 def test_fewer_faults_than_the_bound_page_nothing() -> None:
     # The control: the page above is the bound's, not something every fault sends.
     pages: list[int] = []
-    faults = wiring_runner._WorkerFaultLog(
-        "delivery", "OB", stuck_after=_BOUND, on_stuck=pages.append
-    )
-    exc = RuntimeError("synthetic")
+    faults = _log(pages)
     for _ in range(_BOUND - 1):
-        faults.failed(exc, "delivery worker %r: unexpected error")
-        faults.repend_failed(exc, "%s worker %r: re-pend failed", "delivery", "OB")
+        faults.failed(_EXC, _MSG)
     assert pages == []
-    faults.failed(exc, "delivery worker %r: unexpected error")
+    faults.failed(_EXC, _MSG)
     assert pages == [_BOUND]
 
 
-def test_the_page_rearms_when_the_fault_run_closes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A run that closes on quiet re-arms the page, so a lane that gets stuck again pages again."""
-    monkeypatch.setattr(wiring_runner, "_FAULT_RUN_QUIET_SECONDS", 0.0)
+def test_failed_repends_alone_page() -> None:
+    # A lane held by a re-pend that keeps failing is stuck too, with one fault-arm entry.
     pages: list[int] = []
-    faults = wiring_runner._WorkerFaultLog("delivery", "OB", stuck_after=2, on_stuck=pages.append)
-    exc = RuntimeError("synthetic")
+    faults = _log(pages)
+    faults.failed(_EXC, _MSG)
+    for _ in range(_BOUND - 1):
+        faults.repend_failed(_EXC, "%s worker %r: re-pend failed", "delivery", "OB")
+    assert pages == [_BOUND]
+
+
+def test_a_pass_that_makes_progress_resets_the_streak() -> None:
+    """Faults retried successfully between good passes are not a stuck lane: the streak is
+    consecutive faults with no progress, as the pooled ADR 0070 streak is."""
+    pages: list[int] = []
+    faults = _log(pages)
+    for _ in range(5):
+        for _ in range(_BOUND - 1):
+            faults.failed(_EXC, _MSG)
+        faults.healthy(progressed=True)
+    assert pages == []
+
+
+def test_an_empty_claim_does_not_reset_the_streak() -> None:
+    # The except arm dates the held row ahead, so the next claim can come back empty for that
+    # reason alone; that is no evidence the fault has gone.
+    pages: list[int] = []
+    faults = _log(pages)
+    for _ in range(_BOUND):
+        faults.failed(_EXC, _MSG)
+        faults.healthy()
+    assert pages == [_BOUND]
+
+
+def test_the_page_waits_for_the_horizon() -> None:
+    # The count alone is not the gate: per-lane retries every second, so the streak must also
+    # have lasted the horizon.
+    pages: list[int] = []
+    faults = _log(pages, horizon=3600.0)
+    for _ in range(4 * _BOUND):
+        faults.failed(_EXC, _MSG)
+    assert pages == []
+
+
+def test_the_page_rearms_after_progress() -> None:
+    pages: list[int] = []
+    faults = _log(pages, after=2)
     for _ in range(4):
-        faults.failed(exc, "delivery worker %r: unexpected error")
+        faults.failed(_EXC, _MSG)
     assert pages == [2]
-    faults.healthy()  # quiet already passed (0 s), so the run closes
+    faults.healthy(progressed=True)
     for _ in range(2):
-        faults.failed(exc, "delivery worker %r: unexpected error")
+        faults.failed(_EXC, _MSG)
     assert pages == [2, 2]
 
 
-def test_a_page_that_raises_does_not_escape_the_fault_arm() -> None:
-    def boom(count: int) -> None:
-        raise RuntimeError("sink down")
+def test_the_page_rearms_when_the_fault_run_closes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run that closes on quiet re-arms the page too, so a lane stuck again pages again."""
+    monkeypatch.setattr(wiring_runner, "_FAULT_RUN_QUIET_SECONDS", 0.0)
+    pages: list[int] = []
+    faults = _log(pages, after=2)
+    for _ in range(4):
+        faults.failed(_EXC, _MSG)
+    assert pages == [2]
+    faults.healthy()  # quiet already passed (0 s), so the run closes
+    for _ in range(2):
+        faults.failed(_EXC, _MSG)
+    assert pages == [2, 2]
 
-    faults = wiring_runner._WorkerFaultLog("delivery", "OB", stuck_after=1, on_stuck=boom)
-    faults.failed(RuntimeError("synthetic"), "delivery worker %r: unexpected error")
+
+def test_a_page_that_raises_is_swallowed_and_tried_again() -> None:
+    calls: list[int] = []
+
+    def flaky(count: int) -> None:
+        calls.append(count)
+        if len(calls) == 1:
+            raise RuntimeError("sink down")
+
+    faults = wiring_runner._WorkerFaultLog(
+        "delivery", "OB", stuck_after=1, stuck_horizon=0.0, on_stuck=flaky
+    )
+    faults.failed(_EXC, _MSG)  # the page raises; it must not escape the fault arm
+    assert calls == [1]
+    faults.failed(_EXC, _MSG)  # not marked paged, so the next fault pages again
+    faults.failed(_EXC, _MSG)  # and once it lands, no more
+    assert calls == [1, 2]
+
+
+def test_the_runner_horizon_matches_the_pooled_backoff() -> None:
+    runner = RegistryRunner(
+        Registry(),
+        _EveryPassStore(Stage.OUTBOUND.value),  # type: ignore[arg-type]
+        claim_mode="per_lane",
+        infra_fault_stop_after=10,
+        infra_fault_backoff_cap=60.0,
+        egress=EgressSettings(deny_by_default=False),
+    )
+    faults = runner._worker_fault_log("delivery", "OB")
+    # The pooled lane's capped backoff between its 1st and 10th fault: 1+2+4+8+16+32+60+60+60.
+    assert faults._stuck_horizon == pytest.approx(243.0)
+
+
+def test_a_pooled_unordered_delivery_worker_names_its_claim_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wiring_runner, "_WORKER_ERROR_BACKOFF_SECONDS", 0.0)
+    sink = _RecordingSink()
+    runner = RegistryRunner(
+        Registry(),
+        _EveryPassStore(Stage.OUTBOUND.value),  # type: ignore[arg-type]
+        claim_mode="pooled",
+        infra_fault_stop_after=_BOUND,
+        alert_sink=sink,
+        egress=EgressSettings(deny_by_default=False),
+    )
+    faults = runner._worker_fault_log("delivery", "OB")
+    for _ in range(_BOUND):
+        faults.failed(_EXC, _MSG)
+    assert [name for name, _ in sink.stuck] == ["OB"]
+    assert "claim_mode pooled" in sink.stuck[0][1]
+
+
+def test_the_logging_sink_does_not_claim_retry_forever(caplog: pytest.LogCaptureFixture) -> None:
+    # The per-lane page fires under the default infra_fault_policy = stop too.
+    with caplog.at_level("WARNING"):
+        LoggingAlertSink().lane_stuck("IB", detail="router worker (claim_mode per_lane)")
+    assert "lane_stuck" in caplog.text
+    assert "retry_forever" not in caplog.text

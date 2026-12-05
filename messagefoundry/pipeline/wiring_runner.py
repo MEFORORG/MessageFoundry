@@ -819,13 +819,17 @@ class _WorkerFaultLog:
     no recovery line: the last record's count is then the last word, and it may be behind by up to
     half the run. Mutable, one per worker task, touched only from that task.
 
-    **A run that reaches ``stuck_after`` failures pages once** (BACKLOG #6785), through
-    ``on_stuck``, which the runner binds to the ``lane_stuck`` alert. The except arm's re-pend
-    undoes the claim's ``attempts`` increment, so ``max_attempts`` never bounds a row whose handoff
-    faults every pass, and these lines back off; without the page nothing would tell an operator
-    the lane is stuck. Either run's count reaches it, so a held re-pend that keeps failing pages
-    too. It re-arms when the run closes, so a lane stuck again pages again. A page that raises is
-    logged and swallowed: the worker must survive its own alert."""
+    **A stuck lane pages once** (BACKLOG #6785), through ``on_stuck``, which the runner binds to
+    the ``lane_stuck`` alert. The except arm's re-pend undoes the claim's ``attempts`` increment,
+    so ``max_attempts`` never bounds a row whose handoff faults every pass, and these lines back
+    off; without the page nothing would tell an operator the lane is stuck. It does not count the
+    log run, which spans good passes: it counts a STREAK of faults and failed re-pends with no
+    pass that made progress between them, as the pooled ADR 0070 streak counts zero-progress
+    faults. It pages once that streak reaches ``stuck_after`` AND has lasted ``stuck_horizon``
+    seconds. An empty claim does not reset it, for the reason a run does not close on one. The
+    page re-arms on a pass that made progress, or when the run closes. A page that raises is
+    logged and swallowed, since the worker must survive its own alert, and is tried again at the
+    next fault."""
 
     __slots__ = (
         "_last_fault",
@@ -834,7 +838,10 @@ class _WorkerFaultLog:
         "_paged",
         "_repend_run",
         "_run",
+        "_streak",
+        "_streak_since",
         "_stuck_after",
+        "_stuck_horizon",
         "_worker",
     )
 
@@ -844,6 +851,7 @@ class _WorkerFaultLog:
         name: str,
         *,
         stuck_after: int | None = None,
+        stuck_horizon: float = 0.0,
         on_stuck: Callable[[int], None] | None = None,
     ) -> None:
         self._worker = worker
@@ -852,15 +860,25 @@ class _WorkerFaultLog:
         self._repend_run = FailureRun()
         self._last_fault = 0.0  # time.monotonic() of the last fault in either run
         self._stuck_after = stuck_after
+        self._stuck_horizon = stuck_horizon
         self._on_stuck = on_stuck
-        self._paged = False  # this run has paged; cleared when the run closes
+        self._streak = 0  # faults and failed re-pends since the last pass that made progress
+        self._streak_since = 0.0  # time.monotonic() of the streak's first fault
+        self._paged = False  # this streak has paged
 
-    def healthy(self) -> None:
-        """Call on an empty claim and at the end of a pass that raised nothing."""
+    def healthy(self, *, progressed: bool = False) -> None:
+        """Call on an empty claim and at the end of a pass that raised nothing; ``progressed``
+        says the pass resolved what it claimed, which ends a stuck streak."""
+        if progressed:
+            self._end_streak()
         if (self._run.count or self._repend_run.count) and (
             time.monotonic() - self._last_fault >= _FAULT_RUN_QUIET_SECONDS
         ):
             self._close()
+
+    def _end_streak(self) -> None:
+        self._streak = 0
+        self._paged = False
 
     def failed(self, exc: BaseException, message: str) -> None:
         """Call from the loop's ``except Exception`` arm, before the backoff. ``message`` is a
@@ -869,7 +887,7 @@ class _WorkerFaultLog:
             log, exc, message, self._name, count_label=_WORKER_RUN_COUNT, stacklevel=2
         )
         self._last_fault = time.monotonic()
-        self._page_if_stuck(self._run.count)
+        self._page_if_stuck()
 
     def repend_failed(self, exc: BaseException, message: str, *args: object) -> None:
         """The except arm's re-pend raised; see :meth:`RegistryRunner._repend_claimed_on_fault`."""
@@ -883,26 +901,34 @@ class _WorkerFaultLog:
             stacklevel=2,
         )
         self._last_fault = time.monotonic()
-        self._page_if_stuck(self._repend_run.count)
+        self._page_if_stuck()
 
-    def _page_if_stuck(self, failures: int) -> None:
+    def _page_if_stuck(self) -> None:
+        if self._streak == 0:
+            self._streak_since = self._last_fault
+        self._streak += 1
         if (
             self._paged
             or self._on_stuck is None
             or self._stuck_after is None
-            or failures < self._stuck_after
+            or self._streak < self._stuck_after
+            or self._last_fault - self._streak_since < self._stuck_horizon
         ):
             return
-        self._paged = True
         try:
-            self._on_stuck(failures)
+            self._on_stuck(self._streak)
         except Exception:  # noqa: BLE001 -- an alert must not kill the worker holding the lane
             log.warning(
-                "%s worker %r: lane_stuck alert failed", self._worker, self._name, exc_info=True
+                "%s worker %r: lane_stuck alert failed; trying again at the next fault",
+                self._worker,
+                self._name,
+                exc_info=True,
             )
+        else:
+            self._paged = True
 
     def _close(self) -> None:
-        self._paged = False
+        self._end_streak()
         # stacklevel 3: _close -> healthy() -> the worker loop, so the record names the loop.
         # WARNING, the level of the re-pend lines, so a site filtering there still sees the close.
         prefix = "%s worker %r: no fault for %.0f s,"
@@ -3479,19 +3505,7 @@ class RegistryRunner:
         )
         settings = ic.spec.settings
         target = str(settings["reply_from"])
-        if self._worker_owned.get(target) is False:
-            # BACKLOG #6786: the check above reads the DECLARED ordering, but under pooled a lane's
-            # consumer is sticky for the engine's life (_resolve_lane_consumer). A lane that started
-            # FIFO stays on the OUTBOUND dispatcher after a reload declares it UNORDERED, and keeps
-            # head-of-line blocking, the outage the FIFO refusal exists to stop. Only pooled
-            # records False; a lane nothing has resolved yet is decided from its live ordering.
-            raise WiringError(
-                f"inbound connection {ic.name!r}: reply_from names {target!r}, which is still "
-                "drained by the pooled OUTBOUND dispatcher, so it blocks its head on failure "
-                "whatever ordering it now declares: a lane's consumer is decided once and kept "
-                "until the next engine start (ADR 0066 D4). Restart the engine so the lane, "
-                "declared ordering=UNORDERED, gets its own worker"
-            )
+        self._refuse_dispatcher_drained_reply_target(ic.name, target)
         metrics = self._sync_reply_metrics.setdefault(ic.name, SyncReplyMetrics(ic.name))
         return SyncReplyResolverImpl(
             self.store,
@@ -3502,6 +3516,25 @@ class RegistryRunner:
             on_timeout=str(settings.get("reply_on_timeout") or "504"),
             metrics=metrics,
         )
+
+    def _refuse_dispatcher_drained_reply_target(self, inbound: str, target: str) -> None:
+        """Refuse a ``reply_from`` whose target the pooled OUTBOUND dispatcher drains (BACKLOG
+        #6786). :func:`check_http_sync_reply` reads the DECLARED ordering, but under pooled a
+        lane's consumer is sticky for the engine's life (:meth:`_resolve_lane_consumer`): a lane
+        that started FIFO stays on the dispatcher after a reload declares it UNORDERED, and keeps
+        head-of-line blocking, the outage the FIFO refusal exists to stop. Only pooled records
+        False; a lane nothing has resolved yet is decided from its live ordering. Run when a
+        resolver is built and, for a reload, before the quiesce (:meth:`reload`); a lane handed
+        back to the dispatcher later, by :meth:`_spawn_worker`'s two-consumer refusal, is not
+        refused for a listener already serving."""
+        if self._worker_owned.get(target) is False:
+            raise WiringError(
+                f"inbound connection {inbound!r}: reply_from names {target!r}, which is still "
+                "drained by the pooled OUTBOUND dispatcher, so it blocks its head on failure "
+                "whatever ordering it now declares: a lane's consumer is decided once and kept "
+                "until the next engine start (ADR 0066 D4). Restart the engine so the lane, "
+                "declared ordering=UNORDERED, gets its own worker"
+            )
 
     def sync_reply_metrics(self) -> dict[str, SyncReplyMetrics]:
         """Per-inbound synchronous-reply counters, keyed by connection name (ADR 0154 D8).
@@ -10532,6 +10565,11 @@ class RegistryRunner:
                 anchors_passed = await self._check_reload_lane_anchors(
                     old, new_registry, old_inbound_names, now
                 )
+                # BACKLOG #6786: before the quiesce, so a refusal stops no listener.
+                for ic in new_registry.inbound.values():
+                    reply_from = ic.spec.settings.get("reply_from")
+                    if ic.deployed and ic.spec.type is ConnectorType.HTTP and reply_from:
+                        self._refuse_dispatcher_drained_reply_target(ic.name, str(reply_from))
                 if lookups.store_fault is not None:
                     # Vault BACKLOG #3582: a store fault in the lookup check refuses only once
                     # no lane CA is refused, as a lane's own does (BACKLOG #3091).
@@ -11829,24 +11867,31 @@ class RegistryRunner:
         return RependFence.capture(self._coordinator.is_leader, self._coordinator.current_epoch)
 
     def _worker_fault_log(self, worker: str, name: str) -> _WorkerFaultLog:
-        """A per-lane worker's fault log, paging ``lane_stuck`` at ``infra_fault_stop_after``, the
-        bound the pooled dispatcher's ADR 0070 streak uses, under either ``infra_fault_policy``
-        (:class:`_WorkerFaultLog` says why). The detail carries the worker, the claim mode and a
-        count, never a row's content."""
-        mode = self._claim_mode
+        """A per-lane worker's fault log, paging ``lane_stuck`` under either
+        ``infra_fault_policy`` (:class:`_WorkerFaultLog` says why) at the pooled ADR 0070 bound:
+        ``infra_fault_stop_after`` faults with no progress, lasting at least as long as the pooled
+        lane's capped backoff takes to reach that count. A per-lane worker retries every
+        :data:`_WORKER_ERROR_BACKOFF_SECONDS`, so the count alone would page a store blip of a few
+        seconds. The detail carries the worker, the claim mode and a count, never a row's content."""
+        mode, after = self._claim_mode, self._infra_fault_stop_after
+        horizon = sum(
+            _capped_backoff(_WORKER_ERROR_BACKOFF_SECONDS, i, self._infra_fault_backoff_cap)
+            for i in range(after - 1)
+        )
 
         def page(failures: int) -> None:
             self._alert_sink.lane_stuck(
                 name,
                 detail=(
-                    f"{worker} worker (claim_mode {mode}) retrying an unexpected fault "
-                    f"({failures} in this run); its claimed rows are handed back each pass with "
-                    "no attempt spent, so max_attempts does not bound them"
+                    f"{worker} worker (claim_mode {mode}): {failures} faults or failed re-pends "
+                    f"with no progress over at least {horizon:.0f} s; the worker never stops on "
+                    "them, and a row it hands back keeps its attempts, so max_attempts does not "
+                    "bound it"
                 ),
             )
 
         return _WorkerFaultLog(
-            worker, name, stuck_after=self._infra_fault_stop_after, on_stuck=page
+            worker, name, stuck_after=after, stuck_horizon=horizon, on_stuck=page
         )
 
     async def _repend_claimed_on_fault(
@@ -12263,7 +12308,7 @@ class RegistryRunner:
                         await self._release_tail_on_stop("delivery", name, claimed[i + 1 :])
                         return
                 claimed.clear()  # #1844: resolved, before anything else in the pass can raise
-                faults.healthy()
+                faults.healthy(progressed=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -13566,7 +13611,7 @@ class RegistryRunner:
                     await self._maybe_alert_buildup(
                         name, stage=Stage.INGRESS.value, threshold=self._buildup_default
                     )
-                faults.healthy()
+                faults.healthy(progressed=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -14001,7 +14046,7 @@ class RegistryRunner:
                 ):
                     last_buildup_check = now
                     await self._response_buildup_check(name)
-                faults.healthy()
+                faults.healthy(progressed=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -14324,7 +14369,7 @@ class RegistryRunner:
                     await self._maybe_alert_buildup(
                         name, stage=Stage.ROUTED.value, threshold=self._buildup_default
                     )
-                faults.healthy()
+                faults.healthy(progressed=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
