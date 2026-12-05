@@ -404,6 +404,7 @@ from messagefoundry.auth.anchor_path import (
     ChainFinding,
     PathVerdict,
     anchor_path_verdict,
+    shown_fstype,
 )
 from messagefoundry.childenv import system_tool_environment
 from messagefoundry.config.models import ConnectorType, bool_setting, remote_file_protocol
@@ -1824,7 +1825,7 @@ def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str
             "at enforce there.",
         ]
     elif mount.path == "/":
-        kind = mount.fstype or "unread mount table"
+        kind = shown_fstype(mount.fstype) or "unread mount table"
         lines += [
             f"No location passes on this host: the check cannot vouch for the mount at '/' "
             f"({kind}), and every path is below it.",
@@ -1912,7 +1913,7 @@ def _mount_fix(
     missing-entry fix does (:func:`_missing_entry_fix`). A pin is offered only where the path has
     no definite finding (``path_ok`` is not ``False``), and not where ``offer_pin`` is off, as for
     a path that continues past a file."""
-    kind = mount.fstype or "unread mount table"
+    kind = shown_fstype(mount.fstype) or "unread mount table"
     lines = [
         f"The check cannot vouch for the mount at {mount.path!r} ({kind}), so it cannot settle "
         "any anchor below that mount.",

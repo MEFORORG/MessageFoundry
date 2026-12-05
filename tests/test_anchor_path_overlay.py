@@ -370,8 +370,6 @@ def test_a_mount_point_keeps_every_unescaped_character(char: str) -> None:
         "200 100 8:1 /x  /ca ro - ext4 d rw",  # an empty field before the separator
         "200 100 8:1  /x /ca ro - ext4 d rw",
         "200 100 8:1 /x /ca ro -  ext4 d rw",  # an empty type
-        "200 100 8:1 /x /ca ro - fuse.a b d rw",  # a type that is not printable ASCII
-        "200 100 8:1 /x /ca ro - fuse.a\xa0b d rw",
         "２００ 100 8:1 /x /ca ro - ext4 d rw",  # an id that is not ASCII digits
         "200\xa0 100 8:1 /x /ca ro - ext4 d rw",
         "2_00 100 8:1 /x /ca ro - ext4 d rw",
@@ -381,11 +379,58 @@ def test_a_mount_point_keeps_every_unescaped_character(char: str) -> None:
 )
 def test_a_line_the_kernel_does_not_write_cannot_be_read(line: str) -> None:
     """Fields are split at a single space and lines at a newline, so a line the kernel never
-    writes is unreadable rather than read with its fields shifted, its ids aliased, a raw line
-    break carried into the type that refusal text quotes, or skipped as blank. Red on 2f7625b,
-    which read each of these lines or skipped it, except the U+2028 type: 2f7625b refused that
-    line by breaking it in two, so that case guards the type check the field split needs."""
+    writes is unreadable rather than read with its fields shifted, its ids aliased, or skipped as
+    blank. Red on 2f7625b, which read each of these lines or skipped it. A type of characters
+    outside printable ASCII is read, not refused: the tests below it say why."""
     assert ap.parse_mount_tree("\n".join([ROOT, line, CA_MOUNT]) + "\n") is None
+
+
+#: A FUSE mount whose subtype the mounter chose with characters outside printable ASCII, as an
+#: AppImage with a non-ASCII name mounts itself, with a line separator and an escape as well.
+_ODD_FUSE_TYPES = ["fuse.Gr\xfcn", "fuse.a\u2028b", "fuse.a\xa0b", "fuse.\x1b[2Jodd"]
+
+
+@pytest.mark.parametrize("fstype", _ODD_FUSE_TYPES, ids=["umlaut", "U+2028", "U+00A0", "ESC"])
+def test_a_table_with_an_odd_fuse_type_elsewhere_still_settles_anchors(fstype: str) -> None:
+    """A FUSE mount off the anchor's path with such a subtype leaves the table readable, so the
+    anchor is judged as it is without that line. Red on b0fc3ce, which refused the whole table, so
+    every anchor's type was unknown."""
+    odd = f"300 100 0:70 / /tmp/.mount_x rw,nosuid - {fstype} x rw"
+    tree = ap.parse_mount_tree("\n".join([ROOT, PROC, CA_MOUNT, odd]) + "\n")
+    assert tree is not None
+    assert (tree[-1].point, tree[-1].fstype) == ("/tmp/.mount_x", fstype)
+    with_odd = _verdict("/syslog-ca/ca.pem", [ROOT, PROC, CA_MOUNT, odd])
+    without = _verdict("/syslog-ca/ca.pem", [ROOT, PROC, CA_MOUNT])
+    assert (with_odd.ok, with_odd.findings) == (without.ok, without.findings)
+    assert with_odd.ok is not None
+
+
+@pytest.mark.parametrize("fstype", _ODD_FUSE_TYPES, ids=["umlaut", "U+2028", "U+00A0", "ESC"])
+def test_an_odd_fuse_type_over_a_restricted_file_is_refused_through_fuse(fstype: str) -> None:
+    """A key file under such a FUSE mount is refused through the ``fuse`` base type, and the
+    refusal quotes no raw character of the subtype. Red on b0fc3ce, where ``_parse_mountinfo``
+    dropped the line, so the file was judged on the overlay root below, a type the rule does not
+    judge, and passed."""
+    from messagefoundry import restricted_file
+
+    text = "\n".join([ROOT, PROC, f"300 100 0:70 / /keys rw,nosuid - {fstype} x rw"]) + "\n"
+    tree = {"/": (0, D755), "/keys": (10001, 0o40700), "/keys/k.key": (10001, 0o100600)}
+
+    def lstat_fn(part: str) -> PosixStat:
+        if part not in tree:
+            raise FileNotFoundError(2, "not recorded", part)
+        return PosixStat(*tree[part])
+
+    problem = restricted_file._posix_link_problem(
+        "/keys/k.key",
+        cwd="/",
+        euid=10001,
+        lstat_fn=lstat_fn,
+        readlink_fn=lambda _part: "",
+        mounts_fn=lambda: ap._parse_mountinfo(text),
+    )
+    assert problem is not None and "on a mount of type network or FUSE," in problem
+    assert problem.isascii() and problem.isprintable()
 
 
 def test_an_empty_source_field_is_read() -> None:

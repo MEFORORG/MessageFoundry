@@ -1412,6 +1412,23 @@ def test_the_missing_entry_fix_under_an_untrusted_root_says_no_location_passes(
     assert "chmod" not in text and "chown" not in text, text
 
 
+def test_an_odd_fuse_type_is_escaped_wherever_the_anchor_refusal_quotes_it() -> None:
+    """A FUSE subtype is the mounter's choice, and the mount table parser now reads one with any
+    characters, so each place the anchor refusal quotes a type escapes it: the finding, the mount
+    fix, and the missing-entry fix under ``/``. Red where any of the three quotes it raw."""
+    odd = "fuse.\x1b[2J\u2028odd"
+    shown = "fuse.\\x1b[2J\\u2028odd"
+    at_root = _missing_under({"/": odd})
+    below = _posix("/srv/a.pem", _MOUNT_TABLE, fstype={"/srv": odd})
+    texts = [_path_text(at_root, "/tmp/ca.pem"), _path_text(below, "/srv/a.pem")]
+    assert f"the mount at '/' ({shown})" in texts[0], texts[0]
+    assert f"the mount at '/srv' ({shown})" in texts[1], texts[1]
+    reasons = [f.reason for v in (at_root, below) for f in v.findings if f.mount]
+    assert len(reasons) == 2 and all(f"it is a {shown} mount" in r for r in reasons), reasons
+    for text in texts + reasons:
+        assert "\x1b" not in text and "\u2028" not in text, text
+
+
 def test_the_missing_entry_fix_under_an_untrusted_mount_below_root_names_where_it_can_pass() -> (
     None
 ):

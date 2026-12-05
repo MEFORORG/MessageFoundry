@@ -1244,8 +1244,8 @@ def posix_path_verdict(
                     mounted[0],
                     DIRECTORY,
                     False,
-                    f"it is a {mounted[1]} mount, whose owners and mode bits this check cannot vouch "
-                    "for",
+                    f"it is a {shown_fstype(mounted[1])} mount, whose owners and mode bits "
+                    "this check cannot vouch for",
                     mount=True,
                     fstype=mounted[1],
                 )
@@ -1527,6 +1527,13 @@ class MountEntry:
     fstype: str
 
 
+def shown_fstype(fstype: str) -> str:
+    """``fstype`` as refusal text quotes it: every character outside printable ASCII, and a
+    backslash, escaped, so a FUSE subtype the mounter chose cannot carry a control sequence or a
+    line break into a start error or the log."""
+    return fstype.encode("unicode_escape").decode("ascii")
+
+
 def _decode_point(point: str) -> str:
     for code in ("\\040", "\\011", "\\012", "\\134"):
         point = point.replace(code, chr(int(code[1:], 8)))
@@ -1541,16 +1548,16 @@ def _mountinfo_line(line: str, *, ids: bool) -> MountEntry | None:
     Fields are split at a literal space only, the one byte the kernel puts between them, so a
     field keeps every other byte, Unicode whitespace such as a no-break space included. At least
     these lines cannot be read: an empty field before the separator, which the kernel never
-    writes; a type that is empty or not printable ASCII, since a FUSE subtype is the mounter's
-    choice and the type is quoted in refusal text; and, with ``ids`` on, an id that is not ASCII
-    digits. An empty field after the type is read, as the kernel writes one for an empty
-    source."""
+    writes; an empty type; and, with ``ids`` on, an id that is not ASCII digits. A type of any
+    other characters is read as it is, since a FUSE subtype is the mounter's choice: dropping
+    such a line would let a FUSE mount pass unjudged, and refusing the table would leave every
+    type unknown. So a type is not safe to print as it is: the anchor check's text escapes it
+    with :func:`shown_fstype`, and ``restricted_file`` names such a type only as network or FUSE.
+    An empty field after the type is read, as the kernel writes one for an empty source."""
     head, sep, tail = line.partition(" - ")
     fields = head.split(" ")
     fstype = tail.split(" ")[0]
-    if not sep or len(fields) < 5 or "" in fields:
-        return None
-    if not (fstype and fstype.isascii() and fstype.isprintable()):
+    if not sep or len(fields) < 5 or "" in fields or not fstype:
         return None
     mount_id = parent_id = -1
     if ids:
