@@ -3505,7 +3505,7 @@ class RegistryRunner:
         )
         settings = ic.spec.settings
         target = str(settings["reply_from"])
-        self._refuse_dispatcher_drained_reply_target(ic.name, target)
+        self._refuse_dispatcher_drained_reply_target(ic.name, target, self.registry)
         metrics = self._sync_reply_metrics.setdefault(ic.name, SyncReplyMetrics(ic.name))
         return SyncReplyResolverImpl(
             self.store,
@@ -3517,17 +3517,24 @@ class RegistryRunner:
             metrics=metrics,
         )
 
-    def _refuse_dispatcher_drained_reply_target(self, inbound: str, target: str) -> None:
-        """Refuse a ``reply_from`` whose target the pooled OUTBOUND dispatcher drains (BACKLOG
-        #6786). :func:`check_http_sync_reply` reads the DECLARED ordering, but under pooled a
-        lane's consumer is sticky for the engine's life (:meth:`_resolve_lane_consumer`): a lane
-        that started FIFO stays on the dispatcher after a reload declares it UNORDERED, and keeps
-        head-of-line blocking, the outage the FIFO refusal exists to stop. Only pooled records
-        False; a lane nothing has resolved yet is decided from its live ordering. Run when a
-        resolver is built and, for a reload, before the quiesce (:meth:`reload`); a lane handed
-        back to the dispatcher later, by :meth:`_spawn_worker`'s two-consumer refusal, is not
-        refused for a listener already serving."""
-        if self._worker_owned.get(target) is False:
+    def _refuse_dispatcher_drained_reply_target(
+        self, inbound: str, target: str, registry: Registry
+    ) -> None:
+        """Refuse a ``reply_from`` whose target ``registry`` declares UNORDERED but the pooled
+        OUTBOUND dispatcher drains (BACKLOG #6786). :func:`check_http_sync_reply` reads the
+        DECLARED ordering, but under pooled a lane's consumer is sticky for the engine's life
+        (:meth:`_resolve_lane_consumer`): a lane that started FIFO stays on the dispatcher after a
+        reload declares it UNORDERED, and keeps head-of-line blocking, the outage the FIFO refusal
+        exists to stop. Only pooled records False; a lane nothing has resolved yet is decided from
+        its live ordering. A target still FIFO is left to the FIFO refusal, whose remedy is the
+        right one. Run by the runner's build check (:meth:`_build_check_call`), for the listeners
+        it would bind, and when a resolver is built; a lane handed back to the dispatcher later, by
+        :meth:`_spawn_worker`'s two-consumer refusal, is not refused for a listener already
+        serving."""
+        oc = registry.outbound.get(target)
+        if oc is None or self._worker_owned.get(target) is not False:
+            return
+        if (oc.ordering or self._ordering_default) is OrderingMode.UNORDERED:
             raise WiringError(
                 f"inbound connection {inbound!r}: reply_from names {target!r}, which is still "
                 "drained by the pooled OUTBOUND dispatcher, so it blocks its head on failure "
@@ -9594,6 +9601,12 @@ class RegistryRunner:
         schedule clock through ``self`` when it runs."""
         binds = self.listener_bind_predicate(now=now)
         gated = frozenset(ic.name for ic in registry.inbound.values() if ic.deployed and binds(ic))
+        # BACKLOG #6786: only this runner knows a lane's sticky consumer, so the check is here,
+        # where a reload checks before its quiesce and a dry run checks the same graph.
+        for name in gated:
+            reply_from = registry.inbound[name].spec.settings.get("reply_from")
+            if registry.inbound[name].spec.type is ConnectorType.HTTP and reply_from:
+                self._refuse_dispatcher_drained_reply_target(name, str(reply_from), registry)
         return functools.partial(
             build_check_registry,
             registry,
@@ -10565,11 +10578,6 @@ class RegistryRunner:
                 anchors_passed = await self._check_reload_lane_anchors(
                     old, new_registry, old_inbound_names, now
                 )
-                # BACKLOG #6786: before the quiesce, so a refusal stops no listener.
-                for ic in new_registry.inbound.values():
-                    reply_from = ic.spec.settings.get("reply_from")
-                    if ic.deployed and ic.spec.type is ConnectorType.HTTP and reply_from:
-                        self._refuse_dispatcher_drained_reply_target(ic.name, str(reply_from))
                 if lookups.store_fault is not None:
                     # Vault BACKLOG #3582: a store fault in the lookup check refuses only once
                     # no lane CA is refused, as a lane's own does (BACKLOG #3091).

@@ -101,9 +101,14 @@ async def test_an_undecided_target_still_passes(store: MessageStore) -> None:
     assert runner._make_sync_reply_resolver(ic, runner._reply_rendezvous.scope()) is not None
 
 
-def _reload_graphs(inbox: Path) -> tuple[Registry, Registry]:
+def _reload_graphs(
+    inbox: Path,
+    *,
+    after_ordering: OrderingMode = OrderingMode.UNORDERED,
+    http_auto_start: bool = True,
+) -> tuple[Registry, Registry]:
     """The real sequence: a pooled engine starts with the target FIFO and no reply_from inbound;
-    a reload then declares the target UNORDERED and adds an HTTP inbound naming it."""
+    a reload then declares the target ``after_ordering`` and adds an HTTP inbound naming it."""
 
     def graph(ordering: OrderingMode, with_http: bool) -> Registry:
         reg = Registry()
@@ -124,6 +129,7 @@ def _reload_graphs(inbox: Path) -> tuple[Registry, Registry]:
                     Http(port=0, reply_from=_TARGET),
                     router="r",
                     content_type=ContentType.JSON,
+                    auto_start=http_auto_start,
                 )
             )
         reg.add_outbound(
@@ -138,7 +144,7 @@ def _reload_graphs(inbox: Path) -> tuple[Registry, Registry]:
         apply_sync_reply_capture_implication(reg)
         return reg
 
-    return graph(OrderingMode.FIFO, False), graph(OrderingMode.UNORDERED, True)
+    return graph(OrderingMode.FIFO, False), graph(after_ordering, True)
 
 
 async def test_a_reload_refuses_before_it_stops_any_listener(
@@ -157,6 +163,63 @@ async def test_a_reload_refuses_before_it_stops_any_listener(
         # Refused before the quiesce: the running listener was never stopped and rebuilt.
         assert runner._sources["IB_FILE"] is source
         assert runner.registry is before
+    finally:
+        await runner.stop()
+
+
+async def test_a_target_still_fifo_gets_the_fifo_refusal_not_restart(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Round-2 finding 1: a restart cannot fix a target still declared FIFO, so its refusal is
+    the FIFO one, whose remedy is ordering=UNORDERED."""
+    inbox = tmp_path / "in"
+    inbox.mkdir()
+    before, after = _reload_graphs(inbox, after_ordering=OrderingMode.FIFO)
+    runner = _runner(before, store, "pooled")
+    await runner.start()
+    try:
+        with pytest.raises(WiringError) as refused:
+            await runner.reload(after)
+        assert "EFFECTIVE ordering is FIFO" in str(refused.value)
+        assert "Restart the engine" not in str(refused.value)
+    finally:
+        await runner.stop()
+
+
+async def test_the_runner_build_check_refuses_so_a_dry_run_does_too(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Round-2 finding 6: a dry run reuses the runner's build check, so it reports the refusal
+    the real reload would meet."""
+    inbox = tmp_path / "in"
+    inbox.mkdir()
+    before, after = _reload_graphs(inbox)
+    runner = _runner(before, store, "pooled")
+    await runner.start()
+    try:
+        with pytest.raises(WiringError, match="still drained by the pooled OUTBOUND dispatcher"):
+            await runner.build_check_off_loop(after)
+        assert runner.registry is before  # a check changes nothing
+    finally:
+        await runner.stop()
+
+
+async def test_a_listener_the_reload_would_not_bind_is_not_refused(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Round-2 finding 12: an auto_start=false reply_from inbound uses no resolver on this
+    reload, so its target's sticky consumer does not refuse the whole reload."""
+    inbox = tmp_path / "in"
+    inbox.mkdir()
+    before, after = _reload_graphs(inbox, http_auto_start=False)
+    runner = _runner(before, store, "pooled")
+    await runner.start()
+    try:
+        await runner.build_check_off_loop(after)  # no refusal
+        # The control: the same graph with the listener bound is refused.
+        _, bound = _reload_graphs(inbox)
+        with pytest.raises(WiringError, match="still drained by the pooled OUTBOUND dispatcher"):
+            await runner.build_check_off_loop(bound)
     finally:
         await runner.stop()
 
