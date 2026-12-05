@@ -230,37 +230,39 @@ shipping interpreter (Python 3.14.6 / OpenSSL 3.5.7):
 
 1. *"`build_api_ssl_context` pins the approved forward-secret groups"* — it does not.
    `SSLContext.set_groups` is a **Python 3.15** addition (typeshed guards it at
-   `sys.version_info >= (3, 15)`), so `harden_kex_groups` returns without pinning at **all six** of its
-   call sites and the built contexts inherit OpenSSL's default group list.
+   `sys.version_info >= (3, 15)`), so `harden_kex_groups` returns without pinning at **every one** of
+   its call sites and the built contexts inherit OpenSSL's default group list.
 2. *"a real handshake test proves…"* — that test
    (`test_kex_allow_list_enforced_at_runtime`) reached its assertion only through a **client-side**
    `set_groups`, so on every interpreter this project runs on it hit `pytest.skip`. It never executed.
 3. *"…a client offering only a non-approved FFDHE group is refused"* — the opposite is true. Measured by
    pinning a client to one group at a time via `set_ecdh_curve` and handshaking against the real
-   `build_api_ssl_context`, at both `tls_min_version` 1.2 and 1.3: `ffdhe2048`, `ffdhe3072` and
-   `secp521r1` are all **accepted**.
+   `build_api_ssl_context`, built with `tls_min_version` 1.2 and with 1.3 (a server minimum, not the
+   version a handshake negotiated): `ffdhe2048`, `ffdhe3072` and `secp521r1` are all **accepted**.
 
 A skip was concealing a false assertion, and this ADR cited it as proof. That is worse than an untested
 claim, because it reads as evidence.
 
 **What this ADR relies on is unaffected.** At a TLS 1.2 floor, the forward-secrecy property does not
 come from the TLS version floor; at a TLS 1.3 floor, the API's default, the floor is what guarantees
-it. [PHI.md](../PHI.md) section 4 states the host condition and what gives it at each floor. The inherited default list is itself
-forward-secret — the residual is *wider than policy*. §4(a) (the `service_cert_auth` audit row) and §4(c) (the real mutual-TLS handshake
-against the built `CERT_REQUIRED` context) were re-confirmed and stand.
+it. [PHI.md](../PHI.md) section 4 states the host condition and what gives it at each floor, and
+what the inherited default list accepts. §4(a) (the `service_cert_auth` audit row) and §4(c) (the
+real mutual-TLS handshake against the built `CERT_REQUIRED` context) were re-confirmed and stand.
 
 > **Corrected 2026-12-01.** Two claims were removed from this amendment.
-> Removing a claim does not mean that its opposite is true.
-> Item 3 no longer says that `secp224r1` and `sect571r1` are refused.
-> The paragraph that begins "What this ADR relies on is unaffected" no longer says "not *weak*".
-> This correction changes no other wording in this amendment.
+> Item 3 no longer says that `secp224r1` and `sect571r1` are refused: the probes behind that claim
+> cannot show that the server refuses either curve, and the comment above the weak-curve assertions
+> in `test_which_kex_groups_the_built_context_actually_accepts` (`tests/test_api_tls.py`) says why.
+> The paragraph that begins "What this ADR relies on is unaffected" no longer says "not *weak*":
+> [PHI.md](../PHI.md) section 4 gives the security strength of a group the inherited list accepts.
 
 **Fixed alongside this amendment:** `harden_kex_groups` now **returns the group list it actually pinned**
 (`None` today), so the inertness is observable rather than silent; a failed pin returns `None` too, where
 it previously fell through as if it had succeeded. The skipping test is replaced by one that *measures*
-the accepted-group set and cannot skip, plus an unconditional receipt asserting the `None` — so the first
-interpreter to grow the API turns the suite red and forces this amendment, `PHI.md` §4 and the ASVS
-11.6.2 row to be re-derived together. See [PHI.md](../PHI.md) §4.
+the accepted-group set and cannot skip, plus an unconditional receipt asserting the `None`. What those
+tests report on the first interpreter to grow the API is in the `harden_kex_groups` docstring. The
+change that makes the pin take re-derives this amendment, `PHI.md` §4 and the ASVS 11.6.2 row
+together. See [PHI.md](../PHI.md) §4.
 
 **Do not re-assert a KEX pin anywhere until `harden_kex_groups` returns non-`None`.**
 `SSLContext.set_ecdh_curve` does exist and genuinely constrains the TLS 1.3 `supported_groups`, but it
@@ -275,5 +277,13 @@ would refuse two of the three approved groups. It is a costed hardening option, 
 > **Corrected 2026-12-04.** The paragraph that begins "What this ADR relies on is unaffected" read
 > that the forward-secrecy property comes from the TLS 1.2+ floor. A TLS 1.2 floor alone does not
 > exclude static-RSA key transport. Its "does not come from the TLS version floor" is limited to a
-> TLS 1.2 floor. These two notes change no other
-> wording in this ADR.
+> TLS 1.2 floor.
+>
+> **Corrected 2026-12-05 (BACKLOG #8720).** Item 1 no longer counts the call sites;
+> `tests/test_tls_policy.py` derives them. Item 3 now says its `tls_min_version` values are server
+> minimums; `test_which_kex_groups_the_built_context_actually_accepts` measures at a TLS 1.3 minimum
+> only. The paragraph that begins "What this ADR relies on is unaffected" no longer calls the
+> inherited list forward-secret and the residual *wider than policy*, and the one that begins "Fixed
+> alongside this amendment" no longer says the suite turns red; the `harden_kex_groups` docstring
+> says why. The 2026-12-01 note now says why it removed its two claims, and no earlier note says
+> any longer that it changes no other wording.
