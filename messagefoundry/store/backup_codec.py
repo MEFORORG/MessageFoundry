@@ -243,10 +243,13 @@ def encrypt_stream(
     is the DEK's, which the DR site's key match compares.
 
     ``max_invocations`` bounds the AES-GCM invocations this run may perform under that key: the
-    caller passes what the key's persisted total leaves of the single-key ceiling the store cipher
-    enforces. The run is refused with :class:`BackupCodecError` BEFORE the invocation that would
-    exceed it, so a partial archive is left in ``dst`` for the caller to discard. With ``None`` the
-    bound is that ceiling itself, which no one run can spend past either."""
+    caller passes :func:`remaining_invocations` for the key's persisted total. The run is refused
+    with :class:`BackupCodecError` BEFORE the invocation that would exceed it, so a partial archive
+    is left in ``dst`` for the caller to discard, and the invocations already performed are still
+    reported to ``on_frames``. A caller that knows the source's size refuses first with
+    :func:`check_frames_within`, so nothing is sealed. With ``None`` the bound is the single-key
+    ceiling itself, which no one run can spend past either. The bound is a reading of the total,
+    not a reservation; see :func:`remaining_invocations`."""
 
     _validate_key(key)
     if salt is not None and len(salt) != STORE_SALT_BYTES:
@@ -294,10 +297,7 @@ def encrypt_stream(
                 nxt, eof = read_up_to(src, size, "source chunk")
             final = not nxt  # this is the last frame iff there is no more plaintext after it
             if performed >= limit:
-                raise BackupCodecError(
-                    f"the archive needs more than the {limit} AES-GCM invocations left under this "
-                    "key's single-key bound; rotate the store key, then back up again"
-                )
+                raise _over_limit(limit)
             nonce = os.urandom(_NONCE_BYTES)
             ct = aes.encrypt(nonce, current, _aad(header_digest, frame_index, final=final))
             performed += 1
@@ -320,11 +320,41 @@ def encrypt_stream(
     return kid
 
 
+def _max_key_invocations() -> int:
+    """The most invocations one key may ever perform. The store cipher refuses the invocation that
+    would bring its key's total to ``_GCM_MAX_INVOCATIONS``, so the last one it allows is one
+    below it, and the codec holds its frames to the same figure."""
+    return _GCM_MAX_INVOCATIONS - 1
+
+
+def remaining_invocations(spent: int) -> int:
+    """What a key whose persisted total is ``spent`` has left under the single-key ceiling; zero or
+    less when it has none. The caller adds to ``spent`` whatever it has sealed and not yet charged.
+    It is a reading, not a reservation: nothing stops another sealer on the same key spending the
+    same remainder before this one does."""
+    return _max_key_invocations() - spent
+
+
+def frames_for(plaintext_bytes: int, chunk_size: int = DEFAULT_CHUNK_SIZE) -> int:
+    """How many frames, so AES-GCM invocations, :func:`encrypt_stream` seals for a source of
+    ``plaintext_bytes``: one per started chunk, and one empty final frame for an empty source."""
+    return max(1, -(-plaintext_bytes // chunk_size))
+
+
+def check_frames_within(frames: int, max_invocations: int | None) -> None:
+    """Refuse, before anything is sealed, a run that needs ``frames`` invocations where
+    :func:`invocation_limit` allows fewer."""
+    limit = invocation_limit(max_invocations)
+    if frames > limit:
+        raise _over_limit(limit)
+
+
 def invocation_limit(max_invocations: int | None) -> int:
     """The most invocations one :func:`encrypt_stream` run may perform: ``max_invocations`` held
-    to the store cipher's single-key ceiling, which is also the bound when it is ``None``."""
+    to the single-key ceiling (see :func:`remaining_invocations`), which is also the bound when it
+    is ``None``."""
     if max_invocations is None:
-        return _GCM_MAX_INVOCATIONS
+        return _max_key_invocations()
     if not isinstance(max_invocations, int) or isinstance(max_invocations, bool):
         raise BackupCodecError(
             f"max_invocations must be an int (got {type(max_invocations).__name__})"
@@ -334,7 +364,14 @@ def invocation_limit(max_invocations: int | None) -> int:
             "this key has no AES-GCM invocations left under its single-key bound; rotate the "
             "store key, then back up again"
         )
-    return min(max_invocations, _GCM_MAX_INVOCATIONS)
+    return min(max_invocations, _max_key_invocations())
+
+
+def _over_limit(limit: int) -> BackupCodecError:
+    return BackupCodecError(
+        f"the archive needs more than the {limit} AES-GCM invocations left under this key's "
+        "single-key bound; rotate the store key, then back up again"
+    )
 
 
 def _frame_aes(header: ArchiveHeader, key: bytes) -> AESGCM:

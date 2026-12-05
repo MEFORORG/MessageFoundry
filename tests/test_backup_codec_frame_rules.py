@@ -153,7 +153,8 @@ def test_an_invocation_limit_that_is_not_an_int_is_refused(bad: Any) -> None:
 def test_the_single_key_ceiling_bounds_a_run_whatever_the_caller_passes(
     monkeypatch: pytest.MonkeyPatch, given: int | None
 ) -> None:
-    monkeypatch.setattr(bc, "_GCM_MAX_INVOCATIONS", 2)
+    # The store cipher refuses the invocation that brings the total to the ceiling, so 3 leaves 2.
+    monkeypatch.setattr(bc, "_GCM_MAX_INVOCATIONS", 3)
     with pytest.raises(bc.BackupCodecError, match="more than the 2 AES-GCM invocations left"):
         bc.encrypt_stream(
             io.BytesIO(_three_frames()),
@@ -164,17 +165,59 @@ def test_the_single_key_ceiling_bounds_a_run_whatever_the_caller_passes(
         )
 
 
-# --- the runner: it passes what the key's persisted total leaves ------------------------------
+def test_the_codec_ceiling_is_the_last_invocation_the_store_cipher_allows() -> None:
+    assert bc.invocation_limit(None) == _GCM_MAX_INVOCATIONS - 1
+    assert bc.remaining_invocations(_GCM_MAX_INVOCATIONS - 2) == 1
+    assert bc.remaining_invocations(_GCM_MAX_INVOCATIONS - 1) == 0
 
 
-def _runner(store: Any, tmp_path: Path, key: str, db: Path) -> BackupRunner:
+@pytest.mark.parametrize(
+    ("size", "frames"), [(0, 1), (1, 1), (_CHUNK, 1), (_CHUNK + 1, 2), (_CHUNK * 3, 3)]
+)
+def test_frames_for_counts_the_frames_the_writer_seals(size: int, frames: int) -> None:
+    spent: list[int] = []
+    bc.encrypt_stream(
+        io.BytesIO(b"x" * size),
+        io.BytesIO(),
+        os.urandom(32),
+        chunk_size=_CHUNK,
+        on_frames=spent.append,
+    )
+    assert spent == [frames] == [bc.frames_for(size, _CHUNK)]
+
+
+def test_a_run_that_needs_more_frames_than_are_left_is_refused_before_sealing() -> None:
+    bc.check_frames_within(2, 2)  # the control
+    with pytest.raises(bc.BackupCodecError, match="more than the 2 AES-GCM invocations left"):
+        bc.check_frames_within(3, 2)
+
+
+# --- the runner: it passes what the key's total leaves ----------------------------------------
+
+
+def _runner(
+    store: Any, tmp_path: Path, key: str, db: Path, config_dir: Path | None = None
+) -> BackupRunner:
     return BackupRunner(
         store,
         BackupSettings(enabled=True, destination=str(tmp_path / "backups")),
         store_settings=_store_settings(db, key),
-        config_dir=None,
+        config_dir=config_dir,
         instance="dev",
     )
+
+
+def _spy_on_encrypt(monkeypatch: pytest.MonkeyPatch, **override: Any) -> list[int | None]:
+    """Record the ``max_invocations`` each ``encrypt_stream`` call gets, passing ``override``."""
+    seen: list[int | None] = []
+    real = bc.encrypt_stream
+
+    def _spy(src: Any, dst: Any, k: bytes, **kwargs: Any) -> str:
+        seen.append(kwargs.get("max_invocations"))
+        return real(src, dst, k, **{**kwargs, **override})
+
+    monkeypatch.setattr(dr, "encrypt_stream", _spy)
+    return seen
 
 
 async def test_the_runner_passes_the_key_s_remaining_invocations_to_the_codec(
@@ -183,18 +226,31 @@ async def test_the_runner_passes_the_key_s_remaining_invocations_to_the_codec(
     key = generate_key()
     db = tmp_path / "live.db"
     store, cipher = await _live_store(db, key)
-    seen: list[int | None] = []
-    real = bc.encrypt_stream
-
-    def _spy(src: Any, dst: Any, k: bytes, **kwargs: Any) -> str:
-        seen.append(kwargs.get("max_invocations"))
-        return real(src, dst, k, **kwargs)
-
-    monkeypatch.setattr(dr, "encrypt_stream", _spy)
+    seen = _spy_on_encrypt(monkeypatch)
     try:
         spent = await store.cipher_invocations(cipher.invocation_key_id)
         assert await _runner(store, tmp_path, key, db).run_once(now=1000.0) is not None
-        assert seen == [_GCM_MAX_INVOCATIONS - spent]
+        assert seen == [_GCM_MAX_INVOCATIONS - 1 - spent]
+    finally:
+        await store.close()
+
+
+async def test_the_runner_counts_frames_it_sealed_and_has_not_charged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Frames an earlier run sealed whose charge failed stay queued on the runner; they are spent
+    under the key, so they come off what this run may seal."""
+    key = generate_key()
+    db = tmp_path / "live.db"
+    store, cipher = await _live_store(db, key)
+    seen = _spy_on_encrypt(monkeypatch)
+    runner = _runner(store, tmp_path, key, db)
+    runner._frames.append((cipher.invocation_key_id, 7))
+    runner._frames.append(("some-other-key-id", 1000))
+    try:
+        spent = await store.cipher_invocations(cipher.invocation_key_id)
+        assert await runner.run_once(now=1000.0) is not None
+        assert seen == [_GCM_MAX_INVOCATIONS - 1 - spent - 7]
     finally:
         await store.close()
 
@@ -215,11 +271,35 @@ async def test_a_key_that_has_spent_its_invocations_is_refused_before_the_snapsh
     monkeypatch.setattr(store, "snapshot_to", _snapshot)
     try:
         spent = await store.cipher_invocations(cipher.invocation_key_id)
-        monkeypatch.setattr(dr, "_GCM_MAX_INVOCATIONS", spent)
+        monkeypatch.setattr(bc, "_GCM_MAX_INVOCATIONS", spent + 1)
         with pytest.raises(BackupError, match="no AES-GCM invocations left") as caught:
             await _runner(store, tmp_path, key, db).run_once(now=1000.0)
         assert caught.value.kind == "encrypt"
         assert snapshots == []
+    finally:
+        await store.close()
+
+
+async def test_a_tar_that_needs_more_frames_than_are_left_seals_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A config bundle over 2 MiB makes a tar of three 1 MiB frames. With two left, the run is
+    refused before the codec seals any, so nothing is spent or charged."""
+    key = generate_key()
+    db = tmp_path / "live.db"
+    store, cipher = await _live_store(db, key)
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "synthetic.txt").write_bytes(b"synthetic config bytes\n" * 110_000)
+    seen = _spy_on_encrypt(monkeypatch)
+    try:
+        spent = await store.cipher_invocations(cipher.invocation_key_id)
+        monkeypatch.setattr(bc, "_GCM_MAX_INVOCATIONS", spent + 3)
+        with pytest.raises(BackupError, match="more than the 2 AES-GCM invocations left") as caught:
+            await _runner(store, tmp_path, key, db, config).run_once(now=1000.0)
+        assert caught.value.kind == "encrypt"
+        assert seen == []
+        assert await store.cipher_invocations(cipher.invocation_key_id) == spent
     finally:
         await store.close()
 
@@ -230,16 +310,11 @@ async def test_a_run_the_codec_stops_at_the_key_s_limit_fails_and_charges_what_i
     key = generate_key()
     db = tmp_path / "live.db"
     store, cipher = await _live_store(db, key)
-    real = bc.encrypt_stream
-
-    def _small_chunks(src: Any, dst: Any, k: bytes, **kwargs: Any) -> str:
-        # Small chunks, so the staged tar needs many more frames than the one left.
-        return real(src, dst, k, **{**kwargs, "chunk_size": 512})
-
-    monkeypatch.setattr(dr, "encrypt_stream", _small_chunks)
+    # Small chunks in the codec, so the tar the runner counted as one frame needs many.
+    _spy_on_encrypt(monkeypatch, chunk_size=512)
     try:
         spent = await store.cipher_invocations(cipher.invocation_key_id)
-        monkeypatch.setattr(dr, "_GCM_MAX_INVOCATIONS", spent + 1)
+        monkeypatch.setattr(bc, "_GCM_MAX_INVOCATIONS", spent + 2)
         with pytest.raises(BackupError, match="more than the 1 AES-GCM invocations left") as caught:
             await _runner(store, tmp_path, key, db).run_once(now=1000.0)
         assert caught.value.kind == "encrypt"

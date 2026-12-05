@@ -78,13 +78,16 @@ from messagefoundry.store.backup_codec import (
     BackupCodecError,
     BackupKeyMismatch,
     archive_key_id,
+    check_frames_within,
     check_read,
     decrypt_stream,
     encrypt_stream,
+    frames_for,
     invocation_limit,
     key_fingerprint,
     read_header,
     read_up_to,
+    remaining_invocations,
 )
 from messagefoundry.store.base import (
     DbaDelegatedError,
@@ -102,7 +105,6 @@ from messagefoundry.store.cipher_cells import (
     with_first_failure,
 )
 from messagefoundry.store.crypto import (
-    _GCM_MAX_INVOCATIONS,
     StoreKeylessError,
     _decode_key,
     gave_no_verdict,
@@ -221,11 +223,8 @@ _MAX_RESTORE_MEMBER_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB
 #: so a lying header or stream cannot exhaust the extract temp dir — but it runs on ``archive.tar``,
 #: which the decrypt has already written to that same temp dir in full. So the member cap is reached
 #: only after the disk it protects is spent. This moves the bound to the first write — on the restore
-#: path, both limbs of it. :func:`_verify_archive_blocking`'s own plaintext limb is still uncounted,
-#: though since BACKLOG #1174 it too stages beside a SQLite store. That limb has no byte cap of its
-#: own: what it copies is whatever the archive path yields, which a device or a growing file does
-#: not bound. Nothing here gives it this bound yet; that is a change of its own, not one this
-#: constant documents.
+#: path, both limbs of it, and on the verify path, whose plaintext limb copies through
+#: :func:`_copy_capped` under this same cap (BACKLOG #6687).
 #:
 #: **Why twice the member cap, and why a multiple rather than a literal.** A conforming archive is one
 #: ``store.db`` — admitted up to :data:`_MAX_RESTORE_MEMBER_BYTES`, above which the verify FAILs at the
@@ -859,13 +858,18 @@ class BackupRunner:
         # A store on the frozen v1 writer has no salt: the frames are then sealed under the DEK and
         # charged to the DEK's row, which is where that store's own values are counted too.
         salt = self._store_salt() if key is not None else None
-        # ASVS 11.3.4: the frames may spend only what the key's persisted total leaves of the
-        # single-key ceiling the store cipher enforces; the codec holds each frame to it (BACKLOG
-        # #6266). Read before the snapshot, so a key with nothing left is refused before any work.
+        # ASVS 11.3.4: the frames may spend only what the key's total leaves of the single-key
+        # ceiling the store cipher enforces; the build and the codec hold the run to it (BACKLOG
+        # #6266). The total is the persisted one plus the frames this runner sealed and has not
+        # charged yet. Read before the snapshot, so a key with nothing left is refused before any
+        # work. It is a reading, not a reservation: see `remaining_invocations`.
         frame_budget: int | None = None
         if key is not None:
-            spent = await self._store.cipher_invocations(_frame_key_id(key, salt))
-            frame_budget = _GCM_MAX_INVOCATIONS - spent
+            charge_id = _frame_key_id(key, salt)
+            spent = await self._store.cipher_invocations(charge_id)
+            with self._frames_lock:
+                spent += sum(n for kid, n in self._frames if kid == charge_id)
+            frame_budget = remaining_invocations(spent)
             try:
                 invocation_limit(frame_budget)
             except BackupCodecError as exc:
@@ -1455,7 +1459,9 @@ class BackupRunner:
                 # under -- the store data sub-key for a salted archive, the DEK for an unsalted one
                 # (ADR 0196 AC-6) -- so it spends that key's budget. The id is derived here from the
                 # same (key, salt) the codec seals under, so the two cannot disagree. Record the
-                # count (the worker thread holds no store) and charge it after the run.
+                # count (the worker thread holds no store) and charge it after the run. A tar
+                # that needs more frames than the key has left is refused before any is sealed.
+                check_frames_within(frames_for(os.fstat(src.fileno()).st_size), frame_budget)
                 encrypt_stream(
                     src,
                     dst,
@@ -5186,10 +5192,16 @@ def _looks_encrypted(archive_path: str) -> bool:
 
     try:
         with open(archive_path, "rb") as fh:
-            # Filled across short reads and held to the codec's per-read checks; a refused read
-            # is an unreadable file, which is False like any other.
+            # Filled across short reads and held to the codec's per-read checks.
             magic, _ = read_up_to(fh, len(MAGIC), "archive magic")
-    except (OSError, BackupCodecError):
+    except OSError:
+        return False
+    except BackupCodecError as exc:
+        # False like an unreadable file, but logged: a caller then reads a sealed archive as a
+        # plaintext one, and its refusal would otherwise name the wrong cause.
+        log.warning(
+            "could not read the magic of %s, so it is read as plaintext: %s", archive_path, exc
+        )
         return False
     return magic == MAGIC
 

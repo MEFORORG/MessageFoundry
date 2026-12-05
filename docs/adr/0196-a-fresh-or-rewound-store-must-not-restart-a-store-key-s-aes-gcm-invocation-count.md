@@ -98,9 +98,14 @@ build does not assume they are covered:
   `[backup].full_restore_verify` and the CLI `restore-verify --full` reach `_full_open_check`, which
   opens the snapshot through the real store. Anything that open seals is charged only to the
   throwaway copy's row.
-- **The DR codec never consults the ceiling.** `encrypt_stream` in `store/backup_codec.py` seals every
-  frame with no check against `_GCM_MAX_INVOCATIONS`, and the frames are charged afterwards. A key just
-  below 2^32 still seals a whole archive past it, under every option here.
+- **The DR codec reads the ceiling but reserves nothing.** *(CORRECTED by BACKLOG #6266: this read
+  "The DR codec never consults the ceiling. `encrypt_stream` in `store/backup_codec.py` seals every
+  frame with no check against `_GCM_MAX_INVOCATIONS`".)* The backup runner reads the frame key's
+  persisted total, adds the frames it has sealed and not charged, and refuses a run whose tar needs
+  more frames than that leaves; `encrypt_stream` holds each frame to the same figure. The frames are
+  still charged afterwards, so another sealer on the same key that spends during the run, another
+  engine shard or the live store cipher refilling its reserve included, is not counted against it,
+  and the key's total can still pass the ceiling by what they spent.
 
 ### What the count protects, and what a reset costs
 
@@ -256,7 +261,9 @@ sub-key and its low count.
   Under sub-choice 2 below it must either stay on the raw DEK, or be retired as a writer. Staying
   on the raw DEK leaves routes 1 to 3 open for sites that choose it.
 - The DR codec should reserve its frames before it seals them, as `reserve_invocations_ahead` does
-  for the at-open seal. Today it seals with no check against the ceiling.
+  for the at-open seal. Since BACKLOG #6266 it is held to a reading of the total taken before the
+  run, which is not a reservation. *(CORRECTED by BACKLOG #6266: this read "Today it seals with no
+  check against the ceiling".)*
 - Key age must stay keyed on the root DEK. Today `engine.py` passes `store.cipher_info().active_key_id`
   to the age tracker. If that became the sub-key id, a re-salt under C+, or a lost salt row, would
   change the id on a store that already has a stamp. `reconcile_rotation_meta` would read that as a
