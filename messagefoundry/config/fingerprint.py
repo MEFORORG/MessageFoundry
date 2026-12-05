@@ -428,7 +428,12 @@ def _local_pointer(text: str) -> bool:
     :func:`ntpath.isreserved`). A git worktree on a UNC share is refused with them, and its
     ``git_head`` is left out. An absolute local path, as git writes for a linked worktree, and a
     relative one are read as before. The first test is ``transports.db_endpoint.is_remote_spelling``'s
-    rule, restated because importing ``transports`` here would load every connector."""
+    rule, restated because importing ``transports`` here would load every connector.
+
+    It reads the two pointer texts only. A symbolic link is not refused here: at least the ancestor
+    ``.git`` probes, ``Path.resolve`` and the reads of ``HEAD`` and the refs follow one, so a link
+    whose target is a UNC share still reaches that share. That is the same class as trusting an
+    ancestor ``.git`` that another account wrote, which this check does not close either."""
     text = text.strip()
     if len(text) >= 2 and text[0] in "\\/" and text[1] in "\\/?":
         return False

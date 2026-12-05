@@ -30,7 +30,7 @@ runs, and a pull request pushed more than once runs the job more than once.
 
 The regex is READ OUT OF ``ci.yml``, never copied here, for the reason
 ``tests/test_ci_tooling_gate.py`` states. Pure text analysis: Python's ``re`` reads this pattern as
-GNU ``grep -E`` does, since it uses only groups, alternation, escaped dots and ``^``/``$``.
+GNU ``grep -E`` does, since it uses only groups, alternation, escaped dots, ``.+`` and ``^``/``$``.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ import json
 import posixpath
 import re
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -85,8 +86,9 @@ START_PATH_MODULES = frozenset(
 )
 
 #: The smoke sender. It runs inside the image and reads the ACK through the engine's Peek, so the
-#: engine modules it imports (:func:`_sender_closure`) are on the smoke's path as much as the start
-#: path is (BACKLOG #8269). The regex names them on a line of their own.
+#: engine modules its imports load (:func:`_sender_closure`) are on the smoke's path as much as the
+#: start path is (BACKLOG #8269). The regex names them, and admits :data:`_SENDER_PACKAGE` whole, on
+#: a line of their own.
 _SENDER = _ROOT / "docker" / "smoke" / "send_adt.py"
 
 #: The engine files engine PR 2284 (7ecc79ceac) changed. It also changed docs/SECURITY.md and two
@@ -185,19 +187,45 @@ def _repo_imports(source: str, roots: frozenset[str] = _REPO_ROOTS) -> set[str]:
 _ENGINE_ROOT = frozenset({"messagefoundry"})
 
 
+#: The engine package the gate admits whole, as BACKLOG #8269 asks: importing ``parsing.peek`` runs
+#: ``parsing/__init__.py``, which imports nearly every module in the package.
+_SENDER_PACKAGE = "messagefoundry/parsing/"
+
+#: Run in a fresh interpreter: import each module named after the repo root, then print the file of
+#: every engine module that loaded. Measured, not read from the source, since an import also runs
+#: each enclosing package's ``__init__`` and whatever that imports.
+_LOADED = (
+    "import importlib, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "for name in sys.argv[2:]:\n"
+    "    importlib.import_module(name)\n"
+    "for name, module in sorted(sys.modules.items()):\n"
+    "    path = getattr(module, '__file__', None)\n"
+    "    if name.split('.')[0] == 'messagefoundry' and path:\n"
+    "        print(path)\n"
+)
+
+
 @functools.cache
 def _sender_closure() -> frozenset[str]:
-    """The engine modules the smoke sender imports, to a fixed point. A package's ``__init__`` is
-    not followed: importing it runs, but the sender uses none of what it re-exports."""
-    seen: set[str] = set()
-    todo = list(_repo_imports(_SENDER.read_text(encoding="utf-8"), _ENGINE_ROOT))
-    while todo:
-        path = todo.pop()
-        if path in seen or path.endswith("/__init__.py"):
-            continue
-        seen.add(path)
-        todo.extend(_repo_imports((_ROOT / path).read_text(encoding="utf-8"), _ENGINE_ROOT))
-    return frozenset(seen)
+    """The engine module files importing the smoke sender's engine imports loads, as repo paths.
+
+    The sender's imports are read out of its source; what they load is measured in a fresh,
+    isolated interpreter, so a package ``__init__`` on the way counts, as it does in the image."""
+    paths = _repo_imports(_SENDER.read_text(encoding="utf-8"), _ENGINE_ROOT)
+    names = [p.removesuffix(".py").removesuffix("/__init__").replace("/", ".") for p in paths]
+    proc = subprocess.run(  # noqa: S603  # nosec B603 - this interpreter, fixed argv
+        [sys.executable, "-I", "-c", _LOADED, str(_ROOT), *names],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    loaded = {Path(line).resolve() for line in proc.stdout.splitlines() if line}
+    outside = sorted(str(p) for p in loaded if not p.is_relative_to(_ROOT))
+    assert not outside, f"the sender's engine imports loaded from outside the checkout: {outside}"
+    return frozenset(p.relative_to(_ROOT).as_posix() for p in loaded)
 
 
 def _scripts_run_by_docker_smoke() -> set[str]:
@@ -296,7 +324,14 @@ def test_every_engine_module_the_smoke_sender_runs_trips_the_gate() -> None:
     """BACKLOG #8269: the sender reads the ACK through Peek, so the modules it runs are on the
     smoke's path as much as the start path is."""
     closure = _sender_closure()
-    assert {"messagefoundry/mllpcodec.py", "messagefoundry/parsing/peek.py"} <= closure, (
+    # parsing/__init__.py is the control for review round 1: an import runs its package's
+    # __init__, which a reader of the sender's own source alone never sees.
+    expected = {
+        "messagefoundry/mllpcodec.py",
+        "messagefoundry/parsing/peek.py",
+        "messagefoundry/parsing/__init__.py",
+    }
+    assert expected <= closure, (
         f"the sender's import reader has drifted; it found {sorted(closure)}"
     )
     missed = sorted(path for path in closure if not gate([path]))
@@ -315,10 +350,11 @@ def test_the_gate_admits_no_other_engine_source() -> None:
     engine = {p.relative_to(_ROOT).as_posix() for p in (_ROOT / "messagefoundry").rglob("*.py")}
     assert len(engine) > len(START_PATH_MODULES), "found too few engine sources; the rglob drifted"
     admitted = {path for path in engine if gate([path])}
-    named = START_PATH_MODULES | _sender_closure()
+    package = {path for path in engine if path.startswith(_SENDER_PACKAGE)}
+    named = START_PATH_MODULES | _sender_closure() | package
     assert admitted == named, (
-        "the docker arm admits a different engine set from START_PATH_MODULES and the smoke "
-        "sender's engine imports. "
+        "the docker arm admits a different engine set from START_PATH_MODULES, the smoke "
+        f"sender's engine imports and {_SENDER_PACKAGE}. "
         f"Only in the regex: {sorted(admitted - named)}. "
         f"Only in the lists: {sorted(named - admitted)}. A module only in a list "
         "may have been renamed: name the one that took over its start-time work, in both places."

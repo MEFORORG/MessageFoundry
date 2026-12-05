@@ -24,6 +24,7 @@ class _Child:
         self._refusal = refusal
         self._exits = exits
         self.killed = 0
+        self.pid = 4242
 
     def kill(self) -> None:
         self.killed += 1
@@ -40,6 +41,17 @@ async def test_a_refused_kill_of_a_child_that_exits_reaps_it(refusal: BaseExcept
     child = _Child(refusal, exits=True)
     assert await bb._kill_and_reap(cast(Any, child)) is True
     assert child.killed == 1
+
+
+async def test_a_kill_refused_with_access_denied_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Review round 1: suppressed and unlogged, a refused kill of a child that then exits on its own
+    # left no trace that the kill itself was refused (CLAUDE.md section 6: never swallow silently).
+    child = _Child(PermissionError(13, "Access is denied"), exits=True)
+    with caplog.at_level("WARNING", logger=bb.__name__):
+        assert await bb._kill_and_reap(cast(Any, child)) is True
+    assert any("refused" in r.getMessage() for r in caplog.records), caplog.records
 
 
 async def test_a_refused_kill_of_a_child_still_running_reports_it_still_there(

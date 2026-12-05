@@ -33,7 +33,6 @@ carries metadata/counters only — never message bodies or control-id lists (PHI
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import ipaddress
 import json
 import logging
@@ -1324,11 +1323,15 @@ async def _kill_and_reap(proc: asyncio.subprocess.Process) -> bool:
     ``_STOP_GRACE``: a child stuck in uninterruptible I/O must not hang the driver either.
 
     A kill Windows refuses with access denied for a child that is still running raises
-    ``PermissionError`` (CPython absorbs the one for a child already gone). It is suppressed too,
-    so the bounded wait below reports the child still there rather than the error escaping the
-    driver's cleanup (BACKLOG #8269)."""
-    with contextlib.suppress(ProcessLookupError, PermissionError):
+    ``PermissionError`` (CPython absorbs the one for a child already gone). It is logged and goes no
+    further, so the bounded wait below reports the child still there rather than the error escaping
+    the driver's cleanup (BACKLOG #8269)."""
+    try:
         proc.kill()
+    except ProcessLookupError:
+        pass  # already gone, which is what the kill was for
+    except PermissionError as exc:
+        log.warning("the kill of child %s was refused (%s); waiting for it to exit", proc.pid, exc)
     try:
         await asyncio.wait_for(proc.wait(), _STOP_GRACE)
     except TimeoutError:

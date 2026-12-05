@@ -6,7 +6,8 @@ file's ``gitdir:`` or a ``commondir`` names when it is a UNC share or a device.
 The value is joined onto the checkout, and an absolute one replaces it, so a ``.git`` file in an
 ancestor folder could have pointed the engine's account at ``\\\\host\\share``, which Windows
 authenticates to, or at a named pipe. The refusal is lexical and comes before any resolve or open,
-so the spy below sees no such path reach ``Path.resolve``.
+so the spy below sees no such path reach ``Path.resolve``. It covers the pointer texts only, not a
+symbolic link (``_local_pointer``'s docstring).
 """
 
 from __future__ import annotations
@@ -84,6 +85,13 @@ def test_a_remote_or_device_commondir_is_never_opened(
     seen = _resolved_paths(monkeypatch)
     assert _git_head(cfg) is None
     _never_remote(seen)
+
+
+@pytest.mark.parametrize("value", [*_REFUSED, "  //host/share", "\\\\host"])
+def test_the_refusal_is_lexical_on_every_platform(value: str) -> None:
+    # Review round 1: on POSIX a backslash value is a relative name that resolves to nothing, so
+    # the two tests above pass there with the check gone. This one reds wherever it is removed.
+    assert not _local_pointer(value)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows reserves device names; POSIX does not")

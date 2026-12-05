@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from messagefoundry.redaction import safe_exc
+from messagefoundry.redaction import codec_safe_line, safe_exc
 
 MRN = "SYN900044"
 
@@ -55,3 +55,22 @@ def test_a_key_error_subclass_and_an_empty_one_are_unchanged() -> None:
 
     assert safe_exc(KeyError()) == "KeyError"
     assert MRN in safe_exc(_Named(MRN))  # a subclass carries its own text, as before
+
+
+@pytest.mark.parametrize("key", [f"{MRN} ", f" {MRN}", f"\t{MRN}\r\n"])
+def test_a_padded_key_is_not_prose(key: str) -> None:
+    # Review round 1: edge whitespace, as a padded or fixed-width field carries, made any key read
+    # as prose and pass whole. Only whitespace between words makes a sentence.
+    text = safe_exc(_lookup_miss(key))
+    assert text == f"KeyError: a key of {len(key)} characters"
+    assert MRN not in text
+
+
+def test_the_sandbox_workers_report_renders_the_key_shape_too() -> None:
+    # Review round 1: a Router or Handler run in a sandbox worker reports its error through
+    # codec_safe_line, and the parent quotes that report, so a miss there must not quote the key.
+    text = codec_safe_line(_lookup_miss(MRN))
+    assert text == "KeyError: a key of 9 characters"
+    assert codec_safe_line(KeyError("cannot set absent segment PID")) == (
+        "KeyError: 'cannot set absent segment PID'"
+    )
