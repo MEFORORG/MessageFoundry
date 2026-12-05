@@ -376,9 +376,11 @@ def _share_owner_for(
     directory another principal made there that carries the owner this process's own directories
     get elsewhere, as SYSTEM on the file server can. ``root_too`` has ``data`` itself report the
     share's owner, as a staging root this account made on such a share does. It drives both the
-    path read and the descriptor read, which a POSIX owner probe uses."""
+    path read and the descriptor read, which a POSIX owner probe uses, and ``data`` and what is
+    under it read as on a volume not proven local, as a share is (BACKLOG #6633)."""
     real_owner = dr_backup._owner_of
     real_fd_owner = dr_backup._owner_of_fd
+    real_local = dr_backup._volume_is_local
 
     def on_share(path: Path) -> bool:
         p = Path(path).absolute()
@@ -392,8 +394,13 @@ def _share_owner_for(
     def fd_owner(fd: int, opened_as: Path) -> object | None:
         return "share-owner" if on_share(opened_as) else real_fd_owner(fd, opened_as)
 
+    def local(fd: int, opened_as: Path) -> bool:
+        on_data = Path(opened_as).absolute().is_relative_to(data)
+        return not on_data and real_local(fd, opened_as)
+
     monkeypatch.setattr(dr_backup, "_owner_of", owner)
     monkeypatch.setattr(dr_backup, "_owner_of_fd", fd_owner)
+    monkeypatch.setattr(dr_backup, "_volume_is_local", local)
 
 
 def _root_probe_answers_none(

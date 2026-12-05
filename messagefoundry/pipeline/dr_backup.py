@@ -854,14 +854,15 @@ class BackupRunner:
         # directory there for the teardown to run on (BACKLOG #2420). It runs first, keyed on the
         # owner a new entry in the staging root gets, learned by `_probe_owner` from a probe it creates
         # and removes there, and reads through the descriptor it created, so a rename in the staging
-        # root cannot choose it. Never the process's own owner as such: on a share whose
-        # server sets the owner, a directory carrying that one may have been made by another
+        # root cannot choose it. Not the process's own owner while a probe answers: on a share
+        # whose server sets the owner, a directory carrying that one may have been made by another
         # principal (BACKLOG #4988). The probe is a write, so on a volume it cannot be created on,
         # such as one a killed run filled, `_fallback_root_owner` keys the sweep on the process's
-        # owner only when the staging root itself carries it, which a root this account made on such
-        # a share does not. When neither answers, this sweep is off; the space check below probes once more when
-        # the run is short, and this run's own directory's owner sweeps once it is open. A run whose
-        # open fails still sweeps. Off the loop, like the rest.
+        # owner: on a volume proven local as such, elsewhere only when the staging root itself
+        # carries it, which a root this account made on such a share does not (BACKLOG #6633).
+        # When neither answers, this sweep is off; the space check below probes once more when
+        # the run is short, and this run's own directory's owner sweeps once it is open. A run
+        # whose open fails still sweeps. Off the loop, like the rest.
         staging_root, secure = self._staging_root(dest_dir)
         process_owner = await asyncio.to_thread(_process_owner)
         probed = await asyncio.to_thread(_probe_owner, staging_root)
@@ -3538,8 +3539,14 @@ class _Staging:
 
     def owner(self) -> object | None:
         """The owner of the lock file this run created in the directory, read from its descriptor
-        (:func:`_owner_of_fd`), never by path. Called before the directory is released."""
-        return _owner_of_fd(self._fd, self.path / _LOCK_NAME)
+        (:func:`_owner_of_fd`), never by path. ``None`` once the directory is released: its
+        descriptor is closed, and its number may name another file by then. Read under the mutex
+        :meth:`release` takes, so a worker's release does not close the descriptor mid-read
+        (BACKLOG #6633 item 10)."""
+        with self._mutex:
+            if self._released:
+                return None
+            return _owner_of_fd(self._fd, self.path / _LOCK_NAME)
 
     def claim(self) -> bool:
         """Called by a worker before it touches the directory. ``False`` if it is already gone."""
@@ -4469,7 +4476,8 @@ def _win_create_owner_probe(directory: Path) -> tuple[int, Path]:
     list is read back from the handle before the probe is used, and a probe whose list is not
     protected, or is not exactly the list the create asked for, as on a server that does not
     apply the list a create asks for, is closed and refused. ``CREATE_NEW`` with
-    ``FILE_FLAG_OPEN_REPARSE_POINT`` refuses a name already taken, by a file or by a link, and
+    ``FILE_FLAG_OPEN_REPARSE_POINT`` refuses the probe's own name already taken, by a file or by a
+    link, though a link or junction in a directory above it is followed (BACKLOG #6633), and
     ``FILE_FLAG_DELETE_ON_CLOSE`` deletes the probe when the handle closes, wherever a rename has
     put it by then."""
     if sys.platform != "win32":  # pragma: no cover - guard for the type checker on POSIX
@@ -4631,46 +4639,102 @@ def _names_another_path(fd: int) -> bool:
 def _fallback_root_owner(root: Path, process: object | None) -> object | None:
     """The owner the backup's early staging-root sweep goes by when :func:`_probe_owner` of ``root``
     answers ``None``, such as on a volume a killed run filled: ``process``, the process's own owner
-    as :func:`_process_owner` reads it, and only when ``root`` itself carries that owner. ``None``
-    otherwise, and the early sweep is then off. A root that does not exist answers ``None`` with no
-    log line, since there is nothing to sweep; any other refused probe is logged at WARNING.
+    as :func:`_process_owner` reads it. On a volume :func:`_volume_is_local` proves local it is that
+    owner as such; on any other, a network share included, only when ``root`` itself carries it
+    (owner ruling of 2026-11-04 on engine PR 2764, BACKLOG #6633). ``None`` otherwise, and the
+    early sweep is then off, which is logged at WARNING. A root that does not exist answers ``None``
+    with no log line, since there is nothing to sweep. The failed probe has logged its own cause.
 
-    The gate is what keeps BACKLOG #4988 closed. On a share whose server sets the owner, what this
-    account makes there, its staging root among it, carries the server's choice, so the gate fails
-    and no directory carrying the process's own owner, which another principal may have made there,
-    is swept by it. Where a new entry gets the process's owner, a root this account made carries it,
-    so the sweep frees a killed run's leftover before the space check, as it did before the probe.
-    The root is opened (:func:`_open_for_owner`) and its owner read from that descriptor; on Windows
-    a link or junction root is refused, as :func:`_owner_of` refuses one. What the gate leaves open
-    is listed once, in docs/PHI.md section 2's ``mefor-backup-*`` / ``mefor-verify-*`` staging row."""
+    The gate on a share is what keeps BACKLOG #4988 closed there. On a share whose server sets the
+    owner, what this account makes there, its staging root among it, carries the server's choice, so
+    the gate fails and no directory carrying the process's own owner, which another principal may
+    have made there, is swept by it. On a local volume a new entry takes the process's own owner, so
+    a directory carrying it is one this account made, or one an account able to give an object
+    another account's owner made, and the sweep frees a killed run's leftover before the space check
+    whoever owns the root, as the default Windows install's data dir is owned by Administrators. A
+    volume whose kind cannot be read counts as a share. The root is opened (:func:`_open_for_owner`)
+    and both its volume and its owner are read from that descriptor; on Windows a link or junction
+    root is refused, as :func:`_owner_of` refuses one. What the fallback leaves open is listed once,
+    in docs/PHI.md section 2's ``mefor-backup-*`` / ``mefor-verify-*`` staging row."""
     if not os.path.isdir(root):
         return None
-    log.warning(
-        "DR staging: could not learn the owner a new entry in %s gets from a probe there", root
-    )
     if process is None:
+        log.warning(
+            "DR staging: no owner probe answered in %s and this process's owner could not be read, "
+            "so its early sweep is off",
+            root,
+        )
         return None
     try:
         fd = _open_for_owner(root)
     except OSError as exc:
         log.warning(
-            "DR staging: could not open staging root %s to read its owner: %s", root, safe_exc(exc)
+            "DR staging: could not open staging root %s to read its owner, so its early sweep is "
+            "off: %s",
+            root,
+            safe_exc(exc),
         )
         return None
     try:
         if _names_another_path(fd):
             log.warning(
-                "DR staging: staging root %s is a link or junction; its owner is not read", root
+                "DR staging: staging root %s is a link or junction; its owner is not read, so its "
+                "early sweep is off",
+                root,
             )
             return None
-        return process if _owner_of_fd(fd, root) == process else None
+        if _volume_is_local(fd, root):
+            log.info(
+                "DR staging: no owner probe answered in %s, a local volume, so its early sweep goes "
+                "by this process's owner",
+                root,
+            )
+            return process
+        if _owner_of_fd(fd, root) == process:
+            return process
+        log.warning(
+            "DR staging: no owner probe answered in %s, which is not on a volume proven local and "
+            "does not carry this process's owner, so its early sweep is off",
+            root,
+        )
+        return None
     except OSError as exc:
         log.warning(
-            "DR staging: could not read the owner of staging root %s: %s", root, safe_exc(exc)
+            "DR staging: could not read the owner of staging root %s, so its early sweep is off: %s",
+            root,
+            safe_exc(exc),
         )
         return None
     finally:
         os.close(fd)
+
+
+def _volume_is_local(fd: int, opened_as: Path) -> bool:
+    """Whether the object open as ``fd`` is on a volume this host's own kernel keeps, where a new
+    entry takes the process's own owner. ``False`` whenever that is not proven: a network share, a
+    volume whose kind cannot be read, and every POSIX platform but Linux. Read from the descriptor,
+    never by path, so a junction in a parent directory is followed to the volume it reaches.
+
+    The rules are :mod:`messagefoundry.restricted_file`'s for a key file's volume. Windows: a local
+    disk device that is not remote, holding NTFS or ReFS. Linux: a local disk or in-memory file
+    system by its ``fstatfs`` magic, so a network, cluster, FUSE or overlay file system is not
+    local. ``opened_as`` is never read here: it is the seam a test's stand-in for a share keys on,
+    as it keys :func:`_owner_of_fd`."""
+    del opened_as
+    if sys.platform == "win32":
+        from messagefoundry.restricted_file import _read_handle_volume, _volume_problem
+
+        return _volume_problem(_read_handle_volume(_os_handle(fd))) is None
+    if sys.platform != "linux":
+        return False
+    from messagefoundry.restricted_file import (
+        LINUX_CREDENTIAL_FILE_SYSTEMS,
+        LINUX_HOST_FILE_SYSTEMS,
+        linux_file_system_refusal,
+    )
+
+    local = {**LINUX_HOST_FILE_SYSTEMS, **LINUX_CREDENTIAL_FILE_SYSTEMS}
+    return linux_file_system_refusal(fd, local, "DR staging root") is None
 
 
 def _owner_of(path: Path) -> object | None:
@@ -4975,7 +5039,10 @@ def _decode_store_key(key_b64: str) -> bytes:
         reason = str(exc)
     else:
         key = bytes(decoded)
-        decoded[:] = bytes(len(decoded))  # best effort: the decoder's copy exists to be wiped
+        # Clears only the decoder's buffer, so freed memory does not keep a second copy. It keeps
+        # nothing from memory: the bytes returned hold the same key, cannot be wiped, and live as
+        # long as a caller keeps them, as does the base64 text passed in (BACKLOG #6633 item 11).
+        decoded[:] = bytes(len(decoded))
         return key
     raise StoreCipherConfigError(reason)
 

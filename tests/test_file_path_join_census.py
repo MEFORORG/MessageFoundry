@@ -949,7 +949,8 @@ SITES: dict[str, Site] = {
         1,
         INTERNAL,
         "A fixed prefix and random hex under the root its caller names; CREATE_NEW with "
-        "FILE_FLAG_OPEN_REPARSE_POINT refuses a name already taken, by a file or a link.",
+        "FILE_FLAG_OPEN_REPARSE_POINT refuses the probe's own name already taken, by a file or a "
+        "link. A link or junction in a directory above it is followed (BACKLOG #6633).",
     ),
     "messagefoundry/pipeline/dr_backup.py::_verify_in_staging": Site(
         1, INTERNAL, "A fixed name in a staging directory this module made."

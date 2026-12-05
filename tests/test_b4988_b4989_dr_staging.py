@@ -168,22 +168,20 @@ async def test_a_full_volume_still_frees_a_killed_runs_leftover_before_space_ref
     monkeypatch.setattr(shutil, "disk_usage", lambda _path: _Usage(1 if dead.exists() else 1 << 40))
     dead_at_open = _exists_at_open(monkeypatch, dead)
     try:
-        with caplog.at_level(logging.WARNING, logger=dr_backup.__name__):
+        with caplog.at_level(logging.INFO, logger=dr_backup.__name__):
             result = await runner.run_once(now=1.0)
     finally:
         await store.close()
     assert result is not None and result.verify is not None and result.verify.ok
     assert refused  # the control: the probe really was refused
     assert dead_at_open[0] is False  # freed before this run's directory was opened
-    assert any(
-        r.levelno == logging.WARNING and "could not learn the owner" in r.getMessage()
-        for r in caplog.records
-    )
-    # The failed probe's own cause is logged, not swallowed.
-    assert any(
-        "owner probe in" in r.getMessage() and "No space left" in r.getMessage()
-        for r in caplog.records
-    )
+    # What the early sweep went by is logged, and the failed probe's own cause is logged once, not
+    # swallowed and not repeated (BACKLOG #6633 item 14).
+    assert any("early sweep goes by" in r.getMessage() for r in caplog.records)
+    probe_failures = [
+        r for r in caplog.records if r.levelno == logging.WARNING and "probe" in r.getMessage()
+    ]
+    assert len(probe_failures) == 1 and "No space left" in probe_failures[0].getMessage()
 
 
 async def test_a_short_run_whose_early_probe_answered_does_not_probe_again(
@@ -415,11 +413,13 @@ def test_the_fallback_reads_the_staging_roots_owner_from_a_descriptor(
 ) -> None:
     """``_fallback_root_owner`` reads the root's owner from a descriptor it opened, never by path:
     a path read here answers another owner, and the gate still passes on the real one. The
-    control: a root carrying another owner fails the gate."""
+    control: a root carrying another owner fails the gate. The gate applies on a volume not proven
+    local, as a share is (BACKLOG #6633), so the volume reads as one here."""
     root = tmp_path / "root"
     root.mkdir()
     owner = dr_backup._owner_of(root)
     assert owner is not None
+    monkeypatch.setattr(dr_backup, "_volume_is_local", lambda fd, opened_as: False)
     monkeypatch.setattr(dr_backup, "_owner_of", lambda path: "path-read-owner")
     assert dr_backup._fallback_root_owner(root, owner) == owner
     assert dr_backup._fallback_root_owner(root, "another-owner") is None

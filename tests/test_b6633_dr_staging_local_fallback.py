@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""BACKLOG #6633 item 1: the DR early staging sweep's fallback, by volume kind.
+
+When no owner probe can be made in the staging root, as on a volume a killed run filled, the early
+sweep went by the process's owner only where the staging root itself carried it. On the default
+Windows install the data dir is owned by Administrators, not the service account, so that gate
+failed, the sweep was off, and every later run would refuse with kind `space` until someone
+deleted the leftover by hand. The owner ruled on engine PR 2764 (2026-11-04): on a local volume,
+fall back to the process owner; keep the gate on network shares. A volume whose kind cannot be
+read is gated, as a share is.
+
+Every test uses synthetic bytes only. Severity is conditional (CLAUDE.md section 0)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from messagefoundry.pipeline import dr_backup
+from tests.test_b2420_staging_truncate import _abandoned, _exists_at_open, _store_and_runner
+from tests.test_b4988_b4989_dr_staging import _probe_creation_fails_in
+
+
+def _root_owned_by_another(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``root`` itself reports an owner that is not the process's, as a data dir an installer made
+    as Administrators does, read by path or through a descriptor. What is under it keeps its real
+    owner."""
+    real_owner = dr_backup._owner_of
+    real_fd_owner = dr_backup._owner_of_fd
+
+    def owner(path: Path) -> object | None:
+        return "installer-owner" if Path(path).absolute() == root else real_owner(path)
+
+    def fd_owner(fd: int, opened_as: Path) -> object | None:
+        if Path(opened_as).absolute() == root:
+            return "installer-owner"
+        return real_fd_owner(fd, opened_as)
+
+    monkeypatch.setattr(dr_backup, "_owner_of", owner)
+    monkeypatch.setattr(dr_backup, "_owner_of_fd", fd_owner)
+
+
+def _volume_reads(monkeypatch: pytest.MonkeyPatch, *, local: bool) -> list[Path]:
+    """Every volume read answers ``local``. Returns the paths read."""
+    seen: list[Path] = []
+
+    def answer(fd: int, opened_as: Path) -> bool:
+        seen.append(Path(opened_as))
+        return local
+
+    monkeypatch.setattr(dr_backup, "_volume_is_local", answer)
+    return seen
+
+
+def test_on_a_local_volume_the_fallback_is_the_process_owner_whoever_owns_the_root(
+    tmp_path, monkeypatch
+) -> None:
+    root = (tmp_path / "root").absolute()
+    root.mkdir()
+    _root_owned_by_another(root, monkeypatch)
+    seen = _volume_reads(monkeypatch, local=True)
+    assert dr_backup._fallback_root_owner(root, "process-owner") == "process-owner"
+    assert seen == [root]
+
+
+def test_on_a_share_the_fallback_keeps_the_root_owner_gate(tmp_path, monkeypatch) -> None:
+    root = (tmp_path / "root").absolute()
+    root.mkdir()
+    real = dr_backup._owner_of(root)
+    assert real is not None
+    _volume_reads(monkeypatch, local=False)
+    # The gate passes where the root carries the process's owner, as before ...
+    assert dr_backup._fallback_root_owner(root, real) == real
+    # ... and fails where it does not.
+    _root_owned_by_another(root, monkeypatch)
+    assert dr_backup._fallback_root_owner(root, real) is None
+
+
+def test_the_fallback_still_needs_the_process_owner_on_a_local_volume(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    root = (tmp_path / "root").absolute()
+    root.mkdir()
+    seen = _volume_reads(monkeypatch, local=True)
+    with caplog.at_level(logging.WARNING, logger=dr_backup.__name__):
+        assert dr_backup._fallback_root_owner(root, None) is None
+    assert seen == []
+    assert any("early sweep is off" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows opens a link root as itself")
+def test_a_junction_root_is_refused_on_a_local_volume_too(tmp_path, monkeypatch) -> None:
+    from tests.test_b2420_staging_truncate import _link_dir
+
+    target = (tmp_path / "target").absolute()
+    target.mkdir()
+    link = (tmp_path / "link").absolute()
+    _link_dir(target, link)
+    _volume_reads(monkeypatch, local=True)
+    assert dr_backup._fallback_root_owner(target, "process-owner") == "process-owner"  # control
+    assert dr_backup._fallback_root_owner(link, "process-owner") is None
+
+
+async def _full_data_dir_another_account_owns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A SQLite store whose data dir another account owns, filled by a killed run's leftover, so no
+    probe can be made there. Returns the store, its runner, the leftover and the refused probes."""
+    store, runner = await _store_and_runner(tmp_path, monkeypatch)
+    data = (tmp_path / "data").absolute()
+    dead = _abandoned(data, "mefor-backup-")
+    refused = _probe_creation_fails_in(data, monkeypatch)
+    _root_owned_by_another(data, monkeypatch)
+    # The leftover is what fills the volume: while it exists there is no room.
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _path: SimpleNamespace(free=1 if dead.exists() else 1 << 40),
+    )
+    return store, runner, dead, refused
+
+
+async def test_a_full_local_data_dir_another_account_owns_frees_a_killed_runs_leftover(
+    tmp_path, monkeypatch
+) -> None:
+    """End to end, the default Windows install's case: the data dir is owned by another account,
+    the volume is full of a killed run's leftover, so no probe can be made there. The early sweep
+    goes by the process's owner, the leftover goes before the space check, and the run proceeds
+    rather than refusing with `space`."""
+    store, runner, dead, refused = await _full_data_dir_another_account_owns(tmp_path, monkeypatch)
+    dead_at_open = _exists_at_open(monkeypatch, dead)
+    try:
+        result = await runner.run_once(now=1.0)
+    finally:
+        await store.close()
+    assert result is not None and result.verify is not None and result.verify.ok
+    assert refused  # the control: the probe really was refused
+    assert dead_at_open[0] is False  # freed before this run's directory was opened
+
+
+async def test_the_same_full_data_dir_on_a_share_still_refuses_with_space(
+    tmp_path, monkeypatch
+) -> None:
+    """The control for the test above: on a volume not proven local the gate stands, the early
+    sweep is off, and the run refuses with kind `space`, leaving the leftover for someone to free."""
+    store, runner, dead, _refused = await _full_data_dir_another_account_owns(tmp_path, monkeypatch)
+    _volume_reads(monkeypatch, local=False)
+    try:
+        with pytest.raises(dr_backup.BackupError) as caught:
+            await runner.run_once(now=1.0)
+    finally:
+        await store.close()
+    assert caught.value.kind == "space"
+    assert dead.exists()
+
+
+@pytest.mark.skipif(
+    sys.platform not in ("win32", "linux"), reason="a local volume is proven on Windows and Linux"
+)
+def test_a_local_directory_reads_as_a_local_volume(tmp_path) -> None:
+    fd = dr_backup._open_for_owner(tmp_path)
+    try:
+        assert dr_backup._volume_is_local(fd, tmp_path) is True
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a UNC path is a Windows share")
+def test_a_loopback_share_does_not_read_as_a_local_volume(tmp_path) -> None:
+    """The same directory reached as an administrative share is a network path, and is not local.
+    Skipped where the administrative share cannot be opened."""
+    drive, rest = os.path.splitdrive(str(tmp_path.resolve()))
+    if len(drive) != 2:
+        pytest.skip("the test directory is not on a drive letter")
+    unc = Path(f"\\\\localhost\\{drive[0]}${rest}")
+    try:
+        fd = dr_backup._open_for_owner(unc)
+    except OSError as exc:
+        pytest.skip(f"the administrative share cannot be opened here: {type(exc).__name__}")
+    try:
+        assert dr_backup._volume_is_local(fd, unc) is False
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the fstatfs read is Linux only")
+def test_a_linux_volume_whose_type_cannot_be_read_is_not_local(tmp_path, monkeypatch) -> None:
+    from messagefoundry import restricted_file
+
+    def unreadable(fd: int) -> int:
+        raise OSError(38, "no fstatfs")
+
+    monkeypatch.setattr(restricted_file, "linux_file_system_type", unreadable)
+    fd = dr_backup._open_for_owner(tmp_path)
+    try:
+        assert dr_backup._volume_is_local(fd, tmp_path) is False
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX descriptor")
+def test_a_posix_platform_other_than_linux_proves_no_volume_local(tmp_path, monkeypatch) -> None:
+    fd = dr_backup._open_for_owner(tmp_path)
+    try:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        assert dr_backup._volume_is_local(fd, tmp_path) is False
+    finally:
+        os.close(fd)
+
+
+# --- item 10: a staging directory's owner is read under its release mutex ------------------------
+
+
+def test_a_released_stagings_owner_is_not_read_from_its_closed_descriptor(
+    tmp_path, monkeypatch
+) -> None:
+    """Once released, the lock file's descriptor is closed, and its number may name another file
+    this process opened since. The owner is not read from it."""
+    work = dr_backup._open_staging(tmp_path, "mefor-backup-", secure=False)
+    work.release()
+    reads: list[int] = []
+
+    def fd_owner(fd: int, opened_as: Path) -> object | None:
+        reads.append(fd)
+        return "reused-descriptor-owner"
+
+    monkeypatch.setattr(dr_backup, "_owner_of_fd", fd_owner)
+    assert work.owner() is None
+    assert reads == []
+
+
+def test_a_release_waits_for_an_owner_read_in_progress(tmp_path, monkeypatch) -> None:
+    """A worker's release cannot close the descriptor while the owner is being read from it."""
+    import threading
+
+    work = dr_backup._open_staging(tmp_path, "mefor-backup-", secure=False)
+    real_fd_owner = dr_backup._owner_of_fd
+    releasing = threading.Thread(target=work.release)
+    during: list[bool] = []
+
+    def fd_owner(fd: int, opened_as: Path) -> object | None:
+        releasing.start()
+        releasing.join(timeout=0.2)
+        during.append(releasing.is_alive())  # still waiting on the mutex
+        os.fstat(fd)  # the descriptor is still open
+        return real_fd_owner(fd, opened_as)
+
+    monkeypatch.setattr(dr_backup, "_owner_of_fd", fd_owner)
+    assert work.owner() is not None
+    releasing.join(timeout=30)
+    assert during == [True]
+    assert not releasing.is_alive() and not work.path.exists()  # the release then ran to its end
