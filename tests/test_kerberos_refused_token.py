@@ -3,14 +3,14 @@
 """A crafted SPNEGO token is an audited refusal that stores no text from the token.
 
 **BACKLOG #3186.** pyspnego's own Negotiate wrapper is the acceptor on any host without SSPI. Handed
-a first ``NegTokenResp``, it raises ``StopIteration`` (no ``supportedMech``) or ``KeyError`` (one
-naming a mechanism it never set up). ``kerberos_principal`` caught neither, so the exception left
+a first ``NegTokenResp``, it raises ``StopIteration`` (no ``supportedMech``) or, on 0.12.4,
+``KeyError`` (one naming a mechanism it never set up). ``kerberos_principal`` caught neither, so the exception left
 the worker thread. A ``StopIteration`` cannot even cross ``asyncio.to_thread``: the Future turns it
 into a ``RuntimeError``. Either way the sign-in wrote no audit row and the client got a 500.
 
 **BACKLOG #3196.** The token errors it did catch became an ``LdapError`` carrying ``str(exc)``, so
 the row stored text parsed from the caller's token, and a spray read as a directory outage
-(``auth.login_error``). A ``supportedMech`` OID pyspnego does not know is the plain case: the
+(``auth.login_error``). A ``supportedMech`` OID pyspnego does not know is the plain case: 0.12.4's
 ``ValueError`` quotes it. Now the row is ``auth.login_failed`` with the closed reason
 ``token_refused`` and the exception's type. Separately, ``POST /auth/negotiate`` wrote no row for a
 token that is not base64, while ``GET /ui/sso`` audits it as ``malformed_token``. Both write that
@@ -23,6 +23,19 @@ tuple, and a second found ``IndexError``, which is why ``kerberos_principal`` no
 exception from the acceptor's step as a refused token. The directory double fails the test if it is
 asked anything: a refused token must never reach it. The pyspnego names imported below are private;
 if a release moves them, this file fails at collection, which is the signal to re-derive the tokens.
+What guards them is the pyspnego pin in ``uv.lock``, exported to ``constraints.lock``, which at
+least the test legs in ``ci.yml`` install under (BACKLOG #3527). The python 3.15 canary resolves the
+newest release instead.
+
+pyspnego 0.13.0 still has these names, but checks a ``supportedMech`` against the mechanisms it set
+up. So the two tokens naming one it did not set up, Kerberos and an unknown OID, raise
+``InvalidTokenError`` there, before the lookups that raised ``KeyError`` and ``ValueError``, and its
+message still quotes the caller's OID. ``_MECH_CHECKED`` keys those two expectations on the installed
+release. ``InvalidTokenError`` is a ``SpnegoError``, which the pre-#3186 except tuple caught, so on
+0.13.0 only the ``StopIteration`` and ``IndexError`` arms still exercise that regression, and no
+real token raises a non-``SpnegoError`` whose message quotes the token. The stub acceptor in
+``test_a_non_spnego_error_quoting_the_token_logs_only_its_type`` keeps that case on every release.
+Once the lock moves to 0.13, drop the 0.12.4 arms.
 
 PHI-free: synthetic tokens and names only.
 """
@@ -33,12 +46,14 @@ import base64
 import json
 import logging
 from collections.abc import AsyncIterator
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 import spnego.exceptions
+from packaging.version import Version
 from spnego._context import GSSMech
 from spnego._negotiate import NegotiateProxy
 from spnego._spnego import NegTokenInit, NegTokenResp
@@ -56,20 +71,27 @@ from messagefoundry.pipeline import Engine
 
 #: Stands for text the caller chose. It must never reach an audit row or the refusal's message.
 _LEAK = "1.3.6.1.4.1.31337.7"
+#: The module docstring says what changes from pyspnego 0.13.0. The release segment, so a 0.13
+#: pre-release counts too.
+_MECH_CHECKED = Version(version("pyspnego")).release >= (0, 13)
 #: A first NegTokenResp with no supportedMech: the wrapper's ``next(iter({}))`` raises StopIteration.
 _STOP_ITERATION = NegTokenResp(response_token=b"x").pack()
-#: One naming Kerberos, a mechanism the wrapper never set up: its context lookup raises KeyError.
-_KEY_ERROR = NegTokenResp(supported_mech=GSSMech.kerberos.value, response_token=b"x").pack()
-#: One naming an OID pyspnego does not know: the ValueError's message quotes the caller's OID.
-_VALUE_ERROR = NegTokenResp(supported_mech=_LEAK, response_token=b"x").pack()
+#: One naming Kerberos, a mechanism the wrapper never set up: 0.12.4's context lookup raises KeyError.
+_UNSET_MECH = NegTokenResp(supported_mech=GSSMech.kerberos.value, response_token=b"x").pack()
+#: One naming an OID pyspnego does not know: the error's message quotes the caller's OID.
+_UNKNOWN_MECH = NegTokenResp(supported_mech=_LEAK, response_token=b"x").pack()
+#: What the wrapper raises for it on the installed release.
+_UNKNOWN_MECH_ERROR = "InvalidTokenError" if _MECH_CHECKED else "ValueError"
 #: A truncated NegTokenResp the mutation search found: pyspnego's ASN.1 reader runs off its buffer.
 _INDEX_ERROR = base64.b64decode("oQYwEqADCgECoQsGCSsGAQQBgfRpBw==")
 #: A NegTokenInit offering only that OID: the provider refuses it with its own SpnegoError text.
 _SPNEGO_ERROR = NegTokenInit(mech_types=[_LEAK], mech_token=b"x").pack()
 _CRAFTED = [
     pytest.param(_STOP_ITERATION, "StopIteration", id="StopIteration"),
-    pytest.param(_KEY_ERROR, "KeyError", id="KeyError"),
-    pytest.param(_VALUE_ERROR, "ValueError", id="ValueError-quoting-the-token"),
+    pytest.param(
+        _UNSET_MECH, "InvalidTokenError" if _MECH_CHECKED else "KeyError", id="unset-up-mech"
+    ),
+    pytest.param(_UNKNOWN_MECH, _UNKNOWN_MECH_ERROR, id="unknown-mech-quoting-the-token"),
     pytest.param(_INDEX_ERROR, "IndexError", id="IndexError"),
     pytest.param(_SPNEGO_ERROR, "BadMechanismError", id="BadMechanismError"),
 ]
@@ -95,7 +117,7 @@ def test_the_real_wrapper_raises_what_the_rows_name(token: bytes, error: str) ->
     with pytest.raises(BaseException) as caught:
         _wrapper().step(token)
     assert type(caught.value).__name__ == error
-    if error == "ValueError":
+    if token == _UNKNOWN_MECH:
         assert _LEAK in str(caught.value), "the leak marker no longer reaches the message"
 
 
@@ -122,12 +144,14 @@ def _refusal_log_line(token: bytes, caplog: pytest.LogCaptureFixture) -> str:
     return record.getMessage()
 
 
-def test_a_parse_error_logs_its_type_and_none_of_the_token(
+def test_an_error_quoting_the_token_logs_its_type_and_none_of_the_token(
     real_wrapper: None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The parser's message quotes the caller's OID, so the log line names the type and stops."""
-    line = _refusal_log_line(_VALUE_ERROR, caplog)
-    assert line == "Kerberos sign-in refused the SPNEGO token: ValueError"
+    """The error's message quotes the caller's OID, so the log line names the type and stops. A
+    SpnegoError's numeric code follows the name."""
+    line = _refusal_log_line(_UNKNOWN_MECH, caplog)
+    code = " code=9" if _MECH_CHECKED else ""
+    assert line == f"Kerberos sign-in refused the SPNEGO token: {_UNKNOWN_MECH_ERROR}{code}"
 
 
 def test_a_provider_error_logs_its_code(
@@ -135,6 +159,35 @@ def test_a_provider_error_logs_its_code(
 ) -> None:
     line = _refusal_log_line(_SPNEGO_ERROR, caplog)
     assert line == "Kerberos sign-in refused the SPNEGO token: BadMechanismError code=1"
+
+
+class _QuotingServer:
+    """An acceptor whose step raises ``error`` with the caller's text in its message."""
+
+    complete = False
+
+    def __init__(self, error: type[Exception]) -> None:
+        self._error = error
+
+    def step(self, _token: bytes) -> None:
+        raise self._error(f"unknown mechanism {_LEAK}")
+
+
+@pytest.mark.parametrize("error", [ValueError, KeyError])
+def test_a_non_spnego_error_quoting_the_token_logs_only_its_type(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: type[Exception]
+) -> None:
+    """0.12.4's real tokens raised these. From 0.13.0 none does, so a stub keeps the case pinned."""
+    monkeypatch.setattr(
+        "messagefoundry.auth.ldap._kerberos_acceptor", lambda _s: _QuotingServer(error)
+    )
+    line = _refusal_log_line(b"token", caplog)
+    assert line == f"Kerberos sign-in refused the SPNEGO token: {error.__name__}"
+    with pytest.raises(KerberosTokenRefused) as caught:
+        kerberos_principal(b"token", AuthSettings(kerberos_realm="EXAMPLE.COM"))
+    assert caught.value.error_type == error.__name__
+    assert _LEAK not in str(caught.value)
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
 
 
 class _GssError(Exception):
@@ -253,7 +306,8 @@ async def test_the_service_audits_a_crafted_token_as_a_refusal(
 async def test_both_routes_refuse_a_crafted_token_with_a_row(
     engine: Engine, monkeypatch: pytest.MonkeyPatch, real_wrapper: None, token: bytes, error: str
 ) -> None:
-    """Before #3186 the StopIteration and KeyError arms were a 500 with no row on both routes."""
+    """Before #3186 the StopIteration and IndexError arms, and on 0.12.4 the unset-up-mech arm's
+    KeyError, were a 500 with no row on both routes."""
     service = await _service(engine, monkeypatch)
     header = {"Authorization": "Negotiate " + base64.b64encode(token).decode()}
     async with _client(engine, service) as c:
