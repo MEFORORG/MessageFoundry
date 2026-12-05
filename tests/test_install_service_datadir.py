@@ -463,7 +463,9 @@ def test_the_log_directory_and_the_files_already_there_lose_a_broad_grant(
     assert isinstance(before, dict)
     for item in ("logs", "log", "db"):
         assert "S-1-5-32-545" in before[item], f"CONTROL FAILED: Users was not on {item}: {got}"
-        assert "S-1-5-32-545" not in got[item], f"Users still reaches {item} (BACKLOG #6309): {got}"
+        after = got[item]
+        assert isinstance(after, list), got
+        assert "S-1-5-32-545" not in after, f"Users still reaches {item} (BACKLOG #6309): {got}"
     # The installer's own log directory and log files go back to what the data directory gives.
     assert got["logsProtected"] is False and got["logProtected"] is False, got
     # Any other file keeps its own list, less the broad entries: the engine may have made it tighter.
