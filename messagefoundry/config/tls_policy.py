@@ -222,8 +222,9 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     this keeps the linked OpenSSL's default group list. While it returns ``None``, do not describe the
     engine's key-exchange groups as "pinned" anywhere: they are inherited. What the inherited list and
     the pinned lists negotiate, as measured, is stated once, in ``docs/PHI.md`` section 4, which also
-    names at least some of the contexts that call this. The call sites are derived by the co-location
-    scan in ``tests/test_tls_policy.py``, so no count is written here (BACKLOG #1105).
+    names at least some of the contexts that call this. The co-location scan in
+    ``tests/test_tls_policy.py`` checks the call sites outside this module. No count is written here
+    (BACKLOG #1105).
 
     Where ``set_groups`` exists, the full list is tried first. An OpenSSL that cannot read it refuses
     the whole string rather than the names it does not know, so the classical tuple alone is pinned
