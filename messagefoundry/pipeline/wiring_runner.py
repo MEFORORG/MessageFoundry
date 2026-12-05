@@ -817,16 +817,43 @@ class _WorkerFaultLog:
 
     A worker that RETURNS (a STOP, a halt, the runner stopping) takes an open run with it and writes
     no recovery line: the last record's count is then the last word, and it may be behind by up to
-    half the run. Mutable, one per worker task, touched only from that task."""
+    half the run. Mutable, one per worker task, touched only from that task.
 
-    __slots__ = ("_last_fault", "_name", "_repend_run", "_run", "_worker")
+    **A run that reaches ``stuck_after`` failures pages once** (BACKLOG #6785), through
+    ``on_stuck``, which the runner binds to the ``lane_stuck`` alert. The except arm's re-pend
+    undoes the claim's ``attempts`` increment, so ``max_attempts`` never bounds a row whose handoff
+    faults every pass, and these lines back off; without the page nothing would tell an operator
+    the lane is stuck. Either run's count reaches it, so a held re-pend that keeps failing pages
+    too. It re-arms when the run closes, so a lane stuck again pages again. A page that raises is
+    logged and swallowed: the worker must survive its own alert."""
 
-    def __init__(self, worker: str, name: str) -> None:
+    __slots__ = (
+        "_last_fault",
+        "_name",
+        "_on_stuck",
+        "_paged",
+        "_repend_run",
+        "_run",
+        "_stuck_after",
+        "_worker",
+    )
+
+    def __init__(
+        self,
+        worker: str,
+        name: str,
+        *,
+        stuck_after: int | None = None,
+        on_stuck: Callable[[int], None] | None = None,
+    ) -> None:
         self._worker = worker
         self._name = name
         self._run = FailureRun()
         self._repend_run = FailureRun()
         self._last_fault = 0.0  # time.monotonic() of the last fault in either run
+        self._stuck_after = stuck_after
+        self._on_stuck = on_stuck
+        self._paged = False  # this run has paged; cleared when the run closes
 
     def healthy(self) -> None:
         """Call on an empty claim and at the end of a pass that raised nothing."""
@@ -842,6 +869,7 @@ class _WorkerFaultLog:
             log, exc, message, self._name, count_label=_WORKER_RUN_COUNT, stacklevel=2
         )
         self._last_fault = time.monotonic()
+        self._page_if_stuck(self._run.count)
 
     def repend_failed(self, exc: BaseException, message: str, *args: object) -> None:
         """The except arm's re-pend raised; see :meth:`RegistryRunner._repend_claimed_on_fault`."""
@@ -855,8 +883,26 @@ class _WorkerFaultLog:
             stacklevel=2,
         )
         self._last_fault = time.monotonic()
+        self._page_if_stuck(self._repend_run.count)
+
+    def _page_if_stuck(self, failures: int) -> None:
+        if (
+            self._paged
+            or self._on_stuck is None
+            or self._stuck_after is None
+            or failures < self._stuck_after
+        ):
+            return
+        self._paged = True
+        try:
+            self._on_stuck(failures)
+        except Exception:  # noqa: BLE001 -- an alert must not kill the worker holding the lane
+            log.warning(
+                "%s worker %r: lane_stuck alert failed", self._worker, self._name, exc_info=True
+            )
 
     def _close(self) -> None:
+        self._paged = False
         # stacklevel 3: _close -> healthy() -> the worker loop, so the record names the loop.
         # WARNING, the level of the re-pend lines, so a site filtering there still sees the close.
         prefix = "%s worker %r: no fault for %.0f s,"
@@ -11766,6 +11812,27 @@ class RegistryRunner:
         change during the pass, not only during the re-pend, fences the retries."""
         return RependFence.capture(self._coordinator.is_leader, self._coordinator.current_epoch)
 
+    def _worker_fault_log(self, worker: str, name: str) -> _WorkerFaultLog:
+        """A per-lane worker's fault log (BACKLOG #1844), paging ``lane_stuck`` once a fault run
+        reaches ``infra_fault_stop_after`` failures (BACKLOG #6785), the bound the pooled
+        dispatcher's ADR 0070 streak uses. Paged under either ``infra_fault_policy``: a per-lane
+        worker has no STOP path for a persistent fault, so the page is its only signal. The detail
+        carries the worker, the claim mode and a count, never a row's content."""
+
+        def page(failures: int) -> None:
+            self._alert_sink.lane_stuck(
+                name,
+                detail=(
+                    f"{worker} worker (per_lane) retrying an unexpected fault ({failures} in this "
+                    "run); its claimed rows are handed back each pass with no attempt spent, so "
+                    "max_attempts does not bound them"
+                ),
+            )
+
+        return _WorkerFaultLog(
+            worker, name, stuck_after=self._infra_fault_stop_after, on_stuck=page
+        )
+
     async def _repend_claimed_on_fault(
         self,
         worker: str,
@@ -11826,7 +11893,8 @@ class RegistryRunner:
         may pass its whole claimed batch without tracking which row died. ``reschedule_claimed`` also
         undoes the claim's ``attempts`` increment, as it always has here, so ``max_attempts`` does NOT
         bound a row whose handoff faults every pass: the lane stays head-of-line blocked on it, and
-        the in-flight watch and the worker's fault log are what show it.
+        the worker's fault log is what shows it, paging ``lane_stuck`` once its run reaches
+        ``infra_fault_stop_after`` failures (:meth:`_worker_fault_log`, BACKLOG #6785).
 
         A failure is caught, never raised: a re-pend that raises inside an except arm would kill the
         worker with the rows still in flight, which is strictly worse than the retry. It is logged at
@@ -12051,7 +12119,7 @@ class RegistryRunner:
         # pass appends, so the STOPPED tail slice below never sees them.
         holding = self._held_rows()  # #1611/#4607: what a respawn re-pends if this task dies
         claimed = holding.ids
-        faults = _WorkerFaultLog("delivery", name)  # #1844: backs off the except arm's traceback
+        faults = self._worker_fault_log("delivery", name)  # #1844, #6785: see the method
         while not self._stop.is_set():
             fence = holding.fence = self._repend_fence()  # #1611: the lease this pass claims under
             # #122 (ADR 0189) THE CLAIM GATE, per_lane half: the application log is unwritable and this
@@ -13430,7 +13498,7 @@ class RegistryRunner:
         )
         holding = self._held_rows()  # #1611/#4607: what a respawn re-pends if this task dies
         claimed = holding.ids  # #1611: rows this loop claimed, for the except arm's re-pend
-        faults = _WorkerFaultLog("router", name)  # #1844: backs off the except arm's traceback
+        faults = self._worker_fault_log("router", name)  # #1844, #6785: see the method
         while not self._stop.is_set():
             fence = holding.fence = self._repend_fence()  # #1611: the lease this pass claims under
             # #122 (ADR 0162) THE CLAIM GATE: the application log is unwritable and this process has
@@ -13873,7 +13941,7 @@ class RegistryRunner:
         )
         holding = self._held_rows()  # #1611/#4607: what a respawn re-pends if this task dies
         claimed = holding.ids  # #1611: the row this loop claimed, for the except arm's re-pend
-        faults = _WorkerFaultLog("response", name)  # #1844: backs off the except arm's traceback
+        faults = self._worker_fault_log("response", name)  # #1844, #6785: see the method
         while not self._stop.is_set():
             fence = holding.fence = self._repend_fence()  # #1611: the lease this pass claims under
             if self._inbound_log_halted(name):  # #122 (ADR 0162) — see _router_worker's gate
@@ -14170,7 +14238,7 @@ class RegistryRunner:
         wait_ev = self._lane_event(Stage.ROUTED, name) if self._per_lane_wake else self._routed_work
         holding = self._held_rows()  # #1611/#4607: what a respawn re-pends if this task dies
         claimed = holding.ids  # #1611: rows this loop claimed, for the except arm's re-pend
-        faults = _WorkerFaultLog("transform", name)  # #1844: backs off the except arm's traceback
+        faults = self._worker_fault_log("transform", name)  # #1844, #6785: see the method
         while not self._stop.is_set():
             fence = holding.fence = self._repend_fence()  # #1611: the lease this pass claims under
             if self._inbound_log_halted(name):  # #122 (ADR 0162) — see _router_worker's gate
