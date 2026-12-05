@@ -825,11 +825,12 @@ class _WorkerFaultLog:
     off; without the page nothing would tell an operator the lane is stuck. It does not count the
     log run, which spans good passes: it counts a STREAK of faults and failed re-pends with no
     pass that made progress between them, as the pooled ADR 0070 streak counts zero-progress
-    faults. It pages once that streak reaches ``stuck_after`` AND has lasted ``stuck_horizon``
-    seconds. An empty claim does not reset it, for the reason a run does not close on one. The
-    page re-arms on a pass that made progress, or when the run closes. A page that raises is
-    logged and swallowed, since the worker must survive its own alert, and is tried again at the
-    next fault."""
+    faults. A pass that resolved a row and then raised made progress, so its fault ends the
+    streak rather than adding to it. It pages once that streak reaches ``stuck_after`` AND has
+    lasted ``stuck_horizon`` seconds. An empty claim does not reset it, for the reason a run does
+    not close on one. The page re-arms on a pass that made progress, or when the run closes. A
+    page that raises is logged and swallowed, since the worker must survive its own alert, and
+    is not tried again until the streak ends and a new one reaches the bound."""
 
     __slots__ = (
         "_last_fault",
@@ -880,14 +881,19 @@ class _WorkerFaultLog:
         self._streak = 0
         self._paged = False
 
-    def failed(self, exc: BaseException, message: str) -> None:
+    def failed(self, exc: BaseException, message: str, *, progressed: bool = False) -> None:
         """Call from the loop's ``except Exception`` arm, before the backoff. ``message`` is a
-        ``%``-format taking the lane name."""
+        ``%``-format taking the lane name. ``progressed`` says the pass resolved a row before it
+        raised: the fault is still logged, but it ends a stuck streak rather than adding to it, as
+        the pooled ADR 0070 streak resets on a fault with progress before it."""
         self._run = self._run.record(
             log, exc, message, self._name, count_label=_WORKER_RUN_COUNT, stacklevel=2
         )
         self._last_fault = time.monotonic()
-        self._page_if_stuck()
+        if progressed:
+            self._end_streak()
+        else:
+            self._page_if_stuck()
 
     def repend_failed(self, exc: BaseException, message: str, *args: object) -> None:
         """The except arm's re-pend raised; see :meth:`RegistryRunner._repend_claimed_on_fault`."""
@@ -915,17 +921,18 @@ class _WorkerFaultLog:
             or self._last_fault - self._streak_since < self._stuck_horizon
         ):
             return
+        # Marked before the call, so a sink that raises is not called, and its traceback not
+        # logged, again at every later fault of this streak.
+        self._paged = True
         try:
             self._on_stuck(self._streak)
         except Exception:  # noqa: BLE001 -- an alert must not kill the worker holding the lane
             log.warning(
-                "%s worker %r: lane_stuck alert failed; trying again at the next fault",
+                "%s worker %r: lane_stuck alert failed; not tried again until the next streak",
                 self._worker,
                 self._name,
                 exc_info=True,
             )
-        else:
-            self._paged = True
 
     def _close(self) -> None:
         self._end_streak()
@@ -2950,6 +2957,9 @@ class RegistryRunner:
         # than a field here — see that property for why the tier links to the process latch instead
         # of restating it.
         self._running = False
+        # A start() between its first lane record and ``_running`` (BACKLOG #6778): see
+        # :attr:`_reports_lanes`.
+        self._starting = False
         self._reload_lock = asyncio.Lock()  # serialize concurrent reloads
         # BACKLOG #2348: the post-reload stranded-row report runs detached, so a committed reload never
         # waits on (or is cancelled inside) its store reads. Held here so the task is not collected.
@@ -4460,12 +4470,14 @@ class RegistryRunner:
     @property
     def _reports_lanes(self) -> bool:
         """Whether the failed and filtered reads below report this runner's records: while it runs,
-        and while a teardown that did not finish left a lane behind (:attr:`_has_residual_lanes`),
-        when a listener may still be live. A pool or task left with no lane does not count. A stopped runner, or an unwound start, keeps the records
-        for its next start and reload, which read them, but reports none of them, as
+        while a start is in progress (BACKLOG #6778), so a slow start does not show a lane that
+        already failed as stopped, and while a teardown that did not finish left a lane behind
+        (:attr:`_has_residual_lanes`), when a listener may still be live. A pool or task left with
+        no lane does not count. A stopped runner, or an unwound start once it has unwound, keeps the
+        records for its next start and reload, which read them, but reports none of them, as
         :meth:`degraded_fhir_lookups` reports none. The runner's own logic reads the records
-        directly, through :meth:`_failed_reason`, so a start in progress still sees them."""
-        return self._running or self._has_residual_lanes
+        directly, through :meth:`_failed_reason`."""
+        return self._running or self._starting or self._has_residual_lanes
 
     def _failed_reason(self, kind: Direction, name: str) -> str | None:
         line = self._failed.get((kind, name))
@@ -7846,6 +7858,9 @@ class RegistryRunner:
                         self._pooled_sweep_interval,
                     )
             fhir_lookup_isolated: dict[str, Exception] = {}  # vault BACKLOG #3008, alerted below
+            # BACKLOG #6778: report the lanes this start records failed or filtered as it goes,
+            # not only once _running is set at its end (:attr:`_reports_lanes`).
+            self._starting = True
             try:
                 # Per-connection fault isolation (ADR 0031): a single outbound build / inbound bind
                 # failure no longer aborts startup — it is recorded + alerted and the rest of the graph
@@ -7956,6 +7971,7 @@ class RegistryRunner:
                 # A truly fatal startup error (store / DB-lookup executor — NOT a single connection, which
                 # is isolated above) must not leave half the graph wired with _running still False:
                 # unwind everything we started so the listeners are released and a retry can rebind (M-8).
+                self._starting = False  # an unwinding start reports no lane record
                 log.exception("wiring start failed; unwinding the partial start")
                 for lookup_name, lookup_exc in fhir_lookup_isolated.items():
                     # Vault BACKLOG #3008: logged, so a retry does not hide the refusal, but not
@@ -7970,6 +7986,8 @@ class RegistryRunner:
                 # being handed over, so there is nothing to bound and no reason to abandon a listener.
                 await self._teardown_unsafe(TeardownReason.SHUTDOWN)
                 raise
+            finally:
+                self._starting = False  # a cancelled start too
             self._running = True
             # Release the per-lane workers this start spawned (:meth:`_after_start`). After
             # _running, so a worker that dies on its first turn is respawned by its supervisor.
@@ -12311,6 +12329,7 @@ class RegistryRunner:
             if self._delivery_halted:
                 self._mark_outbound_quiesced(name)
                 return
+            progressed = False  # #6785: this pass resolved a row, so a later fault is no stuck lane
             try:
                 # Connection controls: loop-top operator-PAUSE gate, BEFORE the claim. When paused, signal
                 # quiescence (the <=1 in-flight _process_delivery_item below already finished on the prior
@@ -12414,6 +12433,7 @@ class RegistryRunner:
                     if outcome[0] is _ItemOutcome.STOPPED:
                         await self._release_tail_on_stop("delivery", name, claimed[i + 1 :])
                         return
+                    progressed = True
                 claimed.clear()  # #1844: resolved, before anything else in the pass can raise
                 faults.healthy(progressed=True)
             except asyncio.CancelledError:
@@ -12423,7 +12443,11 @@ class RegistryRunner:
                 # full) must never kill the worker: that would silently stop THIS destination from
                 # draining while inbound keeps ACKing (review H-1). Log, back off, and keep going.
                 # #1844: log with a backoff, not a traceback per pass (see _WorkerFaultLog).
-                faults.failed(exc, "delivery worker %r: unexpected error; backing off and retrying")
+                faults.failed(
+                    exc,
+                    "delivery worker %r: unexpected error; backing off and retrying",
+                    progressed=progressed,
+                )
                 # #1611: surviving is not enough — hand the claimed row back (see the helper).
                 held = await self._repend_claimed_on_fault(
                     "delivery",
@@ -13695,6 +13719,7 @@ class RegistryRunner:
             if self._inbound_log_halted(name):
                 woken = await self._wait_for_work(wait_ev)
                 continue
+            progressed = False  # #6785: see _delivery_worker
             try:
                 # FIFO per inbound: claim the due head (ingress rows never back off, so this is
                 # effectively the oldest pending row for this inbound). Under active-passive HA the graph
@@ -13724,6 +13749,7 @@ class RegistryRunner:
                     if outcome[0] is _ItemOutcome.STOPPED:
                         await self._release_tail_on_stop("router", name, claimed[i + 1 :])
                         return
+                    progressed = True
                 # #1844: resolved. Cleared BEFORE the buildup check, whose store reads can raise, so
                 # its fault does not re-pend rows this pass already handed off.
                 claimed.clear()
@@ -13746,7 +13772,9 @@ class RegistryRunner:
                     _log_overtaken_repend("router", name)
                 else:
                     faults.failed(
-                        exc, "router worker %r: unexpected error; backing off and retrying"
+                        exc,
+                        "router worker %r: unexpected error; backing off and retrying",
+                        progressed=progressed,
                     )
                 # #1611: surviving is not enough — hand the claimed row back (see the helper).
                 held = await self._repend_claimed_on_fault(
@@ -14429,6 +14457,7 @@ class RegistryRunner:
             if self._inbound_log_halted(name):  # #122 (ADR 0162) — see _router_worker's gate
                 woken = await self._wait_for_work(wait_ev)
                 continue
+            resolved: list[str] = []  # #6785: rows this pass resolved; see _delivery_worker
             try:
                 # FIFO per inbound at the routed stage. Under active-passive HA the graph runs on the
                 # leader ONLY, so a single node drains this lane. ADR 0058: single head when
@@ -14459,7 +14488,7 @@ class RegistryRunner:
                 # inbound), matching the old `for item in items` early return, unless a reload has
                 # voided a missing-inbound STOP by then (below).
                 self._transform_gone_stops.discard(name)  # only this batch's STOP may set it
-                if await self._process_routed_batch(name, items):
+                if await self._process_routed_batch(name, items, resolved=resolved):
                     released = await self._release_tail_on_stop("transform", name, claimed)
                     if not released and fence.may_write() and self._transform_stop_voidable(name):
                         # The STOP is void, but its one release failed. A store fault there must not
@@ -14503,7 +14532,9 @@ class RegistryRunner:
                     _log_overtaken_repend("transform", name)
                 else:
                     faults.failed(
-                        exc, "transform worker %r: unexpected error; backing off and retrying"
+                        exc,
+                        "transform worker %r: unexpected error; backing off and retrying",
+                        progressed=bool(resolved),
                     )
                 # #1611: surviving is not enough — hand the claimed row back (see the helper).
                 held = await self._repend_claimed_on_fault(
@@ -14515,10 +14546,13 @@ class RegistryRunner:
                 if await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
                     return
 
-    async def _process_routed_batch(self, name: str, items: Sequence[OutboxItem]) -> bool:
+    async def _process_routed_batch(
+        self, name: str, items: Sequence[OutboxItem], *, resolved: list[str] | None = None
+    ) -> bool:
         """Process one claimed FIFO batch of routed rows; return ``True`` iff the lane must STOP (a STOP
         internal-error policy or a missing inbound), matching the worker loop's old ``for item in
-        items`` early return.
+        items`` early return. Each row that resolves is appended to ``resolved``, so a caller whose
+        batch raises part-way knows it made progress first (BACKLOG #6785).
 
         BACKLOG #214 — intra-message concurrent transform. When ``_transform_concurrency > 1`` (opt-in;
         default 1 → the exact sequential loop) and the batch holds a run of >= 2 sibling rows of ONE
@@ -14543,17 +14577,20 @@ class RegistryRunner:
         Server) path stays sequential: there transform + handoff are one off-loop write, so overlapping
         them would parallelize the WRITE. Default / single-row / fused / missing-inbound → the exact
         sequential ``_process_routed_item`` loop."""
+        done: list[str] = [] if resolved is None else resolved
         ic = self.registry.inbound.get(name)
         if self._transform_concurrency <= 1 or self._fusion_active or ic is None or len(items) < 2:
             for item in items:
                 if (await self._process_routed_item(name, item))[0] is _ItemOutcome.STOPPED:
                     return True
+                done.append(item.id)
             return False
         for run in _contiguous_by_message(items):
             if len(run) < 2:
                 # A lone row (no sibling to overlap) goes through the shared per-item path unchanged.
                 if (await self._process_routed_item(name, run[0]))[0] is _ItemOutcome.STOPPED:
                     return True
+                done.append(run[0].id)
                 continue
             # >= 2 sibling routed rows of one message: overlap the PURE transforms (bounded), then
             # apply the handoffs SERIALLY below. The cap doubles as the live-lookup fan-out guard.
@@ -14605,6 +14642,7 @@ class RegistryRunner:
                     raise
                 if applied[0] is _ItemOutcome.STOPPED:
                     return True
+                done.append(it.id)
         return False
 
     @_records_worker_death("transform")

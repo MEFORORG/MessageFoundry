@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ from messagefoundry.pipeline.wiring_runner import (
     RunnerNotRunningError,
     _RefusalLog,
 )
+from messagefoundry.store import MessageStore
 from messagefoundry.transports import wincred
 from messagefoundry.transports.base import NegativeAckError
 
@@ -264,6 +266,77 @@ def test_a_runner_with_residual_state_still_reports_its_lane_records() -> None:
     assert runner.inbound_failed("IB") == "inbound failed"
     assert runner.degraded_outbound() == {"OB": "outbound failed"}
     assert runner.filtered_inbound() == {"IB2": "parked"}
+
+
+@pytest.fixture
+async def store(tmp_path: Path) -> AsyncIterator[MessageStore]:
+    s = await MessageStore.open(tmp_path / "start-in-progress.db")
+    yield s
+    await s.close()
+
+
+def _slow_start_step(
+    runner: RegistryRunner, monkeypatch: pytest.MonkeyPatch, *, fail: bool = False
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Hold ``start()`` part-way, after its lanes are recorded and before ``_running`` turns
+    true: the FhirLookup CA check runs between the outbound builds and the inbound binds."""
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def held_check(*a: object, **k: object) -> dict[str, Exception]:
+        _with_records(runner)
+        reached.set()
+        await release.wait()
+        if fail:
+            raise RuntimeError("fatal start error")
+        return {}
+
+    monkeypatch.setattr(runner, "check_fhir_lookup_anchors", held_check)
+    return reached, release
+
+
+async def test_a_start_in_progress_reports_its_failed_and_filtered_lanes(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #6778: during a slow start, a lane that already failed reads failed, not stopped."""
+    runner = RegistryRunner(
+        Registry(), store, poll_interval=0.02, egress=EgressSettings(deny_by_default=False)
+    )
+    reached, release = _slow_start_step(runner, monkeypatch)
+    start = asyncio.create_task(runner.start())
+    try:
+        await asyncio.wait_for(reached.wait(), 5.0)
+        assert not runner.running
+        assert runner.inbound_failed("IB") == "inbound failed"
+        assert runner.outbound_failed("OB") == "outbound failed"
+        assert runner.degraded_inbound() == {"IB": "inbound failed"}
+        assert runner.degraded_outbound() == {"OB": "outbound failed"}
+        assert runner.inbound_filtered("IB2") == "parked"
+        assert runner.outbound_filtered("OB2") == "parked"
+        assert runner.filtered_inbound() == {"IB2": "parked"}
+        assert runner.filtered_outbound() == {"OB2": "parked"}
+    finally:
+        release.set()
+        await start
+        await runner.stop()
+
+
+async def test_an_unwound_start_stops_reporting_its_lane_records(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control: a start that unwinds reports none of them once it has unwound."""
+    runner = RegistryRunner(
+        Registry(), store, poll_interval=0.02, egress=EgressSettings(deny_by_default=False)
+    )
+    reached, release = _slow_start_step(runner, monkeypatch, fail=True)
+    start = asyncio.create_task(runner.start())
+    await asyncio.wait_for(reached.wait(), 5.0)
+    release.set()
+    with pytest.raises(RuntimeError, match="fatal start error"):
+        await start
+    assert not runner.running
+    assert runner.inbound_failed("IB") is None
+    assert runner.degraded_outbound() == {}
+    assert runner.filtered_inbound() == {}
 
 
 # --- a dual-role name's outbound half can be tested ---------------------------------------------
