@@ -503,6 +503,17 @@ definition drifted — the install script is idempotent (it stops and reconfigur
 Start-Service MessageFoundry
 ```
 
+**A reinstall does not keep an earlier environment unseen** (vault BACKLOG #6310). A rerun rewrites
+the service's program and arguments, and none of its environment lists. So before it acts, the
+installer reads the service's NSSM `AppEnvironmentExtra` and `AppEnvironment` lists and its own
+`Environment` value, and refuses when any of them holds a variable it did not write itself. It names
+each variable and prints no value. Remove the ones you no longer want in the registry, as
+[Start / stop / status](#start--stop--status) shows, or pass `-KeepServiceEnvironment` to keep them
+all; the installer still names each one. Its own `MEFOR_SECRETS_DIRECTORY` and
+`MEFOR_CUSTODY_DIRECTORY` entries are not counted. Any other entry is, at least a
+`MEFOR_STORE_KEY_PROVIDER` or a `MEFOR_TLS_REVOCATION_ATTESTED` set there, so a reinstall that
+keeps one needs the switch.
+
 > **WARNING: Upgrading from ≤ 0.2.5 → ≥ 0.2.6: tighten the config-dir ACLs first.** The config-directory
 > permission guard (SEC-003 / ADR 0036) did **not** exist in 0.2.5. From 0.2.6 on, `serve` refuses to
 > start against a `--config` directory **writable by a broad principal** (e.g. `Authenticated Users` /

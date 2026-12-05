@@ -115,6 +115,11 @@ param(
     # is set with or without this switch. docs/SERVICE.md "Restrict the service token" says what
     # such a token may write.
     [switch]$SkipRestrictedServiceSid,
+    # Keep the environment variables an existing service already carries (BACKLOG #6310). A rerun
+    # over a registered service refuses, before anything acts, naming each variable and never its
+    # value, when its NSSM AppEnvironmentExtra or AppEnvironment list or its SCM Environment value
+    # holds one this installer did not write. Pass this switch to keep them all; each is still named.
+    [switch]$KeepServiceEnvironment,
     # Opt-in: strip inherited ACEs from the config dir and lock it to SYSTEM + Administrators + the
     # service account (RX). The in-process source-trust guard (SEC-003) refuses to load config from a
     # dir/module a low-privileged principal can write, so this one flag satisfies that requirement.
@@ -1585,6 +1590,57 @@ function Get-RegisteredEnvironmentValue {
         -ErrorAction SilentlyContinue
     if (-not $key) { return $null }
     return Get-EnvironmentListValue -List $key.GetValue('AppEnvironmentExtra', $null) -Name $Name
+}
+
+function Get-ServiceEnvironmentResidue {
+    <#
+      The variables an existing service's registration would keep across this reinstall, one
+      "'NAME' in <list>" string each, never a value (BACKLOG #6310). Three lists: NSSM's
+      AppEnvironmentExtra and AppEnvironment under the service key's Parameters, and the SCM's own
+      Environment value on the service key. A rerun rewrites Application and AppParameters and none
+      of these, so a MEFOR_* override or a secret set there earlier would outlive a reinstall
+      reported as clean. Empty when $ServiceKey does not exist, as on a first install.
+
+      MEFOR_SECRETS_DIRECTORY and MEFOR_CUSTODY_DIRECTORY in AppEnvironmentExtra are left out: this
+      installer writes them itself, from what it checked, on every run. A list that is not text, or
+      a key that cannot be read, is named as unread, never taken as empty. An entry with no name is
+      named by its position, so no part of it is printed.
+    #>
+    param([Parameter(Mandatory)][string]$ServiceKey)
+    $own = @("MEFOR_SECRETS_DIRECTORY", "MEFOR_CUSTODY_DIRECTORY")
+    $key = $null
+    try { $key = Get-Item -LiteralPath $ServiceKey -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return @() }
+    catch { return @("the service's registry key could not be read ($($_.Exception.Message))") }
+    $params = $null
+    try { $params = Get-Item -LiteralPath (Join-Path $ServiceKey "Parameters") -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { $params = $null }
+    catch { return @("the service's Parameters key could not be read ($($_.Exception.Message))") }
+    $text = @([Microsoft.Win32.RegistryValueKind]::MultiString, [Microsoft.Win32.RegistryValueKind]::String,
+        [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    $found = @()
+    foreach ($list in @(
+            @{ Key = $params; Value = "AppEnvironmentExtra"; Where = "AppEnvironmentExtra" },
+            @{ Key = $params; Value = "AppEnvironment"; Where = "AppEnvironment" },
+            @{ Key = $key; Value = "Environment"; Where = "the service's own Environment value" })) {
+        if (-not $list.Key -or @($list.Key.GetValueNames()) -notcontains $list.Value) { continue }
+        if ($text -notcontains $list.Key.GetValueKind($list.Value)) {
+            $found += "the $($list.Where) list could not be read (it is not text)"
+            continue
+        }
+        $entries = @($list.Key.GetValue($list.Value, $null, 'DoNotExpandEnvironmentNames'))
+        for ($i = 0; $i -lt $entries.Count; $i++) {
+            if (-not $entries[$i]) { continue }
+            $name = ($entries[$i] -split '=', 2)[0]
+            if (-not $name -or $entries[$i] -notmatch '=') {
+                $found += "entry $($i + 1) in $($list.Where), which names no variable"
+                continue
+            }
+            if ($list.Value -eq "AppEnvironmentExtra" -and $own -contains $name) { continue }
+            $found += "'$name' in $($list.Where)"
+        }
+    }
+    return @($found | Select-Object -Unique)
 }
 
 function Get-SettingsKeyProvider {
@@ -3213,6 +3269,23 @@ $NssmDir = Resolve-AbsolutePath $NssmDir
 if ($BuildsInstall -and ($NssmDir.TrimEnd('\') + '\').StartsWith($DefaultInstallRoot.TrimEnd('\') + '\',
         [StringComparison]::OrdinalIgnoreCase)) {
     throw "-NssmDir '$NssmDir' is inside the install root '$DefaultInstallRoot' that -EngineWheel builds. Keep it outside."
+}
+
+# --- the environment an existing service would keep (BACKLOG #6310) ------------------------------------
+# A rerun rewrites the service's program and arguments, and none of its environment lists, so an
+# override or a secret set there earlier would still reach the engine after a reinstall reported as
+# clean. Read before anything acts; only the names are printed.
+$EnvironmentResidue = @(Get-ServiceEnvironmentResidue -ServiceKey "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName")
+if ($EnvironmentResidue -and -not $KeepServiceEnvironment) {
+    throw ("'$ServiceName' is already registered with environment variables this reinstall would keep: " +
+        ($EnvironmentResidue -join ', ') + ". A rerun rewrites the service's program and arguments, not " +
+        "these, so each would still reach the engine. Remove the ones you no longer want in the registry, " +
+        "printing no value, as docs/SERVICE.md 'Start / stop / status' shows, or re-run with " +
+        "-KeepServiceEnvironment to keep them all. Nothing was changed.")
+}
+if ($EnvironmentResidue -and $KeepServiceEnvironment) {
+    Write-Warning ("-KeepServiceEnvironment: '$ServiceName' keeps " + ($EnvironmentResidue -join ', ') +
+        ". Each still reaches the engine at its next start.")
 }
 
 # --- the service's command line, built before anything acts (vault BACKLOG #2626) --------------------
