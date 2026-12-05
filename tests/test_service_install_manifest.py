@@ -1144,6 +1144,7 @@ _PATH_PARAMS = [
     "EngineWheel",
     "RequirementsLock",
     "BasePython",
+    "Wheelhouse",  # vault BACKLOG #4597
 ]
 
 
@@ -1600,6 +1601,7 @@ _CONFIG_ACL_FNS = [
     "Get-DaclEntry",
     "Get-ReparsePointAncestor",
     "Reset-ConfigTreeAcl",
+    "Get-FileLinkState",
 ]
 
 
@@ -1865,6 +1867,30 @@ def test_a_file_link_whose_type_is_hidden_does_not_reach_its_target(tmp_path: Pa
         "the installer no longer withholds the 'Config : locked' line when the lockdown returns a "
         "problem"
     )
+
+
+def test_each_windows_only_test_carries_the_mark_once() -> None:
+    """A doubled mark means one test lost its own: the owner read-back below runs icacls and
+    Get-Acl, so without the mark it would go red on a non-Windows leg that has pwsh."""
+    source = Path(__file__).read_text(encoding="utf-8")
+    assert "@_windows_only\n@_windows_only\n" not in source
+    owner = source.index("\ndef test_every_owner_in_the_config_tree_is_read_back(") + 1
+    assert source[:owner].endswith("@_windows_only\n"), "the owner read-back lost its Windows mark"
+
+
+@_windows_only
+def test_a_file_whose_name_count_cannot_be_read_is_named_not_reset(tmp_path: Path) -> None:
+    """An empty LinkType is what a one-name file and an unread one both show, so the walk reads the
+    name count, and a file whose count it cannot read keeps its entries and is named (BACKLOG
+    #6309). The stub stands in for a read that fails; inner.py, read as one name, is the control."""
+    stub = (
+        "    function Get-FileLinkState { param($Path) "
+        "if ($Path -like '*mod.py') { 'unread' } else { 'single' } }\n"
+    )
+    got = _config_lockdown(tmp_path, prepare=stub)
+    named = [p for p in got["problems"] if "mod.py" in p]
+    assert named and all("could not be read" in p for p in named), got["problems"]
+    assert not any("inner.py" in p and "could not be read" in p for p in got["problems"])
 
 
 @_windows_only
@@ -4114,7 +4140,9 @@ def test_the_secrets_directory_path_rule(tmp_path: Path) -> None:
   }} | ConvertTo-Json -Compress
 """
     got = json.loads(
-        _ok(_extract(_SCRIPT, ["Get-LockPathProblem"], body), tmp_path).strip().splitlines()[-1]
+        _ok(_extract(_SCRIPT, ["Get-LockPathProblem", *_PATH_HELPERS], body), tmp_path)
+        .strip()
+        .splitlines()[-1]
     )
     assert got["absent"] == "", got
     assert got["absentStrict"], "CONTROL FAILED: without -AllowMissing an absent path passed"
@@ -4198,10 +4226,22 @@ def test_a_junction_above_the_secrets_directory_is_named(tmp_path: Path) -> None
     assert got["plain"] == "", f"CONTROL FAILED: a plain path was named: {got}"
 
 
+#: The one at-or-inside test and what it reads through (BACKLOG #4594); every function that
+#: compares two paths calls it.
+_PATH_HELPERS = [
+    "ConvertTo-NormalPath",
+    "ConvertTo-ComparablePath",
+    "Get-LongPathName",
+    "Get-PathContainment",
+]
+
 _SHARER_FUNCTIONS = [
     "Get-OtherServiceNamingPath",
     "ConvertTo-EngineStripped",
     "ConvertTo-NormalPath",
+    "ConvertTo-ComparablePath",
+    "Get-LongPathName",
+    "Get-PathContainment",
     "Get-EnvironmentListValue",
     "Test-EnvironmentEntryNames",
 ]

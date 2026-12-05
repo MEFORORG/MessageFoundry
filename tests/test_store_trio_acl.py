@@ -28,6 +28,7 @@ Three tiers, each saying what it can and cannot show:
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -479,10 +480,11 @@ def test_the_installer_makes_administrators_the_data_directory_owner() -> None:
     script = (
         Path(__file__).resolve().parents[1] / "scripts" / "service" / "install-service.ps1"
     ).read_text(encoding="utf-8")
-    body = script[
-        script.index("function Set-DataDirOwner") : script.index("function Get-BroadAclResidue")
-    ]
-    assert "/setowner" in body and "*S-1-5-32-544" in body, body
+    # The function alone, up to the next one, and the call itself: a remedy string that names
+    # /setowner elsewhere must not stand in for it.
+    start = script.index("function Set-DataDirOwner")
+    body = script[start : script.index("\nfunction ", start + 1)]
+    assert re.search(r'^\s*&\s*icacls\s+\$Path\s+/setowner\s+"\*S-1-5-32-544"', body, re.M), body
     lock = script.index("Set-SecureDataDirAcl -Path $DataDir")
     own = script.index("Set-DataDirOwner -Path $DataDir")
     assert own > lock, "Set-DataDirOwner must run after the data directory's DACL lockdown"
