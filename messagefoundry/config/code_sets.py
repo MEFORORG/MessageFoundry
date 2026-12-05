@@ -110,7 +110,7 @@ class CodeSetError(ValueError):
 
 class _MissFields(Exception):
     """A lookup miss's ``code_set``, as an attribute for a caller that needs it. The key is in
-    neither the error's message nor its attributes (BACKLOG #5320, see :func:`_miss_text`). It is
+    neither the error's message nor its attributes (BACKLOG #5320, see :func:`miss_text`). It is
     still a local of the raising frame, which the error's ``__traceback__`` reaches, so a sink that
     captures frame locals would read it. ``code_set`` defaults, so a copy or a pickle, which
     rebuilds from the message alone and then restores the attributes, still works."""
@@ -128,7 +128,7 @@ class CodeSetKeyError(_MissFields, KeyError):
     """``cs[key]`` missed: a :class:`KeyError`, so ``cs.get()`` and ``except KeyError`` still work."""
 
 
-def _miss_text(name: str, key: object, *, kind: str = "code set") -> str:
+def miss_text(name: str, key: object, *, kind: str = "code set") -> str:
     """The message for a lookup miss in a code set or a reference set: the set and the key's
     length, never the key (BACKLOG #5320). The key is usually a message field, so it may carry PHI.
     A raised error's text goes at least to the store's error columns and message events, which are
@@ -427,7 +427,7 @@ class CodeSet(Mapping[str, Any]):
         if kind is UnmappedKind.FLAG:
             return Flagged(self._name, key)
         raise CodeSetMissError(
-            f"{_miss_text(self._name, key)} and no unmapped_policy is declared — "
+            f"{miss_text(self._name, key)} and no unmapped_policy is declared — "
             f"declare one (default/passthrough/flag) in codesets/{self._name}{POLICY_SIDECAR_SUFFIX}, "
             "or use .get()/[] for the None/KeyError behavior",
             code_set=self._name,
@@ -440,7 +440,7 @@ class CodeSet(Mapping[str, Any]):
             pass
         # Name the code set so a miss is self-explanatory in a transform traceback. Raised outside
         # the handler, so the dict's own KeyError, whose text is the key, is not even __context__.
-        raise CodeSetKeyError(_miss_text(self._name, key), code_set=self._name)
+        raise CodeSetKeyError(miss_text(self._name, key), code_set=self._name)
 
     def get(self, key: str, default: Any = None) -> Any:
         # Straight to the dict, so a miss builds no CodeSetKeyError only to discard it.

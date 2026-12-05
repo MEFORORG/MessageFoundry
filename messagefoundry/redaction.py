@@ -3255,7 +3255,7 @@ def _bare_key_shape(exc: BaseException) -> str | None:
     around it, and in a Router or Handler that key is usually a message field. A field that no
     pattern recognises, a bare MRN or account number, would otherwise pass :func:`safe_text` whole.
     So a plain ``KeyError`` with one argument that is not prose renders as the key's length or
-    type, as :func:`~messagefoundry.config.code_sets._miss_text` does for a code set miss (#5320).
+    type, as :func:`~messagefoundry.config.code_sets.miss_text` does for a code set miss (#5320).
     Prose is a string holding whitespace: the engine's own ``KeyError`` messages are sentences, and
     keep their text. ``None`` for every other error. A key with whitespace in it, such as a spaced
     name, takes the pattern path, as the text of any other error does."""

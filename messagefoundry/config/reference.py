@@ -35,7 +35,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-from messagefoundry.config.code_sets import _miss_text
+from messagefoundry.config.code_sets import miss_text
 
 __all__ = [
     "ReferenceSet",
@@ -87,7 +87,7 @@ class ReferenceSet(Mapping[str, Any]):
             pass
         # The set and the key's length, never the key, which may carry PHI (BACKLOG #5320). Raised
         # outside the handler, so the dict's own KeyError, whose text is the key, is not __context__.
-        raise KeyError(_miss_text(self._name, key, kind="reference set"))
+        raise KeyError(miss_text(self._name, key, kind="reference set"))
 
     def get(self, key: str, default: Any = None) -> Any:
         # Straight to the snapshot, so a miss on a sparse set builds no KeyError only to discard it.
