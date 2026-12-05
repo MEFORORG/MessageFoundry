@@ -296,12 +296,6 @@ param(
     [switch]$SkipGh,
     # Emit JSON: the same decision objects the table renders, plus the fence receipt and the counts.
     [switch]$Json,
-    # ALSO write that same JSON receipt to this file, whatever -Json says, so a caller can read the
-    # REPORT-ONLY rows of THIS run instead of running a second full scan for them. run-daily-prune.ps1
-    # -RemoveFinishedClaudeWorktrees passes it; its header says why that keeps the step's decisions.
-    # Written at the end of the run, after the apply loop, and on the three preamble refusals; an
-    # unhandled error before the receipt is written leaves none, which the caller reads as no list.
-    [string]$ReceiptPath,
     # ALSO report which `.venv` directories are reapable. REPORT ONLY -- this switch has no
     # destructive path anywhere in this script, and adding one needs the week of dry-run evidence the
     # header describes, not an -Apply. It adds a receipt to the report and does NOT return: the run
@@ -339,7 +333,16 @@ param(
     # the session registered. Only a process started after the record then reads as a reused pid.
     [int]$StartSkewMinutes = [int]::MaxValue,
     # The ref a branch must be merged into.
-    [string]$MainRef = 'origin/main'
+    [string]$MainRef = 'origin/main',
+    # ALSO write that same JSON receipt to this file, whatever -Json says, so a caller can read the
+    # REPORT-ONLY rows of THIS run instead of running a second full scan for them. run-daily-prune.ps1
+    # -RemoveFinishedClaudeWorktrees passes it; its header says why that keeps the step's decisions.
+    # Written at the end of the run, after the apply loop, and on the three preamble refusals; an
+    # unhandled error before the receipt is written leaves none, which the caller reads as no list.
+    # LAST in this block on purpose: parameters bind by position in declaration order, so declared
+    # anywhere earlier it would take a position an existing positional call gives to -RepoRoot or a
+    # later parameter.
+    [string]$ReceiptPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -396,15 +399,24 @@ function Write-ProgressLine([string]$Text) {
     catch { $null = $_ }
 }
 
-# Writes $Receipt as JSON to -ReceiptPath when one was given. A write that fails is said on stderr and
-# leaves no file, which the caller reads as no list; it changes no decision or exit code here.
+# Writes $Receipt as JSON to -ReceiptPath when one was given: to a temp file of this run's own in the
+# same folder, then renamed onto the path, so the path holds either a whole receipt or what was there
+# before. A write that fails is said on stderr and removes only that temp file, never anything at the
+# caller's path; it changes no decision or exit code here.
 function Write-ReceiptFile([object]$Receipt) {
     if (-not $ReceiptPath) { return }
-    try { ($Receipt | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $ReceiptPath -Encoding utf8 -ErrorAction Stop }
-    catch [System.IO.IOException], [System.UnauthorizedAccessException], [System.Management.Automation.RuntimeException] {
+    $tmp = $null
+    try {
+        $target = [System.IO.Path]::GetFullPath($ReceiptPath, (Get-Location -PSProvider FileSystem).ProviderPath)
+        $tmp = Join-Path ([System.IO.Path]::GetDirectoryName($target)) ".$([System.IO.Path]::GetFileName($target)).$([guid]::NewGuid().ToString('N')).tmp"
+        ($Receipt | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $tmp -Encoding utf8 -ErrorAction Stop
+        [System.IO.File]::Move($tmp, $target, $true)
+        $tmp = $null
+    }
+    catch [System.IO.IOException], [System.UnauthorizedAccessException], [System.Management.Automation.RuntimeException], [System.ArgumentException], [System.NotSupportedException] {
         # Never throws, for the reason Write-ProgressLine gives.
         try { [Console]::Error.WriteLine("prune-merged: could not write the receipt to ${ReceiptPath}: $($_.Exception.Message)") } catch { $null = $_ }
-        Remove-Item -LiteralPath $ReceiptPath -Force -ErrorAction SilentlyContinue
+        if ($tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
 }
 

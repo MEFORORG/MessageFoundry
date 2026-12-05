@@ -296,8 +296,10 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
         $null = $p.Handle
         # In slices, so a Stop of this runspace (Ctrl+C, a host's Stop) is not held up until the child ends.
         while (-not $p.WaitForExit(250)) {
-            # The deadline first, then the echo: a console write can block (a QuickEdit selection holds it),
-            # and it must never delay the kill. Past the deadline the echo is left to the flush below.
+            # The deadline first, then the echo: a console write can block (a QuickEdit selection holds it).
+            # Checking first means no echo starts once the deadline has passed, but a write that started
+            # before the deadline and blocks can still hold the loop, and so the kill, past it. Past the
+            # deadline the echo is left to the flush below.
             if ([DateTime]::UtcNow -lt $deadline) { Show-ChildProgress $err $tail; continue }
             $killedAt = Get-Date
             try { $p.Kill($true) }

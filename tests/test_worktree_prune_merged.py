@@ -38,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import textwrap
@@ -4370,6 +4371,60 @@ def test_a_progress_write_that_throws_changes_neither_receipt_nor_exit_code(
     assert got["counts"] == expected["counts"]
     assert [r["path"] for r in got["reportOnly"]] == [r["path"] for r in expected["reportOnly"]]
     assert expected["reportOnly"], "anti-vacuity: the control listed nothing"
+
+
+def test_a_positional_repo_root_still_binds_as_repo_root(readonly_fx: Fixture) -> None:
+    """-ReceiptPath is declared last, so positional binding is origin/main's: the first positional
+    argument is -Name and the second -RepoRoot. Declared before -RepoRoot it took that position, and
+    `prune-merged.ps1 -Apply foo D:\\other` would have pruned the script's own checkout."""
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(SCRIPT),
+            "-SkipFetch",
+            "-SkipGh",
+            "-Json",
+            "-ConfigRoot",
+            str(readonly_fx.cfg),
+            "nomatch-xyz",
+            str(readonly_fx.primary),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    receipt = json.loads(proc.stdout)
+    assert Path(receipt["repoRoot"]) == readonly_fx.primary, receipt["repoRoot"]
+    assert receipt["namedMisses"] == ["nomatch-xyz"], receipt["namedMisses"]
+
+
+def test_a_failed_receipt_write_leaves_the_file_at_the_path_untouched(
+    fx: Fixture, sleeper: int
+) -> None:
+    """The receipt goes to a temp file and is renamed onto the path; a failure removes only that temp
+    file. A read-only file standing at the path refuses the rename, and must survive as it was: the
+    old cleanup ran Remove-Item -Force on the caller's path and deleted it."""
+    live_record(fx, sleeper, fx.primary)
+    folder = fx.root / "receipts"
+    folder.mkdir()
+    existing = folder / "receipt.json"
+    existing.write_text("not ours", encoding="utf-8")
+    os.chmod(existing, stat.S_IREAD)
+    try:
+        proc = _run_raw(fx, "-ReceiptPath", str(existing), as_json=False)
+        assert "could not write the receipt" in proc.stderr, proc.stderr
+        assert existing.read_text(encoding="utf-8") == "not ours"
+        assert sorted(p.name for p in folder.iterdir()) == ["receipt.json"], list(folder.iterdir())
+    finally:
+        os.chmod(existing, stat.S_IREAD | stat.S_IWRITE)
+    # Control: a writable path takes the receipt, and leaves no temp file beside it.
+    proc = _run_raw(fx, "-ReceiptPath", str(existing), as_json=False)
+    assert json.loads(existing.read_text(encoding="utf-8-sig"))["exitCode"] == proc.returncode
+    assert sorted(p.name for p in folder.iterdir()) == ["receipt.json"], list(folder.iterdir())
 
 
 def test_a_receipt_that_cannot_be_built_keeps_the_exit_code() -> None:
