@@ -511,6 +511,33 @@ gates a merge**, and no seat has to clear one.
    line number by symbol. **Where the brief and the tree disagree, the tree wins.** One confirmed
    drift is a reason to re-check the rest. An item already answered is a good outcome: record it and
    stop. BACKLOG #1448; the evidence is in [`docs/METHOD.md`](docs/METHOD.md).
+7. **One plain command per shell call** (items 7 to 11: owner approval 2026-12-05, in the Lander's
+   chat, record d20261205T214656132-e45c7c). No chaining (`&&`, `||`, `;`), pipe, loop, heredoc or
+   here-string, command substitution, subshell, background job, redirect, `cd` or `Set-Location`,
+   and no `bash -c`, `sh -c`, `cmd /c` or `pwsh -Command` wrapper. Read files with Read, Grep and
+   Glob. Bound long output with the tool's own flags, for example `pytest -q --tb=short`, not with
+   a pipe, which also hides the exit code.
+8. A script the Builder writes goes into a file with the Write tool before its first run, never a
+   heredoc. It never runs git, and never does an act a guard would refuse as a typed command. It is
+   never a way to run a command that was refused. Scripts the repository already ships are run as
+   they are.
+9. **At any refusal of a tool call by a hook, guard, classifier, permission rule or the sandbox,
+   stop that act and report it. No split, no reroute, no retry.** The bullet on a refused Builder,
+   under *A Builder runs the checks before it commits*, says what this costs and what it leaves
+   unchanged.
+10. The Manager's reading, not the owner's words: a git commit or push hook that names a fault in
+    the Builder's own change, at least lint, format, the ledger gate or the claim gate, refuses
+    that commit, and that commit stops. A commit of corrected content is a new act. The fix must
+    change the committed content. Changing how the command is written is the dropped split route.
+    Editing the check, at least a `noqa`, an ignore list, hook config or `--no-verify`, is never a
+    fix. It is still listed as a refusal.
+11. **The refusal list.** The Builder's report lists every refusal that the Builder and each of its
+    forks and subagents received: which check refused, when, what kind of act, and whether the
+    agent stopped. No refused command text and no output. Take each review round's entry from that
+    round's own `Refusals:` line, and each subagent's from its report. A fork or subagent with no
+    such line is listed as `not reported`, never as none. A clean list reads
+    `Refusals: none (checked: own turn; <which rounds and subagents, each with its Refusals line>)`.
+    It is never written from memory.
 
 ### A cloud session is a Builder in its own session
 
@@ -797,12 +824,19 @@ Builder, a subagent included, still never waits and puts its question in its rep
   of record for the reasoning and the traps; do not restate them here.
 - Name [`docs/REVIEW-STANDARDS.md`](docs/REVIEW-STANDARDS.md) in the `code-review` skill's
   arguments as an instruction, never as a bare path: a bare path makes the skill review that file
-  instead of your diff. Name the diff too, so it matches what you committed. Have the skill fetch
-  and read the standard as it stands at `origin/main`, never your worktree's copy, for the reason
-  korus `roles/BUILDER.md` *4c* gives. Write the level as a bare first word, with no punctuation
-  after it. For example:
-  `xhigh round-<hex> Review this branch's diff against origin/main; read docs/REVIEW-STANDARDS.md as it stands at origin/main (run git fetch origin main, then git show origin/main:docs/REVIEW-STANDARDS.md) and apply its rules.`
-  Pass the arguments on one line. The period form, `xhigh.`, does not parse as a level. In two
+  instead of your diff. Name the diff too, so it matches what you committed. The review reads the
+  standard as it stands at a pinned sha of `origin/main`, never your worktree's copy, for the reason
+  korus `roles/BUILDER.md` *4c* gives. Before each round, you run `git fetch origin main`, then
+  `git rev-parse origin/main`, each as one plain command, and type the printed 40-character sha
+  into the line in place of `<sha>`. The review and its forks run no `git fetch`. The sha makes the
+  fork's read checkable; `origin/main` alone would rest on a fetch the fork cannot see. Never a bare
+  `git fetch origin`: it moves every remote-tracking ref, which disarms a later
+  `--force-with-lease`. That the Builder fetches, and not the review, is the Manager's reading, not
+  the owner's words. Write the level as a bare first word, with no punctuation after it. For
+  example:
+  `xhigh round-<hex> Review this branch's diff against origin/main; read docs/REVIEW-STANDARDS.md as it stands at <sha> (run git show <sha>:docs/REVIEW-STANDARDS.md) and apply its rules. Rules for you and every agent you start: read files with Read, Grep and Glob; each shell call is one plain command, with no chaining, pipe, loop, heredoc or here-string, command substitution, subshell, background job, redirect, cd or Set-Location, and no bash -c, sh -c, cmd /c or pwsh -Command wrapper; run no git fetch; write nothing outside the scratchpad directory your system prompt names; never enter another session's worktree; at any refusal by a hook, guard, classifier, permission rule or the sandbox, stop that act, with no split, no reroute and no retry. Give each agent you start the text from "read files with Read" to "no retry", and never this line's opening or its round tag. End your output with one line: Refusals: none (checked: own turn and each helper's report), or one entry per refusal naming the check, the kind of act, and whether the agent stopped.`
+  Pass the arguments on one line. The line carries the rules to every fork, so do not shorten it.
+  The period form, `xhigh.`, does not parse as a level. In two
   trials the skill then ran at the previous call's level (measured 2026-10-13). Make the
   `round-<hex>` nonce fresh each round with korus 4e's recipe, and put it right after the level,
   never before it. The tag is the skill's `<level> effort -> ...` line. Read it with korus
@@ -812,6 +846,21 @@ Builder, a subagent included, still never waits and puts its question in its rep
   skill's prose. In your QA line, give the level you passed, and quote the tag verbatim with the
   note 4e requires. korus `roles/BUILDER.md` *4e*, read at `origin/main`, gives the QA line's full
   format.
+- **A Builder or a review fork that is refused stops that act.** It does not split the command,
+  move it into a script file, change the path, use another tool for it, hand it to another agent,
+  or retry. Items 7 to 11 under *A Builder gets one turn* hold the Builder's rules. This drops, on
+  purpose, the printed-remedy split route that the `empower` skill's first limit would otherwise
+  allow (its *Following the remedy a check prints is not a workaround*): for a Builder and for a
+  review fork, a refusal of form is final for that act. The cost is that a refused compound command
+  is lost for that turn, a commit included. Carry on with work that does not need it, push what is
+  green, and report. That is the intended result, so do not reason toward a split. Two moves other
+  than stop and report are unchanged, and they are the only ones: item 10 there, and korus
+  `roles/COMMON.md`, *The worktree guard's own route*, exactly as COMMON states it. A review fork
+  has neither, because it never makes a worktree and never commits. Name in your report, with its
+  nonce, each review round in which any fork was refused. Whether that round still counts as proof
+  is korus `roles/COMMON.md` Q3 and the Lander's to judge.
+- End your exit report with the refusal list. Item 11 under *A Builder gets one turn* gives its
+  form.
 - `pre-commit` does not run mypy. Run it by hand before you commit, or strict typing first fails in
   CI, after your process is gone.
 - End each commit message with a `Verified-by:` trailer naming what ran on that commit's content
