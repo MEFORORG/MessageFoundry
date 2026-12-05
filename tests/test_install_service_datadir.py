@@ -887,11 +887,13 @@ _FSUTIL_ID_STUB = (
 )
 
 
-def _identity_problem(tmp_path: Path, host: str, second_id: str) -> tuple[str, str, str]:
+def _identity_problem(
+    tmp_path: Path, host: str, second_id: str, store_id: str = "0x00a1"
+) -> tuple[str, str, str]:
     """The refusal for a stubbed file store.db in the data directory whose second name, outside
     it, the real Get-FileLinkName reads from a stubbed fsutil. Both names are real files, as a
-    name on a substituted drive is; the stubbed fsutil gives store.db the ID 0x00a1 and the second
-    name $second_id, or no ID when $second_id is empty."""
+    name on a substituted drive is; the stubbed fsutil gives store.db the ID $store_id and the
+    second name $second_id, each no ID when it is empty."""
     data = tmp_path / "MessageFoundry"
     data.mkdir()
     store = data / "store.db"
@@ -899,9 +901,8 @@ def _identity_problem(tmp_path: Path, host: str, second_id: str) -> tuple[str, s
     (tmp_path / "elsewhere").mkdir()
     second = tmp_path / "elsewhere" / "program.dat"
     second.write_bytes(b"")
-    ids = f"@{{ {_psq(str(store))} = '0x00a1'" + (
-        f"; {_psq(str(second))} = {_psq(second_id)} }}" if second_id else " }"
-    )
+    pairs = [(store, store_id), (second, second_id)]
+    ids = "@{ " + "; ".join(f"{_psq(str(p))} = {_psq(i)}" for p, i in pairs if i) + " }"
     body = (
         f"  $data = {_psq(str(data))}\n"
         + f"  $lines = {_fsutil_lines([str(store), str(second)])}\n"
@@ -934,6 +935,24 @@ def test_a_listed_name_that_opens_another_file_gets_no_command(
     assert "does not open the same file as the item found" in got, got
     assert f"'{second}'" in got, got
     assert "substituted or remapped drive" in got and "real volume" in got, got
+    for token in _REMEDY_TOKENS:
+        assert token not in got, (token, got)
+    assert not [line for line in got.splitlines() if line.startswith("    ")], got
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+@pytest.mark.parametrize("second_id", ["0x00a1", ""], ids=["second-reads", "second-unread"])
+def test_an_unreadable_id_of_the_found_file_gets_its_own_refusal(
+    tmp_path: Path, host: str, second_id: str
+) -> None:
+    """When the found file's own ID cannot be read, no listed name can be shown to open it, and a
+    substituted drive is not the cause: the refusal says the file's identity could not be read,
+    names why that happens, and prints no command."""
+    got, _store, _second = _identity_problem(tmp_path, host, second_id, store_id="")
+    assert "its file ID could not be read" in got, got
+    assert "does not answer it" in got, got
+    assert "substituted" not in got and "remapped" not in got, got
+    assert "does not open the same file" not in got, got
     for token in _REMEDY_TOKENS:
         assert token not in got, (token, got)
     assert not [line for line in got.splitlines() if line.startswith("    ")], got

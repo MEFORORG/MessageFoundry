@@ -1039,9 +1039,15 @@ function Get-DataDirProblem {
           above it: the lockdown would land wherever it points.
         - Below an existing $Path: a junction, a link or a mounted folder, which the lockdown
           neither changes nor enters, so what it points at keeps its own access; a file with a
-          name outside $Path (hard link), whose access list every name shares, which names every
-          name it has (Get-FileLinkName) for the operator to choose from; and a file whose name
-          count cannot be read (Get-FileLinkState). The walk does not enter a link.
+          name outside $Path (hard link), whose access list every name shares, which lists every
+          name it has (Get-FileLinkName) as a removal line for the operator to choose from only
+          when every listed name opens the file found (Get-FileIdentity), and otherwise prints no
+          command: a listed name that does not open the found file, or cannot be shown to, is
+          blamed on a substituted or remapped drive, with -DataDir spelled on the real volume as
+          the remedy; the found file's own file ID unreadable, when it or a folder above it is a
+          junction, a link or a mounted volume or the ID query fails, has the remedy of removing
+          the unwanted name with a tool, on its real path; and a file whose name count cannot be
+          read (Get-FileLinkState). The walk does not enter a link.
 
       NOT CAUGHT: at least the spellings ConvertTo-ComparablePath keeps apart, such as a
       substituted or mapped drive, a UNC path to this machine and a junction spelling of the
@@ -1233,8 +1239,16 @@ function Get-DataDirProblem {
                         # a printed Remove-Item would then delete. A command is printed only when
                         # every name opens the file the walk reached.
                         $found = Get-FileIdentity -Path $child.FullName
-                        $other = @($names | Where-Object {
-                                -not $found -or (Get-FileIdentity -Path $_) -ne $found })
+                        if (-not $found) {
+                            return ("$named has a name outside the data directory (a hard link), and " +
+                                "its file ID could not be read, so its listed names cannot be shown to " +
+                                "open this same file. No command is given, because one could act on " +
+                                "another file. A file ID cannot be read when the item, or a folder above " +
+                                "it, is a junction, a link or a mounted volume, or when the ID query " +
+                                "fails, for example on a volume that does not answer it. Remove the name " +
+                                "that was not made on purpose with a tool, on its real path, and re-run")
+                        }
+                        $other = @($names | Where-Object { (Get-FileIdentity -Path $_) -ne $found })
                         if ($other) {
                             return ("$named has a name outside the data directory (a hard link), and " +
                                 "its listed name '$($other[0])' does not open the same file as the item " +

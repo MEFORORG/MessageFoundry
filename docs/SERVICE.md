@@ -225,8 +225,14 @@ the users folder or the checkout the installer runs from, a path that is, is ins
 outside `-Config`, a path
 that is a junction, a link or a mounted volume or has one above it, and, inside an existing
 directory, a junction or link, any other reparse point, a file with a name outside the data
-directory (a hard link), whose remedy names every name of the file, for you to remove the one that
-was not made on purpose, or a file whose name count it cannot read, or a file or folder inside
+directory (a hard link), whose remedy lists every name of the file as a removal line, for you to
+remove the one that was not made on purpose, only when every listed name opens the file found;
+otherwise it prints no command. A listed name that does not open the file found, or cannot be shown
+to, is blamed on a substituted or remapped drive: re-run with `-DataDir` spelled on the real volume.
+When the found file's own file ID cannot be read, because it or a folder above it is a junction, a
+link or a mounted volume, or because the ID query fails, for example on a volume that does not
+answer it, remove the name that was not made on purpose with a tool, on its real path, and re-run.
+It also refuses a file whose name count it cannot read, or a file or folder inside
 the data directory whose name ends in a dot or a space, or a hard-linked file any of whose names
 has a part of its path, not only the last, ending in a dot or a space. For these two it prints no
 command: Windows tools drop a trailing dot or space from each part, so a command could
