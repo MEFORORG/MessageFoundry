@@ -137,6 +137,11 @@ _DRAIN_CANCEL_GRACE_SECONDS = 0.05
 _ROLLUP_KEY_PREFIX = f"ad_reconcile_aborted:{UNREACHED_ROLLUP_SOURCE}:"
 _ROLLUP_KEYS_KEPT = 1024
 
+# BACKLOG #4792: how many recently closed keys NotifierAlertSink remembers, so a suspend written
+# while its row closed can be dropped. A separate bound from the rollup cache above, though the
+# same size: each operator resolve of a rollup key is a new key here too.
+_CLOSED_KEYS_KEPT = 1024
+
 
 class _AlertStateStore(Protocol):
     """The narrow alert-state slice (ADR 0044, #56) the sink uses — a structural subset of the store's
@@ -1429,9 +1434,11 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         # mute the next incident. _resolve_seq counts this sink's landed resolves and operator
         # resolves (forget); _resolved_at holds, per key, the count at its latest one. A suspend
         # taken against an earlier count (suspend_token) is dropped (suspend, prime_suspensions).
-        # Only the last _ROLLUP_KEYS_KEPT closed keys are held, so operator resolves of rollup keys
-        # cannot grow it without bound. An evicted key reads as closed at _closed_floor, which can
-        # only drop a suspend, the safe direction.
+        # Only the last _CLOSED_KEYS_KEPT closed keys are held, so operator resolves of rollup keys
+        # cannot grow it without bound. Any key not held, evicted or never closed, reads as closed
+        # at _closed_floor, the count at the newest eviction; that can only drop a suspend, the safe
+        # direction. Only closes this sink sees count: a close another node or engine shard makes,
+        # or one written straight to the store, is not seen, and its suspend still stands.
         self._resolve_seq = 0
         self._resolved_at: OrderedDict[str, int] = OrderedDict()
         self._closed_floor = 0
@@ -2198,14 +2205,15 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         return self._resolve_seq
 
     def _closed_since(self, key: str, token: int) -> bool:
-        """Whether this sink saw ``key``'s row close after ``token`` was read."""
+        """Whether this sink saw ``key``'s row close after ``token`` was read, or can no longer
+        tell: a key it does not hold reads as closed at ``_closed_floor``."""
         return self._resolved_at.get(key, self._closed_floor) > token
 
     def _mark_closed(self, key: str) -> None:
         self._resolve_seq += 1
         self._resolved_at[key] = self._resolve_seq
         self._resolved_at.move_to_end(key)
-        while len(self._resolved_at) > _ROLLUP_KEYS_KEPT:
+        while len(self._resolved_at) > _CLOSED_KEYS_KEPT:
             _, self._closed_floor = self._resolved_at.popitem(last=False)
 
     def suspend(
@@ -2221,11 +2229,17 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         ``since`` is a :meth:`suspend_token` read before the durable write. When this sink saw the
         key's row close after that read, by a landed auto-resolve or an operator resolve, the suspend
         muted a row that is gone, so it is dropped: kept, it would mute the next incident until its
-        window ends (BACKLOG #4792)."""
+        window ends (BACKLOG #4792). The check is per key, not per row, so it errs toward dropping:
+        at least a key that more than :data:`_CLOSED_KEYS_KEPT` other closes pushed out of the
+        record, and an operator resolve of an earlier row that this sink learns of only after the
+        token was read, drop a suspend whose own row is still open. The durable suspend stands, and
+        a restart primes it again. A close this sink does not see is not caught (``__init__``)."""
         key = f"{event_type}:{connection}"
         if since is not None and self._closed_since(key, since):
             log.info(
-                "alert suspend for %s dropped: its alert closed while the suspend was written", key
+                "alert suspend for %s not applied in memory: a close of its key may have landed "
+                "while the suspend was written",
+                key,
             )
             return
         self._suspended[key] = until
@@ -2299,9 +2313,10 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         The clear is provisional until the durable resolve lands: a stop emitted before the write
         lands must already see it to page. If the write fails, or never runs, the row stays open,
         so the cooldowns, count and suspend entry go back (:meth:`_resolve_settled`). A stop
-        emitted in between counts from 1, so it pages at the base tier and its upsert carries tier
-        0; the store keeps an open row's highest tier (``escalation_tier`` is MAX'd), so a failed
-        resolve never lowers it, and the restored count escalates the stop after (BACKLOG #4792)."""
+        emitted in between counts from 1, so it pages at the tier a count of 1 reaches, the base
+        tier unless a rule escalates at ``after_count = 1``, and its upsert carries that tier; the
+        store keeps an open row's highest tier (``escalation_tier`` is MAX'd), so a failed resolve
+        never lowers it, and the restored count escalates the stop after (BACKLOG #4792)."""
         if self._store is None:
             return
         key = f"connection_stopped:{name}"

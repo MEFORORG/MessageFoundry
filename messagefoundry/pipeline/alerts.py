@@ -1244,8 +1244,8 @@ class AlertSink(Protocol):
 
 
 class LoggingAlertSink:
-    """Default :class:`AlertSink`: log each event it implements, most at ``WARNING``; at least some
-    clears log at ``DEBUG``, a few conditions at ``ERROR``, and an inverse such as
+    """Default :class:`AlertSink`: log each event it implements, most at ``WARNING``. Others log at
+    at least ``DEBUG``, ``INFO``, ``ERROR`` and ``CRITICAL``, and an inverse such as
     ``connection_started`` is a no-op (BACKLOG #8194 item 3). No message-body field, but not
     PHI-free: an event's free-text detail or reason can go into the line (docs/PHI.md row 13)."""
 

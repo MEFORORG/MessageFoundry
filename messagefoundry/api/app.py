@@ -7840,8 +7840,9 @@ def create_app(
         await _require_alert_scope(engine, identity, alert_id)
         until = time.time() + body.minutes * 60.0
         # BACKLOG #4792: read before the write, so a row that closes while it is awaited is not muted
-        # in memory after it is gone.
-        since = _notifier_suspend_token(request)
+        # in memory after it is gone. One lookup: the token is only meaningful to the sink it came from.
+        notifier = getattr(request.app.state, "notifier", None)
+        since = None if notifier is None else notifier.suspend_token()
         info = await engine.store.suspend_alert_instance(
             alert_id,
             until=until,
@@ -7854,7 +7855,8 @@ def create_app(
         # Update the running notifier's in-memory suspend cache so the mute is honored immediately (the
         # durable suspended_until is the cross-restart record; the sink primes from it at startup). Best-
         # effort: absent in a JSON-only/no-transport deployment (the durable state still governs).
-        _notifier_suspend(request, info.event_type, info.connection, until=until, since=since)
+        if notifier is not None:
+            notifier.suspend(info.event_type, info.connection, until=until, since=since)
         return _alert_instance_info(info, identity)
 
     @app.post("/alerts/{alert_id}/resume", response_model=AlertInstanceInfo)
@@ -8005,20 +8007,6 @@ def create_app(
             recipient_count=len(recipients),
             detail=detail,
         )
-
-    def _notifier_suspend_token(request: Request) -> int | None:
-        notifier = getattr(request.app.state, "notifier", None)
-        return None if notifier is None else notifier.suspend_token()
-
-    def _notifier_suspend(
-        request: Request, event_type: str, connection: str, *, until: float, since: int | None
-    ) -> None:
-        # Reach the running NotifierAlertSink (wired into app.state by the serve lifespan) to update its
-        # in-memory suspend cache. None in a JSON-only/no-transport/test app — a no-op then (the durable
-        # store state governs; the sink primes from it at startup). Never raises into the route.
-        notifier = getattr(request.app.state, "notifier", None)
-        if notifier is not None:
-            notifier.suspend(event_type, connection, until=until, since=since)
 
     def _notifier_resume(request: Request, event_type: str, connection: str) -> None:
         notifier = getattr(request.app.state, "notifier", None)

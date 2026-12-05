@@ -1124,6 +1124,7 @@ async def test_a_suspend_written_while_an_operator_resolves_is_dropped() -> None
     sink.forget("connection_stopped", "IB")  # the operator resolve route
     sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
     assert key not in sink._suspended
+    await _settle(sink)
 
 
 async def test_a_suspend_read_after_the_close_or_for_another_key_is_kept() -> None:
@@ -1136,6 +1137,7 @@ async def test_a_suspend_read_after_the_close_or_for_another_key_is_kept() -> No
     since = sink.suspend_token()
     sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
     assert "connection_stopped:IB" in sink._suspended
+    await _settle(sink)
 
 
 def test_the_closed_key_record_is_bounded_and_an_evicted_key_reads_as_closed(
@@ -1143,7 +1145,7 @@ def test_the_closed_key_record_is_bounded_and_an_evicted_key_reads_as_closed(
 ) -> None:
     # Operator resolves of rollup keys make a new key each, so the record keeps only the last few;
     # a key it dropped still reads as closed after a token read before the drop, never as open.
-    monkeypatch.setattr("messagefoundry.pipeline.alert_sinks._ROLLUP_KEYS_KEPT", 2)
+    monkeypatch.setattr("messagefoundry.pipeline.alert_sinks._CLOSED_KEYS_KEPT", 2)
     sink = NotifierAlertSink([])
     since = sink.suspend_token()
     for name in ("A", "B", "C"):

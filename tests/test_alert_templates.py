@@ -206,7 +206,9 @@ def test_subject_strips_newlines_header_injection(monkeypatch: pytest.MonkeyPatc
     assert "Bcc: evil@x" in cap["subject"]  # collapsed onto the one line, not a separate header
 
 
-@pytest.mark.parametrize("brk", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", " ", " "])
+@pytest.mark.parametrize(
+    "brk", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+)
 def test_subject_collapses_every_line_boundary(monkeypatch: pytest.MonkeyPatch, brk: str) -> None:
     # BACKLOG #6383: every character str.splitlines() breaks on, not only CR and LF, as the fixed
     # subject (_subject) already does. Each is a line boundary to some reader of the header.
