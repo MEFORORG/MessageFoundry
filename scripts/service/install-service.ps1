@@ -148,6 +148,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Every native call below is followed by its own $LASTEXITCODE check, which says what the exit
+# means: a warning, a rollback such as Disable-RefusedService, or a throw naming the step. On
+# PowerShell 7.4 and later a caller's session with this preference set to $true would turn a
+# non-zero exit into an error, which "Stop" makes a throw before that check runs. The script
+# inherits the caller's value unless it sets its own (BACKLOG #7215).
+$PSNativeCommandUseErrorActionPreference = $false
 
 # Pinned NSSM release, auto-downloaded if not already present (so end users need no manual setup).
 # $NssmSha256 is the hash of the ARCHIVE, so it can check a download and nothing else. The hash of the
