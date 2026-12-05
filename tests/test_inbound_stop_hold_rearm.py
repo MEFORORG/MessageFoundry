@@ -27,6 +27,7 @@ from tests.test_log_write_guard import (  # noqa: F401
     CLAIM_MODES,
     INBOUND,
     RAW,
+    _e2e_runner,
     _until,
     _until_outbound_row,
     store,
@@ -83,6 +84,68 @@ async def test_an_operator_door_re_arms_an_inbound_a_router_stop_halted(
         await runner.stop()
 
 
+@pytest.mark.parametrize("door", ["start", "restart"])
+async def test_a_pooled_door_keeps_a_lane_holding_unlanded_rows_and_its_hold(
+    store: MessageStore,  # noqa: F811
+    tmp_path: Path,
+    door: str,
+) -> None:
+    """A STOPPED lane whose claimed rows never went back to the queue is kept STOPPED, as the log
+    halt's lift keeps it: a re-arm would claim past them. The hold stays with it. The control is
+    the unlanded=False lane, which the same door re-arms."""
+    for unlanded in (True, False):
+        sub = tmp_path / f"unlanded-{unlanded}"
+        outdir, logdir = sub / "out", sub / "logs"
+        outdir.mkdir(parents=True)
+        logdir.mkdir()
+        runner = _e2e_runner(store, outdir, logdir, "pooled")
+        await runner.start()
+        try:
+            dispatcher = runner._dispatchers[Stage.ROUTED]
+            st = dispatcher._states[INBOUND]
+            dispatcher._to_stopped(INBOUND, st, "poison")
+            st.unlanded = unlanded
+            runner._hold_for_operator(INBOUND, "inbound", Stage.ROUTED)
+            assert dispatcher.stopped(INBOUND)  # the control: the lane really was STOPPED
+
+            if door == "start":
+                await runner.start_inbound(INBOUND, operator=True)
+            else:
+                await runner.restart_inbound(INBOUND, operator=True)
+
+            assert dispatcher.stopped(INBOUND) is unlanded
+            assert (("inbound", INBOUND) in runner._stop_held) is unlanded
+        finally:
+            await runner.stop()
+
+
+async def test_a_pooled_start_keeps_the_hold_a_mid_episode_sibling_stop_recorded(
+    store: MessageStore,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """The ROUTED lane is STOPPED and is re-armed; the INGRESS STOP has recorded its hold but its
+    lane has not reached STOPPED yet. The shared hold stays, so that STOP still outranks the
+    calendar once its lane gets there."""
+    outdir, logdir = tmp_path / "out", tmp_path / "logs"
+    outdir.mkdir()
+    logdir.mkdir()
+    runner = _e2e_runner(store, outdir, logdir, "pooled")
+    await runner.start()
+    try:
+        routed = runner._dispatchers[Stage.ROUTED]
+        routed._to_stopped(INBOUND, routed._states[INBOUND], "poison")
+        runner._hold_for_operator(INBOUND, "inbound", Stage.ROUTED)
+        runner._hold_for_operator(INBOUND, "inbound", Stage.INGRESS)  # its lane is still live
+        assert not runner._dispatchers[Stage.INGRESS].stopped(INBOUND)
+
+        await runner.start_inbound(INBOUND, operator=True)
+
+        assert not routed.stopped(INBOUND)  # the STOPPED sibling was re-armed
+        assert ("inbound", INBOUND) in runner._stop_held
+    finally:
+        await runner.stop()
+
+
 @pytest.mark.parametrize("claim_mode", CLAIM_MODES)
 async def test_a_start_of_a_listening_inbound_with_no_stop_changes_nothing(
     store: MessageStore,  # noqa: F811
@@ -106,9 +169,22 @@ async def test_a_start_of_a_listening_inbound_with_no_stop_changes_nothing(
     try:
         source = runner._sources[INBOUND]
         workers = dict(runner._router_workers)
+        transforms = dict(runner._transform_workers)
+        phases = {
+            stage: d._states[INBOUND].phase
+            for stage, d in runner._dispatchers.items()
+            if INBOUND in d._states
+        }
         await runner.start_inbound(INBOUND, operator=True)
         assert runner._sources[INBOUND] is source
         assert dict(runner._router_workers) == workers
+        assert dict(runner._transform_workers) == transforms
+        if claim_mode == "pooled":
+            assert phases  # the control: the pooled half has lanes to compare
+            assert not any(runner._dispatchers[s].stopped(INBOUND) for s in phases)
+        else:
+            assert workers  # the control: the per_lane half has workers to compare
+        assert ("inbound", INBOUND) not in runner._stop_held
         message_id = await store.enqueue_ingress(channel_id=INBOUND, raw=RAW)
         assert await _until_outbound_row(store, message_id)
     finally:

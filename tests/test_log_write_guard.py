@@ -5082,7 +5082,8 @@ async def test_with_no_halt_an_operator_restart_re_arms_a_pooled_stopped_lane_an
     # internal lane and releases its hold, as the per_lane restart respawns the worker. This test
     # used to pin the opposite, measured before and after the claim gate: `_ensure_inbound_workers`
     # was a no-op under pooled, which vault BACKLOG #8214 item 9 names as #5700's defect on
-    # inbounds. The kept-STOPPED case under a halt is the test above.
+    # inbounds. The lanes a restart keeps STOPPED (one holding unlanded rows, and a sibling whose
+    # STOP is mid-episode) are pinned in tests/test_inbound_stop_hold_rearm.py.
     outdir, logdir = tmp_path / "out", tmp_path / "logs"
     outdir.mkdir()
     logdir.mkdir()

@@ -6789,14 +6789,15 @@ class RegistryRunner:
         lane read PROCESSING for about 100 ms after the record, measured), so a scheduler tick in that
         gap would have read the hold as stale and dropped it.
 
-        So the record is cleared at the few primitives that actually re-arm a halted lane, not at the
+        So the record is cleared at primitives that actually re-arm a halted lane, not at the
         doors that call them (a door list is a completeness claim nobody can check, and a door can
-        fail part way, as a reload that rolls back does): a fresh per_lane worker
-        (:meth:`_spawn_worker`, :meth:`_ensure_inbound_workers`), a pooled broadcast that re-arms a
-        lane it found STOPPED (:meth:`_broadcast_to`, sent by more than an operator: see
+        fail part way, as a reload that rolls back does). They include at least a fresh per_lane
+        worker (:meth:`_spawn_worker`, :meth:`_ensure_inbound_workers`), a pooled broadcast that
+        re-arms a lane it found STOPPED (:meth:`_broadcast_to`, sent by more than an operator: see
         :meth:`outbound_stop_held`; during a log halt it keeps an inbound record a sibling stage
         still needs), a pooled resume of a PAUSED or STOPPED lane
-        (:meth:`_resume_pooled_lane`), and a full teardown. An operator start that re-arms nothing,
+        (:meth:`_resume_pooled_lane`), the pooled inbound re-arm a start makes
+        (:meth:`_rearm_stopped_inbound_lanes`, vault BACKLOG #8214 item 9), and a full teardown. An operator start that re-arms nothing,
         such as ``start_outbound`` on a pooled lane still finishing the episode its STOP ends,
         leaves the hold in place."""
         key = (kind, name)
@@ -7288,7 +7289,9 @@ class RegistryRunner:
         restart that rebinds its listener did before the halt became a claim gate, when the halt
         paused them and this resumed them (BACKLOG #5704), except a pooled lane kept STOPPED
         because it holds claimed rows whose return to the queue never landed. Sync and await-free. A restart of an
-        inbound the halt never gated does not come here, and under pooled re-arms no STOP.
+        inbound the halt never gated does not come here; under pooled its start re-arms a STOPPED
+        lane through :meth:`_rearm_stopped_inbound_lanes`, which keeps the same lanes this keeps
+        (vault BACKLOG #8214 item 9).
 
         Under pooled each lane the pre-claim gate parked is released
         (:meth:`StageDispatcher.release_gated`), and then each internal lane is resumed with
@@ -7939,8 +7942,8 @@ class RegistryRunner:
                 # failed to bind OR was DR-filtered, so any crash-recovered ingress/routed backlog still
                 # drains (the source just isn't listening). They drain ingress→routed→outbound,
                 # independent of listen state (AC-3: a filtered inbound still drains its backlog). ADR
-                # 0066: no-op under pooled (the gate is inside _ensure_inbound_workers) — the pooled
-                # StageDispatchers replace them below.
+                # 0066: spawns nothing under pooled (the gate is inside _ensure_inbound_workers) — the
+                # pooled StageDispatchers replace them below.
                 for name in self.registry.inbound:
                     self._ensure_inbound_workers(name)
                 if self._dr_passive:
@@ -9210,19 +9213,31 @@ class RegistryRunner:
     def _rearm_stopped_inbound_lanes(self, name: str) -> None:
         """The pooled twin of the per_lane respawn in :meth:`_ensure_inbound_workers` (vault BACKLOG
         #8214 item 9): re-arm each of inbound ``name``'s internal lanes that a STOP left STOPPED,
-        and release the inbound's hold once no lane still needs it, as :meth:`_broadcast_to` does.
+        and release the inbound's hold once no lane still needs it.
 
-        Only a STOPPED lane is touched. A lane still CLAIMING or PROCESSING is left, because a STOP
-        site records its hold before its lane reaches STOPPED, so that hold is live; so is a PAUSED
-        one. A lane the #122 log halt keeps STOPPED (:meth:`_log_halt_keeps_stopped`) is left too,
-        and then the hold stays for it."""
-        rearmed = False
+        Only a STOPPED lane is touched; a PAUSED one is left. Two STOPPED lanes are kept, as
+        :meth:`_lift_log_halt` keeps them: one the #122 log halt keeps STOPPED
+        (:meth:`_log_halt_keeps_stopped`), and one still holding claimed rows whose return to the
+        queue never landed (:meth:`StageDispatcher.stopped_holding_rows`), which a re-arm would
+        claim past. Only a notify_work broadcast re-arms that one.
+
+        The ``("inbound", name)`` hold is shared by the internal stages, so it is released only
+        when every stage it recorded (:attr:`_stop_held_stages`; ``None`` is a hold recorded with
+        no stage) was re-armed here and nothing was kept. A stage whose STOP is still mid-episode
+        has recorded its hold before its lane reaches STOPPED, so that hold stays live."""
+        rearmed: set[Stage] = set()
+        kept = False
         for stage in _INTERNAL_STAGES:
             d = self._dispatchers.get(stage)
-            if d is None or not d.stopped(name) or self._log_halt_keeps_stopped(stage, name):
+            if d is None or not d.stopped(name):
                 continue
-            rearmed = d.resume_lane(name) or rearmed
-        if rearmed and not any(self._log_halt_keeps_stopped(s, name) for s in _INTERNAL_STAGES):
+            if self._log_halt_keeps_stopped(stage, name) or d.stopped_holding_rows(name):
+                kept = True
+                continue
+            if d.resume_lane(name):
+                rearmed.add(stage)
+        recorded = self._stop_held_stages.get(name, set())
+        if rearmed and not kept and all(s is None or s in rearmed for s in recorded):
             self._release_operator_hold(name, "inbound")
 
     def _spawn_inbound_worker(self, kind: str, name: str) -> None:
@@ -10800,7 +10815,7 @@ class RegistryRunner:
                 # :1994); the residual ingress/routed rows then SIT until a later reload RE-ADDS the
                 # inbound, which re-arms the worker here and its claim-first loop drains the backlog.
                 # (B12/ADR 0061: the lane's wake Event is kept across this remove→re-add, reused by name.)
-                # ADR 0066 pooled: no per-lane workers to re-arm (_ensure_inbound_workers is a no-op).
+                # ADR 0066 pooled: no per-lane workers to re-arm (_ensure_inbound_workers spawns none).
                 # Instead lazily add a RESPONSE dispatcher if the new graph introduced a loopback, and
                 # nudge every dispatcher; residual/new lanes the nudge misses are covered by the sweep.
                 if self._claim_mode == "pooled":
@@ -12201,7 +12216,8 @@ class RegistryRunner:
     def _lane_may_deliver(self, name: str) -> bool:
         """The two conditions :meth:`_delivery_worker`'s loop-top gates refuse a claim on (the #122
         halt and the pause), as one predicate for its per-item re-check (#2771), the pooled seam's
-        gates around its pacing wait (#5709) and the batch body's (#5706). A new loop-top
+        gates around its pacing wait (#5709) and the batch body's (#5706), whose coalescing window
+        asks :meth:`_may_send` instead (vault BACKLOG #8214 item 2). A new loop-top
         gate belongs here as well, or a claimed batch keeps sending under it. The pause is
         :attr:`_outbound_paused`, which a schedule window or a DR park joins through the same
         outbound stop an operator's takes; nothing here reads either directly."""
@@ -13000,7 +13016,8 @@ class RegistryRunner:
         rows are held **or** ``cfg.max_wait_ms`` has elapsed since the head's ingest time **or** a graceful
         stop signals a flush (ADR 0082 decision #4) — whichever comes first — then frame + ``send`` **once**
         (an operator pause or the #122 halt also ends the window, and then every member is handed
-        back unsent rather than flushed; BACKLOG #5706)
+        back unsent rather than flushed, BACKLOG #5706; so does a lost lease, after which a demoted
+        node releases every member and stops the lane, vault BACKLOG #8214 item 2)
         + complete all N in one store transaction. Mirrors the single-row disposition ladder over the whole
         batch: on success ``mark_batch_done`` all N; a transient/transport failure ``mark_batch_failed`` all
         N (re-claimed as the identical prefix); a permanent reject ``dead_letter_batch`` all N (decision #1).
