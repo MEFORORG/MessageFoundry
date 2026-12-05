@@ -529,12 +529,14 @@ gates a merge**, and no seat has to clear one.
 10. The Manager's reading, not the owner's words: a git commit or push hook that names a fault in
     the Builder's own change, at least lint, format, the ledger gate or the claim gate, refuses
     that commit, and that commit stops. A commit of corrected content is a new act. The fix must
-    change the committed content. Changing how the command is written is the dropped split route.
+    change the committed content or the commit message. Changing how the command is written is the dropped split route.
     Editing the check, at least a `noqa`, an ignore list, hook config or `--no-verify`, is never a
     fix. The refused commit is still listed as a refusal.
 11. **The refusal list.** The Builder's report lists every refusal that the Builder and each of its
     forks and subagents received: which check refused, when, what kind of act, and whether the
-    agent stopped. No refused command text and no output. Take each review round's entry from that
+    agent stopped. Every fork, helper and subagent ends its report with a Refusals line (which
+    check, when, what kind of act, whether it stopped), or none. No refused command text and no
+    output. Take each review round's entry from that
     round's own `Refusals:` line, and each subagent's from its report. A fork or subagent with no
     such line is listed as `not reported`, never as none. A clean list reads
     `Refusals: none (checked: own turn; <which rounds and subagents, each with its Refusals line>)`.
@@ -835,7 +837,7 @@ Builder, a subagent included, still never waits and puts its question in its rep
   `--force-with-lease`. That the Builder fetches, and not the review, is the Manager's reading, not
   the owner's words. Write the level as a bare first word, with no punctuation after it. For
   example:
-  `xhigh round-<hex> Review this branch's diff against origin/main; read docs/REVIEW-STANDARDS.md as it stands at <sha> (run git show <sha>:docs/REVIEW-STANDARDS.md) and apply its rules. Rules for you and every agent you start: read files with Read, Grep and Glob; each shell call is one plain command, with no chaining, pipe, loop, heredoc or here-string, command substitution, subshell, background job, redirect, cd or Set-Location, and no bash -c, sh -c, cmd /c or pwsh -Command wrapper; run no git fetch; write nothing outside the scratchpad directory your system prompt names; never enter another session's worktree; at any refusal by a hook, guard, classifier, permission rule or the sandbox, stop that act, with no split, no reroute and no retry. Give each agent you start the text from "read files with Read" to "no retry", and never this line's opening or its round tag. End your output with one line: Refusals: none (checked: own turn and each helper's report), or one entry per refusal naming the check, the kind of act, and whether the agent stopped.`
+  `xhigh round-<hex> Review this branch's diff against origin/main; read docs/REVIEW-STANDARDS.md as it stands at <sha> (run git show <sha>:docs/REVIEW-STANDARDS.md) and apply its rules. Rules for you and every agent you start: read files with Read, Grep and Glob; each shell call is one plain command, with no chaining, pipe, loop, heredoc or here-string, command substitution, subshell, background job, redirect, cd or Set-Location, and no bash -c, sh -c, cmd /c or pwsh -Command wrapper; run no git fetch; write nothing outside the scratchpad directory your system prompt names; never enter another session's worktree; at any refusal by a hook, guard, classifier, permission rule or the sandbox, stop that act, with no split, no reroute and no retry; end your report with one Refusals line: none (checked: own turn and each helper's report), or one entry per refusal naming the check, the time, the kind of act and whether the agent stopped, with a helper that gave no such line listed as not reported. Give each agent you start the text from "read files with Read" to "listed as not reported", and never this line's opening or its round tag.`
   Pass the arguments on one line. The line carries the rules to every fork, so do not shorten it.
   The period form, `xhigh.`, does not parse as a level. In two
   trials the skill then ran at the previous call's level (measured 2026-10-13). Make the
@@ -848,16 +850,18 @@ Builder, a subagent included, still never waits and puts its question in its rep
   note 4e requires. korus `roles/BUILDER.md` *4e*, read at `origin/main`, gives the QA line's full
   format.
 - **A Builder or a review fork that is refused stops that act.** It does not split the command,
-  move it into a script file, change the path, use another tool for it, hand it to another agent,
-  or retry. Items 7 to 11 under *A Builder gets one turn* hold the Builder's rules. This drops, on
-  purpose, the printed-remedy split route that the `empower` skill's first limit would otherwise
-  allow (its *Following the remedy a check prints is not a workaround*): for a Builder and for a
-  review fork, a refusal of form is final for that act. The cost is that a refused compound command
-  is lost for that turn, a commit included. Carry on with work that does not need it, push what is
-  green, and report. That is the intended result, so do not reason toward a split. Two moves other
-  than stop and report are unchanged, and they are the only ones: item 10 there, and korus
-  `roles/COMMON.md`, *The worktree guard's own route*, exactly as COMMON states it. A review fork
-  has neither, because it never makes a worktree and never commits. Name in your report, with its
+  move it into a script file, change the path, use another tool to run it, hand it to another
+  agent, or retry. Items 7 to 11 under *A Builder gets one turn* hold the Builder's rules. This
+  drops, on purpose, the printed-remedy split route that the `empower` skill's first limit would
+  otherwise allow (its *Following the remedy a check prints is not a workaround*): for a Builder
+  and for a review fork, a refusal of form is final for that act. That split route is the only
+  thing dropped. The cost is that a refused compound command is lost for that turn, a commit
+  included. Carry on with work that does not need it, push what is green, and report. That is the
+  intended result, so do not reason toward a split. Three moves other than stop and report are
+  unchanged: the read exception, which stays as the `empower` skill's *Reads after a form
+  refusal* states it; item 10 there; and korus `roles/COMMON.md`, *The worktree
+  guard's own route*, exactly as COMMON states it. A review fork has only the first, because it
+  never makes a worktree and never commits. Name in your report, with its
   nonce, each review round in which any fork was refused. Whether that round still counts as proof
   is korus `roles/COMMON.md` Q3 and the Lander's to judge.
 - End your exit report with the refusal list. Item 11 under *A Builder gets one turn* gives its

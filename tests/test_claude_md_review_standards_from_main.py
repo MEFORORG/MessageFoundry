@@ -6,7 +6,8 @@ A Builder copies that example into the code-review skill's arguments. Read from 
 standard is the branch's own copy, so a branch that edits REVIEW-STANDARDS.md would be reviewed
 against its own edit; korus roles/BUILDER.md 4c states the reason. The Builder fetches and pins the
 sha, so the review's read is checkable and the review itself runs no git fetch. The same line
-carries the stop-at-refusal rule to every review fork and asks for a closing ``Refusals:`` line.
+carries the stop-at-refusal rule to every review fork and helper, and has each end its report with
+a Refusals line, a silent helper being listed as not reported.
 
 This test pins the example line's form and the Builder-side fetch instruction in the bullet around
 it. It does not pin the rest of the line's wording, the list of forbidden shell forms included.
@@ -25,11 +26,16 @@ _READ_AT_SHA = (
     "(run git show <sha>:docs/REVIEW-STANDARDS.md) and apply its rules."
 )
 _NO_FETCH = "run no git fetch"
-_REFUSAL_CLAUSE = "stop that act, with no split, no reroute and no retry."
-_REFUSALS_LINE = "End your output with one line: Refusals: none"
-# What makes the rules reach every fork: who they bind, and the order to hand them on.
+_REFUSAL_CLAUSE = "stop that act, with no split, no reroute and no retry"
+_REFUSALS_LINE = "end your report with one Refusals line: none"
+# Silence from a helper is never recorded as none.
+_NOT_REPORTED = "with a helper that gave no such line listed as not reported"
+# What makes the rules reach every fork: who they bind, and the order to hand them on. The span
+# runs to the end of the reporting clause, so a helper is told to report and not only to stop.
 _BINDS_EVERY_AGENT = "Rules for you and every agent you start:"
-_HAND_ON = "Give each agent you start the text from"
+_HAND_ON = (
+    'Give each agent you start the text from "read files with Read" to "listed as not reported"'
+)
 
 # What the bullet around the example must tell the Builder to run, before each round.
 _BUILDER_FETCH = "run `git fetch origin main`, then `git rev-parse origin/main`"
@@ -41,9 +47,9 @@ _REVIEW_RUNS_NO_FETCH = "run no `git fetch`"
 # A line of the right form. The CLAUDE.md line is longer; these are the parts this test pins.
 _GOOD = (
     "xhigh round-<hex> Review this branch's diff against origin/main"
-    f"{_READ_AT_SHA} {_BINDS_EVERY_AGENT} {_NO_FETCH}; at any refusal, {_REFUSAL_CLAUSE} "
-    f'{_HAND_ON} "read files with Read" to "no retry". '
-    f"{_REFUSALS_LINE} (checked: own turn and each helper's report)."
+    f"{_READ_AT_SHA} {_BINDS_EVERY_AGENT} {_NO_FETCH}; at any refusal, {_REFUSAL_CLAUSE}; "
+    f"{_REFUSALS_LINE} (checked: own turn and each helper's report), or one entry per refusal, "
+    f"{_NOT_REPORTED}. {_HAND_ON}."
 )
 _GOOD_BULLET = (
     "- Name [`docs/REVIEW-STANDARDS.md`](docs/REVIEW-STANDARDS.md) as an instruction. Before each\n"
@@ -81,15 +87,21 @@ _BAN_AND_A_FETCH = f"{_GOOD} Then run git fetch origin main."
 _FETCH_UNSAID = _swap(_GOOD, f"{_NO_FETCH}; ", "")
 # Wrapped over two lines: the arguments are passed on one line.
 _WRAPPED = _swap(_GOOD, " Rules for you", "\n  Rules for you")
-_NO_REFUSAL_CLAUSE = _swap(_GOOD, _REFUSAL_CLAUSE, "report it.")
-_NO_REFUSALS_LINE = _swap(_GOOD, _REFUSALS_LINE, "End your output with a summary")
-# The rules bind the reviewer alone, or are never handed to the agents it starts.
+_NO_REFUSAL_CLAUSE = _swap(_GOOD, _REFUSAL_CLAUSE, "report it")
+_NO_REFUSALS_LINE = _swap(_GOOD, _REFUSALS_LINE, "end your report with a summary")
+# A silent helper may be read as none.
+_SILENCE_UNSAID = _swap(_GOOD, f", {_NOT_REPORTED}", "")
+# The rules bind the reviewer alone, are never handed to the agents it starts, or are handed on
+# only as far as the stop rule, so a helper is never told to report.
 _BINDS_REVIEWER_ONLY = _swap(_GOOD, _BINDS_EVERY_AGENT, "Rules for you:")
-_NEVER_HANDED_ON = _swap(_GOOD, _HAND_ON, "Keep to yourself the text from")
+_NEVER_HANDED_ON = _swap(_GOOD, "Give each agent you start", "Keep from each agent you start")
+_HANDED_ON_SHORT = _swap(_GOOD, 'to "listed as not reported"', 'to "no retry"')
 
 _WRONG_LINES = (
     _BINDS_REVIEWER_ONLY,
     _NEVER_HANDED_ON,
+    _HANDED_ON_SHORT,
+    _SILENCE_UNSAID,
     _WORKTREE_COPY,
     _MENTION_ONLY,
     _REVIEW_FETCHES,
@@ -120,6 +132,7 @@ def _line_is_sound(argument: str) -> bool:
         and _REFUSAL_CLAUSE in argument
         and _HAND_ON in argument
         and _REFUSALS_LINE in argument
+        and _NOT_REPORTED in argument
     )
 
 
