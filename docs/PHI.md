@@ -1793,7 +1793,16 @@ and `kex_groups_report`, which `GET /security/posture` returns as `kex_groups`.
   measures at a TLS 1.3 server minimum, and `X448`, measured once with `s_client` the same day. NIST
   SP 800-57 Part 1 rates a 2048-bit finite-field group at 112 bits of security strength. Do not
   describe the groups as pinned while `harden_kex_groups` returns `None`.
-- **On Python 3.15 the list is pinned.** Measured 2026-12-04 with the `openssl` 3.5.7 `s_server`
+- **The pin reaches only contexts built through a site that calls `harden_kex_groups`.** Read
+  2026-12-05 by searching for that call: at least the API/WebSocket listener, the MLLP server and
+  client contexts, both DICOM contexts, the remote-file FTPS context, the LDAPS and Vault contexts,
+  the SMTP context and the `verify` smoke check call it. At least these build a TLS context without
+  it, so on Python 3.15 they still carry the linked OpenSSL's default group list, with what the
+  bullet above says it accepts: the REST and SOAP connectors, the OIDC HTTP opener, the PostgreSQL
+  store, the syslog forwarder, and the HTTPS handlers from `build_asserted_https_handler` and
+  `build_anchored_https_handler`. `kex_groups_report` probes one context through
+  `harden_kex_groups`, so a `pinned` reading speaks for the first list only.
+- **On Python 3.15 the list is pinned on the contexts the bullet above names first.** Measured 2026-12-04 with the `openssl` 3.5.7 `s_server`
   and `s_client` carrying the exact string, since no interpreter here can pin it yet. As a server, it
   negotiates a hybrid group with any peer that offers one, even where the peer's key share is
   classical, at the cost of one HelloRetryRequest; inside a tuple, the bullet above says which group

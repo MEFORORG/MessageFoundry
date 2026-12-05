@@ -292,7 +292,9 @@ def kex_groups_report() -> str:
     about). On Python 3.14 ``SSLContext.set_groups`` is absent, so this returns the ``inherited``
     string; on 3.15 it returns ``pinned: ...``, and says so where only the classical groups took.
 
-    It names no group the inherited list accepts: ``docs/PHI.md`` section 4 states that once."""
+    It names no group the inherited list accepts: ``docs/PHI.md`` section 4 states that once. It
+    speaks only for contexts that call :func:`harden_kex_groups`; that section names at least the
+    contexts that do not."""
     probe = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     pinned = harden_kex_groups(probe)
     if pinned is None and hasattr(probe, "set_groups"):
