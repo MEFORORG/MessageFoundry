@@ -4372,6 +4372,21 @@ def test_a_progress_write_that_throws_changes_neither_receipt_nor_exit_code(
     assert expected["reportOnly"], "anti-vacuity: the control listed nothing"
 
 
+def test_a_receipt_that_cannot_be_built_keeps_the_exit_code() -> None:
+    """The receipt is built after the removals, the ledger and $exit are settled, so a failure to build
+    it must not turn the run's code into a crash's 1. Pinned on the source, since no fixture makes the
+    construction throw: it sits in a try whose catch rethrows only under -Json (where the receipt is the
+    output) and otherwise writes a note and no receipt, and the human path still ends `exit $exit`."""
+    src = SCRIPT.read_text(encoding="utf-8")
+    block = src[src.index("if ($Json -or $ReceiptPath) {") :]
+    block = block[: block.index("# --- REPORT-ONLY rows")]
+    assert re.search(r"\n    try \{\n    \$receipt = \[pscustomobject\]@\{", block), block[:400]
+    catch = block[block.index("    catch {") :]
+    assert catch.splitlines()[1].strip() == "if ($Json) { throw }", catch[:300]
+    assert "the receipt could not be built, so none was written" in catch
+    assert src.rstrip().endswith("exit $exit")
+
+
 def test_the_report_pass_progress_interval_is_fifty() -> None:
     """A running count at least every 50 trees: the interval is one constant, read by every loop."""
     src = SCRIPT.read_text(encoding="utf-8")

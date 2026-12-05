@@ -84,7 +84,9 @@
     logged as `kill FAILED`, which may still be running.
 
 .PARAMETER KeepLogs
-    How many dated logs to keep. Older ones are deleted after each run.
+    How many dated logs to keep, and how many prune-receipt-*.json files a killed run left beside
+    them. Older ones of each are deleted after each run. At least 1, so the trim can never delete the
+    newest receipt, which may be a concurrent run's live one.
 
 .NOTES
     A kill from outside (Task Scheduler's time limit, a reboot) writes nothing; -StopAfterMinutes is
@@ -109,7 +111,7 @@ param(
     [double]$IdleHours,
     [Parameter(Mandatory)][string]$LogDir,
     [string]$Label = 'MEFOR-Worktree-Prune',
-    [int]$KeepLogs = 30,
+    [ValidateRange(1, [int]::MaxValue)][int]$KeepLogs = 30,
     [ValidateRange(0.0001, 1440)][double]$StopAfterMinutes
 )
 
@@ -294,8 +296,9 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
         $null = $p.Handle
         # In slices, so a Stop of this runspace (Ctrl+C, a host's Stop) is not held up until the child ends.
         while (-not $p.WaitForExit(250)) {
-            Show-ChildProgress $err $tail
-            if ([DateTime]::UtcNow -lt $deadline) { continue }
+            # The deadline first, then the echo: a console write can block (a QuickEdit selection holds it),
+            # and it must never delay the kill. Past the deadline the echo is left to the flush below.
+            if ([DateTime]::UtcNow -lt $deadline) { Show-ChildProgress $err $tail; continue }
             $killedAt = Get-Date
             try { $p.Kill($true) }
             catch [System.InvalidOperationException], [System.ComponentModel.Win32Exception], [System.AggregateException], [System.NotSupportedException] {

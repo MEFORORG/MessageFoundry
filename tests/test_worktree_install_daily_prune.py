@@ -954,6 +954,31 @@ def test_a_progress_write_that_throws_changes_neither_log_nor_exit_code(
 
 
 @requires_windows
+def test_keep_logs_below_one_is_refused_before_anything_runs(tmp_path: Path) -> None:
+    """-KeepLogs 0 would let the trim delete the newest receipt, a concurrent run's live one."""
+    proc, text = run_copied_runner(tmp_path, "-RepoRoot", str(tmp_path), "-KeepLogs", "0")
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert "KeepLogs" in proc.stderr, proc.stderr
+    assert text is None, text
+    # Control: 1 is accepted.
+    proc, text = run_copied_runner(tmp_path / "one", "-RepoRoot", str(tmp_path), "-KeepLogs", "1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert text is not None
+
+
+def test_the_deadline_is_checked_before_the_console_echo() -> None:
+    """A console write can block (a QuickEdit selection), so the wait loop must check the deadline,
+    and reach the kill, before it echoes; past the deadline nothing is echoed in the loop."""
+    src = RUNNER.read_text(encoding="utf-8")
+    loop = src[src.index("while (-not $p.WaitForExit(250)) {") :]
+    loop = loop[: loop.index("$p.Kill($true)")]
+    calls = [line.strip() for line in loop.splitlines() if "Show-ChildProgress" in line]
+    assert calls == [
+        "if ([DateTime]::UtcNow -lt $deadline) { Show-ChildProgress $err $tail; continue }"
+    ], calls
+
+
+@requires_windows
 @DEADLINES
 def test_progress_lines_reach_the_console_and_stay_out_of_the_log(
     tmp_path: Path, deadline: list[str]

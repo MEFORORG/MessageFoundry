@@ -299,8 +299,8 @@ param(
     # ALSO write that same JSON receipt to this file, whatever -Json says, so a caller can read the
     # REPORT-ONLY rows of THIS run instead of running a second full scan for them. run-daily-prune.ps1
     # -RemoveFinishedClaudeWorktrees passes it; its header says why that keeps the step's decisions.
-    # Written at the end of the run, after the apply loop, and on the three preamble refusals; a run
-    # that stops on an unhandled error writes none, which the caller reads as no list.
+    # Written at the end of the run, after the apply loop, and on the three preamble refusals; an
+    # unhandled error before the receipt is written leaves none, which the caller reads as no list.
     [string]$ReceiptPath,
     # ALSO report which `.venv` directories are reapable. REPORT ONLY -- this switch has no
     # destructive path anywhere in this script, and adding one needs the week of dry-run evidence the
@@ -2031,7 +2031,15 @@ if ($Apply -and $ledgerPath) {
 # --- Report --------------------------------------------------------------------------------------
 # The receipt is built when it is printed (-Json) or written (-ReceiptPath): one object, so the file a
 # caller reads and the JSON -Json prints are the same receipt.
+#
+# Guarded for the -ReceiptPath-only case: the removals, the ledger and $exit are all settled by now, so
+# a receipt that cannot be built must not turn the run's code (an -Apply run's 3, say) into a crash's
+# 1. It writes one note on stderr and no receipt, which the caller reads as no list, and the run goes
+# on to its report and `exit $exit`. Under -Json the receipt IS the output, so a failure there still
+# ends the run as it did before.
 if ($Json -or $ReceiptPath) {
+    $receipt = $null
+    try {
     $receipt = [pscustomobject]@{
         repoRoot = $RepoRoot
         apply    = [bool]$Apply
@@ -2129,6 +2137,12 @@ if ($Json -or $ReceiptPath) {
         exitCode = $exit
     }
     Write-ReceiptFile $receipt
+    }
+    catch {
+        if ($Json) { throw }
+        $receipt = $null
+        try { [Console]::Error.WriteLine("prune-merged: the receipt could not be built, so none was written to ${ReceiptPath}: $($_.Exception.Message)") } catch { $null = $_ }
+    }
     if ($Json) {
         $receipt | ConvertTo-Json -Depth 6 | Write-Output
         Write-ProgressLine "done, exit $exit"
