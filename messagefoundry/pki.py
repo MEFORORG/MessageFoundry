@@ -2091,22 +2091,25 @@ def make_self_signed(cn: str, sans: list[str], days: int) -> tuple[bytes, bytes]
     **P-384, and SHA-384 for the certificate's own signature (BACKLOG #8726).** P-256 with SHA-256
     is not broken; P-384 with SHA-384 is the ECDSA pairing the CNSA 1.0 suite allows. This sets
     the certificate only. At least these are NOT set here and did not change with it: the key
-    exchange groups, the cipher suites, the hash a TLS 1.2 handshake signature uses (the peer's
-    offer picks it, so a default TLS 1.2 peer still gets ``ecdsa_secp256r1_sha256``), and any
-    certificate the engine verifies rather than mints. Two costs came with the curve, measured on
-    this listener: a TLS 1.2 client whose supported groups name secp256r1 but not secp384r1 is now
-    refused (RFC 8422 section 5.1), and each full handshake's ECDSA sign costs more than twenty
-    times the CPU of P-256's. A pair minted before the change stays P-256: ``api/tls.py`` reuses a
-    generated pair whatever its curve, so it turns P-384 at its next renewal or re-mint.
+    exchange groups, the cipher suites, the hash a TLS 1.2 handshake signature uses (the server's
+    preference order picks it from the peer's offer, so a TLS 1.2 peer that offers
+    ``ecdsa_secp256r1_sha256`` still gets it, even listed after the SHA-384 scheme), and any
+    certificate the engine verifies rather than mints. At least these costs came with the curve,
+    measured on the API listener: a TLS 1.2 client whose supported groups name secp256r1 but not
+    secp384r1 is refused (RFC 8422 section 5.1); a TLS 1.3 client whose ECDSA signature schemes
+    omit ``ecdsa_secp384r1_sha384`` is refused, since TLS 1.3 binds the scheme to the curve; and
+    each full handshake's ECDSA sign costs more than twenty times the CPU of P-256's, on the event
+    loop that serves the listener. A pair minted earlier keeps its curve until it is replaced:
+    ``api/tls.py`` reuses a generated pair whatever its curve.
 
     **The pair is a PLACEHOLDER TO BE REPLACED, not an endorsed production terminator.** A
     self-signed certificate has no chain of trust: strictly better than cleartext, strictly worse
     than an operator-supplied chain. Its callers include the engine's own API listener, which
     serves one on first run when no ``[api].tls_cert_file`` is set and no upstream terminator is
-    declared (``messagefoundry.api.tls``, ADR 0172), the ``cert self-signed`` CLI verb, and the
-    e2e smoke harness (``harness/e2e_smoke.py``). The load-test harness
-    (``harness/load/tlsmat.py``) also calls it and writes its per-run pair with a
-    plain write and ``chmod``, not through ``_write_private_key``.
+    declared (``messagefoundry.api.tls``, ADR 0172), and the ``cert self-signed`` CLI verb. The
+    load-test harness (``harness/load/tlsmat.py``) and the e2e smoke harness
+    (``harness/e2e_smoke.py``) also call it and write their pairs with plain writes, not through
+    ``_write_private_key``.
 
     **An IP literal becomes an** ``iPAddress`` **entry, not a** ``DNSName``. Hostname verification for
     an IP-literal URL matches only against ``iPAddress``; a DNS entry spelling the same characters

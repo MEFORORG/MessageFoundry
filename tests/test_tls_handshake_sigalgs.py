@@ -809,6 +809,12 @@ def test_the_minted_ec_api_identity_never_signs_with_pkcs1(tmp_path: Path) -> No
     ctx = api_tls.build_api_ssl_context(serving)
     ecdsa = server_choice(ctx, [ECDSA_SECP384R1_SHA384], ECDHE_ECDSA_AEAD)
     assert ecdsa.chosen == ECDSA_SECP384R1_SHA384, ecdsa
+    # The interop reading the pki.make_self_signed docstring states: a TLS 1.2 peer offering
+    # ECDSA with SHA-256 still completes against the P-384 identity, and gets SHA-256 even when it
+    # lists the SHA-384 scheme first, because the server's order picks.
+    both = [ECDSA_SECP384R1_SHA384, ECDSA_SECP256R1_SHA256]
+    sha256 = server_choice(ctx, both, ECDHE_ECDSA_AEAD)
+    assert sha256.chosen == ECDSA_SECP256R1_SHA256, sha256
     pkcs1 = server_choice(ctx, [RSA_PKCS1_SHA256], ECDHE_ECDSA_AEAD + ECDHE_RSA_AEAD)
     assert pkcs1.chosen is None and pkcs1.refusal is not None, pkcs1
 

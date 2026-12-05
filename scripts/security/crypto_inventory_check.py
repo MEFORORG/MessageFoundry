@@ -444,8 +444,9 @@ INVENTORY: dict[str, frozenset[str]] = {
     # and self-signed dev-cert minting (EC P-384 CertificateBuilder + SHA-384, BACKLOG #8726).
     # pipeline/cert_expiry.py's `_inspect` delegates its load/notAfter/days path here too
     # (read_cert_facts), so it no longer imports `cryptography` directly — this is the single
-    # cert-tooling crypto call site. BACKLOG #1352: .pfx import also decrypts each PKCS#12 EncryptedData part (PBKDF2 + AES-CBC) so keywrap can
-    # check the key bags inside before the bundle loads.
+    # cert-tooling crypto call site. BACKLOG #1352: .pfx import also decrypts each PKCS#12
+    # EncryptedData part (PBKDF2 + AES-CBC) so keywrap can check the key bags inside before the
+    # bundle loads.
     # BACKLOG #4948: IssuerIndex loads the client CA bytes the live context already loaded into a
     # scratch ssl.SSLContext, to check it indexed exactly the CA certificates OpenSSL took, and a
     # count of the others OpenSSL's count can match. The

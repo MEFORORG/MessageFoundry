@@ -134,8 +134,9 @@ def test_a_tls12_client_must_offer_secp384r1(tmp_path: Path, group: str, complet
     if completes:
         assert _handshake(client, server).version() == "TLSv1.2"
     else:
-        with pytest.raises(ssl.SSLError):
+        with pytest.raises(ssl.SSLError) as refused:
             _handshake(client, server)
+        assert refused.value.reason == "NO_SHARED_CIPHER", refused.value
 
 
 @pytest.mark.parametrize("client_max", [ssl.TLSVersion.MAXIMUM_SUPPORTED, ssl.TLSVersion.TLSv1_2])
