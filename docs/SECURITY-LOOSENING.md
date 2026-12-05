@@ -1530,9 +1530,9 @@ count is above `0` (vault BACKLOG #2613).
 > plaintext, the floor governs no hop, and the acknowledgement above names that hop instead.
 - **What you lose:** the shipped floor is TLS 1.3. At `1.2` the API listener accepts TLS 1.2
   handshakes as well. A TLS 1.2 handshake sends the server certificate unencrypted, and the client
-  certificate too where `[api].tls_client_ca_file` asks for one, and on TLS 1.2
-  it is the engine's approved suite list, not the protocol, that rules out a key exchange without
-  forward secrecy. NSA advisory PP-26-4956 (December 2026, version 1.0) asks that TLS 1.2 be kept
+  certificate too where `[api].tls_client_ca_file` asks for one, and on TLS 1.2 forward secrecy
+  rests on the engine's suite list, not the protocol ([PHI.md section 4](PHI.md#4-data-in-transit)).
+  NSA advisory PP-26-4956 (December 2026, version 1.0) asks that TLS 1.2 be kept
   only where TLS 1.3 is not possible.
 - **When acceptable:** for a client of the API that cannot speak TLS 1.3, or a site bound to NIST
   SP 800-52r2, which asks a server to support TLS 1.2. At least a client on

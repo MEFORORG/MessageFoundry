@@ -346,8 +346,8 @@ Windows 10, which IIS with ARR uses there; Windows Server 2019 is a supported pl
 ([SYSTEM-REQUIREMENTS.md](SYSTEM-REQUIREMENTS.md#operating-systems)). For such a proxy, either run
 it where its TLS stack offers 1.3, or set `[api].tls_min_version = "1.2"`, which `serve` reports as
 a [named loosening](SECURITY-LOOSENING.md#apitls_min_version--12--the-api-also-accepts-tls-12).
-A TLS 1.2 floor alone does not exclude a key exchange without forward secrecy: on 1.2 the engine's
-approved suite list does that, and `[api].tls_ciphers` may narrow it further but never widen it.
+A TLS 1.2 floor alone does not give forward secrecy; [PHI.md section 4](PHI.md#4-data-in-transit),
+*Key-exchange parameters*, says what does.
 
 ### API revocation gate
 
