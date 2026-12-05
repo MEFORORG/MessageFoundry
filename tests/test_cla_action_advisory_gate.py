@@ -58,8 +58,9 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+import yaml
 
-from tests._workflow_contexts import WORKFLOWS, jobs_of
+from tests._workflow_contexts import jobs_of
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCRIPTS = REPO_ROOT / "scripts" / "security"
@@ -893,37 +894,100 @@ def test_the_runner_check_refuses_what_it_cannot_read_as_ubuntu(
     assert _is_plain_ubuntu_label(runs_on) is plain
 
 
+#: A local ``uses: ./path`` line, in a workflow or in a composite action's metadata.
+_LOCAL_USES = re.compile(r"""uses:\s*['"]?(\./[^'"\s#]+)""")
+
+
+def _reaches_the_action(uses: str, root: Path, seen: frozenset[str] = frozenset()) -> bool:
+    """Whether a ``uses:`` value is the vendored action, or a local action that reaches it.
+
+    A local action is followed through its ``action.yml``, at any path and any depth, so a
+    composite wrapping the action counts wherever it lives. Its metadata is read as text, so a
+    mention in a comment counts too: that false red only sends someone to redo the reading.
+    """
+    if _CLA_ACTION in uses:
+        return True
+    if not uses.startswith("./") or uses in seen:
+        return False
+    for meta in (root / uses[2:] / "action.yml", root / uses[2:] / "action.yaml"):
+        if meta.is_file():
+            return _reaches_any(meta.read_text(encoding="utf-8"), root, seen | {uses})
+    return False
+
+
+def _reaches_any(text: str, root: Path, seen: frozenset[str] = frozenset()) -> bool:
+    """Whether a workflow's or an action's text names the action or a local action reaching it."""
+    return _CLA_ACTION in text or any(
+        _reaches_the_action(uses, root, seen) for uses in _LOCAL_USES.findall(text)
+    )
+
+
+def _jobs_running_the_action(root: Path) -> dict[tuple[str, str], object]:
+    """Every workflow job under *root* with a step that reaches the vendored action, and its
+    ``runs-on``. A reusable workflow's jobs are workflow jobs here too, so they are seen."""
+    workflows = root / ".github" / "workflows"
+    users: dict[tuple[str, str], object] = {}
+    for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
+        text = path.read_text(encoding="utf-8")
+        # Only a file whose text reaches the action can hold a job that does, so only those parse.
+        if not _reaches_any(text, root):
+            continue
+        jobs = (yaml.safe_load(text) or {}).get("jobs") or {}
+        for key, job in jobs.items():
+            steps = (job or {}).get("steps") or []
+            if any(_reaches_the_action(str(step.get("uses", "")), root) for step in steps):
+                users[path.name, key] = job.get("runs-on")
+    return users
+
+
+def _plant(root: Path, relative: str, text: str) -> None:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_the_action_finder_sees_a_second_user_and_a_wrapping_composite(tmp_path: Path) -> None:
+    """The control for the test below: its finder reds on a direct second user, and on a job that
+    reaches the action only through a composite outside .github/actions, two levels down."""
+    _plant(
+        tmp_path,
+        ".github/workflows/a.yml",
+        "jobs:\n  direct:\n    runs-on: windows-latest\n    steps:\n"
+        "      - uses: ./.github/actions/cla-assistant-lite\n"
+        "  none:\n    runs-on: windows-latest\n    steps:\n      - run: echo\n",
+    )
+    _plant(
+        tmp_path,
+        ".github/workflows/b.yaml",
+        "jobs:\n  wrapped:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/outer\n",
+    )
+    _plant(tmp_path, "tools/outer/action.yml", "runs:\n  steps:\n    - uses: ./tools/inner\n")
+    _plant(
+        tmp_path,
+        "tools/inner/action.yaml",
+        "runs:\n  steps:\n    - uses: './.github/actions/cla-assistant-lite'\n",
+    )
+
+    assert _jobs_running_the_action(tmp_path) == {
+        ("a.yml", "direct"): "windows-latest",
+        ("b.yaml", "wrapped"): "windows-latest",
+    }
+
+
 def test_the_vendored_action_runs_only_on_an_ubuntu_runner() -> None:
     """The cross-spawn entries read cla.yml's runner as a bound; this makes that reading a control.
 
-    GHSA-w3gc-668g-rf8f and GHSA-ghv9-86vm-4v8m need Windows. Their comments in the baseline record
-    that cla.yml is the only workflow using the action and that its job runs on ubuntu-latest. A
-    Windows runner, a second workflow or a composite action wrapping the action reds here, and the
-    fix is redoing that reading, not widening this test. A runner that is not one literal
-    ``ubuntu-`` label, such as an expression or a list, reds too, rather than being read as Linux.
+    GHSA-w3gc-668g-rf8f and GHSA-ghv9-86vm-4v8m need Windows. The GHSA-w3gc-668g-rf8f comment in
+    the baseline records that cla.yml is the only workflow using the action, and both record that
+    its job runs on ubuntu-latest. A second workflow job reaching the action, directly or through a
+    local composite action anywhere in the tree, or a runner that is not one literal ``ubuntu-``
+    label, such as Windows, an expression or a list, reds here. The fix is redoing that reading,
+    not widening this test. It does not see the bundle run any other way, such as under Node in a
+    test; the comments' absent-from-the-bundle reading is what covers that.
     """
-    # A `uses:` naming the action must hold its name as text, so only those files are parsed.
-    naming = [
-        path
-        for path in sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")])
-        if _CLA_ACTION in path.read_text(encoding="utf-8")
-    ]
-    users = {
-        (path.name, key): job.get("runs-on")
-        for path in naming
-        for key, job in jobs_of(path.name).items()
-        if any(_CLA_ACTION in str(step.get("uses", "")) for step in job.get("steps") or [])
-    }
-    actions = REPO_ROOT / ".github" / "actions"
-    composites = [
-        path
-        for path in sorted(actions.rglob("action.y*ml"))
-        if _CLA_ACTION not in path.relative_to(actions).parts
-        and _CLA_ACTION in path.read_text(encoding="utf-8")
-    ]
+    users = _jobs_running_the_action(REPO_ROOT)
 
     assert set(users) == {("cla.yml", "cla")}, f"the action's users changed: {sorted(users)}"
-    assert not composites, f"a composite action names the vendored action: {composites}"
     runs_on = users["cla.yml", "cla"]
     assert _is_plain_ubuntu_label(runs_on), f"cla.yml's cla job runs the action on {runs_on!r}"
 
