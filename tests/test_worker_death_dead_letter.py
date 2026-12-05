@@ -45,6 +45,7 @@ from messagefoundry.pipeline.wiring_runner import (
 )
 from messagefoundry.store import MessageStore, OutboxItem, OutboxStatus, Stage
 from messagefoundry.store.store import MessageStatus
+from messagefoundry.transports.base import DeliveryError, NegativeAckError
 from tests._store_audit import no_operator_audit
 
 FAR = time.time() + 10_000.0  # a claim clock past every backoff these tests write
@@ -711,6 +712,70 @@ async def test_a_death_in_the_batch_send_is_still_charged_to_the_head(
     await _die_in_batch(runner, store, claim_mode)
     assert await _row(store, first, Stage.OUTBOUND) == ("dead", 1, 0)
     assert await _row(store, killer, Stage.OUTBOUND) == ("inflight", 1, 0)
+    assert await _row(store, last, Stage.OUTBOUND) == ("inflight", 1, 0)
+
+
+@pytest.mark.parametrize("claim_mode", ["per_lane", "pooled"])
+async def test_a_send_death_is_charged_to_the_envelopes_head_not_a_refused_claimed_head(
+    tmp_path: Path, store: MessageStore, monkeypatch: pytest.MonkeyPatch, claim_mode: str
+) -> None:
+    """Item 1: when the claimed head is refused alone and the next member heads the envelope, a
+    death in the send is that envelope's, so its head is charged, never the refused row it did not
+    carry."""
+    runner = _runner(_registry(tmp_path), store, claim_mode)
+    _spy_stopped(runner, monkeypatch)
+    runner._retry["OB"] = RetryPolicy(max_attempts=1, backoff_seconds=0.01)
+    runner._batch["OB"] = BatchConfig(max_count=3, max_wait_ms=1)
+    refused = await _to_outbound(runner, store, _hl7("REFUSED"))
+    lead = await _to_outbound(runner, store, _hl7("LEAD"))
+    last = await _to_outbound(runner, store, _hl7("LAST"))
+    hydrate = runner._hydrate_payload
+
+    async def refusing_hydrate(payload: str, message_id: str) -> str:
+        if message_id == refused:
+            raise NegativeAckError("refused", code="reattach", permanent=True)
+        return await hydrate(payload, message_id)
+
+    runner._hydrate_payload = refusing_hydrate  # type: ignore[method-assign]
+    runner._destinations["OB"] = _KillingConnector()  # type: ignore[assignment]
+
+    await _die_in_batch(runner, store, claim_mode)
+    assert await _row(store, lead, Stage.OUTBOUND) == ("dead", 1, 0)
+    assert await _row(store, refused, Stage.OUTBOUND) == ("inflight", 1, 0)
+    assert await _row(store, last, Stage.OUTBOUND) == ("inflight", 1, 0)
+
+
+@pytest.mark.parametrize("claim_mode", ["per_lane", "pooled"])
+async def test_a_death_in_a_fault_arm_is_not_charged_to_the_member_it_names(
+    tmp_path: Path, store: MessageStore, monkeypatch: pytest.MonkeyPatch, claim_mode: str
+) -> None:
+    """Item 1: a member whose re-attach faulted is named by the arm that handles the fault, but the
+    arm's own write is the whole batch's step. A death there is charged to the claimed head, as
+    any other batch-wide step's is, not to the member the arm names."""
+    runner = _runner(_registry(tmp_path), store, claim_mode)
+    _spy_stopped(runner, monkeypatch)
+    runner._retry["OB"] = RetryPolicy(max_attempts=1, backoff_seconds=0.01)
+    runner._batch["OB"] = BatchConfig(max_count=3, max_wait_ms=1)
+    first = await _to_outbound(runner, store, _hl7("FIRST"))
+    faulty = await _to_outbound(runner, store, _hl7("FAULT"))
+    last = await _to_outbound(runner, store, _hl7("LAST"))
+    hydrate = runner._hydrate_payload
+
+    async def faulting_hydrate(payload: str, message_id: str) -> str:
+        if message_id == faulty:
+            raise DeliveryError("attachment missing")
+        return await hydrate(payload, message_id)
+
+    async def dying_write(*args: Any, **kwargs: Any) -> Any:
+        raise _Kill
+
+    runner._hydrate_payload = faulting_hydrate  # type: ignore[method-assign]
+    runner._mark_batch_failed_and_arm = dying_write  # type: ignore[method-assign]
+    runner._destinations["OB"] = _SendingConnector()  # type: ignore[assignment]
+
+    await _die_in_batch(runner, store, claim_mode)
+    assert await _row(store, first, Stage.OUTBOUND) == ("dead", 1, 0)
+    assert await _row(store, faulty, Stage.OUTBOUND) == ("inflight", 1, 0)
     assert await _row(store, last, Stage.OUTBOUND) == ("inflight", 1, 0)
 
 

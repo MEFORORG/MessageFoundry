@@ -456,10 +456,10 @@ async def test_a_death_inside_a_batch_hands_the_extras_to_the_respawn(
             extras_out=held if per_lane else None,
         )
     assert held == ([head.id, *extras] if per_lane else [head.id])
-    # The extras are left for the respawn on the per-lane path. The head is charged with the death
-    # there, a failed send that re-pends it with its attempts kept, so a poison head reaches the
-    # lane's cap; the pooled half writes nothing below the cap (vault BACKLOG #8208 item 1 charges
-    # the head there too, which dead-letters it only at the cap).
+    # The extras are left for the respawn on the per-lane path. This death runs in no member's own
+    # step, so the head is charged with it there, a failed send that re-pends it with its attempts
+    # kept, so a poison head reaches the lane's cap; the pooled half writes nothing below the cap
+    # (vault BACKLOG #8208 item 1 charges the head there too, which dead-letters it only at the cap).
     assert await store.inflight_by_lane(stage=Stage.OUTBOUND.value) == {
         "OB": (2, 2.0) if per_lane else (3, 2.0)
     }

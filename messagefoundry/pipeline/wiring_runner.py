@@ -2088,15 +2088,23 @@ class _BatchPass:
     ``current`` is set before each per-member step and cleared before a batch-wide one, so every
     fault arm names the member a fault came from, by id and never by content, and names none when
     the fault is the batch's (vault BACKLOG #5100). An arm a member's fault entered keeps that
-    member named while it runs."""
+    member named while it runs.
+
+    ``lead`` is the envelope's head once the members that survived are known, and ``dying`` the
+    row a death leaving the body's steps is charged to: the member whose own step was running,
+    else ``lead`` for the envelope's encode or send. A death anywhere else, in the window's
+    claims, a fault arm or the refusals' write after them, leaves ``dying`` unset (vault BACKLOG
+    #8208 item 1)."""
 
     items: list[OutboxItem]
     current: str | None = None
+    lead: str | None = None
+    dying: str | None = None
 
     def running(self) -> OutboxItem:
-        """The member ``current`` names, else the claimed head: the row a death in this pass is
-        charged to (vault BACKLOG #8208 item 1)."""
-        return next((it for it in self.items if it.id == self.current), self.items[0])
+        """The row a death in this pass is charged to: the one ``dying`` names, else the claimed
+        head."""
+        return next((it for it in self.items if it.id == self.dying), self.items[0])
 
 
 # Which direction's operator hold a STOPPED lane on each pooled stage belongs to. A RESPONSE lane is
@@ -9046,7 +9054,7 @@ class RegistryRunner:
         It composes with the worker-death cap: a dying ingress, routed or response row is counted
         in ``worker_deaths``, which ``reschedule_claimed`` does not touch, and dead-lettered at
         :data:`_WORKER_DEATH_LIMIT`, after which the guarded re-pend skips it. A dying outbound row
-        on a per-lane lane, a batch head included, is already re-pended by
+        on a per-lane lane, whichever batch member a death is charged to included, is already re-pended by
         :meth:`_record_worker_death` as a failed send, so its ``attempts`` count survives and the
         lane's own cap applies. A death no row is charged with (one outside the per-item bodies, or
         one whose count the store failed to write) is counted per worker and lane in this start,
@@ -13024,7 +13032,7 @@ class RegistryRunner:
         **Member ownership on a fault (BACKLOG #1579).** The coalesced members past the head are claimed
         *here*, and the caller's fault arm re-pends only the head it holds (the pooled dispatcher's
         T17 arm, or the per_lane worker's #1611 arm). So an exception escaping the body would leave
-        ``members[1:]`` INFLIGHT with **no recovery owner** — invisible to every claim path (all select
+        ``batch.items[1:]`` INFLIGHT with **no recovery owner** — invisible to every claim path (all select
         ``status='pending'``) and to ``pending_depth``, waiting for ``reset_stale_inflight`` at the next
         service start. The guard below hands the extras on and re-raises. It hands on **the extras
         only**: the head already has an owner in both claim modes, and re-pending it twice would be a
@@ -13079,9 +13087,9 @@ class RegistryRunner:
                     )
             raise
         except BaseException as exc:
-            # A death is charged to the member whose own step was running, else to the claimed
-            # head, as the single-row body's wrapper charges its row, in both claim modes (vault
-            # BACKLOG #8208 item 1). The extras and the charge are both read from ``batch``, so the
+            # A death is charged to the row :meth:`_BatchPass.running` names, as the single-row
+            # body's wrapper charges its row, in both claim modes (vault BACKLOG #8208 item 1).
+            # The extras and the charge are both read from ``batch``, so the
             # charged row is always one this pass held. Charging the head for a tail member's death
             # would dead-letter a valid head at the cap while the member that killed the worker
             # kept being retried. On the per-lane path (#1611 step 2) the worker's arm never runs,
@@ -13251,6 +13259,7 @@ class RegistryRunner:
             ids = [it.id for it in kept]
             if kept:
                 first = kept[0]  # the envelope's head is the first member that survived
+                batch.lead = first.id
                 # The head's own fields: a non-HL7 head faults here, and it is this member's.
                 batch.current = first.id
                 # This read and encode_batch below each run in a thread (BACKLOG #5706). Both scale
@@ -13421,6 +13430,12 @@ class RegistryRunner:
                 member,
                 _batch_dead_letter_tail(written, len(ids)),
             )
+        except BaseException:
+            # Only what leaves a step of the try itself reaches this arm, never what an arm above
+            # raises, so ``dying`` names a row only for a death in a member's own step or in the
+            # envelope's encode or send (vault BACKLOG #8208 item 1). Recorded, then re-raised.
+            batch.dying = batch.current if batch.current is not None else batch.lead
+            raise
         else:
             if gated:
                 # Every member, the refused ones too: none was resolved, and a re-run refuses them
@@ -15999,9 +16014,9 @@ class RegistryRunner:
         or reload re-arms a lane whose serializer died, so a hold would name a remedy that does not
         work (vault BACKLOG #8208 item 2 stays open with #4607 step 2). A batching outbound lane's
         death reaches this method from :meth:`_process_delivery_batch`'s ``BaseException`` arm,
-        charged to the member whose own step was running, or to the batch's claimed head when the
-        step was the whole batch's, such as the window's claims, the envelope's encode or its send
-        (vault BACKLOG #8208 item 1).
+        charged to the member whose own step was running, to the envelope's head for a death in
+        its encode or send, and otherwise to the batch's claimed head, at least for the window's
+        claims and the fault arms' writes (:class:`_BatchPass`; vault BACKLOG #8208 item 1).
 
         Raises nothing of its own: a store or alert fault here is logged by type and must not
         replace the death, which the caller re-raises. A cancellation that arrives during one of
