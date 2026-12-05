@@ -817,11 +817,22 @@ def test_the_real_lookup_resolves_this_user_and_refuses_what_it_cannot() -> None
     # above inject it; this is the one place the real call is checked.
     assert store_mod._lookup_sid_type("S-1-5-32-545") == (4, 0), "BUILTIN\\Users is an alias"
     assert store_mod._lookup_sid_type("S-1-5-18") == (5, 0), "SYSTEM is a well-known SID"
-    assert store_mod._lookup_sid_type(_LOCAL_USER) == (None, 1332), "ERROR_NONE_MAPPED"
+    # A synthetic account resolves to nothing. An unjoined host answers ERROR_NONE_MAPPED (1332);
+    # a domain member may answer another failure, such as an RPC one, first. The rule refuses on
+    # any failure, so the test pins that it failed and with a status, not which (BACKLOG #3760
+    # added item 9).
+    kind, status = store_mod._lookup_sid_type(_LOCAL_USER)
+    assert kind is None and status != 0, (kind, status)
     assert store_mod._lookup_sid_type("not a sid") == (None, 1337), "ERROR_INVALID_SID"
     # Through the decision, with the real lookup: an unresolvable account is refused.
     assert _grants(_installer_dir_for(_LOCAL_USER)) is None
     me = _my_sid()
+    if store_mod._ACCOUNT_SID.fullmatch(me):
+        # The real SidTypeUser answer, asserted before the RID rule can skip this test, so the
+        # hosted runners, whose built-in Administrator (RID 500) that rule refuses, still check it
+        # (BACKLOG #3760 added item 9).
+        assert store_mod._lookup_sid_type(me) == (store_mod._SID_TYPE_USER, 0), me
+        assert store_mod._account_type_refusal(me) is None, me
     if store_mod._account_shape_refusal(me) is not None:
         # The hosted runners run as the built-in Administrator (RID 500, CI run 36039014999); an
         # Entra ID account's SID is S-1-12-1-...: users the rule refuses by their shape.

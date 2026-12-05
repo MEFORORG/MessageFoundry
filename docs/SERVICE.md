@@ -761,9 +761,10 @@ account it registered would refuse the `HOST\user` spelling the leg passes (BACK
 gMSA leg would also need an Active Directory domain that the runner has joined, and no hosted
 runner has one.
 
-**A SQLite store in the data directory admits one named account.** The store shares its files
-between the service and the operator only when the data directory grants SYSTEM, Administrators
-and at most one run-as account, in the shape the installer writes. A `-AllowLocalSystem` install
+**The engine admits one named account to a SQLite store in the data directory.** It writes one
+shared access list on the store's files, the same whichever of the service and the operator opens
+the store, only when the data directory grants SYSTEM, Administrators and at most one run-as
+account, in the shape the installer writes; anywhere else the store gets the fallback below. A `-AllowLocalSystem` install
 grants none. The run-as account is either a per-service virtual account, `NT SERVICE\<name>`, or
 one account whose SID is machine- or domain-relative (`S-1-5-21-` plus three sub-authorities and
 the RID) and that Windows resolves to a user account with a RID of 1000 or more. A local user you
