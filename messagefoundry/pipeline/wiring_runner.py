@@ -11829,19 +11829,19 @@ class RegistryRunner:
         return RependFence.capture(self._coordinator.is_leader, self._coordinator.current_epoch)
 
     def _worker_fault_log(self, worker: str, name: str) -> _WorkerFaultLog:
-        """A per-lane worker's fault log (BACKLOG #1844), paging ``lane_stuck`` once a fault run
-        reaches ``infra_fault_stop_after`` failures (BACKLOG #6785), the bound the pooled
-        dispatcher's ADR 0070 streak uses. Paged under either ``infra_fault_policy``: a per-lane
-        worker has no STOP path for a persistent fault, so the page is its only signal. The detail
-        carries the worker, the claim mode and a count, never a row's content."""
+        """A per-lane worker's fault log, paging ``lane_stuck`` at ``infra_fault_stop_after``, the
+        bound the pooled dispatcher's ADR 0070 streak uses, under either ``infra_fault_policy``
+        (:class:`_WorkerFaultLog` says why). The detail carries the worker, the claim mode and a
+        count, never a row's content."""
+        mode = self._claim_mode
 
         def page(failures: int) -> None:
             self._alert_sink.lane_stuck(
                 name,
                 detail=(
-                    f"{worker} worker (per_lane) retrying an unexpected fault ({failures} in this "
-                    "run); its claimed rows are handed back each pass with no attempt spent, so "
-                    "max_attempts does not bound them"
+                    f"{worker} worker (claim_mode {mode}) retrying an unexpected fault "
+                    f"({failures} in this run); its claimed rows are handed back each pass with "
+                    "no attempt spent, so max_attempts does not bound them"
                 ),
             )
 

@@ -139,20 +139,23 @@ async def test_a_lane_faulting_every_pass_pages_lane_stuck_once(
     assert len(sink.stuck) == 1, sink.stuck  # paged, and once per run rather than per fault
     name, detail = sink.stuck[0]
     assert name == "IB"
-    assert "per_lane" in detail
+    assert worker_attr.split("_")[1] in detail  # names the worker, e.g. "delivery worker"
+    assert "claim_mode per_lane" in detail
 
 
-@pytest.mark.parametrize(("worker_attr", "body_attr", "stage"), _WORKERS)
-async def test_fewer_faults_than_the_bound_page_nothing(
-    worker_attr: str, body_attr: str, stage: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_fewer_faults_than_the_bound_page_nothing() -> None:
     # The control: the page above is the bound's, not something every fault sends.
-    sink, raised = await _drive(
-        worker_attr, body_attr, stage, monkeypatch, faults_wanted=_BOUND - 1
+    pages: list[int] = []
+    faults = wiring_runner._WorkerFaultLog(
+        "delivery", "OB", stuck_after=_BOUND, on_stuck=pages.append
     )
-    assert raised >= 1
-    if raised < _BOUND:
-        assert sink.stuck == []
+    exc = RuntimeError("synthetic")
+    for _ in range(_BOUND - 1):
+        faults.failed(exc, "delivery worker %r: unexpected error")
+        faults.repend_failed(exc, "%s worker %r: re-pend failed", "delivery", "OB")
+    assert pages == []
+    faults.failed(exc, "delivery worker %r: unexpected error")
+    assert pages == [_BOUND]
 
 
 def test_the_page_rearms_when_the_fault_run_closes(monkeypatch: pytest.MonkeyPatch) -> None:
