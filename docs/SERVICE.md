@@ -1351,6 +1351,19 @@ only for a client that cannot speak 1.3, such as a re-encrypting proxy that uses
 those versions; it is then a named loosening
 ([SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#apitls_min_version--12--the-api-also-accepts-tls-12)).
 
+**The log names these remedies.** A failed API handshake logs a WARNING that begins
+`TLS handshake failed on the API listener` and carries the last failure's cause
+([PHI.md section 7, row 7](PHI.md#7-logging--phi-redaction) states the throttle). For two causes it then adds
+a remedy. At the TLS 1.3 floor, `UNSUPPORTED_PROTOCOL` means the peer offered no TLS 1.3, and the
+line names `[api].tls_min_version = "1.2"` as the named loosening above. A scanner probing old
+versions causes the same line, and a client capped below TLS 1.2 is refused at any floor, so lower
+the floor only for a known client that offers TLS 1.2. At a TLS 1.2 floor, `NO_SHARED_CIPHER`
+while the engine serves its own self-signed placeholder may be the placeholder's curve (P-384,
+unless an older release minted it on P-256; [PHI.md section 4](PHI.md#4-data-in-transit) says why
+the curve matters at TLS 1.2). The line then names two fixes to try: supply your own certificate
+(`[api].tls_cert_file`), or have the client offer `secp384r1`. Neither helps where the cause is
+something else, such as a client that offers only RSA suites.
+
 Send a test message and confirm it flows through:
 
 ```powershell

@@ -9,5 +9,7 @@
   the service installer now prints that probe. [SECURITY.md](../docs/SECURITY.md#the-proxy-to-engine-tls-floor)
   says what such a proxy needs. `[api].tls_ciphers` narrows only TLS 1.2 suites on Python 3.14, so
   at the new default it changes no handshake. Partner hops (MLLP, DICOM, remote file, database and the other connection
-  TLS) keep their TLS 1.2 floor, and `[api].proxy_tls_min_version` is unchanged.
+  TLS) keep their TLS 1.2 floor, and `[api].proxy_tls_min_version` is unchanged. At the 1.3
+  floor, a failed API handshake whose cause is `UNSUPPORTED_PROTOCOL` now logs a WARNING that
+  names the `"1.2"` setting as a loosening for a known client only.
   (`BACKLOG #8725`)

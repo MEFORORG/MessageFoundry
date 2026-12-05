@@ -273,6 +273,13 @@ def test_approved_groups_prefer_hybrid_ml_kem_then_classical_ecdhe() -> None:
     # API; do not "normalise" them to one.
 
 
+def test_secp521r1_stays_in_both_kex_group_lists() -> None:
+    """secp521r1 stays (Manager decision d20261205T034021874-c81679, under the owner's delegation);
+    docs/PHI.md section 4 says why. Fails if either list drops the group, whatever its position."""
+    assert "secp521r1" in APPROVED_KEX_GROUPS.replace("*", "").replace("/", ":").split(":")
+    assert "secp521r1" in CLASSICAL_KEX_GROUPS.split(":")
+
+
 # --- kex_groups_report: report-only KEX read-out (#338, ASVS 11.6.2) ----------------------------
 @PY315_TLS_TRIPWIRE
 def test_kex_groups_report_reports_inherited_today() -> None:

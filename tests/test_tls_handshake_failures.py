@@ -794,8 +794,8 @@ def test_serve_records_a_failed_api_handshake(
     records: list[ApiHandshakeRecord] = []
 
     class _Seen(ApiHandshakeRecord):
-        def __init__(self, ctx: ssl.SSLContext) -> None:
-            super().__init__(ctx)
+        def __init__(self, ctx: ssl.SSLContext, **kwargs: Any) -> None:
+            super().__init__(ctx, **kwargs)
             records.append(self)
 
     monkeypatch.setattr(api_tls, "ApiHandshakeRecord", _Seen)
@@ -838,6 +838,8 @@ def test_serve_records_a_failed_api_handshake(
         tls_log.setLevel(level_before)
 
     assert during["control_ok"] is True
+    # Serve served its own minted pair here, so it flags the placeholder (BACKLOG #8726).
+    assert records[0]._emit.keywords["placeholder"] is True
     assert during["after_control"] == []  # the control: a completed handshake logs nothing
     assert len(during["after_failure"]) == 1
     line = during["after_failure"][0]
@@ -859,3 +861,108 @@ def test_the_api_record_logs_nothing_at_close_when_nothing_is_held(tmp_path: Pat
     finally:
         tls_log.removeHandler(collect)
     assert _api_records(collect.records) == []
+
+
+# --- BACKLOG #8725, #8726: the API line names the remedy for a known cause -----------------------
+
+
+def _api_line_after_a_refused_handshake(
+    tmp_path: Path,
+    *,
+    min_version: str,
+    client_max: ssl.TLSVersion,
+    group: str | None = None,
+    **kw: Any,
+) -> list[str]:
+    """Serve the engine's minted pair through ``ApiHandshakeRecord``, fail one real in-memory
+    handshake against it, and return the API's WARNING lines. The pair is the engine's own mint
+    and the client is the native API client's pinned context, as in ``test_minted_cert_p384``."""
+    from messagefoundry.api import tls as api_tls
+    from messagefoundry.apiclient.client import _build_verify_context
+    from tests.test_minted_cert_p384 import _handshake, _mint_through_the_engine
+
+    serving = _mint_through_the_engine(tmp_path, min_version)
+    assert serving.tls_cert_file is not None
+    server = api_tls.build_api_ssl_context(serving)
+    record = ApiHandshakeRecord(server, **kw)
+    client = _build_verify_context(serving.tls_cert_file, None, None)
+    client.maximum_version = client_max
+    if group is not None:
+        client.set_ecdh_curve(group)
+    collect = _Collect()
+    tls_log = logging.getLogger("messagefoundry.api.tls")
+    level_before = tls_log.level
+    tls_log.addHandler(collect)
+    tls_log.setLevel(logging.WARNING)
+    try:
+        with pytest.raises(ssl.SSLError):
+            _handshake(client, server)
+        record.close()
+    finally:
+        tls_log.removeHandler(collect)
+        tls_log.setLevel(level_before)
+    return _api_records(collect.records)
+
+
+def test_a_tls_1_2_client_refused_at_the_1_3_floor_is_told_the_1_2_remedy(tmp_path: Path) -> None:
+    """BACKLOG #8725: the default 1.3 floor refuses a client capped at TLS 1.2 with
+    UNSUPPORTED_PROTOCOL, and the WARNING names the setting that admits it."""
+    lines = _api_line_after_a_refused_handshake(
+        tmp_path, min_version="1.3", client_max=ssl.TLSVersion.TLSv1_2, placeholder=True
+    )
+    assert len(lines) == 1, lines
+    assert "UNSUPPORTED_PROTOCOL" in lines[0], lines
+    assert '[api].tls_min_version = "1.2"' in lines[0], lines
+    assert "SECURITY-LOOSENING.md" in lines[0], lines
+    # Served the placeholder, as serve does for the minted pair, and still only the floor remedy.
+    assert "placeholder" not in lines[0], lines
+
+
+def test_a_tls_1_2_client_without_secp384r1_is_told_the_placeholder_curve(tmp_path: Path) -> None:
+    """BACKLOG #8726: with the minted P-384 placeholder served, a TLS 1.2 client offering only
+    secp256r1 fails with NO_SHARED_CIPHER, and the WARNING names the curve and both remedies.
+    The control: the same failure with ``placeholder`` off names no remedy."""
+    lines = _api_line_after_a_refused_handshake(
+        tmp_path / "minted",
+        min_version="1.2",
+        client_max=ssl.TLSVersion.TLSv1_2,
+        group="prime256v1",
+        placeholder=True,
+    )
+    assert len(lines) == 1, lines
+    assert "NO_SHARED_CIPHER" in lines[0], lines
+    for named in ("P-384", "placeholder", "[api].tls_cert_file", "secp384r1"):
+        assert named in lines[0], (named, lines)
+    assert "tls_min_version" not in lines[0], lines
+    control = _api_line_after_a_refused_handshake(
+        tmp_path / "not-flagged",
+        min_version="1.2",
+        client_max=ssl.TLSVersion.TLSv1_2,
+        group="prime256v1",
+    )
+    assert len(control) == 1 and "NO_SHARED_CIPHER" in control[0], control
+    assert "placeholder" not in control[0], control
+
+
+def test_the_api_remedy_reads_only_the_last_cause() -> None:
+    """The remedy rules, without a handshake: UNSUPPORTED_PROTOCOL names the 1.2 floor only at a
+    1.3 floor; the peer's protocol-version alert names none, since at a 1.3 floor the peer offered
+    1.3; NO_SHARED_CIPHER names the placeholder only while it is served at a 1.2 floor; any other
+    cause names none."""
+    from messagefoundry.api.tls import api_handshake_remedy
+
+    def remedy(cause: str, *, floor_tls13: bool = True, placeholder: bool = True) -> str | None:
+        # The reason comes from a real counter, so a change to its report format reds this test.
+        reasons: list[str] = []
+        HandshakeFailures(lambda _peer, reason: reasons.append(reason)).note_soon(None, cause)
+        (reason,) = reasons
+        return api_handshake_remedy(reason, floor_tls13=floor_tls13, placeholder=placeholder)
+
+    assert '"1.2"' in (remedy("SSLError UNSUPPORTED_PROTOCOL") or "")
+    assert remedy("SSLError TLSV1_ALERT_PROTOCOL_VERSION") is None
+    assert remedy("SSLError UNSUPPORTED_PROTOCOL", floor_tls13=False) is None
+    assert "P-384" in (remedy("SSLError NO_SHARED_CIPHER", floor_tls13=False) or "")
+    assert remedy("SSLError NO_SHARED_CIPHER") is None  # a 1.3 floor
+    assert remedy("SSLError NO_SHARED_CIPHER", floor_tls13=False, placeholder=False) is None
+    assert remedy("SSLError TLSV1_ALERT_UNKNOWN_CA") is None
+    assert remedy("SSLError") is None

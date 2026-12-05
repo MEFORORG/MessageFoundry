@@ -5733,7 +5733,7 @@ def _serve(args: argparse.Namespace) -> int:
         "ws": floored_ws,
         "timeout_graceful_shutdown": _UVICORN_DRAIN_SECONDS,  # BACKLOG #3256; see the constant
     }
-    from messagefoundry.api.tls import ApiHandshakeRecord, build_api_ssl_context
+    from messagefoundry.api.tls import ApiHandshakeRecord, api_tls_source, build_api_ssl_context
 
     api_handshakes: ApiHandshakeRecord | None = None
     if _material is not None:
@@ -5791,7 +5791,16 @@ def _serve(args: argparse.Namespace) -> int:
             return 2
         run_kwargs["ssl_context_factory"] = lambda config, default_factory: ctx
         # Vault BACKLOG #3302: the loop runs every API handshake, so a failed one left no record.
-        api_handshakes = ApiHandshakeRecord(ctx)
+        # A served pair the engine minted is one a handshake-failure line names as a possible
+        # cause (BACKLOG #8726).
+        api_handshakes = ApiHandshakeRecord(
+            ctx,
+            placeholder=api_tls_source(
+                cert_file=settings.api.tls_cert_file,
+                tls_terminated_upstream=settings.api.tls_terminated_upstream,
+            )
+            == "generated",
+        )
         # ADR 0083 activation: only when in-process mTLS (client CA) AND a cert-identity map are BOTH
         # configured, swap in the scope-populating HTTP protocol so a verified peer cert reaches
         # resolve_client_cert_identity. Gated on both so a mutual-auth-only bind (console mTLS, no map)

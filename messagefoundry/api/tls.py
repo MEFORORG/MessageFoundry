@@ -10,6 +10,7 @@ isolation. The ``tls_min_version`` floor (``1.3`` by default, ``1.2`` by choice)
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import json
 import logging
@@ -65,6 +66,7 @@ __all__ = [
     "ApiTlsPlan",
     "ApiTlsSource",
     "GeneratedPairReplaced",
+    "api_handshake_remedy",
     "api_tls_source",
     "build_api_ssl_context",
     "ensure_api_tls_material",
@@ -183,12 +185,22 @@ class ApiHandshakeRecord:
     a browser before the operator trusts it, is counted and logged at WARNING too. Kept at WARNING
     by owner ruling 2026-10-26 (vault BACKLOG #3785 item 6): the throttle bounds it. A client that
     refuses by closing the socket with no alert looks like a hang-up and is not counted.
+
+    Where the line's last cause has a known remedy, the line names it (:func:`api_handshake_remedy`,
+    BACKLOG #8725, #8726). ``placeholder`` says the context serves the engine's minted pair; serve
+    passes it. The floor is read off ``ctx``.
     """
 
-    def __init__(self, ctx: ssl.SSLContext) -> None:
+    def __init__(self, ctx: ssl.SSLContext, *, placeholder: bool = False) -> None:
         # A plain emitter, so a line is logged at once and never waits on a task that uvicorn's
-        # closing loop could cancel before it ran.
-        self.failures = HandshakeFailures(_log_api_handshake_failures)
+        # closing loop could cancel before it ran. A partial, not a bound method, so the counter
+        # holds no reference back to this object.
+        self._emit = functools.partial(
+            _log_api_handshake_failures,
+            floor_tls13=ctx.minimum_version == ssl.TLSVersion.TLSv1_3,
+            placeholder=placeholder,
+        )
+        self.failures = HandshakeFailures(self._emit)
         self.failures.watch(ctx)
 
     def close(self) -> None:
@@ -196,11 +208,55 @@ class ApiHandshakeRecord:
         self.failures.close()
         held = self.failures.take_held()
         if held is not None:
-            _log_api_handshake_failures(*held)
+            self._emit(*held)
 
 
-def _log_api_handshake_failures(_peer_host: str | None, reason: str) -> None:
-    log.warning("TLS handshake failed on the API listener: %s", reason)
+#: The remedy for UNSUPPORTED_PROTOCOL at the TLS 1.3 floor (BACKLOG #8725): the listener's own
+#: refusal of a client that offered no TLS 1.3. ``TLSV1_ALERT_PROTOCOL_VERSION`` is not mapped: the
+#: listener records that only when the peer rejects the version the listener chose, which at this
+#: floor is 1.3 the peer itself offered, so a lower floor would not change the outcome.
+_TLS13_FLOOR_REMEDY = (
+    "the client offered no TLS 1.3, and this listener's floor is TLS 1.3. The peer may be a "
+    "scanner probing old versions, and a client capped below TLS 1.2 is refused at any floor. "
+    "Only for a known client that offers TLS 1.2 and cannot speak TLS 1.3, set "
+    '[api].tls_min_version = "1.2", which is a named loosening (docs/SECURITY-LOOSENING.md)'
+)
+
+#: The remedy for NO_SHARED_CIPHER at a TLS 1.2 floor while the minted placeholder is served
+#: (BACKLOG #8726). At TLS 1.2 a client's supported groups also limit the server certificate's
+#: curve (RFC 8422 section 5.1). At a 1.3 floor no TLS 1.2 handshake reaches cipher selection.
+_PLACEHOLDER_CURVE_REMEDY = (
+    "one cause may be the curve of the engine's self-signed placeholder certificate, which is "
+    "P-384 unless an older release minted it on P-256: a TLS 1.2 client that does not offer "
+    "that curve's group cannot use it. To try: supply an operator certificate "
+    "([api].tls_cert_file), or have the client offer secp384r1"
+)
+
+
+def api_handshake_remedy(reason: str, *, floor_tls13: bool, placeholder: bool) -> str | None:
+    """The remedy an API handshake-failure line names for ``reason``'s last cause, or ``None``.
+
+    ``reason`` is a :class:`HandshakeFailures` report, which ends with the last failure's
+    :func:`~messagefoundry.tls_handshake_failures.handshake_cause`; only its OpenSSL mnemonic is
+    read, so a trailing report names the remedy of its last failure only. A protocol-version
+    refusal names the 1.2 floor only where the floor is 1.3, since at a 1.2 floor the client
+    offers less than the engine ever accepts; the placeholder's curve only at a 1.2 floor."""
+    cause = reason.rsplit(" ", 1)[-1]
+    if floor_tls13 and cause == "UNSUPPORTED_PROTOCOL":
+        return _TLS13_FLOOR_REMEDY
+    if placeholder and not floor_tls13 and cause == "NO_SHARED_CIPHER":
+        return _PLACEHOLDER_CURVE_REMEDY
+    return None
+
+
+def _log_api_handshake_failures(
+    _peer_host: str | None, reason: str, *, floor_tls13: bool, placeholder: bool
+) -> None:
+    remedy = api_handshake_remedy(reason, floor_tls13=floor_tls13, placeholder=placeholder)
+    if remedy is None:
+        log.warning("TLS handshake failed on the API listener: %s", reason)
+    else:
+        log.warning("TLS handshake failed on the API listener: %s; %s", reason, remedy)
 
 
 def _attach_issuer_index(ctx: ssl.SSLContext, cadata: str, cert_map: Mapping[str, object]) -> None:
