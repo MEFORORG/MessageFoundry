@@ -140,6 +140,7 @@ if ($env:CLAUDECODE -eq '1' -and $Apply -and $RemoveFinishedClaudeWorktrees) {
 $PSNativeCommandUseErrorActionPreference = $false
 
 . "$PSScriptRoot\..\coord\occupancy.ps1"
+. "$PSScriptRoot\progress-writer.ps1"
 
 # What each exit code MEANS. prune-merged.ps1 owns the contract -- it defines $EXIT_OK/$EXIT_FAILED/
 # $EXIT_REFUSED/$EXIT_ORPHANED -- and this is a second copy of it, which is a real cost and is deliberate:
@@ -180,19 +181,22 @@ $runClock = [System.Diagnostics.Stopwatch]::StartNew()
 # Exit-Run's trim removes only receipt and receipt temp files written more than 24 hours before this;
 # the comment there says what that leaves.
 $runStartUtc = [DateTime]::UtcNow
-# A progress write NEVER throws: under ErrorActionPreference Stop a failed stderr write would reach the
-# trap, which can change the exit code, skip the step, or lose a row's log line. Every failure here is
+# Every progress line goes through progress-writer.ps1's queue: this thread only enqueues, and one
+# background writer puts the lines on the console, so a blocked console write (a QuickEdit selection)
+# can never hold the deadline kill or the log's last lines. Exit-Run gives the writer at most 2 s.
+$progressWriterOwned = Start-ProgressWriter
+# A progress write NEVER throws: under ErrorActionPreference Stop a failed write would reach the trap,
+# which can change the exit code, skip the step, or lose a row's log line. Every failure here is
 # swallowed, deliberately and whatever it is, because progress is display only.
 function Write-ProgressText([string]$Line) {
-    try { [Console]::Error.WriteLine($Line) } catch { $null = $_ }
+    try { Write-QueuedProgress $Line } catch { $null = $_ }
 }
 function Write-RunProgress([string]$Text) {
     try { Write-ProgressText "$($PROGRESS_PREFIX)run-daily-prune: $Text (+$($runClock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture)) s)" }
     catch { $null = $_ }
 }
-# On a deadline stop no console line is written before Exit-Run has written the log's exit line: a
-# console write can block (a QuickEdit selection), and a blocked one there would lose the exit line.
-# Those progress lines are held here and printed by Exit-Run after it.
+# A stop path's progress lines are held here and queued by Exit-Run after it has written the log's exit
+# line, so the console shows them in the log's order.
 $deferredProgress = [System.Collections.Generic.List[string]]::new()
 function Write-StopProgress([string]$Text) {
     try { $script:deferredProgress.Add($Text) } catch { $null = $_ }
@@ -220,14 +224,16 @@ function Exit-Run([int]$Code) {
     # between its receipt write and the rename left. Not counted against -KeepLogs: a count would reach
     # a concurrent run's live file. Only those written more than 24 hours before this run started go.
     # A receipt is live only between the child writing it and the parent reading it; a run that stalls
-    # more than 24 hours in that window loses its receipt, and its step logs SKIPPED. A run refused
-    # before Exit-Run does not trim.
+    # more than 24 hours in that window loses its receipt, its step logs SKIPPED, and the exit code
+    # rises to 1 under -Apply, or 2 on a dry run. A run refused before Exit-Run does not trim.
     $receiptCutoff = $runStartUtc.AddHours(-24)
     foreach ($pattern in 'prune-receipt-*.json', '.prune-receipt-*.tmp') {
         Get-ChildItem -LiteralPath $LogDir -Filter $pattern -File -Force -ErrorAction SilentlyContinue |
             Where-Object { $_.LastWriteTimeUtc -lt $receiptCutoff } |
             Remove-Item -Force -ErrorAction SilentlyContinue
     }
+    # At most 2 s for the progress writer to drain; one blocked on the console is abandoned.
+    if ($progressWriterOwned) { Stop-ProgressWriter -WaitMs 2000 }
     exit $Code
 }
 
@@ -250,7 +256,7 @@ function Exit-Run([int]$Code) {
 # under it is the likely hang.
 #
 # While it waits, a separate runspace (Start-ChildProgressEcho) reads the child's stderr file as it
-# grows and echoes each complete `[progress] ` line to this run's console. The wait loop and the kill
+# grows and queues each complete `[progress] ` line for the progress writer. The wait loop and the kill
 # path do no console I/O at all: a console write can block (a QuickEdit selection holds it), and a
 # blocked write there would hold the deadline kill and lose the TIMED OUT record. The log is still
 # written only from the full read after the child ends, less those lines.
@@ -290,9 +296,10 @@ $CHILD_PROGRESS_ECHO = {
         if ($stopping -and $partial) { $complete += $partial; $partial = '' }
         foreach ($line in $complete) {
             $line = $line.TrimEnd("`r")
-            if ($line.StartsWith($Prefix)) {
-                # Never throws, for the reason Write-ProgressText gives.
-                try { [Console]::Error.WriteLine($line) } catch { $null = $_ }
+            if ($line.StartsWith($Prefix) -and $null -ne $Sync.Queue) {
+                # Queued, never written here. Never throws, for the reason Write-ProgressText gives: a
+                # closed queue refuses the add.
+                try { $null = $Sync.Queue.TryAdd($line) } catch { $null = $_ }
             }
         }
         if ($stopping) { break }
@@ -303,7 +310,7 @@ $CHILD_PROGRESS_ECHO = {
 # Starts the echo; returns the handle Stop-ChildProgressEcho takes. Never throws: progress is display only.
 function Start-ChildProgressEcho([string]$Path) {
     try {
-        $sync = [hashtable]::Synchronized(@{ Stop = $false; Quiet = $false; Wake = [System.Threading.ManualResetEvent]::new($false) })
+        $sync = [hashtable]::Synchronized(@{ Stop = $false; Quiet = $false; Wake = [System.Threading.ManualResetEvent]::new($false); Queue = (Get-ProgressQueue) })
         $ps = [powershell]::Create()
         $null = $ps.AddScript($CHILD_PROGRESS_ECHO.ToString()).AddArgument($Path).AddArgument($sync).AddArgument($PROGRESS_PREFIX).AddArgument([Console]::OutputEncoding)
         [pscustomobject]@{ PS = $ps; Async = $ps.BeginInvoke(); Sync = $sync }
@@ -312,9 +319,8 @@ function Start-ChildProgressEcho([string]$Path) {
 }
 
 # Stops the echo. -Quiet stops it with no further echo and does not wait. Otherwise the echo makes one
-# last read, echoes what it holds, and is waited on for at most -WaitMs. An echo still running then (a
-# blocked console write) is asked to stop and left; its thread does not hold the process open. Never
-# throws.
+# last read, queues what it holds, and is waited on for at most -WaitMs. An echo still running then is
+# asked to stop and left; its thread does not hold the process open. Never throws.
 function Stop-ChildProgressEcho([pscustomobject]$Echo, [switch]$Quiet, [int]$WaitMs = 2000) {
     if ($null -eq $Echo) { return }
     try {

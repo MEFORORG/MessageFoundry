@@ -49,6 +49,8 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "scripts" / "worktree" / "install-daily-prune.ps1"
 RUNNER = ROOT / "scripts" / "worktree" / "run-daily-prune.ps1"
 PRUNE = ROOT / "scripts" / "worktree" / "prune-merged.ps1"
+PROGRESS_WRITER = ROOT / "scripts" / "worktree" / "progress-writer.ps1"
+FINISHED_HELPER = ROOT / "scripts" / "worktree" / "finished-worktree-removal.ps1"
 
 # A decoy name so nothing here can touch the real task, and one constant so a rename cannot leave two
 # tests pointing at differently-spelled tasks that both happen not to exist.
@@ -376,6 +378,7 @@ def copy_runner(
         shutil.copy2(ROOT / "scripts" / "coord" / name, scripts / "coord" / name)
     (scripts / "worktree").mkdir()
     shutil.copy2(RUNNER, scripts / "worktree" / RUNNER.name)
+    shutil.copy2(PROGRESS_WRITER, scripts / "worktree" / PROGRESS_WRITER.name)
     (scripts / "worktree" / PRUNE.name).write_text(prune_stub, encoding="utf-8")
     for name, text in (extra or {}).items():
         (scripts / "worktree" / name).write_text(text, encoding="utf-8")
@@ -1087,9 +1090,8 @@ def test_a_deadline_kill_with_the_echo_running_still_logs_timed_out_and_the_exit
 
 
 def test_a_deadline_stop_writes_no_console_line_before_the_exit_line() -> None:
-    """On a deadline stop a blocked console write before Exit-Run would lose the log's exit line, so
-    every progress line on a stop path is held (Write-StopProgress) and Exit-Run prints the held lines
-    only after it has written the exit line."""
+    """Every progress line on a stop path is held (Write-StopProgress), and Exit-Run queues the held
+    lines only after it has written the exit line, so the console shows them in the log's order."""
     src = RUNNER.read_text(encoding="utf-8")
     exit_run = src[src.index("function Exit-Run(") :]
     exit_run = exit_run[: exit_run.index("\n}\n")]
@@ -1109,6 +1111,103 @@ def test_a_deadline_stop_writes_no_console_line_before_the_exit_line() -> None:
         if "Write-RunProgress" in line and ("stopReason" in line or "stopped" in line)
     ]
     assert direct == [], direct
+
+
+#: A direct console write: any of these on a line that is not a comment.
+_CONSOLE_WRITE = re.compile(
+    r"\[Console\]::(?:Error|Out)\.Write|\[Console\]::Write|\bWrite-Host\b|\bOut-Host\b"
+    r"|\$host\.UI\.Write",
+    re.IGNORECASE,
+)
+
+
+def _console_writes(text: str) -> list[str]:
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if not line.lstrip().startswith("#") and _CONSOLE_WRITE.search(line)
+    ]
+
+
+def test_every_progress_write_goes_through_the_queue() -> None:
+    """The runner and the finished step never write to the console themselves: every progress line,
+    the runner's phase lines, the held stop lines, the child echo and the step's `$say`, is queued, and
+    the one console write left is the background writer thread's in progress-writer.ps1. Write-Error on
+    the kill-failed and trap paths is not a progress write and is not counted."""
+    # Positive control: the scan catches each form of a direct write.
+    for direct in (
+        "    try { [Console]::Error.WriteLine($Line) } catch { $null = $_ }",
+        "[Console]::Out.Write('x')",
+        "[Console]::WriteLine('x')",
+        "Write-Host 'x'",
+        "$Host.UI.WriteLine('x')",
+    ):
+        assert _console_writes(direct) == [direct.strip()], direct
+    assert _console_writes("# [Console]::Error.WriteLine('a comment')") == []
+
+    for script in (RUNNER, FINISHED_HELPER, PROGRESS_WRITER):
+        assert _console_writes(script.read_text(encoding="utf-8")) == [], script.name
+    # The one console write is the writer thread's, in the C# it compiles: a background thread
+    # draining the queue.
+    writer = PROGRESS_WRITER.read_text(encoding="utf-8")
+    assert writer.count("Console.Error.WriteLine(") == 1
+    assert "foreach (string line in _queue.GetConsumingEnumerable())" in writer
+    assert "IsBackground = true" in writer
+
+    runner = RUNNER.read_text(encoding="utf-8")
+    assert "try { Write-QueuedProgress $Line } catch { $null = $_ }" in runner
+    assert "try { $null = $Sync.Queue.TryAdd($line) } catch { $null = $_ }" in runner
+    helper = FINISHED_HELPER.read_text(encoding="utf-8")
+    assert 'try { Write-QueuedProgress "[progress] finished-worktree-removal: ' in helper
+
+
+#: Replaces this process's stderr with a writer on a pipe nobody reads, filled first, so every later
+#: write blocks; and proves the fill itself is still blocked.
+BLOCKED_STDERR = (
+    "$__pipe = [System.IO.Pipes.AnonymousPipeServerStream]::new('Out', 'None'); "
+    "$__fill = $__pipe.WriteAsync([byte[]]::new(4MB), 0, 4MB); "
+    "if ($__fill.Wait(1000)) { throw 'control: the pipe took 4 MB, so writes would not block' }; "
+    "$__w = [System.IO.StreamWriter]::new($__pipe); $__w.AutoFlush = $true; "
+    "[Console]::SetError($__w)"
+)
+
+
+@requires_windows
+@DEADLINES
+def test_the_runner_exits_while_the_progress_writer_is_blocked(
+    tmp_path: Path, deadline: list[str]
+) -> None:
+    """With every console write blocked, the run still logs its exit line and exits with its code:
+    the writer is given at most 2 s at exit and then abandoned. Writing on the main thread, the run
+    would hang at its first progress line until the subprocess timeout."""
+    runner, log_dir, env = copy_runner(tmp_path, PROGRESS_PRUNE_STUB)
+    env.update({"T_RUNNER": str(runner), "T_LOGDIR": str(log_dir), "T_REPO": str(tmp_path)})
+    started = time.monotonic()
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            f"{BLOCKED_STDERR}; & $env:T_RUNNER -LogDir $env:T_LOGDIR -RepoRoot $env:T_REPO "
+            f"{' '.join(deadline)}; exit $LASTEXITCODE",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        env=env,
+        cwd=tmp_path,
+        check=False,
+    )
+    elapsed = time.monotonic() - started
+    text = read_log(log_dir)
+    assert text is not None, proc.stdout + proc.stderr
+    assert re.match(r"=== exit 0 \(OK\)", text.splitlines()[-1]), text
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "control:" not in proc.stderr, proc.stderr
+    # Nothing reached the real stderr: every progress line was queued for the blocked writer.
+    assert "[progress]" not in proc.stderr, proc.stderr
+    assert elapsed < 60, elapsed
 
 
 @requires_windows

@@ -793,8 +793,9 @@ failed. Without a deadline the run is started with `&`, unbounded, as before.
 dated `prune-*.log` files and counts nothing else. The `prune-receipt-*.json` files a killed run left,
 and the `.prune-receipt-*.tmp` files a run killed mid-write leaves, are deleted once they were last
 written more than 24 hours before a run started. A receipt is live only between the child writing it
-and the parent reading it; a run that stalls more than 24 hours in that window loses its receipt, and
-its step logs `SKIPPED`. A run refused before Exit-Run does not trim.
+and the parent reading it; a run that stalls more than 24 hours in that window loses its receipt, its
+step logs `SKIPPED`, and the exit code rises to `1` under `-Apply`, or `2` on a dry run. A run refused
+before Exit-Run does not trim.
 **`-KeepLogs 0` is now refused at binding, before anything runs**, because it would keep no logs. Use
 `-KeepLogs 1` or more.
 
@@ -802,7 +803,12 @@ its step logs `SKIPPED`. A run refused before Exit-Run does not trim.
 ends with the elapsed time: the runner's phase starts and ends, and the lines `prune-merged.ps1` and
 `finished-worktree-removal.ps1` print, a running count every 50 trees and one line per tree removed
 or refused. The runner echoes the child's lines as they arrive, under a deadline too, and keeps them
-out of the log. A progress write that fails is swallowed and changes nothing the run does or records.
+out of the log. Every progress line in the runner and the finished step is queued for one background
+writer ([`progress-writer.ps1`](../scripts/worktree/progress-writer.ps1)), so a console write that
+blocks, such as one under a QuickEdit selection in the task's console, cannot hold the deadline kill
+or the log's last lines; at exit the writer gets at most 2 s and is then abandoned, so lines it had
+not written by then never reach the console.
+A progress write that fails is swallowed and changes nothing the run does or records.
 The log changed in at least three ways with the single scan: the listed line ends `(prune exit N)`
 where it said `(listing exit N)`, the listing run's `  stderr: ` lines are gone with that run, and the
 progress lines are dropped.
