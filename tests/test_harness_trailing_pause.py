@@ -1,19 +1,25 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""The harness send and file drop workers pause between two items, never after the last one
-(BACKLOG #5855, #5856).
+"""How the harness send and file drop workers pace a batch with ``harness.mllp.paced``: a pause
+between two items, never after the last one (BACKLOG #5855, #5856), and a stop seen at once.
 
 Both workers paced a batch by pausing after every item, the last one included, so a batch ended a
 whole pause after its last send or drop: 10 seconds of a busy tab at the tabs' lowest rate, 0.1 a
-second. PR 3118 made that pause interruptible; these tests pin that no pause follows the last
-item, and that a stop inside a pause between items still ends the batch at once.
+second. PR 3118 made that pause interruptible. These tests pin at least that no pause follows the
+last item; that a stop inside a pause, or while an item is generated, ends the batch at once and
+sends or drops nothing more; that a batch ended early closes its lazy source; and that a drop
+directory that cannot be made ends the drop batch with one failure (BACKLOG #8525). Each tab's
+shutdown inside a pause is tested beside its other panel tests, in test_harness_send_batch.py and
+test_harness_file_batch.py.
 """
 
 from __future__ import annotations
 
+import inspect
 import sys
 import threading
 import time
+import types
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -45,15 +51,18 @@ def qapp() -> Any:
 
 @pytest.fixture
 def paused(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
-    """Set from inside a worker's first sleep in a pause between two items, so a test's stop lands
-    inside the pause's sleep loop rather than before it starts."""
+    """Set from inside the first sleep of a pause between two items, so a test's stop lands inside
+    the pause's sleep loop rather than before it starts. Any thread's pause sets it, so a test
+    that uses it runs one batch at a time."""
     entered = threading.Event()
     real_sleep = time.sleep
     pause_code = mllp.pause_unless_stopped.__code__
 
     def sleep(seconds: float) -> None:
-        # time.sleep is process-wide, so a sleep on any other thread, or on any other path, must
-        # not count: only one made by the pause itself does.
+        # time.sleep is process-wide, so a sleep on any other path must not count: only one made
+        # by the pause itself does. That is told by the caller's code, not by its thread, so a
+        # pause on any thread counts. CORRECTED (BACKLOG #8525): this said a sleep on another
+        # thread did not count.
         if sys._getframe(1).f_code is pause_code:
             entered.set()
         real_sleep(seconds)
@@ -245,8 +254,13 @@ def test_a_stop_while_a_message_is_generated_sends_none_of_it(
 
     worker = _send_worker(3, sent, monkeypatch, rate=0.0, on_draw=on_draw)
     holder.append(worker)
-    worker.run()
-    assert sent == ["X1"]
+    try:
+        worker.run()
+        assert sent == ["X1"]
+    finally:
+        # holder -> worker -> its items -> on_draw -> holder: a cycle through a QObject's Python
+        # attributes, which the module's Qt-cycle guard does not see (BACKLOG #8525).
+        holder.clear()
 
 
 def test_a_stop_while_a_file_is_generated_drops_none_of_it(tmp_path: Path) -> None:
@@ -260,8 +274,50 @@ def test_a_stop_while_a_file_is_generated_drops_none_of_it(tmp_path: Path) -> No
 
     worker = _drop_worker(3, tmp_path, rate=0.0, on_draw=on_draw)
     holder.append(worker)
+    try:
+        worker.run()
+        assert len(list(tmp_path.glob("*.hl7"))) == 1
+    finally:
+        holder.clear()  # as in the send test above
+
+
+def test_paced_closes_a_lazy_source_it_ends_early() -> None:
+    """RED when: a batch that ends on a stop leaves its lazy source suspended for as long as the
+    caller holds it, as a worker does in its ``_items`` (BACKLOG #8525)."""
+    closed: list[str] = []
+
+    def lazy() -> Iterator[str]:
+        try:
+            yield from "abc"
+        finally:
+            closed.append("closed")
+
+    source = lazy()
+    stop = threading.Event()
+    for _item in mllp.paced(source, stop, 0.0):
+        stop.set()  # as Stop pressed while the first item is being sent
+    assert closed == ["closed"]
+    assert list(source) == []
+
+
+def test_a_drop_directory_that_cannot_be_made_ends_the_batch_with_one_failure(
+    tmp_path: Path,
+) -> None:
+    """RED when: a drop worker whose directory cannot be created generates every item of the
+    batch, up to a million, only to emit one failed result for each (BACKLOG #8525)."""
+    blocker = tmp_path / "a-file"
+    blocker.write_text("not a directory", encoding="utf-8")
+    drawn: list[int] = []
+    worker = _drop_worker(1000, blocker / "drop", rate=0.0, on_draw=drawn.append)
+    results: list[Any] = []
+    worker.result.connect(results.append)
     worker.run()
-    assert len(list(tmp_path.glob("*.hl7"))) == 1
+    assert results == []
+    assert drawn == []
+    assert worker.failure.startswith("the drop directory could not be created: ")
+    items = worker._items
+    assert isinstance(items, types.GeneratorType)
+    assert inspect.getgeneratorstate(items) == inspect.GEN_CLOSED  # closed as paced would
 
 
 def test_a_send_batch_still_paces_between_messages(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -276,3 +332,31 @@ def test_a_send_batch_still_paces_between_messages(monkeypatch: pytest.MonkeyPat
     elapsed = time.monotonic() - started
     assert sent == ["X1", "X2", "X3"]
     assert elapsed >= 0.09, f"expected two pauses of 0.05 s, took {elapsed:.3f} s"
+
+
+def test_paced_leaves_a_closeable_source_that_is_no_generator_alone() -> None:
+    """A file or a cursor passed as a batch is its caller's to close: paced closes generators only
+    (BACKLOG #8525)."""
+
+    class Rows:
+        """Its own iterator, as a file or a cursor is, with a close."""
+
+        closed = False
+
+        def __init__(self) -> None:
+            self._rows = iter("abc")
+
+        def __iter__(self) -> Rows:
+            return self
+
+        def __next__(self) -> str:
+            return next(self._rows)
+
+        def close(self) -> None:
+            self.closed = True
+
+    rows = Rows()
+    stop = threading.Event()
+    for _item in mllp.paced(rows, stop, 0.0):
+        stop.set()
+    assert not rows.closed

@@ -22,6 +22,7 @@ import socket
 import sys
 import threading
 import time
+import types
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -149,23 +150,39 @@ def paced[T](items: Iterable[T], stop: threading.Event, rate: float) -> Iterator
     asked for one; so a stop while that item is drawn, or during the pause, drops it unyielded,
     as it does every item after it. A stop set before then, during the caller's work, ends the
     batch before the next item is drawn, so a lazy ``items`` is not asked for one the batch will
-    never send."""
+    never send.
+
+    However the batch ends, ``items``' iterator is closed if it is a generator
+    (:func:`close_if_generator`, BACKLOG #8525). A batch that ends early would otherwise leave a lazy ``items`` suspended,
+    holding its frame and whatever that has open, for as long as the caller keeps it, and a worker
+    keeps it as an attribute."""
     delay = 1.0 / rate if rate > 0 else 0.0
     iterator = iter(items)
-    first = True
-    while not stop.is_set():
-        try:
-            item = next(iterator)
-        except StopIteration:
-            return
-        # Drawing a lazy item can take a while, and there may be no pause after it to see a stop
-        # set meanwhile: none before the first item, and none at all at a rate of 0.
-        if stop.is_set():
-            return
-        if not first and delay and pause_unless_stopped(stop, delay):
-            return
-        first = False
-        yield item
+    gap = 0.0  # no pause before the first item
+    try:
+        while not stop.is_set():
+            try:
+                item = next(iterator)
+            except StopIteration:
+                return
+            # Drawing a lazy item can take a while, and there may be no pause after it to see a
+            # stop set meanwhile: none before the first item, and none at all at a rate of 0.
+            if stop.is_set():
+                return
+            if gap and pause_unless_stopped(stop, gap):
+                return
+            gap = delay
+            yield item
+    finally:
+        close_if_generator(iterator)
+
+
+def close_if_generator(items: object) -> None:
+    """Close ``items`` when it is a generator, as a lazily generated batch is, so one ended early
+    does not stay suspended for as long as its worker keeps it (BACKLOG #8525). Anything else is
+    left alone: a file or a cursor passed as a batch is its caller's to close."""
+    if isinstance(items, types.GeneratorType):
+        items.close()
 
 
 def _socket_error(code: int) -> OSError:

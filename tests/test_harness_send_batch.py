@@ -20,7 +20,7 @@ import pytest
 pytest.importorskip("PySide6")
 
 from harness import send  # noqa: E402
-from harness.mllp import SendItem, SendResult  # noqa: E402
+from harness.mllp import SendItem, SendResult, SendWorker  # noqa: E402
 from messagefoundry_toolkit.generators import _core  # noqa: E402
 
 _MSG = "MSH|^~\\&|A|B|C|D|20260101||ADT^A01^ADT_A01|X1|P|2.5.1\rEVN|A01|20260101\r"
@@ -99,6 +99,33 @@ def test_send_generates_on_the_worker_and_stops_inside_the_ack_read(
         if conn is not None:
             conn.close()
         server.close()
+
+
+def test_send_shuts_down_inside_a_pause_between_two_messages(
+    qapp: Any, monkeypatch: pytest.MonkeyPatch, off_gui_generation: list[threading.Thread]
+) -> None:
+    """As the File tab's ``test_file_drop_generates_on_the_worker_and_shuts_down_inside_a_pause``:
+    closing the window during the ten-second pause after the first message joins the worker at
+    once, sending nothing more (BACKLOG #8525)."""
+    monkeypatch.setattr(
+        SendWorker, "_send_one", lambda self, item: SendResult(item, True, "AA", 0.0, "")
+    )
+    panel = send.SendPanel()
+    panel._count.setValue(1_000_000)
+    panel._rate.setValue(0.1)  # a ten-second pause between two messages
+    try:
+        panel._start()
+        assert _until(qapp, lambda: panel._sent >= 1)
+        assert off_gui_generation
+        thread = panel._thread
+        assert thread is not None
+        started = time.monotonic()
+        panel.shutdown()
+        assert time.monotonic() - started < 3, "shutdown waited out the pause"
+        assert thread.isFinished()
+        assert panel._sent == 1
+    finally:
+        panel.shutdown()
 
 
 def test_send_rows_are_capped_and_the_summary_counts_all(

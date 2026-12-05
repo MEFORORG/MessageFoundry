@@ -34,6 +34,8 @@ class _FakeClient:
     """Only the surface ``MessageDetailPanel`` touches, recording each body fetch's surface.
     ``body_fails`` makes the body fetch raise, as a 429 from the PHI-read budget would."""
 
+    token_generation = 0  # the shared token cell's counter, which every open records
+
     def __init__(self, *, body_fails: bool = False) -> None:
         self.body_surfaces: list[str] = []
         self.opens = 0
