@@ -355,8 +355,10 @@ _NAME_VALUE_AT_LOAD = "AttributeTypeValue::value"
 
 def _issuer_refusal(exc: Exception) -> ValueError:
     """The refusal for ``exc``, an issuer name ``cryptography`` cannot parse: its text, then
-    :data:`_ISSUER_REMEDY`. A full stop that ends ``exc``'s own text is dropped, so one joins them."""
-    return ValueError(f"{str(exc).rstrip('.')}. {_ISSUER_REMEDY}")
+    :data:`_ISSUER_REMEDY`. One full stop that ends ``exc``'s own text is dropped, so one joins
+    them. An empty text leaves the remedy alone."""
+    text = str(exc).removesuffix(".")
+    return ValueError(f"{text}. {_ISSUER_REMEDY}" if text else _ISSUER_REMEDY)
 
 
 def judge_every_crl(

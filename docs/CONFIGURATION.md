@@ -2585,12 +2585,14 @@ signature too*, further down, says what counts as proof, and names cases that lo
 
 **A CRL file whose CRL has an issuer name `cryptography` cannot parse is refused (engine PR 3638
 finding (a)).** Rule 1 refuses the file, because the engine cannot judge that CRL. This is about a
-CRL setting's file. A CRL carried inside a CA file is not judged by this rule. Which values fail
-depends on the `cryptography` version. On 50.0.2, the version `requirements.lock` pins for CPython
-below 3.15 on Linux and Windows, at least these fail: a PrintableString holding a character that
-type does not allow, such as `&`; a T61String, IA5String, VisibleString or UTF8String whose bytes
-are not valid UTF-8; and a BIT STRING value under an attribute other than x500UniqueIdentifier. An
-install made without the lock can run another version, whose behaviour was not measured here.
+CRL setting's file. A CRL carried inside a CA file is not refused by this rule. Where a hop holds
+an older copy of a CA file that now carries such a CRL, the expiry scan's held-copy warning can
+say that the CA file holds a CRL the engine cannot judge. Which values fail depends on the
+`cryptography` version. Measured on 50.0.2, at least these fail: a PrintableString holding a
+character that type does not allow, such as `&`; a T61String, IA5String, VisibleString or
+UTF8String whose bytes are not valid UTF-8; and a BIT STRING value under an attribute other than
+x500UniqueIdentifier. Another version was not measured here; `requirements.lock` names the one a
+locked install runs.
 `cryptography` 51's changelog says that it also rejects a NumericString holding anything but
 digits and spaces, and an IA5String holding a non-ASCII character. That was not measured here,
 nor whether its refusal of them carries the remedy below. A deploying site would see the hop
@@ -2598,7 +2600,7 @@ refuse to build its TLS context with the file, after a label naming the file: `C
 <n> cannot be judged: <error>. The CRL's issuer name does not parse: reissue the CRL with an issuer
 name whose every value is a valid string of a type that allows it, such as a UTF8String holding
 valid UTF-8, and reissue the CA certificate the same way where its subject holds the same value`,
-where `<error>` is the error `cryptography` raised. It names only the first block that fails, and only
+where `<error>` is the error `cryptography` raised, less one full stop that ends it. It names only the first block that fails, and only
 the first fault the engine meets in it, so another rule 1 fault in the same CRL can be named
 instead. At the PostgreSQL store's open, its refusal replaces this text with a fixed one that does not show it. On
 a reload, the running hops keep the copy they hold, the ERROR line carries the refusal, and the
@@ -2607,7 +2609,10 @@ names.** Re-tagging a value without re-encoding it is not enough: a T61String's 
 tagged as a UTF8String still fail.
 
 **Not every issuer fault takes that text.** At least an issuer fault at load whose `cryptography`
-text does not name `AttributeTypeValue::value` is refused without it. It needs the same fix.
+text does not name `AttributeTypeValue::value` is refused with that text alone. So a refusal that
+carries a `cryptography` parse error and no remedy can still be an issuer fault. Check that each
+value of the CRL's issuer name is a valid string of a type that allows it; where one is not, the
+remedy above applies.
 
 Where the CA certificate's subject holds the same value, reissue that certificate too. With only
 the CRL reissued, at least these can follow: a start can warn, and a reload hold the file back as

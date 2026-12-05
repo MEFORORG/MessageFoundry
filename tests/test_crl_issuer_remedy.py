@@ -27,6 +27,7 @@ from cryptography.x509.oid import NameOID
 from messagefoundry import pki as pki_module
 from messagefoundry.config.loaded_crls import held_crl_copies
 from messagefoundry.config.tls_policy import crl_label, harden_crl_check, judge_crl_bytes
+from messagefoundry.pipeline import cert_expiry
 from messagefoundry.pki import judge_every_crl
 from tests import test_crl_reload as _reload_suite
 from tests._approved_key_wrap import pem
@@ -146,6 +147,44 @@ def test_a_name_fault_outside_the_issuer_does_not_name_the_issuer_remedy() -> No
     with pytest.raises(ValueError, match="AttributeTypeValue::value") as refused:
         judge_every_crl(crl, now=time.time(), refuse_unread_extensions=True)
     assert _REMEDY not in str(refused.value), refused.value
+
+
+def test_a_load_error_without_the_marker_does_not_name_the_issuer_remedy() -> None:
+    """The negative control for the load-time catch: a CRL whose DER does not parse fails at load
+    with no issuer location in ``cryptography``'s text, so it is refused without the remedy. Red if
+    that catch drops its marker test and takes every load error."""
+    crl = pem(b"\x30\x03\x02\x01\x01", "X509 CRL")
+    with pytest.raises(ValueError) as refused:
+        judge_every_crl(crl, now=time.time(), refuse_unread_extensions=True)
+    text = str(refused.value)
+    assert text.startswith("CRL block 1 of 1 cannot be judged: "), text
+    assert "AttributeTypeValue::value" not in text, text
+    assert _REMEDY not in text, text
+
+
+@pytest.mark.parametrize(
+    ("raised", "refusal"),
+    [
+        # One full stop is dropped, so an ellipsis keeps its dots.
+        pytest.param("bad value...", f"bad value... {_REMEDY}", id="ellipsis"),
+        pytest.param("bad value", f"bad value. {_REMEDY}", id="no-full-stop"),
+        # No text at all leaves the remedy alone, with no stray full stop before it.
+        pytest.param("", _REMEDY, id="empty"),
+    ],
+)
+def test_the_remedy_joins_the_error_with_one_full_stop(raised: str, refusal: str) -> None:
+    assert str(pki_module._issuer_refusal(ValueError(raised))) == refusal
+
+
+def test_the_expiry_scan_reports_a_bit_string_issuer_in_a_ca_file_as_unjudged() -> None:
+    """A caller whose report the issuer catch changes, beside a start and the reload. The expiry
+    scan's check of a CA file judges its CRLs through the same code, with the fail-closed refusals
+    off. Before the fix the BIT STRING issuer's ``TypeError`` left that check, and the scan logged
+    an ERROR and dropped the held copies. Now the check reports a CRL it cannot judge."""
+    why, _remedy = cert_expiry._ca_file_crl_refusal(
+        _bit_string_crl_pem(), time.time(), None, ca_file_only=True, on_unchecked=lambda: None
+    ) or ("", "")
+    assert why == "whose CA file now holds a CRL the engine cannot judge", why
 
 
 def test_a_start_refuses_a_bit_string_issuer_with_the_label_and_the_remedy(tmp_path: Path) -> None:
