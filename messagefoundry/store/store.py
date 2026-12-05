@@ -4399,6 +4399,20 @@ _USER_RESEAL: Final = (
     " enrolment_code_expires_at=?, enrolment_code_issuer=?, authz_seal=?"
     " WHERE id=? AND authz_seal=?"
 )
+#: SQLite only (BACKLOG #4701): a write that touches no row, run before ``_write_user``'s read. A
+#: short writer's read otherwise runs in autocommit, so another process, an engine beside a host
+#: command, can commit between the read and the write. On a store with no row sealer the compare on
+#: the seal then compares two empty seals and the write puts back every column that process
+#: changed; with a sealer the compare refuses the write, so it is lost. This statement takes the
+#: write lock first. Where no transaction is open it opens one and waits out another process's
+#: writer under ``busy_timeout``, as ``BEGIN IMMEDIATE`` does; where the transaction already holds
+#: the lock it changes nothing. In a deferred transaction that has already read, SQLite does not
+#: wait: it fails at once if another process holds the lock or committed since that read, as the
+#: write itself would. It covers the record ``_write_user`` reads, not a value its caller read
+#: before calling it. A Transit sealer skips it, so its Vault round trips are not made under the
+#: file lock, and keeps the compare, which loses the write rather than revert anything. ``BEGIN``
+#: itself stays in ``_writer_txn``.
+_USER_WRITE_LOCK: Final = "UPDATE users SET session_epoch=session_epoch WHERE 0"
 _USER_ROLES_CLEAR: Final = "DELETE FROM user_roles WHERE user_id=?"
 _USER_ROLE_INSERT: Final = (
     "INSERT INTO user_roles (user_id, role_id, assigned_at, assigned_by) VALUES (?,?,?,?)"
@@ -21417,8 +21431,8 @@ class MessageStore:
         *,
         presealed: _PresealedUserWrite | None = None,
     ) -> UserAuthzRecord | None:
-        """The one writer of a user's sealed record (BACKLOG #2592). Call it inside a writer
-        transaction on ``self._db``.
+        """The one writer of a user's sealed record (BACKLOG #2592). Call it holding the writer
+        lock on ``self._db``, under :func:`_writer_txn` or :func:`_writer_guard`.
 
         Reads the row and its role rows, verifies the seal, applies ``change``, seals the result and
         writes every column with a compare on the seal it read, then rewrites the role rows when they
@@ -21434,7 +21448,18 @@ class MessageStore:
         writes nothing, when the record it read does not verify or cannot be checked:
         re-sealing it would turn a change made outside this helper into a sealed record. A change to
         the roles passes :func:`existing_roles_only` first, so it raises :class:`UnknownRoleError`,
-        writing nothing, for an added role id with no ``roles`` row."""
+        writing nothing, for an added role id with no ``roles`` row.
+
+        Except under a Transit sealer, it first takes SQLite's write lock (:data:`_USER_WRITE_LOCK`
+        says why and when). Under :func:`_writer_guard` that opens the transaction, so the caller
+        commits whether or not anything was written; a clean exit without a commit raises
+        :class:`UncommittedWriteError`."""
+        if self._row_sealer is None or isinstance(self._row_sealer, RowSealer):
+            await self._db.execute(_USER_WRITE_LOCK)
+            if not self._db.in_transaction:
+                # The lock holds only inside the transaction sqlite3 opens before the statement; a
+                # connection in autocommit would release it at once (BACKLOG #4701).
+                raise RuntimeError("the user write lock opened no transaction")
         current = await self._read_user_record(user_id)
         if current is None:
             return None
