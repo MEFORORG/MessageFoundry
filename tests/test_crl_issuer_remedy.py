@@ -31,7 +31,8 @@ _DAY = datetime.timedelta(days=1)
 #: The remedy sentence, pinned as the refusal prints it.
 _REMEDY = (
     "The CRL's issuer name does not parse: reissue the CRL with an issuer name whose every value "
-    "is a valid string of a type that allows it, such as a UTF8String holding valid UTF-8"
+    "is a valid string of a type that allows it, such as a UTF8String holding valid UTF-8, and "
+    "reissue the CA certificate the same way where its subject holds the same value"
 )
 
 
@@ -67,6 +68,8 @@ def _crl_pem(kind: _ASN1Type, raw: bytes, *, delta: bool = False) -> bytes:
         pytest.param(_ASN1Type.T61String, b"a\xe9b", id="t61-latin1-byte"),
         pytest.param(_ASN1Type.IA5String, b"a\xe9b", id="ia5-latin1-byte"),
         pytest.param(_ASN1Type.VisibleString, b"a\xe9b", id="visible-latin1-byte"),
+        # Latin-1 bytes re-tagged as UTF8String without re-encoding, which the remedy warns of.
+        pytest.param(_ASN1Type.UTF8String, b"a\xe9b", id="utf8-latin1-byte"),
     ],
 )
 def test_an_unparseable_issuer_refusal_names_the_remedy(kind: _ASN1Type, raw: bytes) -> None:

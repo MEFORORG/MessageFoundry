@@ -339,10 +339,12 @@ class CrlBlock:
 #: Appended to the refusal of a CRL whose issuer name ``cryptography`` cannot parse, so the
 #: refusal names its remedy (engine PR 3638 finding (a)). Such a CRL stays refused: the engine
 #: cannot judge it. It names valid UTF-8 because re-tagging a T61String's Latin-1 bytes as a
-#: UTF8String, without re-encoding them, fails the same way.
+#: UTF8String, without re-encoding them, fails the same way. It names the CA certificate because a
+#: CA usually copies its own subject into the CRLs it issues.
 _ISSUER_REMEDY = (
     "The CRL's issuer name does not parse: reissue the CRL with an issuer name whose every value "
-    "is a valid string of a type that allows it, such as a UTF8String holding valid UTF-8"
+    "is a valid string of a type that allows it, such as a UTF8String holding valid UTF-8, and "
+    "reissue the CA certificate the same way where its subject holds the same value"
 )
 
 #: Where ``cryptography`` locates a name value that fails while it loads a CRL, measured on 50.0.2
@@ -378,10 +380,11 @@ def judge_every_crl(
     :func:`read_crl_facts` does. So does a BEGIN marker :func:`_crl_blocks` does not count. That is
     a model of OpenSSL, not a proof, so a load still counts what OpenSSL took
     (:func:`messagefoundry.config.tls_policy.crl_scratch_context`). A block whose issuer name
-    ``cryptography`` refuses with a ``ValueError`` raises that error followed by
-    :data:`_ISSUER_REMEDY`. One it refuses with another type leaves as that type, with no remedy:
-    on 50.0.2 at least a BIT STRING value under an attribute other than x500UniqueIdentifier,
-    which raises ``TypeError``.
+    ``cryptography`` refuses raises that error followed by :data:`_ISSUER_REMEDY` in at least two
+    cases: a ``ValueError`` at load that names :data:`_NAME_VALUE_AT_LOAD`, and any ``ValueError``
+    from the first issuer read. Other issuer faults leave without it, at least a load error naming
+    another location, and on 50.0.2 a BIT STRING value under an attribute other than
+    x500UniqueIdentifier, which raises ``TypeError``.
 
     **A delta CRL refuses too.** The engine turns on no extended or delta CRL support, so OpenSSL
     loses a revocation from a base-plus-delta file whichever delta rule it has. The rule changed

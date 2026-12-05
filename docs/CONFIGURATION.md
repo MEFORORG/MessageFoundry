@@ -2583,37 +2583,42 @@ then decides. The remedy says what the reload found for the CRL it reports (vaul
 `bad_signature` for a proof, and `unproven_signature` or `uncheckable_signature` short of it. *A start checks each CRL's
 signature too*, further down, says what counts as proof, and names cases that load.
 
-**A CRL whose issuer name `cryptography` cannot parse is refused (engine PR 3638 finding (a)).**
-Rule 1 refuses the file, because the engine cannot judge that CRL. Which values fail depends on the
-`cryptography` version. On 50.0.2, the version `requirements.lock` pins for CPython below 3.15 on
-Linux and Windows, at least a PrintableString holding a character that type does not allow, such
-as `&`, and a T61String, IA5String, VisibleString or UTF8String whose bytes are not valid UTF-8
-fail. An install made without the lock takes the newest `cryptography`. `cryptography` 51's
-changelog says that it also rejects a NumericString holding anything but digits and spaces, and an
-IA5String holding a non-ASCII character. That was not measured here, nor whether its refusal of
-them carries the remedy below. A deploying site would see the hop refuse to build its TLS context
-with the file, after a label naming the file: `CRL block <i> of <n> cannot be judged: <error>. The
-CRL's issuer name does not parse: reissue the CRL with an issuer name whose every value is a valid
-string of a type that allows it, such as a UTF8String holding valid UTF-8`, where `<error>` is
-`cryptography`'s parse error. It names only the first block that fails, and only the first fault
-the engine meets in it, so another rule 1 fault in the same CRL can be named instead. At the
-PostgreSQL store's open, its refusal replaces this text with a fixed one that does not show it. On
+**A CRL file whose CRL has an issuer name `cryptography` cannot parse is refused (engine PR 3638
+finding (a)).** Rule 1 refuses the file, because the engine cannot judge that CRL. This is about a
+CRL setting's file. A CRL carried inside a CA file is not judged by this rule, and this paragraph
+does not say what the engine does with one. Which values fail depends on the `cryptography`
+version. On 50.0.2, the version `requirements.lock` pins for CPython below 3.15 on Linux and
+Windows, at least a PrintableString holding a character that type does not allow, such as `&`, and
+a T61String, IA5String, VisibleString or UTF8String whose bytes are not valid UTF-8 fail. An
+install made without the lock can run another version, whose behaviour was not measured here.
+`cryptography` 51's changelog says that it also rejects a NumericString holding anything but
+digits and spaces, and an IA5String holding a non-ASCII character. That was not measured here,
+nor whether its refusal of them carries the remedy below. A deploying site would see the hop
+refuse to build its TLS context with the file, after a label naming the file: `CRL block <i> of
+<n> cannot be judged: <error>. The CRL's issuer name does not parse: reissue the CRL with an issuer
+name whose every value is a valid string of a type that allows it, such as a UTF8String holding
+valid UTF-8, and reissue the CA certificate the same way where its subject holds the same value`,
+where `<error>` is `cryptography`'s parse error. It names only the first block that fails, and only
+the first fault the engine meets in it, so another rule 1 fault in the same CRL can be named
+instead. At the PostgreSQL store's open, its refusal replaces this text with a fixed one that does not show it. On
 a reload, the running hops keep the copy they hold, the ERROR line carries the refusal, and the
 `crl_reload_refused` alert's `remedy_class` is `fix_file`. **The remedy is the one the refusal
 names.** Re-tagging a value without re-encoding it is not enough: a T61String's Latin-1 bytes
 tagged as a UTF8String still fail.
 
-**Not every issuer value `cryptography` refuses takes that text.** The remedy is added where it
-refuses the name with a `ValueError`. On 50.0.2 at least a BIT STRING value under an attribute
-other than x500UniqueIdentifier raises a `TypeError` instead: a start refuses the file with that
-error alone, with no label and no remedy, and a reload holds the file back as `retry`, reporting
-that it failed unexpectedly, and tries again every pass. The file still needs the same fix.
+**Not every issuer fault takes that text.** It is added to at least the faults above. At least
+these are refused without it. One is an issuer fault at load whose `cryptography` text does not
+name `AttributeTypeValue::value`. Another, on 50.0.2, is a BIT STRING value under an attribute
+other than x500UniqueIdentifier, which raises a `TypeError`: a start refuses the file with that error alone, with no label, and a reload holds the file back as
+`retry`, reporting that it failed unexpectedly, and tries again every pass. Do not restart for that
+`retry`: a start refuses the same file. Every one of these needs the same fix.
 
-Where the CA certificate's subject holds the same value, reissue that certificate the same way.
-With only the CRL reissued, at least these can follow: a hop can warn that the engine matched the
-CRL to no CA certificate the hop lists, refuse `[api].tls_client_crl_file` because a loaded client
-CA does not parse, or, where it checks the whole chain, refuse its CA file before it judges the CRL,
-with a refusal that does not carry this remedy.
+Where the CA certificate's subject holds the same value, reissue that certificate too. With only
+the CRL reissued, at least these can follow: a start can warn, and a reload hold the file back as
+`no_issuer`, because the engine matched the CRL to no CA certificate the hop lists; a hop can
+refuse `[api].tls_client_crl_file` because a loaded client CA does not parse; or, where it checks
+the whole chain, it can refuse its CA file before it judges the CRL, with a refusal that does not
+carry this remedy.
 
 **The private copy is about the temporary directory, not the CRL.** The reload loads a private copy
 of the file, made in the engine's temporary directory. When it cannot make that copy, it refuses with
