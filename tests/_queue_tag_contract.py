@@ -23,11 +23,11 @@ from typing import Any
 
 from messagefoundry.store.crypto import cell_aad
 from messagefoundry.store.queue_tag import (
-    QUEUE_CORRUPT_ALERT_TABLE,
     QUEUE_TAG_CAUSES,
     QUEUE_TAG_FAILED_ACTION,
     CorruptQueueCellError,
     QueueTagError,
+    queue_alert_table,
 )
 from messagefoundry.store.store import (
     REINGRESS_READ_TAG_FAILURE_OUTCOME,
@@ -49,8 +49,8 @@ _RAW = "MSH|^~\\&|SYNTH|F|R|RF|20260101||ADT^A01|QT1|P|2.5.1\rPID|1||SYNTH-100||
 
 
 class _Hook:
-    """Records each tag-failure alert the store's cipher raises. A corrupt cell alerts under its own
-    table (BACKLOG #5884), every other refusal under ``queue``. Nothing is asserted in the hook: the
+    """Records each tag-failure alert the store's cipher raises. Each cause alerts under its own
+    table (BACKLOG #5884, #8264), :func:`queue_alert_table`'s. Nothing is asserted in the hook: the
     cipher swallows a hook's error, so :meth:`misrouted` is asserted by the caller instead."""
 
     def __init__(self) -> None:
@@ -65,15 +65,18 @@ class _Hook:
             self.corrupt.append(reason)
 
     def misrouted(self) -> list[tuple[str, str]]:
-        """Each queue alert raised under the wrong one of the two queue tables for what its reason
-        says. An alert under any other table is not a queue alert, and is not judged here."""
-        return [
-            (table, reason)
-            for table, reason in self.alerts
-            if table in ("queue", QUEUE_CORRUPT_ALERT_TABLE)
-            and table
-            != (QUEUE_CORRUPT_ALERT_TABLE if QUEUE_TAG_CAUSES["corrupt"] in reason else "queue")
-        ]
+        """Each queue alert raised under a table other than the one for the cause its reason
+        states, or whose reason states no one cause. An alert under a table that is not a queue
+        table is not a queue alert, and is not judged here."""
+        queue_tables = {queue_alert_table(cause) for cause in QUEUE_TAG_CAUSES}
+        wrong: list[tuple[str, str]] = []
+        for table, reason in self.alerts:
+            if table not in queue_tables:
+                continue
+            causes = [cause for cause, words in QUEUE_TAG_CAUSES.items() if f" {words} " in reason]
+            if len(causes) != 1 or table != queue_alert_table(causes[0]):
+                wrong.append((table, reason))
+        return wrong
 
 
 async def _row_id(fetch: RawFetch, message_id: str, stage: str) -> str:

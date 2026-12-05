@@ -198,10 +198,13 @@ def _queue_payload_aad(*values: object) -> bytes:
 def _queue_payload_check(opened: str, *values: object) -> None:
     """What ``open_queue_cell`` refuses in a payload that opened: a store-once row whose sealed
     ``shared_body`` key differs from its ``body_ref`` column. ``body_ref`` is not in the tag, so the
-    tag alone cannot catch a row pointed at another body."""
+    tag alone cannot catch a row pointed at another body. Its cause is ``ref``: the payload opened
+    under a key, so the store is keyed (BACKLOG #8264)."""
     body_ref = dict(zip(QUEUE_TAG_COLUMNS, values, strict=True))["body_ref"]
     if body_ref is not None and opened != body_ref:
-        raise QueueTagError("integrity: the queue row's sealed reference differs from its body_ref")
+        raise QueueTagError(
+            "integrity: the queue row's sealed reference differs from its body_ref", cause="ref"
+        )
 
 
 def _id_keyed_cell(table: str, column: str) -> CipherCell:
