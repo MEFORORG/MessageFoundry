@@ -126,5 +126,5 @@ def test_the_installer_refuses_a_kept_environment_before_anything_acts() -> None
     assert call < text.index("if (-not $BuildsInstall) { $NssmPath = Resolve-Nssm")
     assert call < text.index("New-Item -ItemType Directory -Force -Path $DataDir")
     # Kept on request, and still named, so the reinstall is not reported as clean.
-    kept = text.index("if ($EnvironmentResidue -and $KeepServiceEnvironment) {")
+    kept = text.index("if ($EnvironmentResidue) {", refusal)
     assert "Write-Warning" in text[kept : kept + 400]

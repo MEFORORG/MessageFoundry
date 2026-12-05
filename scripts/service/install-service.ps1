@@ -989,19 +989,17 @@ function Get-DataDirProblem {
     }
     if (-not $item) { return "" }
     $logFull = $LogDir.TrimEnd('\')
-    # Each queued folder carries its role, so a message names the logs directory by where it is,
-    # never by how a name looks.
-    $pending = New-Object System.Collections.Generic.Queue[object]
-    $pending.Enqueue([pscustomobject]@{ Path = $Path; Role = "data" })
+    $pending = New-Object System.Collections.Generic.Queue[string]
+    $pending.Enqueue($Path)
     while ($pending.Count -gt 0) {
         $dir = $pending.Dequeue()
-        try { $children = @(Get-ChildItem -LiteralPath $dir.Path -Force -ErrorAction Stop) } catch {
-            return ("the contents of '$($dir.Path)' could not be listed ($($_.Exception.Message)). Let " +
+        try { $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) } catch {
+            return ("the contents of '$dir' could not be listed ($($_.Exception.Message)). Let " +
                 "Administrators list that folder, and re-run")
         }
         foreach ($child in $children) {
+            # The logs directory is named by where it is, never by how a name looks.
             $isLogDir = $child.FullName.TrimEnd('\') -eq $logFull
-            $role = if ($isLogDir) { "logs" } elseif ($dir.Role -eq "data") { "data" } else { "log" }
             $named = if ($isLogDir) { "the logs directory '$($child.FullName)'" } else { "'$($child.FullName)'" }
             if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
                 $remove = if ($child.PSIsContainer) { "cmd /c rmdir ""$($child.FullName)""" }
@@ -1013,7 +1011,7 @@ function Get-DataDirProblem {
                     "folder a junction points to. Then re-run")
             }
             if ($child.PSIsContainer) {
-                $pending.Enqueue([pscustomobject]@{ Path = $child.FullName; Role = $role })
+                $pending.Enqueue($child.FullName)
                 continue
             }
             switch (Get-FileLinkState -Path $child.FullName) {
@@ -3200,13 +3198,15 @@ function Build-EngineInstall {
         }
         # The wheelhouse's wheels, copied where only administrators can write, as the lock is. Their
         # hashes are the lock's to check, at install time.
-        $index = @()
+        $noIndex = @()
+        $findLinks = @()
         if ($Wheelhouse) {
             $stagedDeps = Join-Path $stage "deps"
             New-Item -ItemType Directory -Path $stagedDeps | Out-Null
             Get-ChildItem -LiteralPath $Wheelhouse -File -Force | Where-Object { $_.Extension -eq '.whl' } |
                 ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stagedDeps $_.Name) }
-            $index = @("--no-index", "--find-links", $stagedDeps)
+            $noIndex = @("--no-index")
+            $findLinks = @("--find-links", $stagedDeps)
         }
         New-Item -ItemType Directory -Path $buildTemp | Out-Null
         # Saved together and before any is changed, so the finally below puts back exactly these.
@@ -3233,9 +3233,9 @@ function Build-EngineInstall {
         $pipOptions = @("--isolated", "--no-input", "--disable-pip-version-check", "--no-cache-dir")
         $pip = @("-I", "-m", "pip", "install") + $pipOptions
         Invoke-EngineBuildStep -What "installing the dependencies requirements.lock pins" `
-            -Exe $venvPython -Arguments ($pip + $index + @("--require-hashes", "--only-binary", ":all:", "-r", $stagedLock))
+            -Exe $venvPython -Arguments ($pip + $noIndex + $findLinks + @("--require-hashes", "--only-binary", ":all:", "-r", $stagedLock))
         Invoke-EngineBuildStep -What "installing the engine wheel" -Exe $venvPython `
-            -Arguments ($pip + @($index | Select-Object -First 1) + @("--no-deps", $stagedWheel))
+            -Arguments ($pip + $noIndex + @("--no-deps", $stagedWheel))
         # --no-deps skipped the wheel's own requirements, so a lock from another release is caught
         # here rather than at the service's first start.
         Invoke-EngineBuildStep -What "checking the installed dependencies" -Exe $venvPython `
@@ -3650,7 +3650,8 @@ if ($EnvironmentResidue -and -not $KeepServiceEnvironment) {
         "printing no value, as docs/SERVICE.md 'Start / stop / status' shows, or re-run with " +
         "-KeepServiceEnvironment to keep them all. Nothing was changed.")
 }
-if ($EnvironmentResidue -and $KeepServiceEnvironment) {
+if ($EnvironmentResidue) {
+    # Reached only with -KeepServiceEnvironment: the refusal above throws without it.
     Write-Warning ("-KeepServiceEnvironment: '$ServiceName' keeps " + ($EnvironmentResidue -join ', ') +
         ". Each still reaches the engine at its next start.")
 }
