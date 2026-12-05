@@ -4405,12 +4405,14 @@ _USER_RESEAL: Final = (
 #: command, can commit between the read and the write. On a store with no row sealer the compare on
 #: the seal then compares two empty seals and the write puts back every column that process
 #: changed; with a sealer the compare refuses the write, so it is lost. This statement takes the
-#: write lock first. Where no transaction is open it opens one and waits for another process's
-#: writer up to ``busy_timeout``, then raises, as ``BEGIN IMMEDIATE`` does; where the transaction
-#: already holds the lock it changes nothing. In a deferred transaction that has already read,
-#: SQLite does not wait: it fails at once if another process holds the lock or committed since that
-#: read, as the write itself would. It covers the record ``_write_user`` reads, not a value its
-#: caller read before calling it. ``BEGIN`` itself stays in ``_writer_txn``.
+#: write lock first, and what it does turns on the transaction it runs in, at least: where nothing
+#: has read yet, no transaction open (it opens one) or a deferred ``BEGIN`` with no statement since,
+#: it waits for another process's writer up to ``busy_timeout``, then raises, as ``BEGIN
+#: IMMEDIATE`` does; where the transaction already holds the lock it changes nothing; in a deferred
+#: transaction that has already read, SQLite does not wait: it fails at once if another process
+#: holds the lock or committed since that read, as the write itself would. It covers the record
+#: ``_write_user`` reads, not a value its caller read before calling it. ``BEGIN`` itself stays in
+#: ``_writer_txn``.
 #:
 #: Only a :class:`TransitRowSealer` skips it, so this statement puts none of its Vault round trips
 #: under the file lock; a caller that already holds that lock still makes them under it, at least
