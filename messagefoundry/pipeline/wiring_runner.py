@@ -8908,7 +8908,8 @@ class RegistryRunner:
         (status, DR parking and the dead-letter sweeps keep keying off the full outbound map)."""
         if not self._per_lane_delivery(name):
             return
-        if self._refuses_live_worker("delivery", name, self._workers.get(name)):
+        old = self._workers.get(name)
+        if self._refuses_live_worker("delivery", name, old):
             return
         out = self._dispatchers.get(Stage.OUTBOUND)
         held = None if out is None else out.phase(name)
@@ -8927,11 +8928,9 @@ class RegistryRunner:
             # dispatchers, so `held` is None there), and a no-op if it were: `_per_lane_delivery`
             # short-circuits on the mode before it reads this map.
             #
-            # It assumes the caller's usual `worker is None or worker.done()` guard holds, which every
-            # current call site applies. Handing back a lane whose worker is ALIVE would legitimise the
-            # dispatcher's claim on a lane already being drained, so that case wants the opposite
-            # answer; the guard is stated rather than re-tested here because no reachable path brings
-            # one.
+            # Handing back a lane whose worker is ALIVE would legitimise the dispatcher's claim on a
+            # lane already being drained, so that case wants the opposite answer; the live-worker
+            # refusal above returns first, so the worker here is missing or finished.
             self._worker_owned[name] = False
             if name in self._outbound_paused:
                 # …and replay the pause onto the dispatcher, which was never told about it. A lane
@@ -8961,7 +8960,7 @@ class RegistryRunner:
                 self.registry.shard_id,
             )
             return
-        dead = self._take_dead_rows(self._workers.get(name))
+        dead = self._take_dead_rows(old)
         task = asyncio.create_task(
             self._after_start(
                 functools.partial(
@@ -9301,9 +9300,10 @@ class RegistryRunner:
         """Start the ``kind`` (router/transform) worker for one inbound connection. A worker it
         replaces that died has its held rows re-pended first (:meth:`_recover_then_run`)."""
         workers = self._inbound_worker_dict(kind)
-        if self._refuses_live_worker(kind, name, workers.get(name)):
+        old = workers.get(name)
+        if self._refuses_live_worker(kind, name, old):
             return
-        dead = self._take_dead_rows(workers.get(name))
+        dead = self._take_dead_rows(old)
         task = asyncio.create_task(
             self._after_start(
                 functools.partial(

@@ -767,13 +767,14 @@ async def test_the_replacement_at_the_uncharged_cap_still_backs_off(
         reschedules.append(a)
 
     monkeypatch.setattr(store, "reschedule_claimed", no_repend)
-    ran: list[tuple[str, list[float]]] = []
+    ran: list[str] = []
 
     async def work(name: str) -> None:
-        ran.append((name, list(slept)))
+        assert slept  # the backoff came first
+        ran.append(name)
 
     await runner._recover_then_run("router", "IB", wiring_runner._HeldRows(["row-1"]), work)
     assert runner._uncharged_deaths[("router", "IB")] == LIMIT
     assert reschedules == []  # at the cap the rows are left in flight, not re-pended
     assert slept == [wiring_runner._WORKER_ERROR_BACKOFF_SECONDS]
-    assert ran == ([] if stopped else [("IB", slept)])
+    assert ran == ([] if stopped else ["IB"])
