@@ -145,6 +145,7 @@ from messagefoundry.store.crypto import (
     StoreKeylessError,
     allows_unmarked,
     cell_aad,
+    cipher_blocks_on_io,
     cipher_info,
     cipher_meta_key,
     decrypt_json_cell,
@@ -283,6 +284,7 @@ from messagefoundry.store.store import (
     AlertSummary,
     AppendedAuditRow,
     ApprovalRow,
+    AttachmentDamagedError,
     AuditAppend,
     AuditedWrite,
     AuditVerdict,
@@ -1136,6 +1138,18 @@ _SQL_INSERT_MESSAGE_ATTACHMENT: Final[str] = (
 # children of the transaction that name it.
 _SQL_INCREF_ATTACHMENT: Final[str] = (
     "UPDATE attachment SET refcount = refcount + ? OUTPUT inserted.id WHERE id=?"
+)
+# How many chunk rows read_attachment fetches and opens per statement (BACKLOG #5728), so the read
+# buffers a page of sealed chunks at a time, the chunk batch's budget, rather than all of them. It
+# bounds only that buffer: a caller that joins the chunks still holds the whole plaintext.
+_ATTACHMENT_READ_PAGE: Final[int] = _ATTACHMENT_CHUNK_BATCH
+# The pointer a damaged attachment's refusal carries (BACKLOG #5728): what the refusal means, that
+# the dead-lettered row is kept, not to delete or purge rows because of it, and where the doc says
+# so. It names no repair procedure. The stored last_error is cut at 200 characters twice, and the
+# attachment id and the damage form come before this text, so only about its first 13 characters
+# survive the byte-count form. Those open with the meaning and that the row is kept.
+_ATTACHMENT_DAMAGED_REMEDY: Final[str] = (
+    "damaged, kept; do not delete or purge rows (docs/PHI.md, section 3, Integrity)"
 )
 # The idempotency claim resend_to and reingress take under their per-key applock; read it with
 # _claim_resend_key, which says why it reports through OUTPUT. Params: key, message id, target,
@@ -13703,32 +13717,85 @@ class SqlServerStore(ServerCipherWalk):
     async def read_attachment(self, ref: str) -> AsyncIterator[str]:
         """Yield the detached document's chunks back as decrypted plaintext, in ``seq`` order — the exact
         verbatim slices that were put (Approach B: concatenating them reconstructs OBX-5.5 byte-for-byte).
-        Raises :class:`KeyError` if the attachment does not exist (corruption or already GC'd)."""
-        exists = False
-        rows: list[dict[str, Any]] = []
-        async with self._acquire() as conn, self._cursor(conn) as cur:
-            try:
-                await cur.execute("SELECT 1 FROM attachment WHERE id=?", (ref,))
-                exists = await cur.fetchone() is not None
-                if exists:
+        Raises :class:`KeyError` if the attachment does not exist (corruption or already GC'd) or if it
+        is collected while the read is under way, and its subclass :class:`AttachmentDamagedError`
+        if its chunks skip a ``seq`` or do not add up to its header's byte count. Either can follow
+        chunks already yielded.
+
+        BACKLOG #5728: the read pages the chunks, :data:`_ATTACHMENT_READ_PAGE` at a time, each page
+        ONE statement that joins the header to its chunks. Under RCSI each statement reads its own
+        snapshot, so a header read and a chunk read in two statements could straddle a collection and
+        give back no chunks and no error. Within a page the header and its chunks now come from one
+        snapshot; across pages, a header gone, a gap in ``seq`` or a byte total other than the
+        header's fails the read rather than ending it early. Each page is opened off the event loop,
+        and no pooled connection is held across a ``yield``."""
+        after = -1  # the last seq read; seqs run 0..n-1 (put_attachment)
+        total: int | None = None
+        seen = 0
+        while True:
+            page = _ATTACHMENT_READ_PAGE
+            async with self._acquire() as conn, self._cursor(conn) as cur:
+                try:
+                    # OUTER APPLY keeps the header row when no chunk is left past ``after``, so an
+                    # empty page still tells a header gone from a document read to its end, and its
+                    # TOP ... ORDER BY seq reads the page in (attachment_id, seq) key order.
                     await cur.execute(
-                        "SELECT seq, ciphertext FROM attachment_chunk WHERE attachment_id=? ORDER BY seq",
-                        (ref,),
+                        "SELECT a.total_bytes, c.seq, c.ciphertext FROM attachment a"
+                        " OUTER APPLY (SELECT TOP (?) seq, ciphertext FROM attachment_chunk"
+                        " WHERE attachment_id = a.id AND seq > ? ORDER BY seq) c"
+                        " WHERE a.id = ? ORDER BY c.seq",
+                        (page, after, ref),
                     )
-                    cols = [c[0] for c in cur.description]
-                    rows = [dict(zip(cols, r)) for r in await cur.fetchall()]  # noqa: B905
-                await self._commit_read(conn)
-            except Exception:
-                await conn.rollback()
-                raise
-        if not exists:
-            raise KeyError(f"attachment {ref!r} not found")
-        for r in rows:
-            yield (
-                await self._adecrypt(
-                    r["ciphertext"], aad=cell_aad("attachment_chunk", "ciphertext", ref, r["seq"])
-                )
+                    rows = await cur.fetchall()
+                    await self._commit_read(conn)
+                except Exception:
+                    await conn.rollback()
+                    raise
+            if not rows:
+                if total is None:
+                    raise KeyError(f"attachment {ref!r} not found")
+                raise KeyError(f"attachment {ref!r} was collected while it was being read")
+            total = int(rows[0][0])
+            chunks = [(int(r[1]), str(r[2])) for r in rows if r[1] is not None]
+            for seq, _ in chunks:
+                if seq != after + 1:
+                    raise AttachmentDamagedError(
+                        f"attachment {ref!r} is missing chunk {after + 1}:"
+                        f" {_ATTACHMENT_DAMAGED_REMEDY}"
+                    )
+                after = seq
+            for plaintext, size in await self._open_chunks(ref, chunks):
+                seen += size
+                yield plaintext
+            # Only a short page is the end. Bytes reaching the header's count are not: total_bytes
+            # is not authenticated, so a lowered count would end the read early on a document cut
+            # short. The read goes on to a short page, and the check below then refuses it.
+            if len(chunks) < page:
+                break
+        if seen != total:
+            raise AttachmentDamagedError(
+                f"attachment {ref!r} read {seen} of its {total} bytes: {_ATTACHMENT_DAMAGED_REMEDY}"
             )
+
+    async def _open_chunks(self, ref: str, chunks: list[tuple[int, str]]) -> list[tuple[str, int]]:
+        """Decrypt one page of ``(seq, ciphertext)`` chunk rows off the event loop (BACKLOG #5728),
+        with each plaintext's UTF-8 byte length: on the Transit bulk pool where the cipher blocks on
+        I/O, as a bulk walk does, else on a worker thread, as :meth:`put_attachment` seals."""
+
+        def _open() -> list[tuple[str, int]]:
+            opened = []
+            for seq, ct in chunks:
+                plaintext = self._cipher.decrypt(
+                    ct, aad=cell_aad("attachment_chunk", "ciphertext", ref, seq)
+                )
+                # A base64 slice is ASCII, one byte a character, so most chunks need no copy.
+                size = len(plaintext) if plaintext.isascii() else len(plaintext.encode("utf-8"))
+                opened.append((plaintext, size))
+            return opened
+
+        if cipher_blocks_on_io(self._cipher):
+            return await cipher_bulk_call(self._cipher, _open)
+        return await asyncio.to_thread(_open)
 
     async def attachments_for(
         self, message_id: str, *, include_inherited: bool = False
@@ -13901,31 +13968,62 @@ class SqlServerStore(ServerCipherWalk):
         aged = "" if older_than is None else " AND created_at<?"
         # No params argument at all on the unaged sweep, as before this parameter.
         aged_args: tuple[tuple[float], ...] = () if older_than is None else ((older_than,),)
-        async with self._acquire() as conn, self._cursor(conn) as cur:
+        async with self._acquire() as conn:
             try:
-                # Count header-less chunk groups BEFORE any delete (while refcount-0 headers still exist,
-                # so their chunks don't miscount as orphans — those are reclaimed as the refcount-0 class).
-                await cur.execute(
-                    "SELECT COUNT(DISTINCT attachment_id) AS n FROM attachment_chunk"
-                    " WHERE attachment_id NOT IN (SELECT id FROM attachment)"
-                )
-                row = await cur.fetchone()
-                incomplete = int(row[0]) if row is not None else 0
-                # Reclaim refcount-0 headers first; their chunks are then header-less and go below. One
-                # statement per class, so an incref landing between them finds no header and fails
-                # loud, rather than keeping a live header whose chunks are gone (BACKLOG #5615).
-                await cur.execute(f"DELETE FROM attachment WHERE refcount<=0{aged}", *aged_args)
-                headers = cur.rowcount or 0
-                if headers < 0:
-                    headers = 0
-                # Reclaim any header-less orphan chunks (incomplete writes).
-                await cur.execute(
-                    "DELETE FROM attachment_chunk WHERE attachment_id NOT IN (SELECT id FROM attachment)"
-                )
+                async with self._cursor(conn) as cur:
+                    # The header-less chunk groups, read BEFORE any delete (while refcount-0 headers still
+                    # exist, so their chunks are not taken for orphans; those go with their headers).
+                    await cur.execute(
+                        "SELECT DISTINCT attachment_id FROM attachment_chunk"
+                        " WHERE attachment_id NOT IN (SELECT id FROM attachment)"
+                    )
+                    orphans = sorted(str(r[0]) for r in await cur.fetchall())
+                    # Each header-less group is deleted below under the put's own content-address
+                    # applock. They are all taken here, in address order, BEFORE the header DELETE
+                    # takes any row lock: a put holding one of them waits on no lock of this sweep,
+                    # so the sweep's wait for it cannot close a cycle, even if the DELETE escalates
+                    # to a table lock.
+                    for ref in orphans:
+                        await self._applock(cur, f"mefor:attachment:{ref}")
+                    # Reclaim refcount-0 headers first, then their chunks. An incref landing after this
+                    # finds no header and fails loud, rather than keeping a live header whose chunks
+                    # are gone (BACKLOG #5615). OUTPUT, not rowcount, reports the headers: under a
+                    # session-wide SET NOCOUNT ON rowcount is -1, which read as nothing reclaimed
+                    # (BACKLOG #5696, S05-46).
+                    await cur.execute(
+                        f"DELETE FROM attachment OUTPUT deleted.id WHERE refcount<=0{aged}",
+                        *aged_args,
+                    )
+                    gone = sorted(str(r[0]) for r in await cur.fetchall())
+                    # BACKLOG #5696: chunks are deleted only by the ids this sweep holds. A sweep-wide
+                    # "header-less" DELETE read the headers from its RCSI snapshot but the chunk rows as
+                    # latest committed, so a put committing a header and its chunks while it ran lost
+                    # its chunks and kept its header, to be read back empty. These headers are this
+                    # transaction's own deletes, so no put can add chunks under them before it commits.
+                    for ref in gone:
+                        await cur.execute(
+                            "DELETE FROM attachment_chunk WHERE attachment_id=?", (ref,)
+                        )
+                    # Under its applock, taken above, no put of a group's address is between its
+                    # header insert and its commit, and the header is re-read with locks, so a put
+                    # that committed since the read above keeps its chunks.
+                    incomplete = 0
+                    for ref in orphans:
+                        await cur.execute(
+                            "DELETE FROM attachment_chunk OUTPUT deleted.seq WHERE attachment_id=?"
+                            " AND NOT EXISTS (SELECT 1 FROM attachment WITH (READCOMMITTEDLOCK)"
+                            " WHERE id=?)",
+                            (ref, ref),
+                        )
+                        if await cur.fetchall():
+                            incomplete += 1
                 await self._commit(conn)
             except Exception:
-                await conn.rollback()
+                # The transaction may hold applocks. After the cursor closes, as put_attachment
+                # rolls back, so a discarded connection cannot race its close.
+                await self._rollback_or_discard(conn)
                 raise
+        headers = len(gone)
         reclaimed = headers + incomplete
         if reclaimed:
             log.info(

@@ -1217,6 +1217,25 @@ per tier which of those its code provides, and an operator carries the rest
   chunk carries its own tag and the attachment's `id` is the SHA-256 of the **verbatim plaintext**, so a
   re-seal (rotation) never changes the content address. `shared_body.body` is likewise addressed by the
   plaintext hash.
+  **A chunk gap or a byte count that disagrees with the header is refused (SQL Server, BACKLOG
+  #5728).** Where an attachment's chunks skip a `seq` or do not add up to its header's
+  `total_bytes`, the SQL Server store's read raises an error naming the attachment id, rather than
+  return a truncated document. That is all this check catches. `total_bytes` is stored in plaintext
+  and is not authenticated, so a writer who drops the last chunk and lowers `total_bytes` to match
+  gets the short document served with no error. The download route answers a refused read with 404
+  `attachment content unavailable`. Its other 404, `no such attachment for message`, is not a damage
+  verdict: the route leaves out links a child message inherited from its parent, so it gives that
+  answer for a child message even when the copy is healthy. A delivery that needs the document is
+  refused permanently: the row dead-letters at once, whatever its attempt cap, and stays there for
+  replay, since a retry cannot mend the stored copy.
+
+  What the damage error means: the stored chunks of that attachment skip a `seq` or do not add up
+  to its header's byte count, so the read is refused rather than served. A healthy copy can be
+  refused too: the read fetches the chunks a page at a time, and a retention collection followed by
+  a re-put of the same content between two pages reads as a gap. The delivery row is dead-lettered
+  and kept. Do not delete or purge attachment rows by hand, and do not cancel or purge any
+  connection, because of this error. Report it as a store integrity event. A manual repair
+  procedure is not given here. The SQLite and Postgres stores do not run this check yet.
 - **Confidentiality / access.** `messages.raw` is read through the audited
   `GET /messages/{id}/raw` path under `messages:view_raw` + `require_phi_read` (the PHI-read hop guard +
   per-actor pacing) + per-channel scope. That route writes a `record_view` and a `message_body_view`

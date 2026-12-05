@@ -261,6 +261,7 @@ from messagefoundry.pipeline.stage_dispatcher import (
 from messagefoundry.pipeline.sync_reply import SyncReplyMetrics, SyncReplyResolverImpl
 from messagefoundry.redaction import json_loads_or_refusal, safe_exc, safe_text
 from messagefoundry.store import (
+    AttachmentDamagedError,
     FailOutcome,
     MessageStatus,
     OutboxItem,
@@ -12038,7 +12039,9 @@ class RegistryRunner:
         :class:`NegativeAckError` instead, since no retry could clear it (vault BACKLOG #2809). Any
         other ``ValueError`` propagates to the outbound's internal-error policy, a stored document
         holding a CR or LF included: no payload can cause one, so it is store corruption or an
-        engine bug.
+        engine bug. A stored copy the read finds damaged, an
+        :class:`~messagefoundry.store.AttachmentDamagedError`, is a permanent refusal too: no retry
+        can mend it, so it dead-letters the row, kept for replay (BACKLOG #5728).
 
         A handle resolves only to an attachment ``message_id`` holds, read from the store's
         ``message_attachment`` linkage (BACKLOG #5099). The detach writes that linkage in the
@@ -12071,6 +12074,13 @@ class RegistryRunner:
 
         try:
             return await reattach_documents_in_hl7(payload, _reader, bound=bound)
+        except AttachmentDamagedError as exc:
+            # A stored copy whose chunks skip a seq or fall short of its header's byte count. A
+            # retry cannot mend it, so it is a permanent refusal: re-pended, it would retry forever
+            # under max_attempts=None, hold a strict-FIFO lane and raise a connection alert. Caught
+            # before KeyError, its base, which stays the retryable race with a collection. The
+            # dead-lettered row is kept for replay once the copy reads whole.
+            refused = f"document re-attach failed: {safe_exc(exc)}"
         except (DocRefError, KeyError, StreamingAttachmentsUnsupported) as exc:
             # A held attachment whose read fails (KeyError, a race with the links read), or an
             # unsupported backend at read time — surface as a retryable DeliveryError (the message
