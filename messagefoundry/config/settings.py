@@ -1860,9 +1860,9 @@ class ApiSettings(_Section):
     # the file.
     tls_key_password: str | None = None
     # Minimum negotiated TLS version floor: "1.3" (the default) or "1.2". BACKLOG #8725: at least
-    # the browsers, apiclient, tray, harness and VS Code extension reach the API through OpenSSL,
-    # Node or a browser's own TLS stack, each of which speaks 1.3; a client on the Windows TLS stack
-    # may not. "1.2" stays for a client that cannot, or a site bound to NIST SP
+    # the apiclient, tray, harness and VS Code extension reach the API through OpenSSL or Node,
+    # each of which speaks 1.3; a client on the Windows TLS stack may not, Internet Explorer 11
+    # included. "1.2" stays for a client that cannot, or a site bound to NIST SP
     # 800-52r2, which asks a server to support 1.2. One such client is a re-encrypting proxy on the
     # Windows TLS stack (SChannel) of Windows Server 2019 or Windows 10. security_loosenings() names
     # "1.2". The floor governs only the hop this listener terminates.

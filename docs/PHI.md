@@ -3628,7 +3628,10 @@ The roadmap is aligned to these; they are the basis for the safeguard mappings a
   nor the unwrapped DEK can be reliably zeroized on CPython; full in-use memory encryption is a host/OS
   capability.
 - **NIST SP 800-66 Rev. 2** — implementing the HIPAA Security Rule (maps standards → NIST controls).
-- **NIST SP 800-52 Rev. 2** — TLS configuration (TLS 1.2+; basis for MLLP-over-TLS and API TLS).
+- **NIST SP 800-52 Rev. 2** — TLS configuration (TLS 1.2+; basis for MLLP-over-TLS, and for an API
+  `tls_min_version` lowered to 1.2).
+- **NSA advisory PP-26-4956** — basis for the API's TLS 1.3 default floor and the hybrid key-exchange
+  groups (section 4).
 - **SQLCipher** — the documented whole-DB at-rest alternative if the plaintext `summary`/index
   residual (§3) is unacceptable. <https://www.zetetic.net/sqlcipher/>
 - **Peer parity** — Mirth Connect's *Data Pruner* (retention with metadata retention + archive) and

@@ -809,10 +809,7 @@ def test_the_minted_ec_api_identity_never_signs_with_pkcs1(tmp_path: Path) -> No
     assert material is not None, "no operator certificate, so the engine must mint one"
     cert, key = material
     assert Path(cert).parent == tmp_path, "the pair came from somewhere other than the mint"
-    # A 1.2 floor, since the hellos below are TLS 1.2 and the default floor refuses them all.
-    serving = api.model_copy(
-        update={"tls_cert_file": cert, "tls_key_file": key, "tls_min_version": "1.2"}
-    )
+    serving = api.model_copy(update={"tls_cert_file": cert, "tls_key_file": key})
     ctx = api_tls.build_api_ssl_context(serving)
     ecdsa = server_choice(ctx, [ECDSA_SECP384R1_SHA384], ECDHE_ECDSA_AEAD)
     assert ecdsa.chosen == ECDSA_SECP384R1_SHA384, ecdsa
