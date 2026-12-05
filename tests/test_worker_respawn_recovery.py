@@ -438,11 +438,11 @@ async def test_a_death_inside_a_batch_hands_the_extras_to_the_respawn(
     assert head is not None
     extras: list[str] = []
 
-    async def coalesce_then_die(name: str, cfg: Any, items: list[Any]) -> Any:
+    async def coalesce_then_die(name: str, cfg: Any, batch: Any) -> Any:
         for _ in range(2):
             more = await store.claim_next_fifo(name, now=2.0)
             assert more is not None
-            items.append(more)
+            batch.items.append(more)
             extras.append(more.id)
         raise _Kill
 

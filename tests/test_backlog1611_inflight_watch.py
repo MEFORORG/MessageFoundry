@@ -719,11 +719,11 @@ async def test_a_stop_during_the_batch_extras_hold_ends_the_pass_promptly(
     calls: dict[str, int] = {}
     _fail_while(monkeypatch, store, "reschedule_claimed", calls)
 
-    async def coalesce_then_fault(name: str, cfg: Any, items: list[Any]) -> Any:
+    async def coalesce_then_fault(name: str, cfg: Any, batch: Any) -> Any:
         for _ in range(2):
             more = await store.claim_next_fifo(name, now=2.0)
             assert more is not None
-            items.append(more)
+            batch.items.append(more)
         raise RuntimeError("simulated store fault after coalescing")
 
     monkeypatch.setattr(runner, "_deliver_coalesced_batch", coalesce_then_fault)

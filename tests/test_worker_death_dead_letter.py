@@ -599,6 +599,121 @@ async def test_a_pooled_batching_lane_death_is_counted_and_stops_the_lane(
     assert await _status(store, mid) == MessageStatus.ERROR.value
 
 
+class _SendingConnector:
+    async def send(self, payload: str) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def _batch_of_three(
+    runner: RegistryRunner, store: MessageStore, kill_step: str
+) -> tuple[str, str, str]:
+    """Three outbound rows on lane ``OB``, the middle one a killer. ``kill_step`` is ``"member"``
+    for a death in that member's own re-attach step, or ``"send"`` for a death in the envelope's
+    send, which is the whole batch's step."""
+    mids = (
+        await _to_outbound(runner, store, _hl7("FIRST")),
+        await _to_outbound(runner, store, _hl7("KILL")),
+        await _to_outbound(runner, store, _hl7("LAST")),
+    )
+    if kill_step == "member":
+        hydrate = runner._hydrate_payload
+
+        async def killing_hydrate(payload: str, message_id: str) -> str:
+            if message_id == mids[1]:
+                raise _Kill
+            return await hydrate(payload, message_id)
+
+        runner._hydrate_payload = killing_hydrate  # type: ignore[method-assign]
+        runner._destinations["OB"] = _SendingConnector()  # type: ignore[assignment]
+    else:
+        runner._destinations["OB"] = _KillingConnector()  # type: ignore[assignment]
+    return mids
+
+
+async def _die_in_batch(runner: RegistryRunner, store: MessageStore, claim_mode: str) -> list[str]:
+    """Claim the lane's head and run one batch pass that dies, in ``claim_mode``'s own entry; the
+    ids the per_lane worker's list would hold come back (only the head under pooled)."""
+    head = await _claim(store, "OB", Stage.OUTBOUND)
+    claimed = [head.id]
+    cfg = runner._batch["OB"]
+    assert cfg is not None
+    with pytest.raises(_Kill):
+        if claim_mode == "per_lane":
+            await runner._process_delivery_batch("OB", head, cfg, extras_out=claimed)
+        else:
+            await runner._dispatch_delivery("OB", head)
+    return claimed
+
+
+@pytest.mark.parametrize("claim_mode", ["per_lane", "pooled"])
+async def test_a_tail_members_death_is_charged_to_that_member_not_the_head(
+    tmp_path: Path, store: MessageStore, monkeypatch: pytest.MonkeyPatch, claim_mode: str
+) -> None:
+    """Item 1: a death raised in a batch member's own step is that member's, so it is the member
+    the lane's retry policy counts and dead-letters at the cap. Charging the claimed head instead
+    would dead-letter a valid head while the member that killed the worker kept being retried."""
+    runner = _runner(_registry(tmp_path), store, claim_mode)
+    details: list[str] = []
+    monkeypatch.setattr(
+        runner._alert_sink, "connection_stopped", lambda name, *, detail: details.append(detail)
+    )
+    runner._retry["OB"] = RetryPolicy(max_attempts=1, backoff_seconds=0.01)
+    runner._batch["OB"] = BatchConfig(max_count=3, max_wait_ms=1)
+    first, killer, last = await _batch_of_three(runner, store, "member")
+
+    claimed = await _die_in_batch(runner, store, claim_mode)
+    assert await _row(store, killer, Stage.OUTBOUND) == ("dead", 1, 0)
+    assert await _status(store, killer) == MessageStatus.ERROR.value
+    assert await _row(store, first, Stage.OUTBOUND) == ("inflight", 1, 0)
+    assert await _row(store, last, Stage.OUTBOUND) == ("inflight", 1, 0)
+    if claim_mode == "per_lane":
+        assert len(claimed) == 3  # the list holds the head and both extras, whoever died
+    else:
+        cur = await store._db.execute(
+            "SELECT id FROM queue WHERE message_id=? AND stage=?",
+            (killer, Stage.OUTBOUND.value),
+        )
+        fetched = await cur.fetchone()
+        assert fetched is not None
+        assert len(details) == 1 and f"on row {fetched['id']};" in details[0]
+
+
+async def test_a_tail_members_death_below_the_cap_re_pends_only_that_member(
+    tmp_path: Path, store: MessageStore
+) -> None:
+    """Item 1, per_lane below the cap: the failed send that counts the death is the dying member's,
+    so its backoff is the member's and the head keeps its claim for the respawn to re-pend."""
+    runner = _runner(_registry(tmp_path), store, "per_lane")
+    runner._retry["OB"] = RetryPolicy(max_attempts=5, backoff_seconds=60.0)
+    runner._batch["OB"] = BatchConfig(max_count=3, max_wait_ms=1)
+    first, killer, _last = await _batch_of_three(runner, store, "member")
+
+    await _die_in_batch(runner, store, "per_lane")
+    assert await _row(store, killer, Stage.OUTBOUND) == ("pending", 1, 0)
+    assert await _row(store, first, Stage.OUTBOUND) == ("inflight", 1, 0)
+
+
+@pytest.mark.parametrize("claim_mode", ["per_lane", "pooled"])
+async def test_a_death_in_the_batch_send_is_still_charged_to_the_head(
+    tmp_path: Path, store: MessageStore, monkeypatch: pytest.MonkeyPatch, claim_mode: str
+) -> None:
+    """Item 1: the send is the whole envelope's step, not one member's, so its death stays charged
+    to the claimed head, as before."""
+    runner = _runner(_registry(tmp_path), store, claim_mode)
+    _spy_stopped(runner, monkeypatch)
+    runner._retry["OB"] = RetryPolicy(max_attempts=1, backoff_seconds=0.01)
+    runner._batch["OB"] = BatchConfig(max_count=3, max_wait_ms=1)
+    first, killer, last = await _batch_of_three(runner, store, "send")
+
+    await _die_in_batch(runner, store, claim_mode)
+    assert await _row(store, first, Stage.OUTBOUND) == ("dead", 1, 0)
+    assert await _row(store, killer, Stage.OUTBOUND) == ("inflight", 1, 0)
+    assert await _row(store, last, Stage.OUTBOUND) == ("inflight", 1, 0)
+
+
 async def test_a_failed_connection_stopped_is_logged_by_type_only(
     tmp_path: Path,
     store: MessageStore,

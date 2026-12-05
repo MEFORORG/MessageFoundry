@@ -2078,6 +2078,27 @@ class _HeldRows:
     released: set[str] = field(default_factory=set)
 
 
+@dataclass(eq=False)
+class _BatchPass:
+    """One coalesced-batch delivery pass (:meth:`RegistryRunner._process_delivery_batch`): the rows
+    it claimed, head first, and the outbox id of the member whose own step is running. The body
+    mutates both in place, so the pass's fault and death arms read what it held and where it was
+    when it raised.
+
+    ``current`` is set before each per-member step and cleared before a batch-wide one, so every
+    fault arm names the member a fault came from, by id and never by content, and names none when
+    the fault is the batch's (vault BACKLOG #5100). An arm a member's fault entered keeps that
+    member named while it runs."""
+
+    items: list[OutboxItem]
+    current: str | None = None
+
+    def running(self) -> OutboxItem:
+        """The member ``current`` names, else the claimed head: the row a death in this pass is
+        charged to (vault BACKLOG #8208 item 1)."""
+        return next((it for it in self.items if it.id == self.current), self.items[0])
+
+
 # Which direction's operator hold a STOPPED lane on each pooled stage belongs to. A RESPONSE lane is
 # a loopback inbound's re-ingress, so it is the inbound's. Its T16 STOP (the missing-inbound exit)
 # needs no operator, but the dispatcher's own T17 and claimer-death bounds do. Before BACKLOG #5704
@@ -13015,9 +13036,10 @@ class RegistryRunner:
         write. Two writes for one failed pass would record twice on the worker's backoff, doubling
         its count and pinning the extras' line to positions the schedule never emits."""
         fence = self._repend_fence()  # #1611: before the extras are claimed
-        members: list[OutboxItem] = [head]
+        batch = _BatchPass([head])
+        members = batch.items
         try:
-            return await self._deliver_coalesced_batch(name, cfg, members)
+            return await self._deliver_coalesced_batch(name, cfg, batch)
         except Exception:
             # EXCEPT, never FINALLY. Every normal return below has already resolved all N (done /
             # dead-lettered / re-pended failed) or handed them back (leadership lost, a pause, the
@@ -13058,30 +13080,36 @@ class RegistryRunner:
                     )
             raise
         except BaseException as exc:
-            # A death is charged to the head as the single-row body's wrapper charges it, in both
-            # claim modes (vault BACKLOG #8208 item 1). On the per-lane path (#1611 step 2) the
-            # worker's arm never runs, but its respawn re-pends what this task held, so the extras
-            # go on the list too; without the charge the respawn's reschedule_claimed undoes the
-            # head's attempts and a poison head is re-claimed forever. A cancellation or close
-            # appends harmlessly: it respawns nothing. On the pooled path the serializer is not
-            # respawned (that half of #4607 is held), so the extras stay in flight with the head
-            # until a store recovery re-pends them; the charge pages the stopped lane and
-            # dead-letters the head at the lane's cap.
+            # A death is charged to the member whose own step was running, else to the claimed
+            # head, as the single-row body's wrapper charges its row, in both claim modes (vault
+            # BACKLOG #8208 item 1). The extras and the charge are both read from ``batch``, so the
+            # charged row is always one this pass held. Charging the head for a tail member's death
+            # would dead-letter a valid head at the cap while the member that killed the worker
+            # kept being retried. On the per-lane path (#1611 step 2) the worker's arm never runs,
+            # but its respawn re-pends what this task held, so the extras go on the list too;
+            # without the charge the respawn's reschedule_claimed undoes the charged row's
+            # attempts and a poison row is re-claimed forever. A cancellation or close appends
+            # harmlessly: it respawns nothing. On the pooled path the serializer is not respawned
+            # (that half of #4607 is held), so the rows left in flight stay there until a store
+            # recovery re-pends them; the charge pages the stopped lane and dead-letters the
+            # charged row at the lane's cap.
             if extras_out is not None:
                 extras_out.extend(it.id for it in members[1:])
             if _kills_the_worker(exc):
-                await self._record_worker_death("delivery", name, head, exc)
+                await self._record_worker_death("delivery", name, batch.running(), exc)
             raise
 
     async def _deliver_coalesced_batch(
-        self, name: str, cfg: BatchConfig, items: list[OutboxItem]
+        self, name: str, cfg: BatchConfig, batch: _BatchPass
     ) -> tuple[_ItemOutcome, float | None]:
         """The body of :meth:`_process_delivery_batch` — split out ONLY so that method can wrap the whole
-        post-head region in the BACKLOG #1579 re-pend guard without re-indenting it. ``items`` is the
-        caller's list, seeded with the already-claimed head and appended to **in place** as the window
-        coalesces, so the guard can name the members this body claimed. Never call it directly: without
+        post-head region in the BACKLOG #1579 re-pend guard without re-indenting it. ``batch`` is the
+        caller's, its ``items`` seeded with the already-claimed head and appended to **in place** as the
+        window coalesces, and its ``current`` set as each member's own step runs, so the guard can name
+        the members this body claimed and the one a death came from. Never call it directly: without
         that wrapper a fault here strands every coalesced member."""
         retry = self._retry.get(name) or RetryPolicy()
+        items = batch.items
         head = items[0]
         # Deadline measured from the head's ingest time (ADR 0009, re-run-stable). created_at is now
         # projected by every outbound claim; fall back to now defensively (a slightly later window start).
@@ -13144,11 +13172,6 @@ class RegistryRunner:
         # separators, parsing the head where its MSH line alone does not hold them, is in
         # parsing/split.py, _head_separators (BACKLOG #5919).
         refused: list[_RefusedMember] = []
-        # The outbox id of the member whose own step is running, set before each per-member step and
-        # cleared before a batch-wide one, so every arm below names the member a fault came from,
-        # by id and never by content, and names none when the fault is the batch's (vault BACKLOG
-        # #5100).
-        current: str | None = None
         # Set by the lane gate inside the try; :meth:`_refuse_claimed` resolves the rows after it.
         gated = False
         try:
@@ -13170,14 +13193,14 @@ class RegistryRunner:
             hydrated: list[str] = []
             unhydratable: list[_RefusedMember] = []
             for it in items:
-                current = it.id
+                batch.current = it.id
                 try:
                     hydrated.append(await self._hydrate_payload(it.payload, it.message_id))
                 except NegativeAckError as exc:
                     unhydratable.append(self._refuse_alone_or_raise(it.id, exc))
                 else:
                     hydrated_items.append(it)
-            current = None
+            batch.current = None
             # ADR 0205 rule 1, per member: one member the frame cannot carry, or that holds more
             # than one message (ADR 0209), is dead-lettered alone and the rest batch, rather than
             # all N dying on one envelope offset. It runs before the shadow branch below, so a
@@ -13188,14 +13211,14 @@ class RegistryRunner:
                 kept: list[OutboxItem] = []
                 members: list[Message | str] = []
                 for it, payload in zip(hydrated_items, hydrated, strict=True):
-                    current = it.id
+                    batch.current = it.id
                     refusal = self._check_member_frame(connector, it.id, payload)
                     if refusal is None:
                         kept.append(it)
                         members.append(payload)
                     else:
                         unframeable.append(refusal)
-                current = None
+                batch.current = None
             else:
                 kept, members = hydrated_items, list[Message | str](hydrated)
             # A member whose short MSH-2 fills a delimiter with one it already uses cannot be
@@ -13230,7 +13253,7 @@ class RegistryRunner:
             if kept:
                 first = kept[0]  # the envelope's head is the first member that survived
                 # The head's own fields: a non-HL7 head faults here, and it is this member's.
-                current = first.id
+                batch.current = first.id
                 # This read and encode_batch below each run in a thread (BACKLOG #5706). Both scale
                 # with the members' size, and on the event loop a large member would stall every
                 # lane, listener and the API while it was read. head_control_id reads MSH-10 as a
@@ -13242,7 +13265,7 @@ class RegistryRunner:
                 # encode_batch reads the HYDRATED head's MSH-1 and MSH-2 and frames every member in
                 # one call, so a fault inside it cannot be told apart by member; the send is the
                 # whole envelope's. Neither names one.
-                current = None
+                batch.current = None
                 envelope = await asyncio.to_thread(
                     encode_batch, members, control_id=control_id, timestamp=timestamp
                 )
@@ -13299,7 +13322,7 @@ class RegistryRunner:
                     self._note_lane_config_fault(name, ids[0], exc)
             else:
                 failed = await self._mark_batch_failed_and_arm(
-                    name, ids, _member_error(safe_exc(exc), current), retry
+                    name, ids, _member_error(safe_exc(exc), batch.current), retry
                 )
                 retry_until = failed.retry_at
                 self._note_retry_exhausted(name, exc, failed, batch=True)
@@ -13310,10 +13333,12 @@ class RegistryRunner:
             # internal-error arm below. The member named is the one whose read was running when
             # the store faulted, which says where, not that the member caused it.
             failed = await self._mark_batch_failed_and_arm(
-                name, ids, _member_error(str(exc), current, lead="store read during "), retry
+                name, ids, _member_error(str(exc), batch.current, lead="store read during "), retry
             )
             retry_until = failed.retry_at
-            self._note_store_read_fault(name, exc, len(ids), failed, member=_batch_member(current))
+            self._note_store_read_fault(
+                name, exc, len(ids), failed, member=_batch_member(batch.current)
+            )
             self._note_retry_exhausted(name, _EngineCause.STORE_READ, failed, batch=True)
             await self._delivery_failure_alert_checks(name)
         except DeliveryError as exc:
@@ -13322,7 +13347,7 @@ class RegistryRunner:
             if sending and self._connector_retired(name, connector):
                 return await self._release_retired(name, [it.id for it in items])
             failed = await self._mark_batch_failed_and_arm(
-                name, ids, _member_error(safe_exc(exc), current), retry
+                name, ids, _member_error(safe_exc(exc), batch.current), retry
             )
             retry_until = failed.retry_at
             self._note_retry_exhausted(name, exc, failed, batch=True)
@@ -13330,6 +13355,7 @@ class RegistryRunner:
             # The member whose re-attach raised it; otherwise the send raised it, which only
             # happens with a member kept, and the envelope's head stands for it, as it did before
             # members were named.
+            current = batch.current
             blamed = current if current is not None else (ids[0] if ids else head.id)
             self._note_lane_unhealthy(name, blamed, exc)
         except Exception as exc:
@@ -13346,7 +13372,7 @@ class RegistryRunner:
             # a reload retired raised is the reload's (BACKLOG #5718), as the single row.
             if sending and self._connector_retired(name, connector):
                 return await self._release_retired(name, [it.id for it in items])
-            member = _batch_member(current)
+            member = _batch_member(batch.current)
             if (
                 self._internal_error.get(name, self._internal_error_default)
                 is InternalErrorPolicy.STOP
@@ -13362,7 +13388,9 @@ class RegistryRunner:
                 )
                 failed = await self.store.mark_batch_failed(
                     ids,
-                    _member_error(f"internal error (connection stopped): {safe_exc(exc)}", current),
+                    _member_error(
+                        f"internal error (connection stopped): {safe_exc(exc)}", batch.current
+                    ),
                     retry,
                 )
                 self._note_marked_failed(ids)
@@ -13374,7 +13402,7 @@ class RegistryRunner:
                 return _ItemOutcome.STOPPED, None
             try:
                 written = await self.store.dead_letter_batch(
-                    ids, _member_error(f"internal error: {safe_exc(exc)}", current)
+                    ids, _member_error(f"internal error: {safe_exc(exc)}", batch.current)
                 )
             except BaseException as write_exc:
                 log.warning(  # as the single row: the internal error is still named
@@ -15973,8 +16001,9 @@ class RegistryRunner:
         or reload re-arms a lane whose serializer died, so a hold would name a remedy that does not
         work (vault BACKLOG #8208 item 2 stays open with #4607 step 2). A batching outbound lane's
         death reaches this method from :meth:`_process_delivery_batch`'s ``BaseException`` arm,
-        charged to the batch's claimed head, whichever member's step was running (vault BACKLOG
-        #8208 item 1), as the per-lane path charged it before.
+        charged to the member whose own step was running, or to the batch's claimed head when the
+        step was the whole batch's, such as the window's claims, the envelope's encode or its send
+        (vault BACKLOG #8208 item 1).
 
         Raises nothing of its own: a store or alert fault here is logged by type and must not
         replace the death, which the caller re-raises. A cancellation that arrives during one of
