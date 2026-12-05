@@ -946,7 +946,8 @@ function Get-DataDirProblem {
         - $Path is, is inside, or holds one of $InstallRoot, or cannot be compared with one: the
           grant would reach the engine the service runs, or a tool folder such as NSSM's, whose
           nssm.exe administrators run elevated.
-        - $Path is, or holds, one of $NotHolding, the folders Windows and its programs use.
+        - $Path is, or holds, one of $NotHolding, and is, is inside or holds one of $NotWithin:
+          the folders Windows and its programs use.
         - Below an existing $Path, a file reparse point that does not read as a symbolic link is
           refused with a remedy that keeps it: it may be a deduplicated, compressed or cloud file,
           which is data, not a link.
@@ -963,7 +964,8 @@ function Get-DataDirProblem {
     #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$LogDir,
         [AllowEmptyCollection()][string[]]$InstallRoot = @(),
-        [AllowEmptyCollection()][string[]]$NotHolding = @())
+        [AllowEmptyCollection()][string[]]$NotHolding = @(),
+        [AllowEmptyCollection()][string[]]$NotWithin = @())
     $comparable = ConvertTo-ComparablePath $Path
     if (-not $comparable) {
         return ("it could not be read in one spelling, so it cannot be compared with the folders it " +
@@ -979,13 +981,28 @@ function Get-DataDirProblem {
         $inside = Get-PathContainment -Path $Path -Root $root
         $holds = Get-PathContainment -Path $root -Root $Path
         if ($inside -eq "unread" -or $holds -eq "unread") {
-            return ("it could not be compared with the engine install '$root'. Spell -DataDir as a " +
-                "plain drive path outside '$root'")
+            return ("it could not be compared with the engine install or tool folder '$root'. Spell " +
+                "-DataDir and the parameter that names '$root' (-NssmDir, -AppExe, -PythonExe or " +
+                "-BasePython) as plain drive paths, with no \\?\ prefix and no name ending in a dot " +
+                "or a space, and keep -DataDir outside '$root'")
         }
         if ($inside -eq "inside" -or $holds -eq "inside") {
             return ("it is, is inside or holds the engine install or tool folder '$root', so the service " +
                 "account's Modify grant there would reach a program the service or an administrator runs. " +
                 "Pass -DataDir with a folder outside '$root'")
+        }
+    }
+    foreach ($folder in @($NotWithin | Where-Object { $_ })) {
+        $inside = Get-PathContainment -Path $Path -Root $folder
+        $holds = Get-PathContainment -Path $folder -Root $Path
+        if ($inside -eq "unread" -or $holds -eq "unread") {
+            return ("it could not be compared with '$folder'. Spell -DataDir as a plain drive path " +
+                "outside '$folder'")
+        }
+        if ($inside -eq "inside" -or $holds -eq "inside") {
+            return ("it is, is inside or holds '$folder', a folder Windows or a program uses, and the " +
+                "lockdown would give the service account Modify over what runs from there. Pass " +
+                "-DataDir with a folder outside '$folder', such as one under ProgramData")
         }
     }
     foreach ($folder in @($NotHolding | Where-Object { $_ })) {
@@ -1073,7 +1090,11 @@ function Get-DataDirProblem {
                 "unread" {
                     return ("how many names $named has could not be read, so it cannot be shown not to " +
                         "share its access list with a file elsewhere. Check that " +
-                        "'fsutil hardlink list ""$($child.FullName)""' reads it, and re-run")
+                        "'fsutil hardlink list ""$($child.FullName)""' reads it, and re-run. That " +
+                        "reads only a local NTFS volume, so a data directory on another volume or " +
+                        "a share is refused: keep it on a local NTFS volume. A file whose access " +
+                        "list leaves Administrators out reads the same: make Administrators its owner " +
+                        "with 'icacls ""$($child.FullName)"" /L /setowner *S-1-5-32-544', and re-run")
                 }
             }
         }
@@ -1091,7 +1112,12 @@ function Set-DataDirTreeAcl {
         - The log directory $LogDir, and every item below it, are the installer's own: each is
           reset to inherit only from $Path (icacls /reset, one item at a time).
         - Any other item, such as the store's database, which the engine may have made tighter,
-          keeps its own list less the well-known broad entries (icacls /remove:g).
+          keeps its own list less the well-known broad entries (icacls /remove:g), with two
+          kept on purpose. OWNER RIGHTS stays: a folder the engine made owner-only (os.mkdir
+          mode 0o700, such as its log spool) lets the engine in through that entry alone, and
+          it grants only the item's owner, who holds READ_CONTROL and WRITE_DAC anyway. And
+          the engine's public API certificate, a file named from $EngineCertName, which the
+          engine lets Users read so the tray can pin it, gets Users read back, and only read.
 
       Every change is made with /L, so an item that became a link since Get-DataDirProblem read the
       tree is changed itself, never followed, and a queued folder is read again before it is listed,
@@ -1112,6 +1138,10 @@ function Set-DataDirTreeAcl {
         return @("nothing below '$Path' was changed, because '$Path' itself is not locked")
     }
     $broad = Get-WellKnownBroadSids
+    # messagefoundry/api_tls_source.py GENERATED_CERT_NAME; a test pins the two together.
+    $EngineCertName = "api-generated-cert.pem"
+    $ownerRights = "*S-1-3-4"
+    $users = "*S-1-5-32-545"
     $logComparable = ConvertTo-ComparablePath $LogDir
     $problems = @()
     $pending = New-Object System.Collections.Generic.Queue[object]
@@ -1154,12 +1184,22 @@ function Set-DataDirTreeAcl {
                     continue
                 }
             }
+            $kept = @()
             if ($role -eq "log") { & icacls $item /L /reset | Out-Null }
-            else { & icacls $item /L /remove:g @broad | Out-Null }
+            else {
+                $kept = @($ownerRights)
+                & icacls $item /L /remove:g @($broad | Where-Object { $_ -ne $ownerRights }) | Out-Null
+                $isCert = (-not $child.PSIsContainer) -and
+                    $child.Name.StartsWith($EngineCertName, [StringComparison]::OrdinalIgnoreCase)
+                if ($LASTEXITCODE -eq 0 -and $isCert) {
+                    $kept += $users
+                    & icacls $item /L /grant "$($users):(R)" | Out-Null
+                }
+            }
             if ($LASTEXITCODE -ne 0) {
                 $problems += "the access list of '$item' could not be changed (icacls exit $LASTEXITCODE)"
             }
-            $residue = @(Get-BroadAclResidue -Path $item -Account $Account)
+            $residue = @(Get-BroadAclResidue -Path $item -Account $Account -AlsoAllow @($kept | ForEach-Object { $_.TrimStart('*') }))
             if ($residue) {
                 $problems += "'$item' still grants access to, or carries an entry the installer cannot judge for: $($residue -join ', ')"
             }
@@ -1192,8 +1232,10 @@ function Get-BroadAclResidue {
     param([Parameter(Mandatory)][string]$Path, [string]$Account,
         # A list the caller has already read, so a tree walk reads each one once.
         [System.Security.AccessControl.FileSystemSecurity]$Acl,
-        [switch]$Sid)
-    $allowed = @("S-1-5-18", "S-1-5-32-544")
+        [switch]$Sid,
+        # SIDs a caller keeps on purpose on this item (Set-DataDirTreeAcl says which and why).
+        [string[]]$AlsoAllow = @())
+    $allowed = @("S-1-5-18", "S-1-5-32-544") + @($AlsoAllow | Where-Object { $_ })
     if ($Account) {
         try {
             $allowed += ([Security.Principal.NTAccount]$Account).Translate(
@@ -1888,9 +1930,12 @@ function Get-ServiceEnvironmentResidue {
       reported as clean. Empty when $ServiceKey does not exist, as on a first install.
 
       MEFOR_SECRETS_DIRECTORY and MEFOR_CUSTODY_DIRECTORY in AppEnvironmentExtra are left out: this
-      installer writes them itself, from what it checked, on every run. A list that is not text, or
-      a key that cannot be read, is named as unread ("... could not be read ..."), never taken as
-      empty, and the installer refuses it even with -KeepServiceEnvironment. An entry with no name is
+      installer writes them itself, from what it checked. It writes the first on every run and the
+      second only under the host key provider, so the installer reads a custody entry it will not
+      rewrite itself, once the provider is known ($StaleCustodyDir). A list that is not text, or
+      a key that cannot be read, is named as unread, never taken as empty. Only a variable's string
+      starts with a quote ("'NAME' in <list>"); the installer refuses every other string, an
+      unread list and an unnamed entry, even with -KeepServiceEnvironment. An entry with no name is
       named by its position, so no part of it is printed.
     #>
     param([Parameter(Mandatory)][string]$ServiceKey)
@@ -3709,15 +3754,16 @@ if ($BuildsInstall -and ((Get-PathContainment -Path $NssmDir -Root $DefaultInsta
 # override or a secret set there earlier would still reach the engine after a reinstall reported as
 # clean. Read before anything acts; only the names are printed.
 $EnvironmentResidue = @(Get-ServiceEnvironmentResidue -ServiceKey "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName")
-# -KeepServiceEnvironment keeps the variables named here; a list or key that could not be read is
-# not a variable anyone chose to keep, so it refuses with or without the switch.
-$EnvironmentUnread = @($EnvironmentResidue | Where-Object { $_ -like '*could not be read*' })
+# -KeepServiceEnvironment keeps the variables named here; a list or key that could not be read, or
+# an entry that names no variable, is not a variable anyone chose to keep, so it refuses with or
+# without the switch. Told apart by form: every variable is written "'NAME' in <list>".
+$EnvironmentUnread = @($EnvironmentResidue | Where-Object { $_ -notlike "'*" })
 if ($EnvironmentUnread) {
     throw ("'$ServiceName' is already registered, and this installer could not read all of its " +
         "environment: " + ($EnvironmentUnread -join ', ') + ". What it holds would still reach the " +
         "engine, so the reinstall is refused with or without -KeepServiceEnvironment. Let Administrators " +
-        "read the service's registry key, or replace the value with a list of NAME=value text, and " +
-        "re-run. Nothing was changed.")
+        "read the service's registry key, or replace the value with a list of NAME=value text with " +
+        "no unnamed entry, and re-run. Nothing was changed.")
 }
 if ($EnvironmentResidue -and -not $KeepServiceEnvironment) {
     throw ("'$ServiceName' is already registered with environment variables this reinstall would keep: " +
@@ -3756,11 +3802,16 @@ $LogDir = Join-Path $DataDir "logs"
 # The data directory's own rules (BACKLOG #6309, #4594), before anything acts: its lockdown grants
 # the service account Modify on everything below it, so it must not reach the engine install, a
 # volume, or anything a link points at. Get-DataDirProblem lists what it refuses and misses.
-# The folders Windows and its programs use: -DataDir may sit below one, never be or hold one.
-$DataNotHolding = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432,
-    $env:ProgramData, $(if ($env:PUBLIC) { Split-Path -Parent $env:PUBLIC }))
+# The folders programs run from, which -DataDir may not be, sit inside or hold.
+$DataNotWithin = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432,
+    $(if ($env:ProgramData) { Join-Path $env:ProgramData "Microsoft" }))
 
-$dataProblem = Get-DataDirProblem -Path $DataDir -LogDir $LogDir -InstallRoot @($AppDirectory, $NssmDir, $(if ($BuildsInstall) { $DefaultInstallRoot }), $(if ($BuildsInstall -and $BasePython) { Split-Path -Parent $BasePython })) -NotHolding $DataNotHolding
+# The folders -DataDir may sit below but never be or hold: ProgramData, where it lives by default,
+# the profiles folder, and the checkout whose scripts administrators run elevated. A -Config held
+# by -DataDir is not refused: the service account would gain Modify over modules it runs as itself.
+$DataNotHolding = @($env:ProgramData, $(if ($env:PUBLIC) { Split-Path -Parent $env:PUBLIC }), $RepoRoot)
+
+$dataProblem = Get-DataDirProblem -Path $DataDir -LogDir $LogDir -InstallRoot @($AppDirectory, $NssmDir, $(if ($BuildsInstall) { $DefaultInstallRoot }), $(if ($BuildsInstall -and $BasePython) { Split-Path -Parent $BasePython })) -NotHolding $DataNotHolding -NotWithin $DataNotWithin
 if ($dataProblem) { throw "-DataDir '$DataDir' cannot be the data directory: $dataProblem. Nothing was changed." }
 $SecretsHolds = @($DataDir, $LogDir, (Split-Path -Parent $DbPath), $Config, $NssmDir, $AppDirectory,
     $RepoRoot, (Join-Path $ValuesAnchor "environments"), $(if ($ServiceConfig) { Split-Path -Parent $ServiceConfig }))
@@ -3864,6 +3915,21 @@ if ($ServiceConfig -and -not (Test-Path -LiteralPath $ServiceConfig -PathType Le
 $RegisteredKeyProvider = Get-RegisteredEnvironmentValue -ServiceName $ServiceName -Name "MEFOR_STORE_KEY_PROVIDER"
 $HostCustody = if ($null -ne $RegisteredKeyProvider) { $RegisteredKeyProvider -ceq "host" }
                else { (Get-SettingsKeyProvider -Path $ServiceConfig) -ceq "host" }
+# The environment check above leaves MEFOR_CUSTODY_DIRECTORY out because the installer writes it,
+# but it writes it only under the host provider (BACKLOG #6310). Otherwise an earlier entry would
+# outlive this reinstall unseen, and reach the engine again if the provider came back.
+$StaleCustodyDir = Get-RegisteredEnvironmentValue -ServiceName $ServiceName -Name "MEFOR_CUSTODY_DIRECTORY"
+if (-not $HostCustody -and $null -ne $StaleCustodyDir) {
+    if (-not $KeepServiceEnvironment) {
+        throw ("'$ServiceName' is already registered with 'MEFOR_CUSTODY_DIRECTORY' in " +
+            "AppEnvironmentExtra, which this reinstall would keep: it rewrites that entry only under " +
+            "[store].key_provider = 'host', which it did not read. Remove the entry in the registry, " +
+            "printing no value, as docs/SERVICE.md 'Start / stop / status' shows, or re-run with " +
+            "-KeepServiceEnvironment to keep it. Nothing was changed.")
+    }
+    Write-Warning ("-KeepServiceEnvironment: '$ServiceName' keeps 'MEFOR_CUSTODY_DIRECTORY' in " +
+        "AppEnvironmentExtra. It still reaches the engine at its next start.")
+}
 if ($HostCustody) {
     $custodyAccountProblem = Get-HostCustodyAccountProblem -ServiceAccount $ServiceAccount -AllowLocalSystem:$AllowLocalSystem
     if ($custodyAccountProblem) {
@@ -4373,7 +4439,9 @@ if ($dataTreeProblems) {
         "detail (docs/PHI.md). Fix each by hand: remove a link itself, not what it points to, with " +
         "'cmd /c rmdir <path>' for a folder link, never Remove-Item -Recurse. Delete a file only once " +
         "'fsutil reparsepoint query <path>' names it a symbolic link, with 'cmd /c del <path>': a " +
-        "deduplicated, compressed or cloud file is a reparse point too, and holds data. Then re-run.")
+        "deduplicated, compressed or cloud file is a reparse point too, and holds data. An item whose " +
+        "access list could not be changed or read may leave Administrators out: make Administrators " +
+        "its owner with 'icacls <path> /L /setowner *S-1-5-32-544'. Then re-run.")
 }
 # The owner too, not only the DACL: the engine's store rule reads it (ADR 0183 Wave 0b).
 Set-DataDirOwner -Path $DataDir

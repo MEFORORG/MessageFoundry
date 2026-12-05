@@ -132,14 +132,35 @@ def test_what_could_not_be_read_is_refused_even_when_kept() -> None:
     read: those still refuse the reinstall."""
     text = _text()
     call = text.index("$EnvironmentResidue = @(Get-ServiceEnvironmentResidue -ServiceKey ")
+    # Told apart by form, not wording: every named variable is written "'NAME' in <list>", so a
+    # variable whose own name holds "could not be read" is still one the switch can keep.
     unread = text.index(
-        "$EnvironmentUnread = @($EnvironmentResidue | Where-Object { $_ -like '*could not be read*' })",
+        '$EnvironmentUnread = @($EnvironmentResidue | Where-Object { $_ -notlike "\'*" })',
         call,
     )
     refusal = text.index("if ($EnvironmentUnread) {", unread)
     assert "throw" in text[refusal : refusal + 600]
     assert "-KeepServiceEnvironment" in text[refusal : refusal + 600]
     assert refusal < text.index("if ($EnvironmentResidue) {", call)
+
+
+def test_a_custody_entry_the_reinstall_will_not_rewrite_is_not_left_unseen() -> None:
+    """The reader leaves MEFOR_CUSTODY_DIRECTORY out because the installer writes it, but it
+    writes it only under the host key provider; otherwise a stale entry would outlive the
+    reinstall. That case is read once the provider is known, before anything acts."""
+    text = _text()
+    custody = text.index("$HostCustody = if ($null -ne $RegisteredKeyProvider)")
+    stale = text.index(
+        "$StaleCustodyDir = Get-RegisteredEnvironmentValue -ServiceName $ServiceName "
+        '-Name "MEFOR_CUSTODY_DIRECTORY"',
+        custody,
+    )
+    guard = text.index("if (-not $HostCustody -and $null -ne $StaleCustodyDir", stale)
+    region = text[guard : guard + 900]
+    assert "throw" in region and "-KeepServiceEnvironment" in region and "Write-Warning" in region
+    assert guard < text.index(
+        "    $NssmPath = Resolve-Nssm -Provided $NssmPath -NssmDir $NssmDir\n"
+    )
 
 
 def test_the_installer_refuses_a_kept_environment_before_anything_acts() -> None:

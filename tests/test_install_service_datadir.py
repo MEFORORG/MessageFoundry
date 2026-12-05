@@ -414,12 +414,35 @@ def test_the_installer_keeps_the_data_directory_off_nssm_and_system_folders() ->
     text = _text()
     call = text.index("$dataProblem = Get-DataDirProblem -Path $DataDir -LogDir $LogDir")
     line = text[call : text.index("\n", call)]
-    assert "$NssmDir" in line and "-NotHolding $DataNotHolding" in line, line
+    assert "$NssmDir" in line, line
+    assert "-NotHolding $DataNotHolding" in line and "-NotWithin $DataNotWithin" in line, line
     held = text.index("$DataNotHolding = @(")
-    assert held < call
+    within = text.index("$DataNotWithin = @(")
+    assert held < call and within < call
     block = text[held : text.index("\n\n", held)]
-    for folder in ("$env:SystemRoot", "$env:ProgramFiles", "$env:ProgramData"):
+    assert "$env:ProgramData" in block and "$RepoRoot" in block, block
+    block = text[within : text.index("\n\n", within)]
+    for folder in ("$env:SystemRoot", "$env:ProgramFiles", "${env:ProgramFiles(x86)}"):
         assert folder in block, (folder, block)
+
+
+def test_the_data_directory_may_not_sit_inside_a_program_folder(tmp_path: Path) -> None:
+    pf = tmp_path / "Program Files"
+    (pf / "SomeTool").mkdir(parents=True)
+    tool = pf / "SomeTool"
+    call = (
+        f"Get-DataDirProblem -Path {_psq(str(tool))} -LogDir {_psq(str(tool / 'logs'))} "
+        f"-InstallRoot @() -NotWithin @({_psq(str(pf))})"
+    )
+    got = _cases(_DATA_FNS, {"p": call}, tmp_path)
+    assert str(pf) in str(got["p"]) and "inside" in str(got["p"]), got
+
+
+def test_an_install_root_that_cannot_be_read_is_named_as_the_one_to_fix(tmp_path: Path) -> None:
+    root = "\\\\?\\" + str(tmp_path / "nssm") + "."
+    got = _problem(tmp_path, str(tmp_path / "MessageFoundry"), [root])
+    assert "could not be compared" in got, got
+    assert "Spell -DataDir and" in got, got
 
 
 def test_a_file_reparse_point_is_not_called_a_link_to_delete_unless_it_reads_as_one() -> None:
@@ -550,6 +573,57 @@ def test_the_log_directory_and_the_files_already_there_lose_a_broad_grant(
     assert got["problems"] == [], got
 
 
+def _engine_items_lockdown(tmp_path: Path) -> dict[str, object]:
+    """A folder the engine made owner-only (os.mkdir mode 0o700 writes SYSTEM, Administrators and
+    OWNER RIGHTS), and the public certificate it lets Users read so the tray can pin it."""
+    data = tmp_path / f"dd-{uuid.uuid4().hex[:8]}" / "MessageFoundry"
+    spool = data / "log-spool" / "engine"
+    spool.mkdir(parents=True)
+    cert = data / "api-generated-cert.pem"
+    cert.write_text("cert", encoding="utf-8")
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $data = {_psq(str(data))}
+  $spool = {_psq(str(spool))}
+  $cert = {_psq(str(cert))}
+  $sids = {{ param($p) @((Get-Acl -LiteralPath $p).Access | ForEach-Object {{
+      try {{ $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }}
+      catch {{ "$($_.IdentityReference)" }} }}) }}
+  try {{
+    & icacls $spool /inheritance:r /grant:r "${{me}}:(OI)(CI)F" "*S-1-3-4:(OI)(CI)F" | Out-Null
+    & icacls $cert /inheritance:r /grant:r "${{me}}:F" "*S-1-5-32-545:R" | Out-Null
+    $before = [ordered]@{{ spool = @(& $sids $spool); cert = @(& $sids $cert) }}
+    $null = & {{ Set-SecureDataDirAcl -Path $data -Account $me }} 3>&1
+    $problems = @(Set-DataDirTreeAcl -Path $data -LogDir (Join-Path $data 'logs') -Account $me)
+    [ordered]@{{ before = $before; spool = @(& $sids $spool); cert = @(& $sids $cert);
+      problems = @($problems) }} | ConvertTo-Json -Depth 4 -Compress
+  }} finally {{
+    & icacls (Split-Path -Parent $data) /inheritance:e /grant "${{me}}:(OI)(CI)F" /T /C | Out-Null
+  }}
+"""
+    return _json(_TREE_FNS, body, tmp_path)
+
+
+def test_the_lockdown_keeps_the_grants_the_engine_sets_on_its_own_items(tmp_path: Path) -> None:
+    """OWNER RIGHTS is the only grant that lets the engine into a folder it made owner-only, and
+    Users read on the public certificate is what lets the tray pin it: removing either would cut
+    the engine or the tray off after a reinstall."""
+    got = _engine_items_lockdown(tmp_path)
+    before = got["before"]
+    assert isinstance(before, dict)
+    assert "S-1-3-4" in before["spool"], f"CONTROL FAILED: {got}"
+    assert "S-1-5-32-545" in before["cert"], f"CONTROL FAILED: {got}"
+    assert "S-1-3-4" in got["spool"], got  # type: ignore[operator]
+    assert "S-1-5-32-545" in got["cert"], got  # type: ignore[operator]
+    assert got["problems"] == [], got
+
+
+def test_the_installer_names_the_engines_certificate_as_the_engine_does() -> None:
+    from messagefoundry.api_tls_source import GENERATED_CERT_NAME
+
+    assert f'$EngineCertName = "{GENERATED_CERT_NAME}"' in _text()
+
+
 def test_the_log_directory_is_known_in_another_spelling(tmp_path: Path) -> None:
     """The log directory is matched in its comparable form, not as raw text, so a -DataDir with
     a '..' segment or another case still has its logs reset to inherit."""
@@ -663,8 +737,14 @@ def _service_doc_para(opening: str) -> str:
 def test_the_wheelhouse_recipe_names_the_hosts_platform() -> None:
     """pip download fetches wheels for the machine it runs on unless told otherwise."""
     para = _service_doc_para("**On a host with no `pypi.org` access, pass `-Wheelhouse <folder>`**")
-    for flag in ("--platform win_amd64", "--python-version 3.14", "--implementation cp"):
-        assert flag in para, (flag, para)
+    # pip reads the lock's markers on the machine it runs on, so --platform alone is not enough.
+    for words in ("Windows x64", "CPython 3.14", "markers", "sys_platform"):
+        assert words in para, (words, para)
+
+
+def test_the_service_doc_names_the_volume_a_data_directory_needs() -> None:
+    para = _service_doc_para("**The installer refuses a `-DataDir`")
+    assert "local NTFS" in para, para
 
 
 def test_the_core_lock_route_says_what_its_pin_does_not_check() -> None:

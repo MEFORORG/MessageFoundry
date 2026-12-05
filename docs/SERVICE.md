@@ -81,11 +81,12 @@ it reads no mirror or proxy a `pip.ini` names. `Build-EngineInstall` in the scri
 of record for the steps and their order.
 
 **On a host with no `pypi.org` access, pass `-Wheelhouse <folder>`** (vault BACKLOG #4597): a
-folder holding the dependency wheels, such as one `pip download --only-binary :all:
---platform win_amd64 --python-version 3.14 --implementation cp -r requirements.lock -d <folder>`
-filled on another machine. Without those three flags pip fetches wheels for the machine it runs
-on, and reads the lock's markers there, so a wheelhouse filled on Linux or another Python lacks
-the host's wheels and the build fails. The installer copies its `*.whl` files
+folder holding the dependency wheels, such as one `pip download --only-binary :all: -r
+requirements.lock -d <folder>` filled on another Windows x64 machine running CPython 3.14, as the
+host does. pip fetches wheels for the machine it runs on, and reads the lock's markers, such as
+`sys_platform`, there too, so a wheelhouse filled on Linux or under another Python lacks the
+host's wheels, and `--platform win_amd64` alone does not bring back the Windows-only packages a
+marker left out. The build then fails. The installer copies its `*.whl` files
 into the root, beside the copies of the wheel and the lock, and pip installs from that copy with
 `--no-index`, so no index is asked. The lock's `--require-hashes` still pins every dependency, so a
 wheel the lock does not name by hash is refused, not installed.
@@ -213,11 +214,15 @@ installer checked.
 
 **The installer refuses a `-DataDir` its lockdown could carry past the data directory** (vault
 BACKLOG #6309, #4594), before it acts. It refuses at least a volume root, a path that is, is
-inside or holds the engine install root or `-NssmDir`, a path that is or holds a folder Windows or
-its programs use (the Windows folder, Program Files, ProgramData itself or the users folder), a path
+inside or holds the engine install root or `-NssmDir`, a path that is, is inside or holds the
+Windows folder, Program Files or ProgramData\Microsoft, a path that is or holds ProgramData itself,
+the users folder or the checkout the installer runs from, a path
 that is a junction, a link or a mounted volume or has one above it, and, inside an existing
 directory, a junction or link, any other reparse point, a file with a second name (a hard link), or
-a file whose name count it cannot read. Each refusal names its own remedy. Remove a link itself,
+a file whose name count it cannot read. The count is read with `fsutil hardlink list`, which
+reads only a local NTFS volume, so keep the data directory on a local NTFS volume: on exFAT, FAT
+or a share every file reads as uncounted and the reinstall is refused. Each refusal names its own
+remedy. Remove a link itself,
 not what it points to, with `cmd /c rmdir <path>`, never `Remove-Item -Recurse`, which in Windows
 PowerShell 5.1 deletes the contents of the folder a junction points to. Delete a file only once
 `fsutil reparsepoint query <path>` names it a symbolic link: a deduplicated, compressed or cloud
@@ -230,8 +235,11 @@ spelling of the install root each pass it.
 After the lockdown of the data directory itself, the installer resets the log directory and
 everything in it to inherit from the data directory, and removes the well-known broad entries from
 every other item already there, such as the store's database, which keeps the rest of its own
-list. It names, and leaves alone, a link, a hard-linked file and a file whose name count it cannot
-read.
+list. It keeps two entries the engine sets on purpose: OWNER RIGHTS, which is how the engine
+reaches a folder it made owner-only, such as its log spool, and Users read on the engine's public
+API certificate (`api-generated-cert.pem` and its renewal copies), which the tray needs to pin it.
+It names, and leaves alone, a link, any other reparse point, a hard-linked file and a file whose
+name count it cannot read.
 
 Override any of them, e.g.:
 
