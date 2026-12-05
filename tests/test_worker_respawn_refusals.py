@@ -23,28 +23,14 @@ from typing import Any
 
 import pytest
 
-from messagefoundry.config.models import ConnectorType
 from messagefoundry.config.settings import EgressSettings
-from messagefoundry.config.wiring import (
-    ConnectionSpec,
-    InboundConnection,
-    OutboundConnection,
-    Registry,
-    Send,
-)
+from messagefoundry.config.wiring import Registry
 from messagefoundry.pipeline import stage_dispatcher, wiring_runner
 from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.store import MessageStore, Stage
+from tests.test_worker_respawn_recovery import _hl7, _Kill, _registry
 
 LIMIT = wiring_runner._WORKER_DEATH_LIMIT
-
-
-class _Kill(BaseException):
-    """Not an ``Exception``: what kills a stage worker past its loop's ``except Exception``."""
-
-
-def _hl7(control_id: str) -> str:
-    return f"MSH|^~\\&|A|B|C|D|20260101||ADT^A01|{control_id}|P|2.5.1\r"
 
 
 @pytest.fixture
@@ -54,33 +40,9 @@ async def store(tmp_path: Path) -> AsyncIterator[MessageStore]:
     await s.close()
 
 
-def _registry(tmp_path: Path) -> Registry:
-    """IB -> r -> h -> OB. The inbox is its own empty directory, so the listener picks up nothing."""
-    inbox, outdir = tmp_path / "in", tmp_path / "out"
-    inbox.mkdir(exist_ok=True)
-    outdir.mkdir(exist_ok=True)
-    reg = Registry()
-    reg.add_inbound(
-        InboundConnection(
-            "IB",
-            ConnectionSpec(
-                ConnectorType.FILE,
-                {"directory": str(inbox), "pattern": "*.hl7", "poll_seconds": 5.0},
-            ),
-            router="r",
-        )
-    )
-    reg.add_outbound(
-        OutboundConnection("OB", ConnectionSpec(ConnectorType.FILE, {"directory": str(outdir)}))
-    )
-    reg.add_router("r", lambda m: ["h"])
-    reg.add_handler("h", lambda m: Send("OB", m))
-    return reg
-
-
-def _runner(registry: Registry, store: MessageStore) -> RegistryRunner:
+def _runner(store: MessageStore, registry: Registry | None = None) -> RegistryRunner:
     return RegistryRunner(
-        registry,
+        Registry() if registry is None else registry,
         store,
         poll_interval=0.02,
         claim_mode="per_lane",
@@ -95,7 +57,7 @@ async def test_a_spawn_over_a_live_delivery_worker_is_refused(
     after the done-callback already respawned it, must leave the live worker registered and start
     no second claimer. Before the refusal the spawn replaced the registered task, and the live one
     kept claiming unregistered beside it."""
-    runner = _runner(_registry(tmp_path), store)
+    runner = _runner(store, _registry(tmp_path))
     await runner.start()
     try:
         live = runner._workers["OB"]
@@ -114,7 +76,7 @@ async def test_a_spawn_over_a_live_inbound_worker_is_refused(
 ) -> None:
     """As for the delivery worker: a live router or transform worker is never replaced, so one
     inbound lane never has two claimers. Before the refusal the spawn replaced it."""
-    runner = _runner(_registry(tmp_path), store)
+    runner = _runner(store, _registry(tmp_path))
     await runner.start()
     try:
         workers = runner._inbound_worker_dict(kind)
@@ -134,9 +96,7 @@ async def test_a_worker_that_died_holding_nothing_hands_on_an_empty_record(
     """A worker that died by an exception before it held any row still hands its replacement a
     record, so the replacement knows it replaces a death and backs off. Before this, it handed on
     nothing and the replacement claimed at once."""
-    runner = RegistryRunner(
-        Registry(), store, claim_mode="per_lane", egress=EgressSettings(deny_by_default=False)
-    )
+    runner = _runner(store)
 
     async def die() -> None:
         raise _Kill
@@ -148,30 +108,33 @@ async def test_a_worker_that_died_holding_nothing_hands_on_an_empty_record(
     assert task not in runner._held_rows_by_task
 
 
-@pytest.mark.parametrize("case", ["held-nothing", "uncharged-cap", "not-leading", "re-pended"])
+@pytest.mark.parametrize(
+    "case", ["held-nothing", "uncharged-cap", "not-leading", "re-pended", "no-death"]
+)
 async def test_the_replacement_backs_off_after_every_death(
     store: MessageStore, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """Whatever the recovery does with the dead worker's rows, the replacement waits the worker
     backoff before its loop claims, so a death that recurs is retried at that pace rather than in
     a tight loop. ``re-pended`` is the positive control, which backed off before this change too;
-    the other three ran the loop at once."""
-    runner = RegistryRunner(
-        Registry(), store, claim_mode="per_lane", egress=EgressSettings(deny_by_default=False)
-    )
-    await store.enqueue_ingress(channel_id="IB", raw=_hl7("KILL"))
-    item = await store.claim_next_fifo("IB", stage=Stage.INGRESS.value)
-    assert item is not None
+    the first three ran the loop at once. ``no-death`` (a first start, or a worker that returned)
+    runs its loop at once: the backoff is for a death only."""
+    runner = _runner(store)
+    dead: wiring_runner._HeldRows | None = None
     if case == "held-nothing":
         dead = wiring_runner._HeldRows([])
-    elif case == "uncharged-cap":
-        runner._uncharged_deaths[("router", "IB")] = LIMIT - 1
-        dead = wiring_runner._HeldRows([item.id])
-    elif case == "not-leading":
-        fence = stage_dispatcher.RependFence(lambda: False, lambda: None, True, 7)
-        dead = wiring_runner._HeldRows([item.id], fence=fence, charged=True)
-    else:
-        dead = wiring_runner._HeldRows([item.id], charged=True)
+    elif case != "no-death":
+        await store.enqueue_ingress(channel_id="IB", raw=_hl7("KILL"))
+        item = await store.claim_next_fifo("IB", stage=Stage.INGRESS.value)
+        assert item is not None
+        if case == "uncharged-cap":
+            runner._uncharged_deaths[("router", "IB")] = LIMIT - 1
+            dead = wiring_runner._HeldRows([item.id])
+        elif case == "not-leading":
+            fence = stage_dispatcher.RependFence(lambda: False, lambda: None, True, 7)
+            dead = wiring_runner._HeldRows([item.id], fence=fence, charged=True)
+        else:
+            dead = wiring_runner._HeldRows([item.id], charged=True)
     events: list[Any] = []
 
     async def no_sleep(delay: float) -> bool:
@@ -184,30 +147,8 @@ async def test_the_replacement_backs_off_after_every_death(
         events.append("work")
 
     await runner._recover_then_run("router", "IB", dead, work)
-    assert events == [("sleep", wiring_runner._WORKER_ERROR_BACKOFF_SECONDS), "work"]
-
-
-async def test_the_replacement_does_not_back_off_with_no_death(
-    store: MessageStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A spawn that replaces no dead worker (a first start, or a worker that returned) runs its
-    loop at once: the backoff is for a death only."""
-    runner = RegistryRunner(
-        Registry(), store, claim_mode="per_lane", egress=EgressSettings(deny_by_default=False)
-    )
-    events: list[Any] = []
-
-    async def no_sleep(delay: float) -> bool:
-        events.append(("sleep", delay))
-        return False
-
-    monkeypatch.setattr(runner, "_stop_or_sleep", no_sleep)
-
-    async def work(name: str) -> None:
-        events.append("work")
-
-    await runner._recover_then_run("router", "IB", None, work)
-    assert events == ["work"]
+    backoff = ("sleep", wiring_runner._WORKER_ERROR_BACKOFF_SECONDS)
+    assert events == (["work"] if case == "no-death" else [backoff, "work"])
 
 
 async def test_a_refused_respawn_logs_the_rows_it_leaves_in_flight(
@@ -219,7 +160,7 @@ async def test_a_refused_respawn_logs_the_rows_it_leaves_in_flight(
     """The delivery worker dies holding two rows, and the respawn is refused because another
     engine shard now owns the lane. Its rows stay in flight for the next start, and that is
     logged with their count. Before this the supervisor dropped the record without a word."""
-    runner = _runner(_registry(tmp_path), store)
+    runner = _runner(store, _registry(tmp_path))
     monkeypatch.setattr(runner, "_owns_destination", lambda name: False)
     monkeypatch.setattr(runner, "_running", True)
 

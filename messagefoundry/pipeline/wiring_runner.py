@@ -8890,7 +8890,8 @@ class RegistryRunner:
         (status, DR parking and the dead-letter sweeps keep keying off the full outbound map)."""
         if not self._per_lane_delivery(name):
             return
-        if self._refuses_live_worker("delivery", name, self._workers.get(name)):
+        old = self._workers.get(name)
+        if self._refuses_live_worker("delivery", name, old):
             return
         out = self._dispatchers.get(Stage.OUTBOUND)
         held = None if out is None else out.phase(name)
@@ -8941,7 +8942,7 @@ class RegistryRunner:
                 self.registry.shard_id,
             )
             return
-        dead = self._take_dead_rows(self._workers.get(name))
+        dead = self._take_dead_rows(old)
         task = asyncio.create_task(
             self._after_start(
                 functools.partial(
@@ -8963,8 +8964,9 @@ class RegistryRunner:
         """A delivery worker should only finish on shutdown — its loop swallows + backs off on
         errors. If one somehow dies while the engine is running, log and respawn so the destination
         keeps draining rather than silently stalling (review H-1). The respawn first re-pends the
-        rows the dead task held (:meth:`_recover_then_run`); a task that is not respawned here drops
-        its held-rows entry, and its rows stay in flight for the next start, as before. The death is
+        rows the dead task held (:meth:`_recover_then_run`); a task whose respawn is refused drops
+        its held-rows entry, and its rows stay in flight for the next start, which is logged with
+        their count (vault BACKLOG #8252 items 3 and 33). The death is
         named by its exception's type alone, with no text and no traceback, which can carry the
         message (section 9; vault BACKLOG #8208 item 24), as :meth:`_record_worker_death` logs it."""
         try:
@@ -8981,8 +8983,7 @@ class RegistryRunner:
                 )
                 self._spawn_worker(name)
                 # A spawn that went ahead took the record (_take_dead_rows); one still here means
-                # the respawn was refused (the lane went back to the dispatcher, or another engine
-                # shard owns it), so say what that leaves (vault BACKLOG #8252 items 3 and 33).
+                # the respawn was refused (dispatcher hand-back, or another engine shard's lane).
                 left = self._held_rows_by_task.get(task)
                 if left is not None and left.ids:
                     log.warning(
@@ -9113,7 +9114,7 @@ class RegistryRunner:
         replacement runs after the backoff. With ``NullCoordinator`` this node always leads and
         keeps no epoch, so the re-pend is always sent."""
         if dead is not None:
-            if dead.ids and await self._repend_dead_rows(worker, name, dead):
+            if await self._repend_dead_rows(worker, name, dead):
                 return  # stopped while holding them: they stay INFLIGHT for the next start
             if await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
                 return
@@ -9122,6 +9123,8 @@ class RegistryRunner:
     async def _repend_dead_rows(self, worker: str, name: str, dead: _HeldRows) -> bool:
         """The re-pend half of :meth:`_recover_then_run`, which says when it re-pends and when it
         leaves the rows in flight. Returns True only when a stop ended the re-pend's hold."""
+        if not dead.ids:
+            return False
         if dead.fence is not None and not dead.fence.may_write():
             log.warning(
                 "%s worker %r: this node no longer leads under the lease the dead worker "
@@ -9259,9 +9262,10 @@ class RegistryRunner:
         replaces that died has its held rows re-pended first (:meth:`_recover_then_run`). One that
         is still alive is never replaced (:meth:`_refuses_live_worker`)."""
         workers = self._inbound_worker_dict(kind)
-        if self._refuses_live_worker(kind, name, workers.get(name)):
+        old = workers.get(name)
+        if self._refuses_live_worker(kind, name, old):
             return
-        dead = self._take_dead_rows(workers.get(name))
+        dead = self._take_dead_rows(old)
         task = asyncio.create_task(
             self._after_start(
                 functools.partial(
