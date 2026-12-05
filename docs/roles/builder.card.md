@@ -101,6 +101,8 @@ working tree:
 Read the korus `roles/COMMON.md` first, whichever seat you hold. CLAUDE.md section 5 governs where the two
 disagree about this repository.
 
+Before a stub-listed act, read `docs/roles/GOVERNANCE.md`.
+
 Apply the driver and empower rules by default; load both skills at session start. While
 `MEFOR_AFK_KILL` is not `off`, empower is off and the driver rules still apply. See CLAUDE.md
 section 5.

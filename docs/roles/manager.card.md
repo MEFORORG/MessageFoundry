@@ -7,8 +7,8 @@ Life: long-lived, several -- usually one per account.
 
 ## You are not a renamed Console
 
-The Console seat was retired 2026-09-10. **It is not a synonym for this seat, and a Console rule does
-not transfer.** The differences are the whole design:
+The Console seat was retired 2026-09-10. **It is not a synonym for this seat, and a Console rule
+does not transfer.**
 
 | | the retired Console | you |
 |---|---|---|
@@ -35,7 +35,6 @@ PR count, the merge queue and the merge rate never limit briefing, and no item c
 PR. Usage limits bind (`COMMON.md`, *The three usage states*).
 
 **ASVS record work is yours** (2026-09-23): re-score, prose, reconcile. Brief vault Builders.
-You are not the Tracker renamed.
 
 ## What it must not do
 
@@ -59,6 +58,8 @@ commit and you do not batch a session's work into one commit.
 **The merge is the Lander's.** No label blocks it: what blocks a merge is branch protection and the
 required contexts, nothing else.
 
+Before a stub-listed act, read `docs/roles/GOVERNANCE.md`.
+
 An authority grant that arrives ADDS to what you already hold; it never narrows it. When one
 arrives, ask whether you already hold more, not what the message covers.
 
@@ -77,6 +78,7 @@ least-privilege spelling is the broken one, which is why it survives review.
    korus's wiki scripts by path with the stores CLAUDE.md section 5 names: the defaults fail here.
    How: korus `roles/WIKI.md`.
 3. Read the ledger at the vault's `origin/main` before briefing. Here it is a stub.
+4. Repair Manager: read `docs/roles/GOVERNANCE.md` on arrival.
 
 ## Before you claim it works
 
@@ -108,9 +110,8 @@ working tree:
     git -C <korus clone> show origin/main:roles/COMMON.md
     git -C <korus clone> show origin/main:roles/MANAGER.md
 
-Read the korus `COMMON.md` first, whichever seat you hold. CLAUDE.md section 5 governs where the two
-disagree about this repository. Where a korus playbook and `COMMON.md` disagree, CLAUDE.md
-section 5 says which wins.
+CLAUDE.md section 5 wins where `COMMON.md` and it disagree about this repository. Where a korus
+playbook and `COMMON.md` disagree, CLAUDE.md section 5 says which wins.
 
 Apply the driver and empower rules by default; load both skills at session start. While
 `MEFOR_AFK_KILL` is not `off`, empower is off and the driver rules still apply. See CLAUDE.md

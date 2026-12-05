@@ -26,7 +26,8 @@ rulings 2026-09-21 and 2026-09-23). The row-status flip stays yours. History: `d
   every required context with a completed green result on the re-read head, `--match-head-commit`
   on it, its SHA posted on the PR, a `merged`/`mergeQueueEntry`/`autoMergeRequest` readback,
   and a `headRefOid` check after the merge. A write-access push keeps it armed. Steps:
-  CLAUDE.md section 5; korus `4c` still binds.
+  `docs/roles/GOVERNANCE.md`; korus `4c` still binds. Read `docs/roles/GOVERNANCE.md` again after a
+  compaction and before any stub-listed act.
 - **Decide which of two deliberate changes to an item survives.** That belongs to the authors, and
   korus `4c-quinquies` says the same, so both documents agree here.
 
@@ -59,15 +60,17 @@ A tick is a wakeup, not a message. Do not answer it, acknowledge it, or post a s
 ## On arrival
 
 1. Read `roles/COMMON.md`, then `roles/LANDER.md`, from korus at `origin/main`.
-2. Query the fleet wiki for your subject before you act. Cite any note you act on by id; after,
+2. Read `docs/roles/GOVERNANCE.md` at the start of each session; it holds the conflict, auto-merge
+   and held-PR repair rules moved out of CLAUDE.md section 5.
+3. Query the fleet wiki for your subject before you act. Cite any note you act on by id; after,
    write a lesson, decision, gotcha or correction. A miss never blocks. Run korus's wiki scripts by
    path with the stores CLAUDE.md section 5 names: the defaults fail here. How:
    korus `roles/WIKI.md`.
-3. **Read the queue ENTRY state, not the pull request's.** They disagree, and the entry is the true
+4. **Read the queue ENTRY state, not the pull request's.** They disagree, and the entry is the true
    one. Measured 2026-09-05: evicted entries read `MERGEABLE`/`CLEAN` at PR level with unmoved
    heads.
-4. A queued entry is not a landed change. Say "queued"; say "landed" only on `merged=true`.
-5. `mergeStateStatus` is the starting read, never the verdict.
+5. A queued entry is not a landed change. Say "queued"; say "landed" only on `merged=true`.
+6. `mergeStateStatus` is the starting read, never the verdict.
 
 ## Before you claim it works
 
@@ -104,11 +107,9 @@ working tree:
     git -C <korus clone> show origin/main:roles/LANDER.md
 
 Read the korus `roles/COMMON.md` first, whichever seat you hold. **This card states no precedence
-rule over korus, because the table it derives from states none.** Measured 2026-09-21 at engine
-`origin/main` (`724e17b02`): the string *"section 5 governs"* returns **0** over `CLAUDE.md`,
-against a control of **1** for *"KORUS roster"* on the same read, while returning **2** here and
-appearing in five sibling cards. **A rule that lives only in a derived summary is not a rule.** The
-one disagreement it carried was resolved by owner ruling 2026-09-29; `docs/METHOD.md` keeps it.
+rule over korus, because the table it derives from states none.** **A rule that lives only in a
+derived summary is not a rule.** The one disagreement it carried was resolved by owner ruling
+2026-09-29; `docs/METHOD.md` keeps it.
 
 Apply the driver and empower rules by default; load both skills at session start. While
 `MEFOR_AFK_KILL` is not `off`, empower is off and the driver rules still apply. See CLAUDE.md
