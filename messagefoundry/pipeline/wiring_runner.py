@@ -15969,11 +15969,12 @@ class RegistryRunner:
 
         **A pooled lane's serializer is not respawned**: that half of #4607 (its step 2) stays held
         for the owner, so its lane claims nothing until a restart. A death on a dispatcher-drained
-        lane fires ``connection_stopped`` and holds the lane as the dispatcher's own STOPs are held
-        (:meth:`_pooled_stop_hold`), so a scheduler window open does not report it started over a
-        serializer that is not running. A batching outbound lane's death reaches this method from
-        :meth:`_process_delivery_batch`'s ``BaseException`` arm, charged to the batch's head (vault
-        BACKLOG #8208 item 1).
+        lane fires ``connection_stopped``. The lane is not held against the scheduler: no start
+        or reload re-arms a lane whose serializer died, so a hold would name a remedy that does not
+        work (vault BACKLOG #8208 item 2 stays open with #4607 step 2). A batching outbound lane's
+        death reaches this method from :meth:`_process_delivery_batch`'s ``BaseException`` arm,
+        charged to the batch's claimed head, whichever member's step was running (vault BACKLOG
+        #8208 item 1), as the per-lane path charged it before.
 
         Raises nothing of its own: a store or alert fault here is logged by type and must not
         replace the death, which the caller re-raises. A cancellation that arrives during one of
@@ -15994,11 +15995,6 @@ class RegistryRunner:
                     name,
                     _exc_type_name(fault),
                 )
-            else:
-                # Held only once the alert fired, as every STOP site holds (_hold_for_operator).
-                hold = self._pooled_stop_hold(stage)
-                if hold is not None:
-                    hold(name)
         error = f"{worker} worker killed by {kind}"
         outbound = stage is Stage.OUTBOUND
         retry = self._retry.get(name) or RetryPolicy()

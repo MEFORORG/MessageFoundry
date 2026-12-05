@@ -599,30 +599,6 @@ async def test_a_pooled_batching_lane_death_is_counted_and_stops_the_lane(
     assert await _status(store, mid) == MessageStatus.ERROR.value
 
 
-@pytest.mark.parametrize("stage", ["ingress", "delivery"])
-async def test_a_pooled_death_holds_the_lane_it_stops(
-    tmp_path: Path, store: MessageStore, monkeypatch: pytest.MonkeyPatch, stage: str
-) -> None:
-    """Item 2: the ``connection_stopped`` a pooled death fires is held, as the dispatcher's own
-    STOPs are (:meth:`RegistryRunner._pooled_stop_hold`), so a scheduler window open does not
-    report the lane started over a serializer that is not running."""
-    runner = _runner(_registry(tmp_path, router=_kill_on("KILL")), store, "pooled")
-    _spy_stopped(runner, monkeypatch)
-    if stage == "ingress":
-        await store.enqueue_ingress(channel_id="IB", raw=_hl7("KILL"))
-        item, held = await _claim(store, "IB", Stage.INGRESS), ("inbound", "IB")
-    else:
-        runner._retry["OB"] = RetryPolicy(max_attempts=5)
-        runner._destinations["OB"] = _KillingConnector()  # type: ignore[assignment]
-        await _to_outbound(runner, store, _hl7("SEND"))
-        item, held = await _claim(store, "OB", Stage.OUTBOUND), ("outbound", "OB")
-    lane = held[1]
-    assert held not in runner._stop_held
-    with pytest.raises(_Kill):
-        await _driver(runner, "pooled", stage)(lane, item)
-    assert held in runner._stop_held
-
-
 async def test_a_failed_connection_stopped_is_logged_by_type_only(
     tmp_path: Path,
     store: MessageStore,
