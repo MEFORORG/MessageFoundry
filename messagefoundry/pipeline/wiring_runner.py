@@ -5179,8 +5179,10 @@ class RegistryRunner:
 
         An operator's start or restart (``resolve``) also re-arms the internal lanes a STOP halted
         (:meth:`_rearm_operator_start`, vault BACKLOG #8214 item 9), before the alert reads them. An
-        engine door, the scheduler, an alert rule's restart or a reload, re-arms only what its bind
-        does: under per_lane a fresh bind respawns a worker a STOP ended, and under pooled nothing."""
+        engine start or restart, the scheduler's or an alert rule's, adds no re-arm here: it
+        re-arms only what its bind does, which under per_lane is a respawn of a worker a STOP
+        ended, and under pooled includes the resume a log-halt lift makes. A reload does not
+        come here and re-arms through its own paths."""
         await self._checked_inbound_start(name)
         if resolve and self._running:  # the doors refuse a downed graph first; a second line
             self._rearm_operator_start(name)
@@ -9201,8 +9203,9 @@ class RegistryRunner:
         # ADR 0066 D5: pooled mode replaces the per-inbound router/transform (+ loopback response)
         # workers with the per-stage StageDispatchers, so no worker is spawned — the gate lives HERE so
         # no call site (start / start_inbound / reload) can leak a per_lane inbound worker under pooled.
-        # No STOPPED lane is re-armed here either: only an operator start or restart does that, through
-        # :meth:`_rearm_operator_start` (vault BACKLOG #8214 item 9).
+        # No STOPPED lane is re-armed here either, so a start or restart re-arms one only when it is an
+        # operator's, through :meth:`_rearm_operator_start` (vault BACKLOG #8214 item 9). A reload
+        # still re-arms through its own dispatcher broadcast, and a log-halt lift through its resume.
         if self._claim_mode == "pooled":
             return
         kinds = ["router", "transform"]
@@ -9228,11 +9231,16 @@ class RegistryRunner:
         # both were alive: a STOP records its hold before its worker returns, so that hold is live.
         # Nor when only one was respawned and the other's stage recorded the hold: that sibling's
         # STOP is still mid-episode, as :meth:`_rearm_stopped_inbound_lanes` reads it for pooled.
+        # The respawned stage's own STOP is over, so its record goes, and the re-arm that later
+        # respawns the sibling finds only the sibling's stage left and releases the hold.
         # Not while the log halt gates the inbound either: a worker whose own stage holds was not
         # respawned, and its hold must stand.
-        recorded = self._stop_held_stages.get(name, set())
-        if rearmed and not gated and all(s is None or s in respawned for s in recorded):
-            self._release_operator_hold(name, "inbound")
+        if rearmed and not gated:
+            recorded = self._stop_held_stages.get(name)
+            if recorded is not None:
+                recorded.difference_update(respawned)
+            if not recorded or all(s is None for s in recorded):
+                self._release_operator_hold(name, "inbound")
 
     def _rearm_stopped_inbound_lanes(self, name: str) -> None:
         """The pooled twin of the per_lane respawn in :meth:`_ensure_inbound_workers` (vault BACKLOG

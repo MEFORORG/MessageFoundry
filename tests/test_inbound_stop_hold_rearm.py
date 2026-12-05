@@ -13,6 +13,7 @@ STOP's row sat at ingress. The per_lane restart already respawned the worker; it
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from pathlib import Path
 
 import pytest
@@ -98,7 +99,7 @@ async def test_an_operator_door_re_arms_an_inbound_a_router_stop_halted(
 @pytest.mark.parametrize(
     "door", ["scheduler_start_listening", "scheduler_start_bind", "alert_restart"]
 )
-async def test_an_engine_door_leaves_a_router_stop_held_as_main_did(
+async def test_an_engine_door_re_arms_only_what_its_bind_does(
     store: MessageStore,  # noqa: F811
     tmp_path: Path,
     claim_mode: str,
@@ -109,9 +110,10 @@ async def test_an_engine_door_leaves_a_router_stop_held_as_main_did(
     find the inbound still listening when it ran queued behind a reload that bound it, and an alert
     rule's ``restart_inbound(name)`` (``api/app.py`` ``_alert_restart``), which unbinds and binds.
 
-    None of them may undo the STOP, except where origin/main already did: a fresh per_lane bind
-    respawns the worker the STOP ended (:meth:`RegistryRunner._ensure_inbound_workers`) and so
-    releases the hold, which this keeps as it was."""
+    None of them re-arms the STOP beyond what its bind does: a fresh per_lane bind respawns the
+    worker the STOP ended (:meth:`RegistryRunner._ensure_inbound_workers`) and so releases the
+    hold, as it did before vault BACKLOG #8214 item 9; a pooled bind and any start of an inbound
+    still listening re-arm nothing."""
     calls: list[str] = []
     runner = _stop_policy_runner(store, tmp_path, calls, claim_mode)
     await runner.start()
@@ -129,13 +131,16 @@ async def test_an_engine_door_leaves_a_router_stop_held_as_main_did(
             await runner.start_inbound(INBOUND)
         else:
             await runner.restart_inbound(INBOUND)
-        await asyncio.sleep(0.3)
+        bind_rearms = claim_mode == "per_lane" and door != "scheduler_start_listening"
+        if bind_rearms:
+            assert await _until(lambda: calls == ["r", "r"]), "the bind re-armed nothing"
+        else:
+            await asyncio.sleep(0.3)
+            assert calls == ["r"]
 
         assert INBOUND in runner._sources
-        main_rearmed = claim_mode == "per_lane" and door != "scheduler_start_listening"
-        assert (("inbound", INBOUND) in runner._stop_held) is not main_rearmed
-        assert _lane_down(runner, claim_mode) is not main_rearmed
-        assert calls == (["r", "r"] if main_rearmed else ["r"])
+        assert (("inbound", INBOUND) in runner._stop_held) is not bind_rearms
+        assert _lane_down(runner, claim_mode) is not bind_rearms
     finally:
         await runner.stop()
 
@@ -167,6 +172,17 @@ async def test_a_per_lane_start_keeps_the_hold_a_mid_episode_sibling_stop_record
         assert not runner._router_workers[INBOUND].done()  # the router worker was respawned
         assert runner._transform_workers[INBOUND] is transform
         assert (("inbound", INBOUND) in runner._stop_held) is sibling_mid_episode
+
+        if sibling_mid_episode:
+            # The sibling's episode ends with its worker down; the next start respawns it, and
+            # with the router's stage already re-armed nothing holds the inbound any more.
+            transform.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await transform
+            await runner.start_inbound(INBOUND, operator=True)
+            assert runner._transform_workers[INBOUND] is not transform
+            assert ("inbound", INBOUND) not in runner._stop_held
+            assert INBOUND not in runner._stop_held_stages
     finally:
         await runner.stop()
 
