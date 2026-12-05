@@ -238,13 +238,17 @@ def test_nginx_fence_cipher_list_is_forward_secret_by_the_engines_own_gate() -> 
 
 
 def test_nginx_fence_pins_the_engines_approved_kex_groups() -> None:
-    from messagefoundry.config.tls_policy import APPROVED_KEX_GROUPS
+    """nginx hands ``ssl_ecdh_curve`` to OpenSSL's group-list parser, so the fence may carry the
+    engine's full list where nginx links OpenSSL 3.5 or later, or the classical tuple the engine
+    itself falls back to on an older OpenSSL (BACKLOG #8724). Any other list drifts."""
+    from messagefoundry.config.tls_policy import APPROVED_KEX_GROUPS, CLASSICAL_KEX_GROUPS
 
     curves = _directive(_fence("nginx"), "ssl_ecdh_curve")
-    assert curves == APPROVED_KEX_GROUPS, (
+    assert curves in (APPROVED_KEX_GROUPS, CLASSICAL_KEX_GROUPS), (
         f"the nginx fence pins key-exchange groups {curves!r} but the engine pins "
-        f"{APPROVED_KEX_GROUPS!r} on its own contexts (config/tls_policy.APPROVED_KEX_GROUPS) — the "
-        f"browser hop and the engine hop must not drift apart (ASVS 11.6.2)"
+        f"{APPROVED_KEX_GROUPS!r} on its own contexts, or {CLASSICAL_KEX_GROUPS!r} where its OpenSSL "
+        f"refuses the hybrid groups (config/tls_policy) — the browser hop and the engine hop must "
+        f"not drift apart (ASVS 11.6.2)"
     )
 
 
@@ -306,9 +310,15 @@ _IIS_HEADING = "### IIS + Application Request Routing (ARR)"
 _SCHANNEL_FOREACH_RE = re.compile(
     r"foreach \(\$proto in (?P<protocols>[^)]*)\)\s*\{(?P<body>.*?)^\}", re.DOTALL | re.MULTILINE
 )
-#: The SChannel/CNG spelling of each OpenSSL group name in ``APPROVED_KEX_GROUPS``. The registry
-#: policy value takes CNG names, so the two lists can only be compared through this mapping.
-_CNG_GROUP_NAMES = {"X25519": "curve25519", "secp384r1": "NistP384", "secp256r1": "NistP256"}
+#: The SChannel/CNG spelling of each OpenSSL group name in ``CLASSICAL_KEX_GROUPS``. The registry
+#: policy value takes CNG names, so the two lists can only be compared through this mapping. The
+#: ``EccCurves`` value names curves only, so the hybrid ML-KEM groups have no entry here.
+_CNG_GROUP_NAMES = {
+    "X25519": "curve25519",
+    "secp384r1": "NistP384",
+    "secp256r1": "NistP256",
+    "secp521r1": "NistP521",
+}
 #: The machine-global SSL policy key the key-exchange groups are written to. Absent on a host with no
 #: "SSL Cipher Suite Order" GPO — which is why the procedure has to create it before writing.
 _SSL_POLICY_KEY = r"HKLM:\SOFTWARE\Policies\Microsoft\Cryptography\Configuration\SSL\00010002"
@@ -482,18 +492,22 @@ def test_iis_kex_group_pinning_cannot_silently_no_op() -> None:
 
 
 def test_iis_section_pins_the_engines_approved_kex_groups() -> None:
-    """The CNG curve names must be exactly ``APPROVED_KEX_GROUPS``, in the engine's own order."""
-    from messagefoundry.config.tls_policy import APPROVED_KEX_GROUPS
+    """The CNG curve names must be exactly ``CLASSICAL_KEX_GROUPS``, in the engine's own order.
+
+    The classical tuple, not the full list: ``EccCurves`` takes curve names, and the hybrid ML-KEM
+    groups are not curves (BACKLOG #8724). This test does not read whether SChannel offers a hybrid
+    group, so it does not show the Windows fence matches the engine's hybrid preference."""
+    from messagefoundry.config.tls_policy import CLASSICAL_KEX_GROUPS
 
     section = _section(_IIS_HEADING)
     match = re.search(r"-Name 'EccCurves'.*?-Value @\((?P<groups>[^)]*)\)", section, re.DOTALL)
     assert match is not None, "the IIS/ARR section's EccCurves write names no -Value @(...) list"
     curves = re.findall(r"'([^']+)'", match.group("groups"))
-    expected = [_CNG_GROUP_NAMES[g] for g in APPROVED_KEX_GROUPS.split(":")]
+    expected = [_CNG_GROUP_NAMES[g] for g in CLASSICAL_KEX_GROUPS.split(":")]
     assert curves == expected, (
-        f"the IIS/ARR fence pins key-exchange groups {curves} but the engine pins "
-        f"{APPROVED_KEX_GROUPS!r} on its own contexts, which is {expected} in SChannel's CNG names "
-        f"(config/tls_policy.APPROVED_KEX_GROUPS). Order is preference order — keep them identical "
+        f"the IIS/ARR fence pins key-exchange groups {curves} but the engine's classical groups are "
+        f"{CLASSICAL_KEX_GROUPS!r}, which is {expected} in SChannel's CNG names "
+        f"(config/tls_policy.CLASSICAL_KEX_GROUPS). Order is preference order — keep them identical "
         f"so the browser hop and the engine hop do not drift apart (ASVS 11.6.2)."
     )
 
