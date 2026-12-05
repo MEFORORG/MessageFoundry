@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-#Requires -Version 7
+#Requires -Version 7.2
 <#
 .SYNOPSIS
     Run prune-merged.ps1 once, log the transcript and the meaning of its exit code, and rotate old logs.
@@ -272,6 +272,7 @@ $CHILD_PROGRESS_ECHO = {
     while ($true) {
         # Read before the slice that sees the stop, so the last read covers everything written by then.
         $stopping = $Sync.Stop
+        # No new pass starts after Quiet; lines already queued may still print.
         if ($stopping -and $Sync.Quiet) { break }
         if (Test-Path -LiteralPath $Path) {
             try {
@@ -321,9 +322,10 @@ function Start-ChildProgressEcho([string]$Path) {
     catch { $null = $_; $null }
 }
 
-# Stops the echo. -Quiet stops it with no further echo. Otherwise the echo makes one last read, queues
-# what it holds, and is waited on for at most -WaitMs. On the -Quiet path, and on that wait timing out,
-# the echo is asked to stop and waited on for at most 500 ms more, then disposed: a runspace whose
+# Stops the echo. With -Quiet no new pass starts after Quiet; lines already queued may still print.
+# Otherwise the echo makes one last read, queues what it holds, and is waited on for at most -WaitMs.
+# On the -Quiet path, and on that wait timing out, the echo is asked to stop and waited on for at most
+# 500 ms more, then disposed: a runspace whose
 # pipeline is still running holds the pwsh process open at exit (progress-writer.ps1's header), so it
 # is never left running. The echo checks its stop flag at least every 250 ms and writes nothing to the
 # console, so it ends well inside that wait. Never throws.
@@ -340,6 +342,7 @@ function Stop-ChildProgressEcho([pscustomobject]$Echo, [switch]$Quiet, [int]$Wai
             $null = $Echo.PS.BeginStop($null, $null)
             $null = $Echo.Async.AsyncWaitHandle.WaitOne(500)
         }
+        # Only the WaitOne(500) above is bounded: Dispose() may block past it while the echo finishes.
         $Echo.PS.Dispose()
     }
     catch { $null = $_ }
@@ -392,8 +395,9 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
             break
         }
         $sw.Stop()
-        # A killed child's run ends with its output and the TIMED OUT line in the log before any console
-        # echo, so the echo stops here with no further output and no wait.
+        # A killed child's echo is stopped here, before its output and the TIMED OUT line are logged: no
+        # new pass starts after Quiet, though lines already queued may still print. It waits at most
+        # 500 ms, then disposes.
         if ($timedOut) { Stop-ChildProgressEcho $echo -Quiet; $echo = $null }
         $lines = @(foreach ($f in @(@{ Path = $out; Stderr = $false }, @{ Path = $err; Stderr = $true })) {
             if (-not (Test-Path -LiteralPath $f.Path)) { continue }
@@ -423,18 +427,23 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
         }
     }
     finally {
-        # Reached on a throw or a runspace Stop too: never leave the child running behind the run.
-        if ($null -ne $p -and -not $p.HasExited) {
-            try { $p.Kill($true) }
-            catch [System.InvalidOperationException], [System.ComponentModel.Win32Exception], [System.AggregateException], [System.NotSupportedException] {
-                Write-Error -Message "could not kill prune-merged.ps1 (pid $($p.Id)): $($_.Exception.Message)" -ErrorAction Continue
+        try {
+            # Reached on a throw or a runspace Stop too: never leave the child running behind the run.
+            if ($null -ne $p -and -not $p.HasExited) {
+                try { $p.Kill($true) }
+                catch [System.InvalidOperationException], [System.ComponentModel.Win32Exception], [System.AggregateException], [System.NotSupportedException] {
+                    Write-Error -Message "could not kill prune-merged.ps1 (pid $($p.Id)): $($_.Exception.Message)" -ErrorAction Continue
+                }
             }
         }
-        # After the kill, so the child is ended first, as on origin/main. On a throw or a Stop the echo is
-        # stopped with no further output, waited on for at most 500 ms, and disposed.
-        Stop-ChildProgressEcho $echo -Quiet
-        if ($null -ne $p) { $p.Dispose() }
-        if ($logged) { Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue }
+        finally {
+            # After the kill, as on origin/main: the kill is issued first; Kill does not wait, and a failed
+            # kill leaves the child running. In a finally, so a throw from HasExited or the Write-Error
+            # above cannot skip it. The echo then gets no new pass, waits at most 500 ms, and is disposed.
+            Stop-ChildProgressEcho $echo -Quiet
+            if ($null -ne $p) { $p.Dispose() }
+            if ($logged) { Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue }
+        }
     }
 }
 
