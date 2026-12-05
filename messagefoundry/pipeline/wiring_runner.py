@@ -5241,9 +5241,10 @@ class RegistryRunner:
         ``hold_on_store_fault`` is the operator control route's alone: see
         :meth:`_start_outbound_unsafe`, which raises for it (vault BACKLOG #3746).
 
-        A name this runner does not hold raises ``KeyError``, and a ``deployed=False`` lane
-        :class:`NotDeployedError`, before that gate too (BACKLOG #6780): neither can start, so
-        asking the gate about one would probe and page for nothing."""
+        A name this runner holds no lane for raises ``KeyError`` on the engine shard that owns the
+        name (another raises :class:`ShardLaneOwnershipError` first), and a ``deployed=False``
+        lane :class:`NotDeployedError`, before that gate too (BACKLOG #6780): neither can start,
+        so asking the gate about one would probe and page for nothing."""
         async with self._reload_lock:
             self._require_owned_destination(name)
             self._require_running(name)
@@ -5265,15 +5266,13 @@ class RegistryRunner:
         holding its rows, and a stop would turn the engine's park into an operator pause that the
         reload after a release could not lift (vault BACKLOG #3067).
 
-        A name this runner does not hold raises ``KeyError`` before that refusal. A stop of a
-        ``deployed=False`` lane is a no-op (BACKLOG #6780): the engine already parks it, and making
-        that park the operator's would keep the lane down after the reload that deploys it."""
+        A name this runner holds no lane for raises ``KeyError`` before that refusal, on the engine
+        shard that owns the name (BACKLOG #6780). A stop of a ``deployed=False`` lane makes its
+        park the operator's, so the lane stays down after the reload that deploys it."""
         async with self._reload_lock:
             self._require_owned_destination(name)
             self._require_running(name, stop=True)
             self._validate_outbound(name)
-            if not self._deployed(name, "outbound"):
-                return
             self._refuse_dr_parked(name)
             self._stop_outbound_unsafe(name)
 
@@ -5308,8 +5307,9 @@ class RegistryRunner:
         The run-state door is the exception to stop-first: a graph that is not running, or a node
         that lost its lease (:class:`RunnerLeaseLostError`), refuses the whole restart before the
         stop half, so the lane keeps the state it had. Delivery on such a node is already gated on
-        leadership, and its graph is coming down. So does a name this runner does not hold, and a
-        ``deployed=False`` lane, which neither half could start (BACKLOG #6780)."""
+        leadership, and its graph is coming down. So does a name this runner holds no lane for,
+        on the engine shard that owns the name, and a ``deployed=False`` lane, which neither half
+        could start (BACKLOG #6780)."""
         async with self._reload_lock:
             self._require_owned_destination(name)
             self._require_running(name)
@@ -5612,19 +5612,18 @@ class RegistryRunner:
 
     def engine_parked_outbounds(self) -> frozenset[str]:
         """The outbounds the ENGINE holds down by design: those the DR run-profile parks, those
-        an ``auto_start=False`` or ``deployed=False`` gate parks, and those the calendar parked
-        outside their window (BACKLOG #6781). Their PENDING rows cannot deliver until a reload,
-        a window open or an operator start lifts the park, so a drain that waits for the queue to
-        empty leaves them out (vault BACKLOG #3067). An OPERATOR pause is not included, and nor is
-        a calendar park whose window is open now, which the scheduler's next tick resumes."""
+        an ``auto_start=False`` gate parks, every ``deployed=False`` one, and those the calendar
+        parked (BACKLOG #6781). Their PENDING rows cannot deliver until a reload, a window open or
+        an operator start lifts the park, so a drain that waits for the queue to empty leaves them
+        out (vault BACKLOG #3067). An OPERATOR pause is not included, except on a lane that is not
+        deployed, which no start can lift. A calendar park is counted even while its window is
+        open and the scheduler has yet to resume it: a drain may then end a tick early, leaving
+        those rows queued and replayable, rather than wait out its bound on a lane something else
+        also holds down."""
         dr_parked = {n for (kind, n) in self._filtered if kind == "outbound"}
-        now = self._schedule_clock()
-        calendar_parked: set[str] = set()
-        for name in self._schedule_parked & self._outbound_paused:
-            oc = self.registry.outbound.get(name)
-            if oc is None or oc.schedule is None or not oc.schedule.is_active(now):
-                calendar_parked.add(name)
-        return frozenset(self._gate_parked | dr_parked | calendar_parked)
+        undeployed = {n for n, oc in self.registry.outbound.items() if not oc.deployed}
+        calendar_parked = self._schedule_parked & self._outbound_paused
+        return frozenset(self._gate_parked | dr_parked | undeployed | calendar_parked)
 
     def _dr_park_outbound(self, name: str, *, live: bool) -> None:
         """Park a lane the DR run-profile leaves without a connector (vault BACKLOG #3067).
@@ -8433,8 +8432,9 @@ class RegistryRunner:
         reached _running, so a half-started runner (review M-8) and a double stop() are both safe.
 
         ``reason`` (ADR 0157 C6) selects the SOURCE + DISPATCHER phases, how the destination
-        connectors close, and the bound on the close wait (:meth:`_teardown_body` states it);
-        every other phase, and their order, is shared. Under SHUTDOWN the executed statements are the pre-ADR-0157 ones,
+        connectors close, and the bound on the close wait (:meth:`_teardown_body` states it).
+        Under DEMOTE the destination closes run detached, alongside the phases after them, where
+        SHUTDOWN awaits each in turn before those phases. Every other phase is shared. Under SHUTDOWN the executed statements are the pre-ADR-0157 ones,
         except at least that the source stops now run concurrently and a failed one is raised once
         every stop has been joined (BACKLOG #1620); none is bounded or abandoned, except that a
         teardown cancelled from outside cuts them after a grace (ADR 0157 Amendment B).
@@ -8507,9 +8507,9 @@ class RegistryRunner:
         # phase still gets at least its own share when the quiesce overruns, and the closes below
         # get a bound of their own, so a source phase that runs to the deadline, as a listener
         # draining its clients does, does not leave them none.
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + budget
         if demote:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + budget
             # ADR 0157 Inc 5: DEMOTE INVERTS the ADR 0066 D3 order below, deliberately. Egress is the
             # split-brain-relevant action, so its budget must start NOW rather than after the source
             # phase. A listener staying up for those milliseconds is CORRECT under count-and-log (its
@@ -10110,10 +10110,14 @@ class RegistryRunner:
         commits (BACKLOG #5718, #5755). Marking an operator's stop as the engine's park let a
         later reload that deploys the lane, or sets ``auto_start`` true, resume a lane the
         operator had stopped (BACKLOG #6783). A lane the engine already parks keeps its marker, so
-        that reload still lifts it. An idle lane is parked as :meth:`_park_outbound_lane` parks
-        one."""
+        that reload still lifts it. So does a lane the operator door's store-fault hold paused,
+        which an operator START left down: it becomes the engine's park, as before #6783. A lane
+        a #122 halt paused cannot be told from an operator stop, and its recovery is an operator
+        start either way. An idle lane is parked as :meth:`_park_outbound_lane` parks one."""
         if name not in self._outbound_paused:
             self._park_outbound_lane(name)
+        elif name in self._store_fault_held:
+            self._gate_parked.add(name)
 
     def _close_retired(
         self, retired: list[tuple[str, DestinationConnector]]

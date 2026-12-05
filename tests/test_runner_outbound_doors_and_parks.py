@@ -6,21 +6,23 @@
   ``deployed=False`` lane, is answered as that before the #122 log-recovery gate runs. The gate is
   a probe that writes to the log sinks, can clear the halt latch, and pages on a refusal, so asking
   it about a lane that cannot start probed and paged for nothing and hid the ``KeyError`` or
-  ``NotDeployedError`` the caller is owed. A stop of a ``deployed=False`` lane leaves the engine's
-  park as it is.
+  ``NotDeployedError`` the caller is owed. An operator stop of a ``deployed=False`` lane is the
+  operator's, and survives the reload that deploys it.
 * BACKLOG #6781: a lane the calendar parked is held by the engine, not by an operator, so its rows
-  count as held for a DR release's drain, which no longer waits out its bound on them. A DR park of
-  such a lane leaves it the calendar's, as ``test_dr_running_config_dir`` pins.
+  count as held for a DR release's drain, which no longer waits out its bound on them, and so do
+  an undeployed lane's. A DR park of a calendar-parked lane leaves it the calendar's, as
+  ``test_dr_running_config_dir`` pins.
 * BACKLOG #6782: under DEMOTE, a destination ``aclose()`` that hangs no longer holds the teardown,
   and so the reload lock and the node's re-promotion, past its budget.
-* BACKLOG #6783: a reload that parks an ``auto_start=False`` lane an operator had stopped keeps the
-  stop the operator's, so a later reload with ``auto_start=True`` does not resume it.
+* BACKLOG #6783: a reload that parks an ``auto_start=False`` or ``deployed=False`` lane an operator
+  had stopped keeps the stop the operator's, so a later reload that flips it back does not resume
+  it. A store-fault hold, which an operator start left down, still becomes the engine's park.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, time
 from pathlib import Path
 
@@ -127,15 +129,11 @@ async def test_an_undeployed_outbound_is_refused_before_the_halt_probe(
         await runner.stop()
 
 
-async def test_a_stop_of_an_undeployed_outbound_keeps_the_engine_park(
+async def test_a_stop_of_an_unknown_outbound_raises_key_error(
     store: MessageStore, tmp_path: Path
 ) -> None:
-    runner = await _runner(store, _registry(tmp_path, with_undeployed=True))
+    runner = await _runner(store, _registry(tmp_path))
     try:
-        assert "out_off" in runner._gate_parked
-        await runner.stop_outbound("out_off")
-        assert "out_off" in runner._gate_parked
-        assert runner.outbound_status("out_off") == "stopped"
         with pytest.raises(KeyError):
             await runner.stop_outbound("no_such_outbound")
     finally:
@@ -161,26 +159,35 @@ async def test_a_calendar_park_counts_as_held_by_the_engine(
         await runner.stop()
 
 
-async def test_a_calendar_marked_lane_whose_window_is_open_is_not_held(
+async def test_a_calendar_park_with_its_window_closed_counts_as_held(
     store: MessageStore, tmp_path: Path
 ) -> None:
-    # Its window is open, so the scheduler's next tick resumes it and its rows can still drain.
-    always = Schedule(
-        windows=[ActiveWindow(days=frozenset(range(7)), start=time(0, 0), end=time(23, 59, 59))]
+    monday_minute = Schedule(
+        windows=[ActiveWindow(days=frozenset({0}), start=time(0, 0), end=time(0, 1))]
     )
     reg = Registry()
     spec = ConnectionSpec(
         ConnectorType.FILE, {"directory": str(tmp_path / "out"), "filename": "{MSH-10}.hl7"}
     )
-    reg.add_outbound(build_outbound_connection("out", spec, schedule=always))
-    runner = await _runner(store, reg)
+    reg.add_outbound(build_outbound_connection("out", spec, schedule=monday_minute))
+    runner = RegistryRunner(
+        reg,
+        store,
+        poll_interval=0.02,
+        egress=EgressSettings(deny_by_default=False),
+        schedule_clock=lambda: datetime(2026, 12, 2, 12, 0, tzinfo=UTC),  # a Wednesday
+    )
+    await runner.start()
     try:
-        runner._schedule_clock = lambda: datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
-        await runner.stop_outbound("out")
-        runner._schedule_parked.add("out")
-        assert "out" not in runner.engine_parked_outbounds()
+        await asyncio.wait_for(_until(lambda: "out" in runner._schedule_parked), 5)
+        assert "out" in runner.engine_parked_outbounds()
     finally:
         await runner.stop()
+
+
+async def _until(predicate: Callable[[], bool]) -> None:
+    while not predicate():
+        await asyncio.sleep(0.01)
 
 
 async def test_a_dr_park_leaves_an_operator_stop_the_operators(
@@ -314,5 +321,44 @@ async def test_a_reload_keeps_an_operator_stop_across_deployed_flips(
 
         await runner.reload(_deployed_registry(tmp_path, deployed=True))
         assert not runner.outbound_running("out")  # the operator's stop stands
+    finally:
+        await runner.stop()
+
+
+async def test_an_operator_stopped_lane_a_reload_undeploys_counts_as_held(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    # Nobody can start an undeployed lane, so its rows are the engine's to hold for a DR drain.
+    runner = await _runner(store, _deployed_registry(tmp_path, deployed=True))
+    try:
+        await runner.stop_outbound("out")
+        await runner.reload(_deployed_registry(tmp_path, deployed=False))
+        assert "out" in runner.engine_parked_outbounds()
+    finally:
+        await runner.stop()
+
+
+async def test_an_operator_stop_of_an_undeployed_lane_survives_its_deploy(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    runner = await _runner(store, _deployed_registry(tmp_path, deployed=False))
+    try:
+        await runner.stop_outbound("out")
+        await runner.reload(_deployed_registry(tmp_path, deployed=True))
+        assert not runner.outbound_running("out")
+    finally:
+        await runner.stop()
+
+
+async def test_a_store_fault_held_lane_is_resumed_by_an_auto_start_flip_back(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    # The store-fault hold came from an operator START, so it is not an operator stop to keep.
+    runner = await _runner(store, _registry(tmp_path))
+    try:
+        await runner.stop_outbound("out")
+        runner._store_fault_held.add("out")
+        await runner.reload(_registry(tmp_path, auto_start=False))
+        assert "out" in runner._gate_parked
     finally:
         await runner.stop()

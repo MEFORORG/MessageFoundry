@@ -3283,12 +3283,11 @@ class Engine:
         stops binding/processing. The reference-sync loop and the self-gated maintenance/convergence
         loops keep running (a follower still converges its caches), so only the runner is stopped."""
         if self._registry_runner is not None:
-            # ADR 0157 C6: demotion is BOUNDED in the source and dispatcher phases and in the wait
-            # on the destination and lookup-executor closes (BACKLOG #6782). Other phases after
-            # them, at least the executor shutdown and the sandbox close, remain unbounded; they
-            # run after the graph has stopped so they cannot extend the split-brain window, but do
-            # NOT describe this as 'the demotion teardown is bounded'.
-            # RegistryRunner._teardown_body states how.
+            # ADR 0157 C6: demotion bounds the worker and dispatcher quiesce, the source stops and
+            # the wait on the destination and lookup-executor closes (BACKLOG #6782). Other steps
+            # remain unbounded, at least the dispatcher stop, which runs before the source stops,
+            # the executor shutdown and the sandbox close, so do NOT describe this as 'the
+            # demotion teardown is bounded'. RegistryRunner._teardown_body states how.
             budget, _headroom = demote_stop_budget(
                 lease_ttl_seconds=self._cluster_settings.leader_lease_ttl_seconds,
                 fence_timeout_seconds=self._cluster_settings.leader_fence_timeout_seconds,
