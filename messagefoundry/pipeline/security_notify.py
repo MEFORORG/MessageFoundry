@@ -768,6 +768,21 @@ def _consume_outcome(send: asyncio.Future[bool]) -> None:
         send.exception()
 
 
+def _smtp_codes(exc: BaseException) -> str:
+    """``", SMTP code <n>"`` for the reply codes ``exc`` carries as numbers, else ``""``. Read from
+    attributes, never from the exception's text, which can quote the notify address. At least
+    ``SMTPResponseException`` holds one ``smtp_code`` and ``SMTPRecipientsRefused`` one per
+    refused recipient."""
+    codes: set[int] = set()
+    if isinstance(code := getattr(exc, "smtp_code", None), int):
+        codes.add(code)
+    if isinstance(refused := getattr(exc, "recipients", None), dict):
+        for reply in refused.values():
+            if isinstance(reply, tuple) and reply and isinstance(reply[0], int):
+                codes.add(reply[0])
+    return f", SMTP code {'/'.join(map(str, sorted(codes)))}" if codes else ""
+
+
 class _SendGate:
     """Whether a send's thread has begun, so a cut close can stop one still waiting for a worker
     thread from mailing after the close (BACKLOG #6832). Thread-safe: the send's thread calls
@@ -923,14 +938,16 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
                     "file, so it was not told out of band (the event is usually still in the audit "
                     "log)",
                     event.event_type,
-                    event.username,
+                    scrub_log_argument(event.username),
                 )
             return False
         if self._closing:
             # At shutdown, for example a lock notice the teardown's cut drain left running (vault
-            # BACKLOG #3120). Recorded like a full queue's drop. A record started after aclose()
-            # has finished is not waited for, and may meet the closed store, where it fails and is
-            # swallowed like any other.
+            # BACKLOG #3120). Recorded like a full queue's drop, so not at all where
+            # ``_record_dropped`` says. The close waits on the record tasks in flight when its last
+            # wait begins, and a cut close stops waiting (BACKLOG #6832 added item 1). A record
+            # started after that may meet the closed store, where it fails and is swallowed like any
+            # other.
             if event.event_type not in LOG_SILENT_EVENT_TYPES:
                 log.warning(
                     "%s is closing; dropping %s for %s",
@@ -944,7 +961,7 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
             event,
             dropped=None
             if event.event_type in LOG_SILENT_EVENT_TYPES
-            else f"{event.event_type} for {event.username}",
+            else f"{event.event_type} for {scrub_log_argument(event.username)}",
         )
         if not queued:
             self._record_dropped(event, "queue_full")
@@ -952,7 +969,8 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
 
     def _record_dropped(self, event: SecurityEvent, reason: str) -> None:
         # Off the caller's path: a notice must never block a sign-in or an admin action, and this
-        # write would wait on the store under exactly the overload that filled the queue.
+        # write would wait on the store under exactly the overload that filled the queue. No sink, or
+        # the record-task cap reached, writes no record.
         if self._audit is None or len(self._recording) >= _MAX_RECORDING:
             return
         task = asyncio.create_task(self._record_undelivered(event, {"reason": reason}))
@@ -1121,12 +1139,16 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
         # leaves no row (BACKLOG #3018). A lock notice fails silently here (BACKLOG #1131,
         # LOG_SILENT_EVENT_TYPES): a line per failed lock mail would show a logs:view reader when a
         # lock landed. A relay that is down still shows, on every other kind of notice.
+        #
+        # The exception's class and SMTP code only, never its text or traceback (BACKLOG #6832 added
+        # item 2): a relay's reply can quote the notify address, and ``safe_exc`` keeps it.
         if event.event_type not in LOG_SILENT_EVENT_TYPES:
             log.warning(
-                "security-event email failed for %s (%s)",
+                "security-event email failed for %s (%s): %s%s",
                 scrub_log_argument(event.username),
                 notice_kind_log_label(event.event_type),
-                exc_info=exc,
+                type(exc).__name__,
+                _smtp_codes(exc),
             )
 
     async def _record_undelivered(
