@@ -84,16 +84,16 @@ _MSSQL_VAL = "(CAST(? AS NVARCHAR(MAX)) + N'|')"
         pytest.param(
             StoreBackend.SQLITE,
             [
-                "action COLLATE BINARY NOT IN (?, ?)",
-                "NOT (action COLLATE BINARY = ? AND COALESCE(detail, '') COLLATE BINARY = ?)",
+                "(action) COLLATE BINARY NOT IN (?, ?)",
+                "NOT ((action) COLLATE BINARY = ? AND (COALESCE(detail, '')) COLLATE BINARY = ?)",
             ],
             id="sqlite-binary",
         ),
         pytest.param(
             StoreBackend.POSTGRES,
             [
-                'action COLLATE "C" NOT IN ($1, $2)',
-                'NOT (action COLLATE "C" = $3 AND COALESCE(detail, \'\') COLLATE "C" = $4)',
+                '(action) COLLATE "C" NOT IN ($1, $2)',
+                'NOT ((action) COLLATE "C" = $3 AND (COALESCE(detail, \'\')) COLLATE "C" = $4)',
             ],
             id="postgres-c",
         ),
@@ -116,30 +116,31 @@ def test_each_backend_gets_an_exact_predicate(dialect: StoreBackend, expected: l
 def test_no_value_reaches_the_sql_text(dialect: StoreBackend) -> None:
     clauses, params = _sql(HIDDEN_FROM_READERS_WITHOUT_USERS_MANAGE, dialect)
     text = " AND ".join(clauses)
-    assert params and "auth." not in text and "locked" not in text, text
+    assert params and not [p for p in params if p in text], text
+
+
+_UNUSABLE = "non-empty string with no surrounding whitespace"
 
 
 @pytest.mark.parametrize(
     ("actions", "rows", "reason"),
     [
-        pytest.param(frozenset({""}), frozenset(), "excluded action must", id="empty-action"),
-        pytest.param(frozenset({" "}), frozenset(), "excluded action must", id="blank-action"),
-        pytest.param(
-            frozenset(), frozenset({("", "d")}), "non-empty action", id="empty-pair-action"
-        ),
-        pytest.param(
-            frozenset(), frozenset({("a.one", "")}), "non-empty detail", id="empty-pair-detail"
-        ),
-        pytest.param(
-            frozenset(), frozenset({("a.one", "  ")}), "non-empty detail", id="blank-pair-detail"
-        ),
+        pytest.param(frozenset({""}), frozenset(), _UNUSABLE, id="empty-action"),
+        pytest.param(frozenset({" "}), frozenset(), _UNUSABLE, id="blank-action"),
+        pytest.param(frozenset({"a.one "}), frozenset(), _UNUSABLE, id="padded-action"),
+        pytest.param(frozenset(), frozenset({("", "d")}), _UNUSABLE, id="empty-pair-action"),
+        pytest.param(frozenset(), frozenset({(" a.one", "d")}), _UNUSABLE, id="padded-pair-action"),
+        pytest.param(frozenset(), frozenset({("a.one", "")}), _UNUSABLE, id="empty-pair-detail"),
+        pytest.param(frozenset(), frozenset({("a.one", "  ")}), _UNUSABLE, id="blank-pair-detail"),
+        pytest.param(frozenset(), frozenset({("a.one", "d ")}), _UNUSABLE, id="padded-pair-detail"),
+        pytest.param(frozenset(), frozenset({("a.one", None)}), _UNUSABLE, id="none-pair-detail"),
         pytest.param(
             frozenset({"a.one"}), frozenset({("a.one", "d")}), "redundant", id="redundant-pair"
         ),
     ],
 )
 def test_a_malformed_exclusion_is_refused(
-    actions: frozenset[str], rows: frozenset[tuple[str, str]], reason: str
+    actions: frozenset[str], rows: frozenset[tuple[str, object]], reason: str
 ) -> None:
     with pytest.raises(ValueError, match=reason):
-        AuditExclusion(actions=actions, rows=rows)
+        AuditExclusion(actions=actions, rows=rows)  # type: ignore[arg-type]
