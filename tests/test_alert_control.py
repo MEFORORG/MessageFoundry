@@ -461,8 +461,8 @@ async def test_callback_maps_action_to_runner_restart() -> None:
             self.registry = _FakeRegistry(inbound=(), outbound=("OB_X",))
             self.knows_outbound = _knows_outbound(self.registry)
 
-        def inbound_filtered(self, name: str) -> str | None:
-            return None
+        def dr_parks_inbound(self, name: str) -> bool:
+            return False
 
         def outbound_dr_failed(self, name: str) -> bool:
             return False
@@ -588,8 +588,8 @@ class _RecordingRunner:
         self.registry = _FakeRegistry(inbound=inbound, outbound=outbound)
         self.knows_outbound = _knows_outbound(self.registry, draining)
 
-    def inbound_filtered(self, name: str) -> str | None:
-        return None
+    def dr_parks_inbound(self, name: str) -> bool:
+        return False
 
     def outbound_dr_failed(self, name: str) -> bool:
         return False

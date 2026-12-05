@@ -1079,7 +1079,9 @@ class _RefusalLog:
     All pairs together write at most :data:`_REFUSAL_LOG_MAX_LINES_PER_WINDOW` lines a window. A
     pair over that cap is counted as held, so a peer cycling its code cannot turn the throttle off.
     Nor can it grow the table: once :data:`_REFUSAL_LOG_MAX_PAIRS` pairs are held, a new pair's rows
-    go to one shared count, which the next line any pair writes reports and resets.
+    go to one shared count, which the next line any pair writes reports and resets, and a prune
+    that leaves the table full moves the held count of every pair whose window closed to that
+    shared count (:meth:`_prune`).
 
     Not :class:`messagefoundry.transports.admission.RefusalLog`: that one reports one running total
     across every key, counts one per call, and keeps no per-key count. This line has to say how many
@@ -1188,10 +1190,18 @@ class _RefusalLog:
         log.warning(message, *args, stacklevel=stacklevel)
 
     def _prune(self, now: float) -> None:
-        """Forget only what carries nothing: a closed window AND no held count. The next prune
-        waits until the table doubles from what is left, so the cost stays amortized when little
-        can be forgotten, and the threshold comes back down once the table shrinks."""
-        self._state = {k: v for k, v in self._state.items() if v[1] or now - v[0] < self._window}
+        """Forget what carries nothing: a closed window AND no held count. If what is left still
+        fills the table, a pair whose window closed also gives up its held count to the shared
+        one, which the next line reports, so a pair held once and never written again cannot stay
+        for ever. Only pairs inside their window are kept then. The next prune waits until the
+        table doubles from what is left, so the cost stays amortized, and the threshold comes
+        back down once the table shrinks."""
+        kept = {k: v for k, v in self._state.items() if v[1] or now - v[0] < self._window}
+        if len(kept) >= self._max_pairs:
+            closed = [k for k, v in kept.items() if now - v[0] >= self._window]
+            for k in closed:
+                self._overflow += kept.pop(k)[1]
+        self._state = kept
         self._prune_at = max(self._max_pairs, 2 * len(self._state))
 
 
@@ -4102,15 +4112,20 @@ class RegistryRunner:
         # hang in either leg lands here. Mapped so a Handler that catches FhirLookupError sees it.
         # On 3.11+ a TimeoutError the read itself raised arrives here too, so the future's state
         # decides the wording: done means the read raised it, not the wait.
-        if future.cancelled():
-            reason = "the read was cancelled"  # the loop is shutting down
-        elif future.done():
-            if not isinstance(future.exception(), TimeoutError):
-                # The read finished between the wait running out and this check. Its own outcome
-                # stands, a result or its own error. Taken outside the except block, so its error
-                # does not carry the wait's TimeoutError as context.
-                return future.result()
-            reason = "the read timed out"
+        if future.done():
+            try:
+                error = future.exception()
+            except FutureCancelledError:
+                # Cancelled by the loop, which is shutting down, before or after the wait ran
+                # out: reading the exception of a cancelled future raises the cancel.
+                reason = "the read was cancelled"
+            else:
+                if not isinstance(error, TimeoutError):
+                    # The read finished between the wait running out and this check. Its own
+                    # outcome stands, a result or its own error. Taken outside the except block,
+                    # so its error does not carry the wait's TimeoutError as context.
+                    return future.result()
+                reason = "the read timed out"
         else:
             # BACKLOG #2059: the orphaned read's thread cannot be cancelled, so the executor refuses
             # a new read on this connection until it ends. Marked HERE, on the waiting thread,
@@ -4365,6 +4380,13 @@ class RegistryRunner:
         its start-time check refused, and then reads ``failed`` (vault BACKLOG #3263). ``None`` on a
         stopped runner (:attr:`_reports_lanes`); the marker itself is kept for the next start."""
         return self._filtered.get(("inbound", name)) if self._reports_lanes else None
+
+    def dr_parks_inbound(self, name: str) -> bool:
+        """Whether the DR run-profile's marker parks the INBOUND ``name``, whatever the run state.
+        A control reads this, not :meth:`inbound_filtered`: a rule firing while the runner is
+        stopped or starting must still leave a parked feed alone, since the start keeps the
+        marker it finds."""
+        return ("inbound", name) in self._filtered
 
     def outbound_filtered(self, name: str) -> str | None:
         """The reason the DR run-profile parked this OUTBOUND, else ``None`` (#61, ADR 0048) - the

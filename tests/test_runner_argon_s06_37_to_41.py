@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+from concurrent.futures import CancelledError as FutureCancelledError
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -55,6 +58,33 @@ def test_refusal_log_bounds_pairs_held_by_the_line_cap(caplog: pytest.LogCapture
     overflow = 1000 - held_in_table
     assert overflow > 0
     assert f"{overflow} more row(s)" in caplog.text
+
+
+def test_refusal_log_stays_bounded_when_written_pairs_are_held_across_windows(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each window a peer sends new codes, each twice: the first row writes a line, the second is
+    held under that pair's own window. A held pair is never written again, so the table must not
+    keep it for ever, and no held row may go unaccounted (review round-8e497be6, F1 and F6)."""
+    now = [0.0]
+    refusals = _RefusalLog(window=60.0, clock=lambda: now[0], max_lines=2, max_pairs=8)
+    windows = 200
+    with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
+        for w in range(windows):
+            now[0] = w * 60.0
+            for j in range(2):
+                refusals.warning("OB", _refusal(f"w{w}c{j}"), 1, "refused")
+                refusals.warning("OB", _refusal(f"w{w}c{j}"), 1, "refused")
+            assert len(refusals._state) <= 16
+            assert refusals._prune_at <= 16
+    reported = sum(
+        int(m)
+        for m in re.findall(
+            r"\((\d+) more row\(s\) refused or dead-lettered on any connection", caplog.text
+        )
+    )
+    in_table = sum(held for _last, held in refusals._state.values())
+    assert reported + in_table + refusals._overflow == windows * 2
 
 
 def test_refusal_log_keeps_per_pair_counts_below_the_pair_cap() -> None:
@@ -145,6 +175,36 @@ async def test_a_fhir_lookup_the_loop_cancels_raises_fhir_lookup_error() -> None
         await call
 
 
+class _CancelledAfterTheCheck:
+    """A lookup future the loop cancels after the wait ran out and after the bridge read
+    ``cancelled()``: it is done, and reading its exception raises the cancel."""
+
+    def result(self, timeout: float | None = None) -> object:
+        raise TimeoutError
+
+    def cancelled(self) -> bool:
+        return False
+
+    def done(self) -> bool:
+        return True
+
+    def exception(self, timeout: float | None = None) -> BaseException | None:
+        raise FutureCancelledError
+
+
+def test_a_fhir_lookup_cancelled_after_the_wait_ran_out_raises_fhir_lookup_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _submit(coro: Any, loop: object, error: object, what: str) -> _CancelledAfterTheCheck:
+        coro.close()
+        return _CancelledAfterTheCheck()
+
+    monkeypatch.setattr(wiring_runner, "_submit_to_loop", _submit)
+    runner = _bare_runner(_fhir_lookup_executor=_Query(), _loop=object())
+    with pytest.raises(FhirLookupError, match="cancelled"):
+        runner._run_fhir_lookup("FL", "Patient/1")
+
+
 class _Query:
     async def query(self, connection: str, statement: str, params: object) -> list[Any]:
         return []
@@ -201,6 +261,30 @@ def test_a_runner_with_residual_state_still_reports_its_lane_records() -> None:
     assert runner.inbound_failed("IB") == "inbound failed"
     assert runner.degraded_outbound() == {"OB": "outbound failed"}
     assert runner.filtered_inbound() == {"IB2": "parked"}
+
+
+async def test_an_alert_rule_does_not_restart_a_parked_inbound_on_a_stopped_runner() -> None:
+    """The DR park is a control, not a display: a rule firing while the runner is stopped (a
+    restart, a promotion) must still find the marker and leave the parked inbound alone
+    (review round-8e497be6, F3)."""
+    from messagefoundry.api.app import _alert_control_action  # noqa: PLC0415
+
+    runner = _with_records(_bare_runner())
+    assert not runner.running and not runner.has_residual_state
+    restarted: list[str] = []
+
+    async def _restart(name: str) -> None:
+        restarted.append(name)
+
+    runner.restart_inbound = _restart  # type: ignore[method-assign,assignment]
+    engine_stub = SimpleNamespace(registry_runner=runner)
+    await _alert_control_action(
+        engine_stub,  # type: ignore[arg-type]
+        "restart_inbound",
+        "IB2",
+        default_target=False,
+    )
+    assert restarted == []
 
 
 # --- a dual-role name's outbound half can be tested ---------------------------------------------

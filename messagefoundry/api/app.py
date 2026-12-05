@@ -1234,7 +1234,7 @@ async def _alert_control_action(
             )
             return
     if action == "restart_inbound":
-        if rr.inbound_filtered(target) is not None:
+        if rr.dr_parks_inbound(target):
             # An operator start of a parked inbound overrides the profile; a rule is the engine,
             # and must not (the scheduler's gate holds the same line, BACKLOG #2067).
             _log.info(
