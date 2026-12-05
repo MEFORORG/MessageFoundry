@@ -8,28 +8,36 @@ thing to avoid here.* So most tests below are controls: each plants one failure 
 catch and requires the gate to name it.
 
 NO NETWORK. The report the gate judges is npm's verbatim stdout from ``npm audit --json``. It was
-taken on 2026-11-23 with npm 11.19.0, through this gate's own runner, against the vendored lockfile.
-It lives under ``tests/fixtures/cla_action_audit/``. It replaced the 2026-10-31 reading, also npm
-11.19.0, after GitHub withdrew deepmerge GHSA-gcqx-w48m-w2h4 and narrowed the ranges of lodash
-GHSA-f23m-r3pf-42rh and minimatch GHSA-g3hv-75wg-m249 so they no longer cover the locked versions.
-The findings the gate compares differ by exactly those three. The dependency counts are unchanged.
-Seven ``vulnerabilities`` entries were removed, deepmerge and the six packages that reached it, with
-the low and total counts down by seven. Two entries changed, lodash and minimatch, in their ``via``
-and ``range`` fields only. Each ``via`` lost the removed advisory. lodash's also re-issued
-GHSA-xxjr-mmjv-4gpg under a new npm source id with ``_.pullAt`` added to its title; the baseline's
-header says what that means. The 2026-10-31 reading had replaced the 2026-10-28 one, also npm
-11.19.0, after GitHub published minimatch GHSA-g3hv-75wg-m249. The findings the gate compares differ
-by exactly that one. The ``vulnerabilities`` entries and the counts are unchanged in number, and the
-only entry that moved is minimatch, whose ``via`` gains the advisory and whose ``range`` widens. The
-2026-10-28 reading had replaced the 2026-10-24 one, also npm 11.19.0, after GitHub published
-deepmerge GHSA-gcqx-w48m-w2h4. Those two differ by exactly that one finding, plus seven
-``vulnerabilities`` entries, deepmerge and six packages that reach it, with the low and total counts
-up by seven; every entry the 2026-10-24 reading held is unchanged. The 2026-10-24 reading had itself
-replaced the 2026-10-07 one, taken with npm 11.5.2, after GitHub withdrew two advisories. Those two
-readings' findings differed by exactly the two withdrawn ids. Other fields differed too: some
-followed from the withdrawals, such as the braces and js-yaml ranges and js-yaml's ``via``, and the
-rest, such as some ``effects`` and ``fixAvailable`` values, were not traced to a cause. The live
-call is replaced by an injected runner, so nothing here needs npm.
+taken on 2026-12-05 with npm 11.19.0, through this gate's own runner, against the vendored lockfile.
+It lives under ``tests/fixtures/cla_action_audit/``. It replaced the 2026-11-23 reading, also npm
+11.19.0, after GitHub published cross-spawn GHSA-ghv9-86vm-4v8m and GHSA-w3gc-668g-rf8f and glob
+GHSA-c6wh-w8c3-cv3g; the baseline took GHSA-ghv9-86vm-4v8m on 2026-12-02 without a fresh reading.
+The findings the gate compares differ by exactly those three, and the dependency counts are
+unchanged. Twenty ``vulnerabilities`` entries were added, glob and nineteen packages that reach it,
+with the moderate and total counts up by twenty. Two entries changed. cross-spawn's ``via`` gained
+its two new advisories, one record per range of each, its range widened, and its severity rose
+from high to critical, so the high count is down by one and the critical count up by one.
+flat-cache's ``via`` gained rimraf and its range widened. The 2026-11-23 reading had replaced the
+2026-10-31 one, also npm 11.19.0, after GitHub withdrew deepmerge GHSA-gcqx-w48m-w2h4 and narrowed
+the ranges of lodash GHSA-f23m-r3pf-42rh and minimatch GHSA-g3hv-75wg-m249 so they no longer cover
+the locked versions. The findings the gate compares differ by exactly those three. The dependency
+counts are unchanged. Seven ``vulnerabilities`` entries were removed, deepmerge and the six
+packages that reached it, with the low and total counts down by seven. Two entries changed, lodash
+and minimatch, in their ``via`` and ``range`` fields only. Each ``via`` lost the removed advisory.
+lodash's also re-issued GHSA-xxjr-mmjv-4gpg under a new npm source id with ``_.pullAt`` added to
+its title; the baseline's header says what that means. The 2026-10-31 reading had replaced the
+2026-10-28 one, also npm 11.19.0, after GitHub published minimatch GHSA-g3hv-75wg-m249. The
+findings the gate compares differ by exactly that one. The ``vulnerabilities`` entries and the
+counts are unchanged in number, and the only entry that moved is minimatch, whose ``via`` gains the
+advisory and whose ``range`` widens. The 2026-10-28 reading had replaced the 2026-10-24 one, also
+npm 11.19.0, after GitHub published deepmerge GHSA-gcqx-w48m-w2h4. Those two differ by exactly that
+one finding, plus seven ``vulnerabilities`` entries, deepmerge and six packages that reach it, with
+the low and total counts up by seven; every entry the 2026-10-24 reading held is unchanged. The
+2026-10-24 reading had itself replaced the 2026-10-07 one, taken with npm 11.5.2, after GitHub
+withdrew two advisories. Those two readings' findings differed by exactly the two withdrawn ids.
+Other fields differed too: some followed from the withdrawals, such as the braces and js-yaml ranges
+and js-yaml's ``via``, and the rest, such as some ``effects`` and ``fixAvailable`` values, were not
+traced to a cause. The live call is replaced by an injected runner, so nothing here needs npm.
 
 THE FALSE CLEAN IS A RECORDED READING, NOT A GUESS. :data:`_NO_MANIFEST_REPORT` is npm's verbatim
 output with the lockfile and no ``package.json``. The gate must fail it even with an EMPTY baseline,
@@ -51,11 +59,11 @@ from typing import Any
 
 import pytest
 
-from tests._workflow_contexts import jobs_of
+from tests._workflow_contexts import WORKFLOWS, jobs_of
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCRIPTS = REPO_ROOT / "scripts" / "security"
-_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "cla_action_audit" / "npm-audit-2026-11-23.json"
+_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "cla_action_audit" / "npm-audit-2026-12-05.json"
 
 
 def _load(name: str) -> ModuleType:
@@ -664,7 +672,9 @@ def test_the_committed_baseline_still_acknowledges_the_recorded_reading() -> Non
 #:   picomatch defines it too, so it fires on either package's code.
 #: - The 2026-12-05 triage of cross-spawn GHSA-w3gc-668g-rf8f and glob GHSA-c6wh-w8c3-cv3g: what it
 #:   settles is stated in each entry's comment. Re-run here are the probes those comments name as
-#:   re-run. glob's whole-word name is not, because the word is common in other code's comments.
+#:   re-run. glob's whole-word name is not, for the reason "semver" and "braces" are not above: the
+#:   word is common in other code's comments, so a false red would be likely, not the occasional
+#:   one the minimatch bullet accepts. glob's own identifiers below stand in for it.
 _ABSENT_FROM_BUNDLE = (
     re.compile("sprintf", re.IGNORECASE),  # sprintf-js
     re.compile("ArgumentParser"),  # argparse
@@ -699,7 +709,9 @@ _ABSENT_FROM_BUNDLE = (
     re.compile("isCmdShimRegExp"),  # cross-spawn
     re.compile("needsDoubleEscapeMetaChars"),  # cross-spawn
     re.compile("setupIgnores"),  # glob 7.x, where it builds the ignore matchers
-    re.compile("childrenIgnored"),  # glob 7.x
+    re.compile("childrenIgnored"),  # glob 7.x, and the Ignore class read at v9.0.0 and v14.0.5
+    re.compile("absoluteChildren"),  # glob's Ignore class, read at v9.0.0 and v14.0.5
+    re.compile("slashRoot"),  # glob v14.0.5's Ignore class, the code GHSA-c6wh-w8c3-cv3g names
 )
 
 #: The control: two @actions/core functions the bundle does carry, so the probes can find code.
@@ -785,6 +797,9 @@ def test_the_recorded_bundle_reading_still_holds() -> None:
         ),
         ("function setupIgnores (self, options) {", "setupIgnores"),
         ("function childrenIgnored (self, path) {", "childrenIgnored"),
+        # Lines read 2026-12-05 at node-glob v14.0.5 src/ignore.ts; the first is at v9.0.0 too.
+        ("    this.absoluteChildren = []", "absoluteChildren"),
+        ("    this.slashRoot = escape(", "slashRoot"),
     ],
 )
 def test_the_walk_names_a_chain_probe_on_planted_source(planted: str, pattern: str) -> None:
@@ -846,6 +861,71 @@ def test_the_scheduled_job_runs_the_live_audit() -> None:
         for run in runs
     )
     assert any("setup-node" in str(step.get("uses", "")) for step in job["steps"])
+
+
+#: The vendored action's directory name, as a ``uses:`` value names it.
+_CLA_ACTION = "cla-assistant-lite"
+
+
+def _is_plain_ubuntu_label(runs_on: object) -> bool:
+    """Whether a job's ``runs-on`` is one literal ``ubuntu-`` label, with no expression in it."""
+    return isinstance(runs_on, str) and runs_on.startswith("ubuntu-") and "${{" not in runs_on
+
+
+@pytest.mark.parametrize(
+    ("runs_on", "plain"),
+    [
+        ("ubuntu-latest", True),
+        ("ubuntu-24.04", True),
+        ("windows-latest", False),
+        ("${{ matrix.os }}", False),
+        ("ubuntu-${{ matrix.version }}", False),
+        (["ubuntu-latest"], False),
+        ({"group": "large"}, False),
+        (None, False),
+    ],
+)
+def test_the_runner_check_refuses_what_it_cannot_read_as_ubuntu(
+    runs_on: object, plain: bool
+) -> None:
+    """The control for the test below: its runner check reds on a Windows runner and on any form
+    it cannot read as one literal ubuntu- label."""
+    assert _is_plain_ubuntu_label(runs_on) is plain
+
+
+def test_the_vendored_action_runs_only_on_an_ubuntu_runner() -> None:
+    """The cross-spawn entries read cla.yml's runner as a bound; this makes that reading a control.
+
+    GHSA-w3gc-668g-rf8f and GHSA-ghv9-86vm-4v8m need Windows. Their comments in the baseline record
+    that cla.yml is the only workflow using the action and that its job runs on ubuntu-latest. A
+    Windows runner, a second workflow or a composite action wrapping the action reds here, and the
+    fix is redoing that reading, not widening this test. A runner that is not one literal
+    ``ubuntu-`` label, such as an expression or a list, reds too, rather than being read as Linux.
+    """
+    # A `uses:` naming the action must hold its name as text, so only those files are parsed.
+    naming = [
+        path
+        for path in sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")])
+        if _CLA_ACTION in path.read_text(encoding="utf-8")
+    ]
+    users = {
+        (path.name, key): job.get("runs-on")
+        for path in naming
+        for key, job in jobs_of(path.name).items()
+        if any(_CLA_ACTION in str(step.get("uses", "")) for step in job.get("steps") or [])
+    }
+    actions = REPO_ROOT / ".github" / "actions"
+    composites = [
+        path
+        for path in sorted(actions.rglob("action.y*ml"))
+        if _CLA_ACTION not in path.relative_to(actions).parts
+        and _CLA_ACTION in path.read_text(encoding="utf-8")
+    ]
+
+    assert set(users) == {("cla.yml", "cla")}, f"the action's users changed: {sorted(users)}"
+    assert not composites, f"a composite action names the vendored action: {composites}"
+    runs_on = users["cla.yml", "cla"]
+    assert _is_plain_ubuntu_label(runs_on), f"cla.yml's cla job runs the action on {runs_on!r}"
 
 
 def test_the_runner_asks_for_every_dependency_kind(monkeypatch: pytest.MonkeyPatch) -> None:
