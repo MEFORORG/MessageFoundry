@@ -958,10 +958,13 @@ opens the store or writes, where the tree has a check.
   a serving engine".
 - **The residual, named.** An engine started after the probe is not seen, as `rotate-key`'s own
   docstring states. The probe narrows the window to the command's run; it does not close it.
-  *(Recorded 2026-12-05, BACKLOG #4701: in that window a sealed user write no longer reverts the
-  other process's change to the record it reads; section 6's note says how, and what it does not
-  cover. The probe's purpose, not to mint a credential against a store a serving engine is using,
-  is unchanged.)*
+  *(Recorded 2026-12-05, BACKLOG #4701: in that window a SQLite write through `_write_user` no
+  longer puts back the other process's change to the record it reads, which a write on a keyless
+  store could have done. That does not mean every such write lands: in at least some cases, a
+  Transit sealer among them, a write can still be lost, or fail and roll back its caller's
+  transaction. `_USER_WRITE_LOCK` in `messagefoundry/store/store.py` states when, and section 6's
+  note says what the lock does not cover. The probe's purpose, not to mint a credential against a
+  store a serving engine is using, is unchanged.)*
 
 ### A5. The issuing Administrator learns when a code is spent
 
@@ -1045,10 +1048,13 @@ write that sets or clears them goes through `_write_user`: at least the code's i
 the TOTP fold, the revoke and the disable's clear. The issue, the spend and the fold are
 conditional sealed writes; the disable's clear is unconditional (section 3). *(Recorded
 2026-12-05, BACKLOG #4701: as built, the revoke is conditional too: it writes only where the
-account holds a code, expired or not, so a revoke of nothing writes nothing and reports so
-(`enrolment_code_revoke`). The MFA reset's issue (section 5) is the same conditional issue as the
-route's and the host command's (`enrolment_code_issue`); where its conditions fail the reset
-stands, no code is shown, and the refusal is logged. The rule above is pinned from both sides, in
+account holds a code, expired or not, so a revoke of nothing writes nothing
+(`enrolment_code_revoke`). A `revoked` of false does not prove no code was held: the store
+answers the same at least where the account was gone by the write, and where a write under a
+Transit sealer lost to another process, which can leave a code held; `_USER_WRITE_LOCK` in
+`messagefoundry/store/store.py` states when that loss happens. The MFA reset's issue (section 5)
+is the same conditional issue as the route's and the host command's (`enrolment_code_issue`);
+where its conditions fail the reset stands, no code is shown, and the refusal is logged. The rule above is pinned from both sides, in
 `tests/test_directory_enrolment_code.py`: a non-null value of each column changes the sealed
 fields, and while they are null the sealed fields are exactly those sealed before the columns
 existed.)* The static scan in
