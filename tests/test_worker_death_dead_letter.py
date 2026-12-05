@@ -16,15 +16,17 @@ loops call ``_process_*_item`` and the pooled dispatcher calls the ``_dispatch_*
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 import time
+import types
 from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from messagefoundry.config.models import ConnectorType, RetryPolicy
+from messagefoundry.config.models import BatchConfig, ConnectorType, RetryPolicy
 from messagefoundry.config.settings import EgressSettings
 from messagefoundry.config.wiring import (
     ConnectionSpec,
@@ -35,6 +37,7 @@ from messagefoundry.config.wiring import (
 )
 from messagefoundry.parsing.message import Message
 from messagefoundry.pipeline import wiring_runner
+from messagefoundry.pipeline.stage_dispatcher import StageDispatcher
 from messagefoundry.pipeline.wiring_runner import (
     RegistryRunner,
     _kills_the_worker,
@@ -566,3 +569,159 @@ async def test_a_live_per_lane_engine_dead_letters_the_killer_in_one_start(
     # attempts 1: each in-process re-pend undoes its claim's increment, as the fault arm's does.
     assert await _row(store, killer, Stage.INGRESS) == ("dead", 1, LIMIT)
     assert await _status(store, killer) == MessageStatus.ERROR.value
+
+
+# --- vault BACKLOG #8208: the open findings of the step-6 PR --------------------------------------
+
+
+async def test_a_pooled_batching_lane_death_is_counted_and_stops_the_lane(
+    tmp_path: Path, store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 1: a death inside a dispatcher-drained batching lane's ``_process_delivery_batch`` is
+    counted under the lane's retry policy and fires ``connection_stopped``, as the single-row body's
+    is. Before, that body's ``BaseException`` arm re-raised it uncounted and unpaged."""
+    runner = _runner(_registry(tmp_path), store, "pooled")
+    stopped = _spy_stopped(runner, monkeypatch)
+    runner._retry["OB"] = RetryPolicy(max_attempts=2, backoff_seconds=0.01)
+    runner._batch["OB"] = BatchConfig(max_count=3, max_wait_ms=1)
+    runner._destinations["OB"] = _KillingConnector()  # type: ignore[assignment]
+    mid = await _to_outbound(runner, store, _hl7("BATCH"))
+
+    with pytest.raises(_Kill):
+        await runner._dispatch_delivery("OB", await _claim(store, "OB", Stage.OUTBOUND))
+    assert stopped == ["OB"]
+    assert await _row(store, mid, Stage.OUTBOUND) == ("inflight", 1, 0)  # below the cap
+    await _restart(store)
+    with pytest.raises(_Kill):
+        await runner._dispatch_delivery("OB", await _claim(store, "OB", Stage.OUTBOUND))
+    assert stopped == ["OB", "OB"]
+    assert await _row(store, mid, Stage.OUTBOUND) == ("dead", 2, 0)
+    assert await _status(store, mid) == MessageStatus.ERROR.value
+
+
+@pytest.mark.parametrize("stage", ["ingress", "delivery"])
+async def test_a_pooled_death_holds_the_lane_it_stops(
+    tmp_path: Path, store: MessageStore, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """Item 2: the ``connection_stopped`` a pooled death fires is held, as the dispatcher's own
+    STOPs are (:meth:`RegistryRunner._pooled_stop_hold`), so a scheduler window open does not
+    report the lane started over a serializer that is not running."""
+    runner = _runner(_registry(tmp_path, router=_kill_on("KILL")), store, "pooled")
+    _spy_stopped(runner, monkeypatch)
+    if stage == "ingress":
+        await store.enqueue_ingress(channel_id="IB", raw=_hl7("KILL"))
+        item, held = await _claim(store, "IB", Stage.INGRESS), ("inbound", "IB")
+        lane = "IB"
+    else:
+        runner._retry["OB"] = RetryPolicy(max_attempts=5)
+        runner._destinations["OB"] = _KillingConnector()  # type: ignore[assignment]
+        await _to_outbound(runner, store, _hl7("SEND"))
+        item, held = await _claim(store, "OB", Stage.OUTBOUND), ("outbound", "OB")
+        lane = "OB"
+    assert held not in runner._stop_held
+    with pytest.raises(_Kill):
+        await _driver(runner, "pooled", stage)(lane, item)
+    assert held in runner._stop_held
+
+
+async def test_a_failed_connection_stopped_is_logged_by_type_only(
+    tmp_path: Path,
+    store: MessageStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Item 9: the alert sink's fault is named by its type, never its text."""
+    runner = _runner(_registry(tmp_path, router=_kill_on("KILL")), store, "pooled")
+
+    def broken(name: str, *, detail: str) -> None:
+        raise RuntimeError("SECRET-TEXT")
+
+    monkeypatch.setattr(runner._alert_sink, "connection_stopped", broken)
+    await store.enqueue_ingress(channel_id="IB", raw=_hl7("KILL"))
+    with caplog.at_level("WARNING", logger=wiring_runner.log.name), pytest.raises(_Kill):
+        await runner._dispatch_ingress("IB", await _claim(store, "IB", Stage.INGRESS))
+    said = [r.getMessage() for r in caplog.records if "connection_stopped" in r.getMessage()]
+    assert len(said) == 1
+    assert "RuntimeError" in said[0]
+    assert "SECRET-TEXT" not in said[0]
+
+
+async def test_an_outbound_death_at_the_cap_writes_the_retry_exhausted_line(
+    tmp_path: Path, store: MessageStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Item 3, its ``_note_retry_exhausted`` half: a death that dead-letters an outbound row at the
+    lane's cap writes the same retry-cap line every other cap dead-letter writes."""
+    runner = _runner(_registry(tmp_path), store, "per_lane")
+    runner._retry["OB"] = RetryPolicy(max_attempts=1)
+    runner._destinations["OB"] = _KillingConnector()  # type: ignore[assignment]
+    mid = await _to_outbound(runner, store, _hl7("CAP"))
+    with caplog.at_level("WARNING"), pytest.raises(_Kill):
+        await runner._process_delivery_item("OB", await _claim(store, "OB", Stage.OUTBOUND))
+    assert await _row(store, mid, Stage.OUTBOUND) == ("dead", 1, 0)
+    said = [r.getMessage() for r in caplog.records if "at the retry cap" in r.getMessage()]
+    assert len(said) == 1
+    assert "killed its worker" in said[0]
+
+
+async def test_the_death_logs_name_every_recovery_without_overclaiming(
+    tmp_path: Path, store: MessageStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Items 15 and 17: the miss line says a fenced dead-letter re-pends a row still in flight, and
+    the pooled below-cap line names the next start as at least one recovery, not the only one."""
+    runner = _runner(_registry(tmp_path), store, "pooled")
+    runner._retry["OB"] = RetryPolicy(max_attempts=5)
+    await store.enqueue_ingress(channel_id="IB", raw=_hl7("GONE"))
+    ingress = await _claim(store, "IB", Stage.INGRESS)
+    await store._db.execute("UPDATE queue SET status='done' WHERE id=?", (ingress.id,))
+    await store._db.commit()
+    await store.enqueue_message(channel_id="IB", raw=_hl7("BELOW"), deliveries=[("OB", "p")])
+    outbound = await _claim(store, "OB", Stage.OUTBOUND)
+    with caplog.at_level("ERROR", logger=wiring_runner.log.name):
+        await runner._record_worker_death("router", "IB", ingress, _Kill())
+        await runner._record_worker_death("delivery", "OB", outbound, _Kill())
+    miss = [r.getMessage() for r in caplog.records if str(ingress.id) in r.getMessage()]
+    below = [r.getMessage() for r in caplog.records if str(outbound.id) in r.getMessage()]
+    assert len(miss) == 1 and len(below) == 1
+    assert "re-pends the row if it was still in flight" in miss[0]
+    assert "at least the next start" in below[0]
+
+
+async def _died(text: str) -> asyncio.Task[None]:
+    async def body() -> None:
+        raise RuntimeError(text)
+
+    task = asyncio.ensure_future(body())
+    with contextlib.suppress(RuntimeError):
+        await task
+    return task
+
+
+async def test_the_supervisors_log_a_death_by_type_and_never_its_text(
+    tmp_path: Path,
+    store: MessageStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Item 24: the three supervisors name a dead task's exception by type and never log its text
+    or a traceback, which can carry the message (section 9), as ``_record_worker_death`` does."""
+    secret = "DOE^JANE^1970"
+    runner = _runner(_registry(tmp_path), store, "per_lane")
+    monkeypatch.setattr(runner, "_spawn_worker", lambda name: None)
+    monkeypatch.setattr(runner, "_spawn_inbound_worker", lambda kind, name: None)
+    monkeypatch.setattr(runner, "_running", True)
+    delivery, router, lane = await _died(secret), await _died(secret), await _died(secret)
+    runner._workers["OB"] = delivery
+    runner._router_workers["IB"] = router
+    dispatcher = types.SimpleNamespace(
+        _lane_tasks={"L": lane}, _stop=asyncio.Event(), _stage=Stage.OUTBOUND
+    )
+    with caplog.at_level("ERROR"):
+        runner._on_worker_done("OB", delivery)
+        runner._on_inbound_worker_done("router", "IB", router)
+        StageDispatcher._on_lane_task_done(dispatcher, "L", lane)  # type: ignore[arg-type]
+    said = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(said) == 3
+    for record in said:
+        assert record.exc_info is None
+        assert "RuntimeError" in record.getMessage()
+        assert secret not in record.getMessage()

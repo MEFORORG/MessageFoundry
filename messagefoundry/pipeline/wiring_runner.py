@@ -1063,6 +1063,7 @@ class _EngineCause(Enum):
 
     NO_CONNECTOR = "found no running connector"
     STORE_READ = "hit a store read fault before sending"
+    WORKER_DEATH = "killed its worker"
 
 
 #: How a permanent-refusal line ends, by whether the store wrote the dead-letter (BACKLOG #5724):
@@ -1957,7 +1958,8 @@ def _records_worker_death(worker: str) -> Callable[[_ItemBody], _ItemBody]:
     before the exception goes on (vault BACKLOG #4607 step 6). Both claim modes reach these bodies,
     the per_lane loops directly and the pooled dispatcher through its ``_dispatch_*`` adapters. The
     concurrent transform run counts where a death leaves its loop, since it does not come through
-    :meth:`RegistryRunner._process_routed_item`. The exception is always re-raised. A per-lane
+    :meth:`RegistryRunner._process_routed_item`. The exception is re-raised, unless a cancellation
+    arrives while the death is being recorded, which then propagates in its place. A per-lane
     worker's supervisor then re-pends exactly the rows the dead task held and respawns it
     (:class:`_HeldRows`, :meth:`RegistryRunner._recover_then_run`). A pooled serializer is still not
     respawned; that half of #4607 stays held."""
@@ -8929,17 +8931,20 @@ class RegistryRunner:
         errors. If one somehow dies while the engine is running, log and respawn so the destination
         keeps draining rather than silently stalling (review H-1). The respawn first re-pends the
         rows the dead task held (:meth:`_recover_then_run`); a task that is not respawned here drops
-        its held-rows entry, and its rows stay in flight for the next start, as before."""
+        its held-rows entry, and its rows stay in flight for the next start, as before. The death is
+        named by its exception's type alone, with no text and no traceback, which can carry the
+        message (section 9; vault BACKLOG #8208 item 24), as :meth:`_record_worker_death` logs it."""
         try:
             if self._stop.is_set() or not self._running or task.cancelled():
                 return  # expected shutdown / cancellation
-            if task.exception() is None:
+            exc = task.exception()
+            if exc is None:
                 return
             if self._workers.get(name) is task:  # still the registered worker (not mid-reconcile)
                 log.error(
-                    "delivery worker %r exited unexpectedly; respawning",
+                    "delivery worker %r exited unexpectedly; respawning (%s)",
                     name,
-                    exc_info=task.exception(),
+                    _exc_type_name(exc),
                 )
                 self._spawn_worker(name)
         finally:
@@ -9197,18 +9202,20 @@ class RegistryRunner:
         on an unexpected error while running, respawn it so the inbound keeps processing (mirrors the
         delivery worker's supervisor). A STOP-policy halt returns normally (no exception) and is left
         down until a reload re-arms it. The respawn first re-pends the rows the dead task held
-        (:meth:`_recover_then_run`), as :meth:`_on_worker_done` says."""
+        (:meth:`_recover_then_run`), and names the death by type alone, as :meth:`_on_worker_done`
+        says."""
         try:
             if self._stop.is_set() or not self._running or task.cancelled():
                 return  # expected shutdown / cancellation
-            if task.exception() is None:
+            exc = task.exception()
+            if exc is None:
                 return  # normal return (e.g. STOP policy halted the lane) — not respawned
             if self._inbound_worker_dict(kind).get(name) is task:
                 log.error(
-                    "%s worker %r exited unexpectedly; respawning",
+                    "%s worker %r exited unexpectedly; respawning (%s)",
                     kind,
                     name,
-                    exc_info=task.exception(),
+                    _exc_type_name(exc),
                 )
                 self._spawn_inbound_worker(kind, name)
         finally:
@@ -13051,14 +13058,17 @@ class RegistryRunner:
                     )
             raise
         except BaseException as exc:
-            if extras_out is None:
-                raise  # the pooled serializer is not respawned; that half of #4607 is held
-            # A death on the per-lane path (#1611 step 2): the worker's arm never runs, but its
-            # respawn re-pends what this task held, so the extras go on the list too, and the head
-            # is charged with the death as the single-row body's wrapper charges it. Without that
-            # charge the respawn's reschedule_claimed undoes the head's attempts and a poison head
-            # is re-claimed forever. A cancellation or close appends harmlessly: it respawns nothing.
-            extras_out.extend(it.id for it in members[1:])
+            # A death is charged to the head as the single-row body's wrapper charges it, in both
+            # claim modes (vault BACKLOG #8208 item 1). On the per-lane path (#1611 step 2) the
+            # worker's arm never runs, but its respawn re-pends what this task held, so the extras
+            # go on the list too; without the charge the respawn's reschedule_claimed undoes the
+            # head's attempts and a poison head is re-claimed forever. A cancellation or close
+            # appends harmlessly: it respawns nothing. On the pooled path the serializer is not
+            # respawned (that half of #4607 is held), so the extras stay in flight with the head
+            # until a store recovery re-pends them; the charge pages the stopped lane and
+            # dead-letters the head at the lane's cap.
+            if extras_out is not None:
+                extras_out.extend(it.id for it in members[1:])
             if _kills_the_worker(exc):
                 await self._record_worker_death("delivery", name, head, exc)
             raise
@@ -15399,7 +15409,8 @@ class RegistryRunner:
         or a ``mark_batch_failed`` (``batch``) just dead-lettered at a finite ``max_attempts``
         (BACKLOG #3108). Before that item the store wrote DEAD with no log line at all. Call it AFTER
         that write, with what it returned. ``exc`` is the transient failure, or the
-        :class:`_EngineCause` when nothing was sent: no running connector, or a store read fault.
+        :class:`_EngineCause` when no peer raised one: no running connector, a store read fault, or
+        a row that killed its worker (:meth:`_record_worker_death`).
 
         The store reads the attempts and writes DEAD in one transaction, and its outcome says what
         it did (vault BACKLOG #3211). So the line names the row the store decided from and the
@@ -15930,8 +15941,11 @@ class RegistryRunner:
         there until something re-pends it. On a per-lane lane that is the respawned worker, which
         re-pends exactly the rows the dead task held before it claims (:meth:`_recover_then_run`),
         so the row is re-claimed and counted again in-process, without a restart and without a
-        later row overtaking it. On a pooled lane it is ``reset_stale_inflight`` at the next start,
-        with the count kept, and the in-flight watch pages the row meanwhile.
+        later row overtaking it. On a pooled lane it is a store recovery, with the count kept, and
+        the in-flight watch pages the row meanwhile. At least these re-pend it: the next start's
+        ``reset_stale_inflight`` on a node that does not reclaim by lease, and on Postgres the
+        lease reclaim, which clustered Postgres runs in place of that reset, and which a claim on
+        the row's lane also runs first.
 
         **An outbound row** counts the death as a failed send under the lane's own retry policy
         (owner ruling 2026-11-11). Its count is the ``attempts`` the claim raised, which also holds
@@ -15955,14 +15969,16 @@ class RegistryRunner:
 
         **A pooled lane's serializer is not respawned**: that half of #4607 (its step 2) stays held
         for the owner, so its lane claims nothing until a restart. A death on a dispatcher-drained
-        lane that reaches this method fires ``connection_stopped``. Not every death there reaches
-        it: at least a death inside a dispatcher-drained batching outbound lane's
-        :meth:`_process_delivery_batch` is re-raised by that body's ``BaseException`` arm without
-        calling this method, so it fires no ``connection_stopped`` here and counts no death.
+        lane fires ``connection_stopped`` and holds the lane as the dispatcher's own STOPs are held
+        (:meth:`_pooled_stop_hold`), so a scheduler window open does not report it started over a
+        serializer that is not running. A batching outbound lane's death reaches this method from
+        :meth:`_process_delivery_batch`'s ``BaseException`` arm, charged to the batch's head (vault
+        BACKLOG #8208 item 1).
 
-        Never raises: the caller re-raises the death, and a store or alert fault here must not
-        replace it. Logs names, ids and the exception's type, never its text, which can carry the
-        message (section 9)."""
+        Raises nothing of its own: a store or alert fault here is logged by type and must not
+        replace the death, which the caller re-raises. A cancellation that arrives during one of
+        its awaits is not caught, so it propagates in place of the death. Logs names, ids and the
+        exception's type, never its text, which can carry the message (section 9)."""
         kind = _exc_type_name(exc)
         stage = Stage(item.stage)
         if self._drained_by_dispatcher(stage, name):
@@ -15972,8 +15988,17 @@ class RegistryRunner:
                     detail=f"{stage.value} serializer killed by {kind} on row {item.id}; "
                     "the lane resumes at the next start",
                 )
-            except Exception:  # noqa: BLE001 - an alert must not replace the death; see above
-                log.warning("alert sink raised on connection_stopped for %r", name)
+            except Exception as fault:  # noqa: BLE001 - an alert must not replace the death
+                log.warning(
+                    "alert sink raised on connection_stopped for %r (%s)",
+                    name,
+                    _exc_type_name(fault),
+                )
+            else:
+                # Held only once the alert fired, as every STOP site holds (_hold_for_operator).
+                hold = self._pooled_stop_hold(stage)
+                if hold is not None:
+                    hold(name)
         error = f"{worker} worker killed by {kind}"
         outbound = stage is Stage.OUTBOUND
         retry = self._retry.get(name) or RetryPolicy()
@@ -15990,17 +16015,18 @@ class RegistryRunner:
                 kind,
             )
             return
+        exhausted: FailOutcome | None = None  # an outbound row's mark_failed outcome
         try:
             if outbound:
                 cap = retry.max_attempts
                 below = cap is None or item.attempts < cap
                 if below and self._drained_by_dispatcher(stage, name):
-                    # The pooled serializer is not respawned (that half of #4607 is held), so the
-                    # row is left as it was for the next start.
+                    # The pooled serializer is not respawned (that half of #4607 is held), so
+                    # nothing is written here and the row waits for a store recovery.
                     log.error(
                         "%s worker %r: row %s (message %s) killed the worker with %s on attempt %d "
-                        "of %s; nothing written, so a row still in flight comes back at the next "
-                        "start",
+                        "of %s; nothing written, so a row still in flight stays there until a "
+                        "store recovery re-pends it, at least the next start's",
                         worker,
                         name,
                         item.id,
@@ -16035,9 +16061,10 @@ class RegistryRunner:
                 if failed.retry_at is not None:
                     # mark_failed took its retry branch. Its retry_at comes back even when the
                     # status term skipped a row already resolved (ADR 0157 Amendment A), so it
-                    # does not prove a re-pend, and the log does not claim one. A wake it arms
-                    # finds this row resolved and claims only the lane's other due rows, as for
-                    # the other _mark_failed_and_arm callers.
+                    # does not prove a re-pend, and the log does not claim one. Where the row was
+                    # still unresolved the branch re-pended it, and a wake it arms re-claims it
+                    # once due; where it was resolved, the wake claims only the lane's other due
+                    # rows, as for the other _mark_failed_and_arm callers.
                     log.error(
                         "%s worker %r: row %s (message %s) killed the worker with %s on attempt "
                         "%d of %s; %s, so mark_failed took its retry branch, which re-pends the "
@@ -16056,6 +16083,7 @@ class RegistryRunner:
                     return
                 dead = failed.dead > 0
                 deaths = item.attempts if dead else 0
+                exhausted = failed
             else:
                 counted = await self.store.record_worker_death(item.id, _WORKER_DEATH_LIMIT, error)
                 dead, deaths = counted.dead, counted.deaths
@@ -16065,7 +16093,7 @@ class RegistryRunner:
             # No traceback: the fault's context is the death, whose text can carry the message.
             log.warning(
                 "%s worker %r: %s killed the worker on row %s and recording the death failed (%s); "
-                "the row is left as it was",
+                "the row is left as the failed write left it",
                 worker,
                 name,
                 kind,
@@ -16084,6 +16112,11 @@ class RegistryRunner:
                 kind,
                 deaths,
             )
+            if exhausted is not None:
+                # The retry-cap line every other cap dead-letter writes (BACKLOG #3108, #8208).
+                self._note_retry_exhausted(
+                    name, _EngineCause.WORKER_DEATH, exhausted, message_id=item.message_id
+                )
             if outbound:
                 try:
                     await self._delivery_failure_alert_checks(name)
@@ -16103,10 +16136,10 @@ class RegistryRunner:
             kind,
             f"death {deaths} of {_WORKER_DEATH_LIMIT}, so nothing else is written here: a row "
             "still in flight is re-pended by the respawned per-lane worker, or on a pooled lane "
-            "at the next start"
+            "by a store recovery, at least the next start's"
             if deaths
-            else "nothing written: the row was already resolved or gone, or the store's leader "
-            "fence refused the write",
+            else "nothing counted: the row was already resolved or gone, or the store's leader "
+            "fence refused the dead-letter, which re-pends the row if it was still in flight",
         )
 
     def _drained_by_dispatcher(self, stage: Stage, lane: str) -> bool:

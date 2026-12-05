@@ -1470,20 +1470,22 @@ terminal write must still land. Neither write declines an INFLIGHT or PENDING ro
 still lands. Each declines only a row some other writer already resolved, as Amendment A's widened
 retry term does. C1 is unchanged: both writes keep the fail-open resolve fence.
 
-**Neither UPDATE carries a status term, so a miss stays the fence's alone.** On Postgres and SQL
-Server a fenced write is told apart by its empty result (C3), so the status must not be a second
-reason for one. `mark_failed` now takes its first read under a row lock (`FOR UPDATE`, `UPDLOCK`),
-and its DEAD branch returns the empty outcome before its UPDATE for a resolved row. The increment
-in `record_worker_death` matches only an INFLIGHT or PENDING row and holds its lock until the
-commit, so its dead-letter cannot find the row resolved. SQLite does both under its single writer.
+**Neither DEAD write's UPDATE carries a status term, so its miss stays the fence's alone.** On
+Postgres and SQL Server a fenced write is told apart by its empty result (C3), so the status must
+not be a second reason for one. `mark_failed` now takes its first read under a row lock (`FOR
+UPDATE`, `UPDLOCK`), and its DEAD branch returns the empty outcome before its UPDATE for a resolved
+row. The increment in `record_worker_death` is a separate UPDATE, and it does carry a status term:
+it matches only an INFLIGHT or PENDING row and holds its lock until the commit, so the dead-letter
+after it cannot find the row resolved. *(Corrected 2026-12-05, vault BACKLOG #8208 item 12: this
+paragraph said neither UPDATE carried one.)* SQLite does both under its single writer.
 `mark_batch_failed`'s DEAD branch is unchanged. (Amendment D later changed it, and
 `dead_letter_now` and `dead_letter_batch`, to decline a resolved row the same way.)
 
 **The increment is not fenced.** It neither resolves the row nor returns it to PENDING. A fenced
 dead-letter rolls it back with the rest of the transaction and re-pends a row still in flight
-(C3). The count loses that death and nothing raises it again, though the runner's ERROR line and
-the store's fence WARNING and counter still record it. So a row whose dead-letter is fenced needs
-more deaths than the cap before a dead-letter lands.
+(C3). The count loses that death and nothing counts that death again, though the runner's ERROR
+line and the store's fence WARNING and counter still record it. So a row whose dead-letter is
+fenced needs more deaths than the cap before a dead-letter lands.
 
 ## Amendment D (2026-11-28): the DEAD siblings decline a resolved row, and the startup sweeps lock rows first (BACKLOG #5724, #5729)
 

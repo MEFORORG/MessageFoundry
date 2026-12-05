@@ -1544,7 +1544,10 @@ class StageDispatcher:
         """Supervise the serializer — the one otherwise-unsupervised task class. ``_run_lane`` pops
         ``_lane_tasks`` itself on the normal path; this is an idempotent safety net that also SURFACES a
         swallowed terminal-transition bug (the synchronous transition in ``_run_lane`` runs outside a
-        try, so a stray error there would otherwise vanish and wedge the lane in PROCESSING)."""
+        try, so a stray error there would otherwise vanish and wedge the lane in PROCESSING).
+
+        The exception is named by its type alone, with no text and no traceback, which can carry
+        the message the serializer was processing (section 9; vault BACKLOG #8208 item 24)."""
         if self._lane_tasks.get(lane) is task:
             self._lane_tasks.pop(lane, None)
         if task.cancelled() or self._stop.is_set():
@@ -1552,10 +1555,11 @@ class StageDispatcher:
         exc = task.exception()
         if exc is not None:
             log.error(
-                "StageDispatcher %s lane %s serializer task crashed (state may be inconsistent)",
+                "StageDispatcher %s lane %s serializer task crashed with %s (state may be "
+                "inconsistent)",
                 self._stage.value,
                 lane,
-                exc_info=exc,
+                type(exc).__name__,
             )
 
     async def _run_lane(self, lane: str, items: list[OutboxItem]) -> None:
