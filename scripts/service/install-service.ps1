@@ -4081,11 +4081,13 @@ $GeneratedCert = Join-Path (Split-Path -Parent $DbPath) "api-generated-cert.pem"
 # library and works on every supported version, so it is the one probe printed. It ignores any
 # system proxy, so a proxy setting cannot send the loopback request off the machine.
 # No client can dial a wildcard bind, so the probe dials its family's loopback, which the generated
-# certificate names for that bind; an IPv6 literal goes in brackets, as a URL needs.
-$ProbeHost = switch ($ListenHost) {
-    "0.0.0.0" { "127.0.0.1" }
-    "::" { "::1" }
-    default { $ListenHost }
+# certificate names for that bind; an IPv6 literal goes in brackets, as a URL needs. The wildcard is
+# read as an address, not a spelling, so '::0' and '0:0:0:0:0:0:0:0' map as '::' does.
+$ProbeHost = $ListenHost
+$ProbeAddress = $null
+if ([System.Net.IPAddress]::TryParse($ListenHost, [ref]$ProbeAddress)) {
+    if ($ProbeAddress.Equals([System.Net.IPAddress]::Any)) { $ProbeHost = "127.0.0.1" }
+    elseif ($ProbeAddress.Equals([System.Net.IPAddress]::IPv6Any)) { $ProbeHost = "::1" }
 }
 if ($ProbeHost.Contains(":")) { $ProbeHost = "[$ProbeHost]" }
 Write-Host ("  & `"$PythonExe`" -I -c `"import ssl, sys, urllib.request as u; ctx = " +

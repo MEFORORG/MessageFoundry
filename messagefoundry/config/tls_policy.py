@@ -2189,7 +2189,7 @@ def assert_ldap3_tls_suites(
                 has_own_ca=bool(ca_certs_data),
                 record_held_copy=False,
             )
-        harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+        harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
         _narrow_library_context(ctx, connector=connector, hop="the LDAPS TLS context")
         harden_cipher_suites(ctx, connector=connector)
         _hold_to_approved_list(ctx, connector=connector, hop="the LDAPS TLS context")
@@ -4097,7 +4097,7 @@ def build_smtp_tls_context(
         # Order is load-bearing: check_hostname must go False BEFORE verify_mode, or ssl raises.
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+    harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
     narrow_to_approved_suites(ctx)  # approved AEAD default (BACKLOG #300)
     harden_cipher_suites(ctx, connector=cell)  # assert forward secrecy (ASVS 12.1.2)
     if verify:  # nothing to strict-validate on the CERT_NONE path (ASVS 12.1.4)
