@@ -2587,14 +2587,16 @@ signature too*, further down, says what counts as proof, and names cases that lo
 Rule 1 refuses the file, because the engine cannot judge that CRL. Which values fail depends on the
 `cryptography` version. On 50.0.2, the version `requirements.lock` pins, at least a PrintableString
 holding a character that type does not allow, such as `&`, and a T61String, IA5String or
-VisibleString whose bytes are not valid UTF-8 fail. On 51, so do at least a NumericString holding
-anything but digits and spaces, and an IA5String holding a non-ASCII character. A deploying site
+VisibleString whose bytes are not valid UTF-8 fail. `cryptography` 51's changelog says that it also
+rejects a NumericString holding anything but digits and spaces, and an IA5String holding a
+non-ASCII character. That was not measured here, nor whether its refusal of them carries the
+remedy below: 51 is not the version the engine pins. A deploying site
 would see the hop refuse to build its TLS context with the file, after a label naming the file:
 `CRL block <i> of <n> cannot be judged: <error>. The CRL's issuer name does not parse: reissue the
 CRL with an issuer name whose values use a string type that allows them, such as UTF8String`, where
 `<error>` is `cryptography`'s parse error. It names only the first block that fails, and only the
 first fault the engine meets in it, so another rule 1 fault in the same CRL can be named instead.
-The PostgreSQL store's refusal replaces this text with a fixed one that does not show it. On a
+At the PostgreSQL store's open, its refusal replaces this text with a fixed one that does not show it. On a
 reload, the running hops keep the copy they hold, the ERROR line carries the refusal, and the
 `crl_reload_refused` alert's `remedy_class` is `fix_file`. **The remedy is the one the refusal
 names.** Where the CA certificate's subject holds the same value, reissue that certificate the same

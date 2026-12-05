@@ -65,6 +65,8 @@ def _crl_pem(kind: _ASN1Type, raw: bytes, *, delta: bool = False) -> bytes:
         pytest.param(_ASN1Type.PrintableString, b"a&b", id="printable-ampersand"),
         # Refused only when the issuer is read, after the load, measured on 50.0.2.
         pytest.param(_ASN1Type.T61String, b"a\xe9b", id="t61-latin1-byte"),
+        pytest.param(_ASN1Type.IA5String, b"a\xe9b", id="ia5-latin1-byte"),
+        pytest.param(_ASN1Type.VisibleString, b"a\xe9b", id="visible-latin1-byte"),
     ],
 )
 def test_an_unparseable_issuer_refusal_names_the_remedy(kind: _ASN1Type, raw: bytes) -> None:
