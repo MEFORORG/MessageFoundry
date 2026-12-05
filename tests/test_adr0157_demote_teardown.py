@@ -116,6 +116,15 @@ def _bare_runner(**attrs: object) -> RegistryRunner:
     runner._destinations = {}
     runner._dispatchers = {}
     runner._pending_source_stops = []
+    # What has_residual_state reads besides the four dicts, each empty as after a clean stop.
+    runner._conn_event_drainer = None
+    runner._inflight_watch = None
+    runner._shard_watchdog = None
+    runner._fuse_route_executor = None
+    runner._fuse_transform_executor = None
+    runner._sandbox_sessions = {}
+    runner._lookup_executor = None
+    runner._lookup_close_tasks = set()
     for key, value in attrs.items():
         setattr(runner, key, value)
     return runner

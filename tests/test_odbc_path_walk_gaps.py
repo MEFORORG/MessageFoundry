@@ -1158,7 +1158,7 @@ async def test_hold_f2_a_connection_test_lists_the_folder_off_the_event_loop(
     runner = _db_runner(db_store, _db_graph(folder))
     watch = _LoopWatch(monkeypatch, seconds=0.2)
     async with watch.ticking():
-        result = await _run_connection_test(runner, _OUT, "outbound")
+        result = await _run_connection_test(runner, _OUT, "out")
     assert result.success, result.detail
     assert len(watch.threads) == 1 and threading.get_ident() not in watch.threads
     assert all(watch.loop_ran), watch.loop_ran
@@ -1254,7 +1254,7 @@ async def test_hold_f2_no_runner_build_runs_on_the_event_loop_thread(
         changed.add_router("r", lambda _m: [])
         await runner.reload(changed)
         await runner.build_check_off_loop(changed)
-        await _run_connection_test(runner, _OUT, "outbound")
+        await _run_connection_test(runner, _OUT, "out")
     finally:
         await runner.stop()
     kinds = {kind for kind, _thread in built}

@@ -39,11 +39,13 @@ from collections.abc import (
     Awaitable,
     Callable,
     Collection,
+    Coroutine,
     Iterable,
     Mapping,
     Sequence,
 )
 from concurrent.futures import CancelledError as FutureCancelledError
+from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
@@ -891,7 +893,8 @@ _REFUSAL_LOG_WINDOW_SECONDS = 60.0
 _REFUSAL_LOG_MAX_LINES_PER_WINDOW = 100
 # Past this many (connection, code) pairs, a written line first forgets the pairs whose window has
 # closed and that hold no count. The next forget waits until the table doubles, so the cost stays
-# amortized when nothing can be forgotten.
+# amortized when nothing can be forgotten. A pair the cross-pair cap would add past this many is
+# not added: its rows go to one shared count instead.
 _REFUSAL_LOG_MAX_PAIRS = 4096
 
 
@@ -1027,6 +1030,22 @@ def _batch_dead_letter_tail(written: int, members: int) -> str:
     return f"{written} of them {_DEAD_LETTERED}, the rest already settled or gone"
 
 
+def _submit_to_loop[T](
+    coro: Coroutine[Any, Any, T],
+    loop: asyncio.AbstractEventLoop,
+    error: Callable[[str], Exception],
+    what: str,
+) -> ConcurrentFuture[T]:
+    """Schedule a lookup's ``coro`` on the engine ``loop`` from a Handler's worker thread. A loop
+    that closed under the Handler (a stop) schedules nothing: the coroutine is closed, so it is not
+    left never awaited, and ``error(what + ...)`` is raised, the lookup's own error class."""
+    try:
+        return asyncio.run_coroutine_threadsafe(coro, loop)
+    except RuntimeError as exc:
+        coro.close()
+        raise error(f"{what}: the engine loop is closed, so it never ran") from exc
+
+
 class _RefusalLog:
     """The WARNING a permanent refusal writes after the delivery worker dead-letters it, throttled per
     (connection, refusal code) (BACKLOG #3043). The key has a third field, ``exhausted``, below.
@@ -1059,6 +1078,8 @@ class _RefusalLog:
 
     All pairs together write at most :data:`_REFUSAL_LOG_MAX_LINES_PER_WINDOW` lines a window. A
     pair over that cap is counted as held, so a peer cycling its code cannot turn the throttle off.
+    Nor can it grow the table: once :data:`_REFUSAL_LOG_MAX_PAIRS` pairs are held, a new pair's rows
+    go to one shared count, which the next line any pair writes reports and resets.
 
     Not :class:`messagefoundry.transports.admission.RefusalLog`: that one reports one running total
     across every key, counts one per call, and keeps no per-key count. This line has to say how many
@@ -1072,6 +1093,8 @@ class _RefusalLog:
         "_lines",
         "_lines_since",
         "_max_lines",
+        "_max_pairs",
+        "_overflow",
         "_prune_at",
         "_state",
         "_window",
@@ -1088,7 +1111,10 @@ class _RefusalLog:
         self._window = window
         self._clock = clock
         self._max_lines = max_lines
+        self._max_pairs = max_pairs
         self._prune_at = max_pairs
+        # Rows held while the table was full, reported on the next line any pair writes.
+        self._overflow = 0
         # (connection, code, exhausted) -> (when its last line was written, rows held back since then)
         self._state: dict[tuple[str, str | _EngineCause, bool], tuple[float, int]] = {}
         self._lines = 0  # lines written, across all pairs, since _lines_since
@@ -1124,15 +1150,22 @@ class _RefusalLog:
         if now - self._lines_since >= self._window:
             self._lines, self._lines_since = 0, now
         if now - last < self._window or self._lines >= self._max_lines:
+            if key not in self._state and len(self._state) >= self._max_pairs:
+                # Only the cross-pair cap adds a pair here, one per code a peer sends, and its
+                # count stays until that pair writes again. Past the pair cap the rows are
+                # counted in one total instead, so a peer cycling its code cannot grow the table.
+                # The prune keeps its amortized schedule: a full table of held pairs frees
+                # nothing, so it is not rescanned for every row.
+                if len(self._state) >= self._prune_at:
+                    self._prune(now)
+                if len(self._state) >= self._max_pairs:
+                    self._overflow += rows
+                    return
             # A pair held by the cross-pair cap keeps `last`, so its next line is not delayed.
             self._state[key] = (last, held + rows)
             return
         if len(self._state) >= self._prune_at:
-            # Forget only what carries nothing: a closed window AND no held count.
-            self._state = {
-                k: v for k, v in self._state.items() if v[1] or now - v[0] < self._window
-            }
-            self._prune_at = max(self._prune_at, 2 * len(self._state))
+            self._prune(now)
         self._lines += 1
         self._state[key] = (now, 0)
         like = "like it"
@@ -1143,9 +1176,23 @@ class _RefusalLog:
         if held:
             message += " (%d more row(s) %s %s on this connection since its last line)"
             args = (*args, held, "dead-lettered at the retry cap" if exhausted else "refused", like)
+        if self._overflow:
+            message += (
+                " (%d more row(s) refused or dead-lettered on any connection, counted together"
+                " because the table of pairs was full)"
+            )
+            args = (*args, self._overflow)
+            self._overflow = 0
         message += "; more %s in the next %.0f s are counted, not logged"
         args = (*args, like, self._window)
         log.warning(message, *args, stacklevel=stacklevel)
+
+    def _prune(self, now: float) -> None:
+        """Forget only what carries nothing: a closed window AND no held count. The next prune
+        waits until the table doubles from what is left, so the cost stays amortized when little
+        can be forgotten, and the threshold comes back down once the table shrinks."""
+        self._state = {k: v for k, v in self._state.items() if v[1] or now - v[0] < self._window}
+        self._prune_at = max(self._max_pairs, 2 * len(self._state))
 
 
 # A queue_buildup alert re-fires at most this often per connection while the lane stays over threshold,
@@ -2834,8 +2881,27 @@ class RegistryRunner:
         or an outside cancel). It ADDS ``_dispatchers`` because they are cleared early in teardown, before
         the destination ``aclose()`` / executor-shutdown awaits — so a cancel landing between those leaves
         ``_dispatchers`` populated while the other three are not.
+
+        It also names what the teardown releases after those awaits, so a cut there is not read as
+        a clean stop: the connection-event drainer, the in-flight and shard watch tasks, the fusing
+        executors and their synchronous handoff pool, the sandbox sessions, the lookup executor and
+        a detached close still pending. A close a demotion abandoned is not counted: the teardown
+        holds it on purpose and never waits on it again.
         """
-        return bool(self._sources or self._workers or self._destinations or self._dispatchers)
+        return bool(
+            self._sources
+            or self._workers
+            or self._destinations
+            or self._dispatchers
+            or self._conn_event_drainer is not None
+            or self._inflight_watch is not None
+            or self._shard_watchdog is not None
+            or self._fuse_route_executor is not None
+            or self._fuse_transform_executor is not None
+            or self._sandbox_sessions
+            or self._lookup_executor is not None
+            or self._lookup_close_tasks
+        )
 
     @property
     def fusion_active(self) -> bool:
@@ -3724,8 +3790,11 @@ class RegistryRunner:
         loop = self._loop
         if executor is None or loop is None:  # only published when both exist; guard defensively
             raise DbLookupError("db_lookup is unavailable — no lookup connections are configured")
-        future = asyncio.run_coroutine_threadsafe(
-            executor.query(connection, statement, params), loop
+        future = _submit_to_loop(
+            executor.query(connection, statement, params),
+            loop,
+            DbLookupError,
+            f"db_lookup on {connection!r}",
         )
         # BACKLOG #2062, the twin of #1980's fhir_lookup arm: both escapes once reached the Handler
         # raw. A TimeoutError here is always the wait's, because query() turns every failure of its
@@ -3737,7 +3806,7 @@ class RegistryRunner:
         except TimeoutError as exc:
             reason = f"no result within {_LOOKUP_RESULT_TIMEOUT_SECONDS:g}s"
             raise DbLookupError(f"db_lookup on {connection!r}: {reason}") from exc
-        except FutureCancelledError as exc:  # an Exception, unlike asyncio's CancelledError
+        except FutureCancelledError as exc:  # the future's cancel, never this thread's
             raise DbLookupError(f"db_lookup on {connection!r}: the query was cancelled") from exc
 
     def _build_fhir_lookup_executor(
@@ -4014,11 +4083,20 @@ class RegistryRunner:
             raise FhirLookupError(
                 "fhir_lookup is unavailable — no FhirLookup connections are configured"
             )
-        future = asyncio.run_coroutine_threadsafe(executor.read(connection, query, params), loop)
+        future = _submit_to_loop(
+            executor.read(connection, query, params),
+            loop,
+            FhirLookupError,
+            f"fhir_lookup on {connection!r}",
+        )
         try:
             return future.result(_LOOKUP_RESULT_TIMEOUT_SECONDS)
         except TimeoutError as exc:
             timed_out = exc
+        except FutureCancelledError as exc:
+            # The loop cancelled the read, at a stop or a reload. Treated as the cancelled
+            # branch below treats it: nothing is marked abandoned on the connection.
+            raise FhirLookupError(f"fhir_lookup on {connection!r}: the read was cancelled") from exc
         # BACKLOG #1980: the wait bounds the WHOLE read, the SMART token mint plus the GET, and each
         # leg has its own 30 s default. No per-leg timeout can keep their sum under this wait, so a
         # hang in either leg lands here. Mapped so a Handler that catches FhirLookupError sees it.
@@ -4206,18 +4284,34 @@ class RegistryRunner:
         probe = getattr(connector, "waiting_for_reply", None)
         return bool(probe(time.monotonic())) if callable(probe) else False
 
+    @property
+    def _reports_lanes(self) -> bool:
+        """Whether the failed and filtered reads below report this runner's records: while it runs,
+        and while a teardown that did not finish left state behind (:attr:`has_residual_state`),
+        when a listener may still be live. A stopped runner, or an unwound start, keeps the records
+        for its next start and reload, which read them, but reports none of them, as
+        :meth:`degraded_fhir_lookups` reports none. The runner's own logic reads the records
+        directly, through :meth:`_failed_reason`, so a start in progress still sees them."""
+        return self._running or self.has_residual_state
+
+    def _failed_reason(self, kind: Direction, name: str) -> str | None:
+        line = self._failed.get((kind, name))
+        return None if line is None else line.reason
+
+    def _failed_of(self, kind: Direction) -> dict[str, str]:
+        return {name: line.reason for (k, name), line in self._failed.items() if k == kind}
+
     def inbound_failed(self, name: str) -> str | None:
         """The failure reason if the INBOUND of this name failed to build/bind at start, else ``None``
         (ADR 0031). A failed connection is isolated, not fatal: the engine starts the rest of the graph
-        and an operator recovers it (fix the cause, then reload or restart it)."""
-        line = self._failed.get(("inbound", name))
-        return None if line is None else line.reason
+        and an operator recovers it (fix the cause, then reload or restart it). ``None`` on a stopped
+        runner (:attr:`_reports_lanes`)."""
+        return self._failed_reason("inbound", name) if self._reports_lanes else None
 
     def outbound_failed(self, name: str) -> str | None:
         """The failure reason if the OUTBOUND of this name failed to build at start, else ``None``
         (ADR 0031) - the outbound half of :meth:`inbound_failed`."""
-        line = self._failed.get(("outbound", name))
-        return None if line is None else line.reason
+        return self._failed_reason("outbound", name) if self._reports_lanes else None
 
     def failed_on_store_fault(self, kind: Direction, name: str) -> bool:
         """Whether the ``kind`` lane ``name`` is recorded failed and its line records the store
@@ -4240,17 +4334,13 @@ class RegistryRunner:
 
     def degraded_inbound(self) -> dict[str, str]:
         """Snapshot of ``{inbound: reason}`` for INBOUND connections that failed to bind (ADR 0031).
-        Empty when every inbound came up."""
-        return {
-            name: line.reason for (kind, name), line in self._failed.items() if kind == "inbound"
-        }
+        Empty when every inbound came up, and on a stopped runner (:attr:`_reports_lanes`)."""
+        return self._failed_of("inbound") if self._reports_lanes else {}
 
     def degraded_outbound(self) -> dict[str, str]:
         """Snapshot of ``{outbound: reason}`` for OUTBOUND connections that failed to build (ADR 0031).
-        Empty when every outbound came up."""
-        return {
-            name: line.reason for (kind, name), line in self._failed.items() if kind == "outbound"
-        }
+        Empty when every outbound came up, and on a stopped runner (:attr:`_reports_lanes`)."""
+        return self._failed_of("outbound") if self._reports_lanes else {}
 
     def degraded_stages(self) -> dict[str, str]:
         """Snapshot of ``{stage: reason}`` for pooled pipeline stages with a claimer that died and has
@@ -4272,29 +4362,31 @@ class RegistryRunner:
         failed (ADR 0031) - it was deliberately not started; the two are surfaced as the distinct
         ``status:"filtered"`` vs ``status:"failed"`` so an operator can tell a parked DR feed from a
         broken one. A feed a passive standby parks can hold a failed record as well, for a CA
-        its start-time check refused, and then reads ``failed`` (vault BACKLOG #3263)."""
-        return self._filtered.get(("inbound", name))
+        its start-time check refused, and then reads ``failed`` (vault BACKLOG #3263). ``None`` on a
+        stopped runner (:attr:`_reports_lanes`); the marker itself is kept for the next start."""
+        return self._filtered.get(("inbound", name)) if self._reports_lanes else None
 
     def outbound_filtered(self, name: str) -> str | None:
         """The reason the DR run-profile parked this OUTBOUND, else ``None`` (#61, ADR 0048) - the
         outbound half of :meth:`inbound_filtered`."""
-        return self._filtered.get(("outbound", name))
+        return self._filtered.get(("outbound", name)) if self._reports_lanes else None
+
+    def _filtered_of(self, kind: Direction) -> dict[str, str]:
+        return {name: reason for (k, name), reason in self._filtered.items() if k == kind}
 
     def filtered_inbound(self) -> dict[str, str]:
         """Snapshot of ``{inbound: reason}`` for INBOUNDs the DR run-profile parked below the priority
         threshold (#61, ADR 0048). Empty unless a DR run-profile is active or the box is a passive
-        standby, which parks every inbound (vault BACKLOG #3140)."""
-        return {
-            name: reason for (kind, name), reason in self._filtered.items() if kind == "inbound"
-        }
+        standby, which parks every inbound (vault BACKLOG #3140), and on a stopped runner
+        (:attr:`_reports_lanes`)."""
+        return self._filtered_of("inbound") if self._reports_lanes else {}
 
     def filtered_outbound(self) -> dict[str, str]:
         """Snapshot of ``{outbound: reason}`` for OUTBOUNDs the DR run-profile parked below the priority
         threshold (#61, ADR 0048). Empty unless a DR run-profile is active or the box is a passive
-        standby, which parks every deployed outbound (vault BACKLOG #3262)."""
-        return {
-            name: reason for (kind, name), reason in self._filtered.items() if kind == "outbound"
-        }
+        standby, which parks every deployed outbound (vault BACKLOG #3262), and on a stopped runner
+        (:attr:`_reports_lanes`)."""
+        return self._filtered_of("outbound") if self._reports_lanes else {}
 
     def resolved_priority(self, name: str) -> Priority:
         """The connection's resolved DR / priority tier (#61, ADR 0048): its own ``priority=`` override,
@@ -4563,7 +4655,7 @@ class RegistryRunner:
         """What :meth:`restore_dr_intake` puts back: the DR thresholds, and which inbounds the
         profile parks. The engine reads it before a release parks intake (vault BACKLOG #3140)."""
         return DrIntakeState(
-            self._dr_threshold, self._dr_standby, frozenset(self.filtered_inbound())
+            self._dr_threshold, self._dr_standby, frozenset(self._filtered_of("inbound"))
         )
 
     def restore_dr_intake(self, state: DrIntakeState) -> None:
@@ -4780,18 +4872,29 @@ class RegistryRunner:
             )
         return simulate
 
-    async def check_test_anchor(self, name: str) -> None:
+    def _test_halves(
+        self, name: str, direction: Literal["in", "out"] | None
+    ) -> tuple[InboundConnection | None, OutboundConnection | None]:
+        """The half of ``name`` a connection test reads. ``direction`` picks one half of a name
+        declared as both an inbound and an outbound; ``None`` keeps the inbound-first order."""
+        ic = self.registry.inbound.get(name) if direction in (None, "in") else None
+        oc = self.registry.outbound.get(name) if direction in (None, "out") else None
+        return ic, oc
+
+    async def check_test_anchor(
+        self, name: str, *, direction: Literal["in", "out"] | None = None
+    ) -> None:
         """Check the dialling CA a connection test is about to read (vault BACKLOG #2371). The route
         awaits it before :meth:`build_test_connector_off_loop`, so a test never dials
         with a CA the lane check would refuse. Raises :class:`WiringError` from the refusal, as
         that method wraps a build failure, so the route's anchor arm reports it. A store that
         stopped the check is neither a refusal nor a failed build, so it is raised through
         :func:`anchor_store_refusal`, for the route's store arm (vault BACKLOG #3746). The same
-        name order: an inbound wins over an outbound."""
+        name order: an inbound wins over an outbound, unless ``direction`` names the half
+        (:meth:`_test_halves`)."""
         if self._lane_anchor_check is None:
             return
-        ic = self.registry.inbound.get(name)
-        oc = self.registry.outbound.get(name)
+        ic, oc = self._test_halves(name, direction)
         try:
             if ic is not None:
                 if _inbound_lane_reads_ca(ic):
@@ -4809,7 +4912,9 @@ class RegistryRunner:
         except Exception as exc:
             raise WiringError(f"connector build failed: {exc}") from exc
 
-    def build_test_connector(self, name: str) -> tuple[str, SourceConnector | DestinationConnector]:
+    def build_test_connector(
+        self, name: str, *, direction: Literal["in", "out"] | None = None
+    ) -> tuple[str, SourceConnector | DestinationConnector]:
         """Build a **fresh** connector for the named connection so it can be reachability-tested —
         never the live one in ``_sources``/``_destinations`` (probing the live connector would disturb
         running traffic). Resolves ``env()`` and enforces the ``[egress]`` allowlist fail-closed, the
@@ -4823,17 +4928,20 @@ class RegistryRunner:
         the body passed a connector's own exception straight through, so
         :class:`~messagefoundry.transports.wincred.CredentialUnsupportedError` — a ``ValueError``, raised
         when a File connection carries ``credential_*`` on a non-Windows host — escaped the API's
-        ``except WiringError`` as an unhandled 500 (BACKLOG #1824)."""
-        direction, build = self._test_connector_build(name)
+        ``except WiringError`` as an unhandled 500 (BACKLOG #1824).
+
+        ``direction`` picks the half of a name declared as both an inbound and an outbound; ``None``
+        builds the inbound one (:meth:`_test_halves`)."""
+        side, build = self._test_connector_build(name, direction)
         # Stamped as the live builds are (_start_inbound_unsafe, _start_outbound), so each
         # posture-keyed cell decides as it does for the running connector. Unstamped, the
         # inbound CA check enforced under [security].enforcement = warn, and the test reported
         # a listener that was serving as failed (BACKLOG #1142).
         with active_hop_posture(self._hop_posture):
-            return direction, build()
+            return side, build()
 
     async def build_test_connector_off_loop(
-        self, name: str
+        self, name: str, *, direction: Literal["in", "out"] | None = None
     ) -> tuple[str, SourceConnector | DestinationConnector]:
         """:meth:`build_test_connector` for a caller on the event loop: the configuration is
         resolved here, on the loop, and only the build runs in a worker thread
@@ -4844,22 +4952,22 @@ class RegistryRunner:
         item 2). A build the executor never began runs on a thread of its own instead, or on
         the loop when that thread's start raises, as :func:`_build_off_loop` states (Lander
         hold 6730392844, item 3; BACKLOG #5747)."""
-        direction, build = self._test_connector_build(name)
+        side, build = self._test_connector_build(name, direction)
         try:
-            return direction, await _build_off_loop(self._hop_posture, build)
+            return side, await _build_off_loop(self._hop_posture, build)
         except WiringError:
             raise
         except Exception as exc:
             raise WiringError(f"connector build failed: {exc}") from exc
 
     def _test_connector_build(
-        self, name: str
+        self, name: str, direction: Literal["in", "out"] | None = None
     ) -> tuple[str, Callable[[], SourceConnector | DestinationConnector]]:
         """The direction of ``name`` and its build, with the configuration resolved now. The
         resolution and the build each raise :class:`WiringError` for every failure, and an unknown
-        name raises :class:`KeyError` (:meth:`build_test_connector`)."""
-        ic = self.registry.inbound.get(name)
-        oc = self.registry.outbound.get(name)
+        name, or a half ``direction`` names that it does not have, raises :class:`KeyError`
+        (:meth:`build_test_connector`)."""
+        ic, oc = self._test_halves(name, direction)
         try:
             if ic is not None:
                 source_cfg = _source_config(
@@ -6439,7 +6547,7 @@ class RegistryRunner:
                 # Not gated on this runner's registry holding the outbound: a namesake a reload
                 # dropped here keeps draining, and can STOP, on the engine shard that owns it.
                 or not self._owns_destination(name)
-                or self.outbound_failed(name) is not None
+                or self._failed_reason("outbound", name) is not None
                 or self.outbound_stop_held(name)
                 or self.outbound_dr_failed(name)
                 or (
@@ -7434,12 +7542,13 @@ class RegistryRunner:
         async with self._reload_lock:
             if self._running:
                 return
-            if self._sources or self._workers or self._destinations or self._dispatchers:
+            if self.has_residual_state:
                 # ADR 0157 D7: a prior teardown raised or was cancelled from outside, so _running is
                 # False (the finally) but the built state survives. Building on top of it would leave
                 # orphaned listeners bound — and _start_inbound_unsafe's `if name in self._sources:
                 # return` would silently skip EVERY rebind — plus two dispatchers per stage claiming one
-                # lane, the per-lane FIFO hazard the single-consumer invariant exists to close.
+                # lane, the per-lane FIFO hazard the single-consumer invariant exists to close. The
+                # start would also replace a pool, executor or task the cut teardown left open.
                 # Idempotent, and structurally unreachable after a clean stop, so single-node never
                 # enters it.
                 await self._teardown_unsafe(TeardownReason.SHUTDOWN)
@@ -7693,8 +7802,8 @@ class RegistryRunner:
                     "DR standby is passive: %d inbound listener(s) left unbound and %d outbound(s) "
                     "parked with their rows held, until POST /dr/activate, which starts tier %s "
                     "and above",
-                    len(self.filtered_inbound()),
-                    len(self.filtered_outbound()),
+                    len(self._filtered_of("inbound")),
+                    len(self._filtered_of("outbound")),
                     self._dr_standby.value,
                 )
             if failed_lookups:
@@ -9480,7 +9589,7 @@ class RegistryRunner:
             return "add"
         prior = old.outbound.get(name)
         if (
-            self.outbound_failed(name) is not None
+            self._failed_reason("outbound", name) is not None
             or name not in self._destinations
             or prior is None
             or prior.spec != oc.spec
@@ -12198,7 +12307,7 @@ class RegistryRunner:
             # (vault BACKLOG #5147): :meth:`_hold_store_fault_claim`.
             if self._holds_store_fault_claim(name):
                 return _ItemOutcome.PROCESSED, await self._hold_store_fault_claim(name, [item.id])
-            failure = self.outbound_failed(name)
+            failure = self._failed_reason("outbound", name)
             detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
             failed = await self._mark_failed_and_arm(name, item.id, detail, retry)
             self._note_retry_exhausted(
@@ -12766,7 +12875,7 @@ class RegistryRunner:
         if connector is None:
             if self._holds_store_fault_claim(name):  # vault BACKLOG #5147
                 return _ItemOutcome.PROCESSED, await self._hold_store_fault_claim(name, ids)
-            failure = self.outbound_failed(name)
+            failure = self._failed_reason("outbound", name)
             detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
             failed = await self._mark_batch_failed_and_arm(name, ids, detail, retry)
             self._note_retry_exhausted(name, _EngineCause.NO_CONNECTOR, failed, batch=True)
@@ -15450,7 +15559,7 @@ class RegistryRunner:
                 self._store_fault_hold_delay[name] = (line, step, deadline)
         # Recorded as the charging path records it, last_error and a 'failed' event per row, so a
         # held row's history still shows each hold; only the attempt is not spent.
-        failure = self.outbound_failed(name)
+        failure = self._failed_reason("outbound", name)
         detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
         await self.store.reschedule_claimed(ids, deadline, error=detail)
         self._note_released(ids)

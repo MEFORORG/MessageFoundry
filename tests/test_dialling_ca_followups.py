@@ -23,7 +23,7 @@ import logging
 import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -999,9 +999,9 @@ async def test_a_refused_start_keeps_its_answer_when_its_audit_row_fails(
         await engine.stop()
 
 
-@pytest.mark.parametrize("direction", ["inbound", "outbound"])
+@pytest.mark.parametrize("direction", ["in", "out"])
 async def test_a_connection_test_reports_a_stopped_check_as_a_store_fault(
-    store: MessageStore, tmp_path: Path, judged: None, direction: str
+    store: MessageStore, tmp_path: Path, judged: None, direction: Literal["in", "out"]
 ) -> None:
     """Vault BACKLOG #3746 item 2: the store's fault used to come back as "connector build failed:
     the store refused ...", which the route wrote to ``audit_log.detail``. It is the fixed store
@@ -1010,7 +1010,7 @@ async def test_a_connection_test_reports_a_stopped_check_as_a_store_fault(
     route's."""
     ca = _ca(tmp_path)
     reg, name = _poller_graph(ca, None), _IB
-    if direction == "outbound":
+    if direction == "out":
         reg, name = _outbound_registry(ca, _sha(ca)), "OUT"
     faulty: Any = _FaultyAuditStore("list_audit")
     check = ta.make_lane_anchor_check(faulty, enforcing=True)
@@ -1139,7 +1139,7 @@ async def test_a_connection_test_still_reports_a_failed_build_as_one(store: Mess
     so the store arm did not swallow them. Red under: the store arm catching ``Exception``."""
     reg = _poller_graph(Path("unused.pem"), None)
     runner = _runner(store, reg, lane_anchor_check=_raising(RuntimeError("a lane check bug")))
-    result = await _run_connection_test(runner, _IB, "inbound")
+    result = await _run_connection_test(runner, _IB, "in")
     assert result.detail == "connector build failed: a lane check bug"
 
 
@@ -1201,7 +1201,7 @@ async def test_a_connection_test_of_a_failed_poller_does_not_let_the_next_reload
     try:
         assert "partner endpoint not ready" in (runner.inbound_failed(_IB) or "")
         ca.write_bytes(_block(b"substitute"))
-        result = await _run_connection_test(runner, _IB, "inbound")
+        result = await _run_connection_test(runner, _IB, "in")
         assert result.success is False and result.detail == _ANCHOR_REFUSED_DETAIL
         for _ in range(2):
             with pytest.raises(WiringError, match=_PIN_MISMATCH):
