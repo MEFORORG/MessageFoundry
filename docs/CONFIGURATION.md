@@ -3702,7 +3702,7 @@ default, and **file-only** (`[service]` has no `MEFOR_*` env layer).
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `report_status` | bool | `false` | report the run state; off = no `sc query` ever runs and the route answers `state = "disabled"` |
-| `service_name` | str | `""` | the Windows service to query. Letters, digits, space, `.`, `_`, `-` only (anything else is refused at load); empty = disabled |
+| `service_name` | str | `""` | the Windows service to query. Letters, digits, space, `.`, `_`, `-` only, at most 255 characters (anything else is refused at load); empty = disabled |
 
 ### `[security]`
 The **canonical, plain-language home for the high-value security posture switches**

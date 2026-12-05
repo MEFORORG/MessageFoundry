@@ -522,13 +522,19 @@ value. It names each variable it kept there, never its value, apart from the
 `MEFOR_CUSTODY_DIRECTORY` under `key_provider = "host"`. Remove any you did not mean to keep as
 [Start / stop / status](#start--stop--status) shows.
 
-The installer refuses a `-DataDir` that is a volume root, that is, holds or sits inside the
-engine install root or `-NssmDir`, or that, or whose `logs` folder, is reached through a junction,
-a link or a mounted volume: the service account gets modify rights on the data directory and
-everything below it. It reads this at preflight and again just before the lockdown, and refuses
-there after disabling the service. The lockdown also removes the well-known broad principals'
-entries from the `logs` folder and every log file already in it, and names what it could not
-remove, a junction or a hard-linked file there among them.
+The service account gets modify rights on the data directory and everything below it, so the
+installer refuses a `-DataDir`:
+
+- that is a volume root;
+- that is, holds or sits inside the engine install root or `-NssmDir`;
+- that, its `logs` folder or a folder above it is a junction, a link or a mounted volume;
+- whose `service.out.log` or `service.err.log` is a link or a hard-linked file.
+
+It reads these at preflight and again just before the lockdown, and refuses there after
+disabling the service. The lockdown also removes the well-known broad principals' entries from
+the `logs` folder and the log files already in it, and names what it could not remove or judge,
+at least a link, a hard-linked file, an unreadable item and an owner other than SYSTEM,
+Administrators or the service account.
 
 > **WARNING: Upgrading from ≤ 0.2.5 → ≥ 0.2.6: tighten the config-dir ACLs first.** The config-directory
 > permission guard (SEC-003 / ADR 0036) did **not** exist in 0.2.5. From 0.2.6 on, `serve` refuses to

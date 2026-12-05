@@ -161,6 +161,51 @@ def test_a_data_dir_under_a_junction_or_on_one_is_refused(tmp_path: Path) -> Non
 
 
 @_windows_only
+def test_a_hard_linked_service_log_is_refused(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    (data / "logs").mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere.log"
+    elsewhere.write_text("x", encoding="utf-8")
+    made = subprocess.run(
+        ["cmd", "/c", "mklink", "/H", str(data / "logs" / "service.out.log"), str(elsewhere)],
+        capture_output=True,
+        text=True,
+    )
+    assert made.returncode == 0, made.stderr
+    got = _data_problem(tmp_path, str(data), [])
+    assert "service.out.log" in got and "hard-linked" in got, got
+    plain = tmp_path / "plain"
+    (plain / "logs").mkdir(parents=True)
+    (plain / "logs" / "service.out.log").write_text("x", encoding="utf-8")
+    control = _data_problem(tmp_path, str(plain), [])
+    assert control == "", f"CONTROL FAILED: a plain log file was refused: {control}"
+
+
+@_windows_only
+def test_a_provider_qualified_path_reads_as_its_folder(tmp_path: Path) -> None:
+    body = r"""
+  [pscustomobject]@{
+    got = (ConvertTo-ComparablePath -Path 'Microsoft.PowerShell.Core\FileSystem::\\server\share\MessageFoundry')
+  } | ConvertTo-Json -Compress
+"""
+    got = _json(_DATA_FNS, body, tmp_path)
+    assert got["got"] == r"\\server\share\MessageFoundry", got
+
+
+def test_the_data_dir_is_read_again_just_before_the_lock() -> None:
+    text = _script_text()
+    calls = [m.start() for m in re.finditer(r"Get-DataDirProblem -Path \$DataDir", text)]
+    lock = text.index("Set-SecureDataDirAcl -Path $DataDir -Account $ServiceAccount")
+    registered = text.index("Invoke-Nssm install $ServiceName $PythonExe")
+    assert len(calls) == 2, f"expected a preflight read and a pre-lock read, found {len(calls)}"
+    assert calls[0] < registered < calls[1] < lock, (
+        "-DataDir is not read both before anything acts and again just before the lock"
+    )
+    between = text[calls[1] : lock]
+    assert "Disable-RefusedService" in between and "throw" in between, between
+
+
+@_windows_only
 def test_a_volume_guid_spelling_is_unread_and_so_inside(tmp_path: Path) -> None:
     body = r"""
   [pscustomobject]@{
@@ -425,7 +470,8 @@ def test_the_build_installs_from_the_wheelhouse_with_no_index() -> None:
     text = _script_text()
     build = re.search(r"(?ms)^function Build-EngineInstall \{.*?^\}", text)
     assert build is not None
-    assert "--no-index" in build.group(0) and "--find-links" in build.group(0), (
-        "Build-EngineInstall has no route that installs from a wheelhouse with no index"
+    assert '"--no-index", "--find-links", $stagedDeps' in build.group(0), (
+        "Build-EngineInstall has no route that installs, with no index, from the wheelhouse copy "
+        "in the root rather than the operator's folder"
     )
     assert "-Wheelhouse" in text and "[string]$Wheelhouse" in text

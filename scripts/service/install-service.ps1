@@ -154,9 +154,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 # Off, whatever the caller's session set (BACKLOG #7215). On PowerShell 7.4 and later this
-# preference, when on, makes a non-zero native exit honour the "Stop" above and throw at once. Every
-# native call here reads $LASTEXITCODE itself, and several then set the service to Disabled or name
-# the remedy before they throw; a throw at the call would skip both. Windows PowerShell 5.1 has no
+# preference, when on, makes a non-zero native exit honour the "Stop" above and throw at once. At
+# least Invoke-Nssm, Invoke-EngineBuildStep and the icacls lockdowns read $LASTEXITCODE themselves,
+# and several then set the service to Disabled or name the remedy before they throw; a throw at the
+# call would skip both. A few calls read no exit code and rely on a read-back instead. Windows PowerShell 5.1 has no
 # such preference, and setting the variable there changes nothing.
 $PSNativeCommandUseErrorActionPreference = $false
 
@@ -894,6 +895,14 @@ function Lock-LogDirTree {
     #>
     param([Parameter(Mandatory)][string]$Path, [string]$Account, [Parameter(Mandatory)][string[]]$Broad)
     $problems = @()
+    # SYSTEM, Administrators and the run-as account, which owns every log file NSSM writes for it.
+    $ownerOk = @("S-1-5-18", "S-1-5-32-544")
+    if ($Account) {
+        try {
+            $ownerOk += ([Security.Principal.NTAccount]($Account -replace '^\.\\', "$([Environment]::MachineName)\")).Translate(
+                [Security.Principal.SecurityIdentifier]).Value
+        } catch { }
+    }
     $queue = [System.Collections.Generic.Queue[string]]::new()
     $queue.Enqueue($Path)
     $first = $true
@@ -923,9 +932,13 @@ function Lock-LogDirTree {
                 $problems += "'$item' is a junction, a link or another reparse point, so what it points at was not locked"
                 continue
             }
-            if (-not $entry.PSIsContainer -and "$($entry.LinkType)" -eq "HardLink") {
-                $problems += "'$item' is hard-linked, so its entries, shared with its other names, were left as they are"
-                continue
+            if (-not $entry.PSIsContainer) {
+                $link = $null
+                try { $link = "$($entry.LinkType)" } catch { }
+                if ($null -eq $link -or $link -eq "HardLink") {
+                    $problems += "'$item' is hard-linked, or its link type could not be read, so its entries, perhaps shared with other names, were left as they are"
+                    continue
+                }
             }
             & icacls $item /L /remove:g @Broad | Out-Null
             if ($LASTEXITCODE -ne 0) {
@@ -939,10 +952,22 @@ function Lock-LogDirTree {
                 $problems += "the access list of '$item' could not be read back ($why)"
                 continue
             }
+            # THE OWNER TOO. An owner keeps WRITE_DAC whatever the list says, so a log folder or file
+            # someone else made before the install could be opened up again after it. Named, not
+            # changed: as Set-DataDirOwner says, an unelevated run cannot set one. The admin RIDs are
+            # read as Get-BroadWriteHolders reads them.
+            $ownerSid = $null
+            try { $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { }
+            if (($ownerOk -notcontains $ownerSid) -and
+                ($ownerSid -cnotmatch '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-(500|512|518|519)\z')) {
+                $problems += "'$item' is owned by $($acl.Owner), who can change its entries whatever they say"
+            }
             # Read from the raw descriptor, so an explicit object entry, which .Access leaves out, is
             # not taken for nothing (vault BACKLOG #8387). A list that cannot be read is not clean.
+            # A protected list is always read back: its entries flagged inherited are the item's own
+            # data, which no propagation recomputes and /remove:g does not touch.
             $own = @(try { @(Get-DaclEntry -Acl $acl | Where-Object { -not $_.Inherited }) } catch { "unread" })
-            if (-not $own) { continue }
+            if (-not $own -and -not $acl.AreAccessRulesProtected) { continue }
             $residue = @(Get-BroadAclResidue -Path $item -Account $Account -Acl $acl)
             if ($residue) {
                 $problems += "'$item' still grants access to, or carries an entry the installer cannot judge for: $($residue -join ', ')"
@@ -3181,7 +3206,8 @@ function ConvertTo-ComparablePath {
       UNC path to this machine, keep their own spelling.
     #>
     param([Parameter(Mandatory)][string]$Path)
-    $p = $Path
+    # A provider-qualified path, which Resolve-Path gives for a UNC checkout, names the same folder.
+    $p = $Path -replace '^Microsoft\.PowerShell\.Core\\FileSystem::', ''
     if ($p -match '^\\\\[?.]\\UNC\\') { $p = '\\' + $p.Substring(8) }
     elseif ($p -match '^\\\\[?.]\\') { $p = $p.Substring(4) }
     # Only a drive-qualified or UNC path. What is left of a \\?\Volume{...} or GLOBALROOT path, or a
@@ -3223,15 +3249,22 @@ function Get-DataDirProblem {
     param([Parameter(Mandatory)][string]$Path, [string[]]$Keep = @())
     $root = [System.IO.Path]::GetPathRoot($Path)
     if ($root -and $Path.TrimEnd('\') -eq $root.TrimEnd('\')) { return "it is the root of a volume" }
+    # Named for what it is, not as an overlap: Test-PathAtOrInside counts an unread path as inside.
+    if ($null -eq (ConvertTo-ComparablePath -Path $Path)) {
+        return "it could not be read as a drive-qualified or UNC path"
+    }
     foreach ($kept in @($Keep | Where-Object { $_ })) {
         if ((Test-PathAtOrInside -Path $Path -Root $kept) -or (Test-PathAtOrInside -Path $kept -Root $Path)) {
             return ("it is '$kept', a folder inside it or a folder above it, and the service account " +
                 "would get modify rights on that folder, which only administrators may write")
         }
     }
-    # The logs folder too: NSSM writes the engine's output there, so one that is a junction would
-    # send it wherever the junction points.
-    foreach ($own in @(@($Path, "it"), @((Join-Path $Path "logs"), "its logs folder"))) {
+    # The logs folder and NSSM's two log files too: NSSM writes the engine's output there, so a
+    # junction, a link or a hard-linked file would send it wherever that points.
+    $logs = Join-Path $Path "logs"
+    foreach ($own in @(@($Path, "it"), @($logs, "its logs folder"),
+            @((Join-Path $logs "service.out.log"), "its service.out.log"),
+            @((Join-Path $logs "service.err.log"), "its service.err.log"))) {
         $item = $null
         $absent = $false
         $why = ""
@@ -3242,8 +3275,17 @@ function Get-DataDirProblem {
         if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
             return "$($own[1]) is a junction, a link or a mounted volume"
         }
-        if ($item -and -not $item.PSIsContainer) { return "$($own[1]) is a file" }
-        if ($absent) { break }
+        $isLog = $own[0] -like '*.log'
+        if ($item -and $isLog) {
+            if ($item.PSIsContainer) { return "$($own[1]) is a folder" }
+            $link = ""
+            try { $link = "$($item.LinkType)" } catch { return "$($own[1]) could not be read ($($_.Exception.Message))" }
+            if ($link -eq "HardLink") {
+                return "$($own[1]) is hard-linked, so what NSSM writes there also reaches its other names"
+            }
+        } elseif ($item -and -not $item.PSIsContainer) { return "$($own[1]) is a file" }
+        # Nothing below a folder that does not exist yet; a missing log file is simply new.
+        if ($absent -and -not $isLog) { break }
     }
     return (Get-ReparsePointAncestor -Path $Path)
 }

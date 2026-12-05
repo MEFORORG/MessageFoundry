@@ -8261,7 +8261,8 @@ class ServiceStatusSettings(_Section):
     engine can't restart its own host over the API), no path input, no shell, no elevation."""
 
     report_status: bool = False
-    service_name: str = Field(default="", max_length=256)
+    # 255: service_status's guard, the longest registry key name (BACKLOG #5997).
+    service_name: str = Field(default="", max_length=255)
 
     @field_validator("service_name")
     @classmethod
