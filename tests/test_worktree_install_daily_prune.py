@@ -1110,12 +1110,11 @@ def test_a_deadline_stop_writes_no_console_line_before_the_exit_line() -> None:
         'Write-StopProgress "finished step: skipped, $stopReason"',
     ):
         assert held in src, held
-    # No direct progress line names a stop.
-    direct = [
-        line.strip()
-        for line in src.splitlines()
-        if "Write-RunProgress" in line and ("stopReason" in line or "stopped" in line)
-    ]
+    # No direct progress line names a stop. The runner has 8 Write-RunProgress lines; the guard keeps
+    # the walk from passing on none.
+    progress_lines = [line.strip() for line in src.splitlines() if "Write-RunProgress" in line]
+    assert len(progress_lines) >= 8, progress_lines
+    direct = [line for line in progress_lines if "stopReason" in line or "stopped" in line]
     assert direct == [], direct
 
 
