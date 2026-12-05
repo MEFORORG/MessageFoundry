@@ -46,16 +46,17 @@ from harness._console_widgets import (
     StepUpRefusal,
     ask_step_up,
     fmt_ts,
+    log_fault,
 )
 from harness._login import LoginDialog
 from messagefoundry.api.models import ConnectionRow, DeadLetterRow, PendingApprovalResponse
 from messagefoundry.api_tls_source import GENERATED_CERT_NAME
-from messagefoundry.apiclient import ApiError, EngineClient, StepUpRequired
+from messagefoundry.apiclient import ApiError, EngineClient, IdpStepUpRequired, StepUpRequired
+
+_log = logging.getLogger(__name__)
 
 # https because the engine always serves TLS (ADR 0172). A stock engine's certificate is one it minted
 # itself and no trust store holds it, so the bar beside the URL takes the PEM to pin.
-_log = logging.getLogger(__name__)
-
 _DEFAULT_URL = "https://127.0.0.1:8765"
 _POLL_INTERVAL_MS = 1500
 
@@ -206,6 +207,12 @@ class MonitorPoller(QObject):
         except StepUpRequired as exc:
             self._dead_letters_held = True
             self.step_up_required.emit(exc.action)
+            return None
+        except IdpStepUpRequired as exc:
+            # Only the web console can answer this one, at the identity provider, so it is said
+            # once and the read held, rather than failing the whole poll every tick.
+            self._dead_letters_held = True
+            self.failed.emit(f"dead letters not read: {exc}; re-verify in the web console")
             return None
 
 
@@ -485,7 +492,7 @@ class MonitorPanel(QWidget):
             self._stop_poller()
             self._start_poller()
         except Exception as exc:  # noqa: BLE001 -- the proof is made; say the poll stopped
-            _log.warning("monitor poller restart after a re-proof raised %s", type(exc).__name__)
+            log_fault("monitor poller restart after a re-proof", exc)
             self._set_status(
                 f"re-verified, but polling stopped ({type(exc).__name__}): reconnect to resume",
                 error=True,
@@ -636,13 +643,9 @@ class MonitorPanel(QWidget):
         self._dead_note.setTextFormat(Qt.TextFormat.PlainText)
         self._dead_note.setStyleSheet("color: #c62828;")
         self._dead_note.setVisible(False)
-        reread = QPushButton("Re-read dead letters")
-        reread.setToolTip("Restart the poll, which asks for your password again if the engine does")
-        reread.clicked.connect(self._reread_dead_letters)
         dead_buttons = QHBoxLayout()
         dead_buttons.addWidget(replay_sel)
         dead_buttons.addWidget(replay_all)
-        dead_buttons.addWidget(reread)
         dead_buttons.addStretch(1)
         dead = QWidget()
         dead_layout = QVBoxLayout(dead)
@@ -721,8 +724,8 @@ class MonitorPanel(QWidget):
         """The poller's dead-letter read was refused for a step-up (BACKLOG #8525). Answer it with
         the GUI-thread re-proof the message panels use; once re-proved, ``_step_up`` restarts the
         poller, whose new read carries the fresh proof. Declined, refused or failed, the table
-        keeps what it last showed under a note saying so, until a re-proof from any prompt, Re-read
-        dead letters, or a reconnect restarts the poller and its read clears the note."""
+        keeps what it last showed under a note saying so, until a re-proof from any prompt or a
+        reconnect restarts the poller and its read clears the note."""
         poller, client = self._poller, self._client
         if poller is None or client is None or self.sender() is not poller:
             return  # sent by a poller stopped since, whose session may not be this one
@@ -736,17 +739,10 @@ class MonitorPanel(QWidget):
             return
         reason = "the engine wants your password again" if answer is False else answer
         self._dead_note.setText(
-            f"Dead letters are not being refreshed: {reason}. Press Re-read dead letters to try "
-            "again."
+            f"Dead letters are not being refreshed: {reason}. They are read again after your "
+            "next re-verification, or on a reconnect."
         )
         self._dead_note.setVisible(True)
-
-    def _reread_dead_letters(self) -> None:
-        """Restart the poll, whose first read asks for the dead letters again (BACKLOG #8525)."""
-        if self._client is None:
-            return
-        self._stop_poller()
-        self._start_poller()
 
     # --- actions (GUI thread) ------------------------------------------------
 

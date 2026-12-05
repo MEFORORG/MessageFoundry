@@ -30,6 +30,7 @@ from harness._console_widgets import (  # noqa: E402
     MessageDetailPanel,
     StepUpRefusal,
     _BodySnapshot,
+    _DetailSnapshot,
 )
 from harness.monitor import MonitorPanel  # noqa: E402
 from messagefoundry.apiclient import (  # noqa: E402
@@ -450,6 +451,30 @@ def test_a_body_read_refused_under_a_token_replaced_elsewhere_is_sent_again_unpr
 
 class _Interrupt(BaseException):
     pass
+
+
+def test_an_open_prompt_raising_a_base_exception_does_not_leave_the_panel_opening(
+    qapp: Any,
+) -> None:
+    """RED when: a BaseException out of the open's prompt leaves the panel saying it is opening a
+    message nothing is fetching (BACKLOG #8525). It is not reported, and it propagates."""
+
+    def interrupted() -> bool:
+        raise _Interrupt
+
+    client = _Client()
+    panel, errors = _panel(client, _StepUp(interrupted))
+    try:
+        panel._open_seq += 1  # as load("m1") does before its read goes out
+        panel._pending_id = "m1"
+        panel._reset("Opening the message...")
+        refused = _DetailSnapshot("m1", panel._open_seq, None, "refused", StepUpRefusal("act"))
+        with pytest.raises(_Interrupt):
+            panel._apply(refused)
+        assert panel._summary.text() == "The message could not be opened."
+        assert errors == []
+    finally:
+        panel.stop()
 
 
 def test_a_body_prompt_raising_a_base_exception_offers_show_body_again(qapp: Any) -> None:

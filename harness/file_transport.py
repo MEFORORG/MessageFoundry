@@ -26,7 +26,7 @@ from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal
 
 from harness.bounded_file import read_capped
 from harness.drivers.file import drop_atomic, drop_name
-from harness.mllp import Received, SendItem, paced
+from harness.mllp import Received, SendItem, close_if_generator, paced
 from messagefoundry.parsing import HL7PeekError, Peek, normalize
 from messagefoundry.parsing.peek import DEFAULT_MAX_MESSAGE_BYTES
 
@@ -86,10 +86,7 @@ class FileDropWorker(QObject):
             # only to be refused (BACKLOG #8525).
             log.warning("harness file drop batch could not create its directory: %s", exc)
             self.failure = f"the drop directory could not be created: {exc}"
-            # Closed as paced closes the items of a batch that ends early.
-            close = getattr(self._items, "close", None)
-            if close is not None:
-                close()
+            close_if_generator(self._items)  # as paced closes a batch that ends early
             return
         for item in paced(self._items, self._stop, self._rate):
             self.result.emit(self._write_one(item))

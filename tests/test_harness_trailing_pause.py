@@ -332,3 +332,31 @@ def test_a_send_batch_still_paces_between_messages(monkeypatch: pytest.MonkeyPat
     elapsed = time.monotonic() - started
     assert sent == ["X1", "X2", "X3"]
     assert elapsed >= 0.09, f"expected two pauses of 0.05 s, took {elapsed:.3f} s"
+
+
+def test_paced_leaves_a_closeable_source_that_is_no_generator_alone() -> None:
+    """A file or a cursor passed as a batch is its caller's to close: paced closes generators only
+    (BACKLOG #8525)."""
+
+    class Rows:
+        """Its own iterator, as a file or a cursor is, with a close."""
+
+        closed = False
+
+        def __init__(self) -> None:
+            self._rows = iter("abc")
+
+        def __iter__(self) -> Rows:
+            return self
+
+        def __next__(self) -> str:
+            return next(self._rows)
+
+        def close(self) -> None:
+            self.closed = True
+
+    rows = Rows()
+    stop = threading.Event()
+    for _item in mllp.paced(rows, stop, 0.0):
+        stop.set()
+    assert not rows.closed

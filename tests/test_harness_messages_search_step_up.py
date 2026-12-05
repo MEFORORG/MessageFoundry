@@ -326,12 +326,18 @@ def test_a_refused_re_proof_reports_its_own_cause(qapp: Any) -> None:
         panel.stop()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [StepUpRequired("step-up required", status=403), ApiError("gone", status=401)],
+    ids=["step-up", "rotation-race-401"],
+)
 def test_a_search_refused_under_a_token_replaced_elsewhere_runs_again_unprompted(
-    qapp: Any,
+    qapp: Any, error: ApiError
 ) -> None:
     """RED when: only the detail open checks the token generation, so a search refused while
-    another prompt re-proved prompts for the password just typed (BACKLOG #8525)."""
-    client = _SearchClient(refusals=1)
+    another prompt re-proved prompts for the password just typed, or reports the 401 of a read
+    that raced the rotation (BACKLOG #8525)."""
+    client = _SearchClient(refusals=1, error=error)
     client.replaced_while_out = True
     step_up = _StepUp(True)
     panel, errors = _search(qapp, client, step_up)

@@ -37,7 +37,12 @@ from harness import monitor  # noqa: E402
 from harness.monitor import MonitorPanel  # noqa: E402
 from messagefoundry.api import create_managed_app  # noqa: E402
 from messagefoundry.api.auth_models import CurrentUser, LoginResponse  # noqa: E402
-from messagefoundry.apiclient import ApiError, EngineClient, StepUpRequired  # noqa: E402
+from messagefoundry.apiclient import (  # noqa: E402
+    ApiError,
+    EngineClient,
+    IdpStepUpRequired,
+    StepUpRequired,
+)
 
 ADT = "MSH|^~\\&|APP|FAC|RAPP|RFAC|20260604||ADT^A01|MSG1|P|2.5.1\rPID|1||100^^^H^MR||DOE^JANE\r"
 
@@ -327,6 +332,36 @@ def test_the_panel_answers_the_pollers_dead_letter_step_up(
         panel._client = None
         panel._dead_note = None
         panel.shutdown()
+
+
+def test_an_idp_step_up_of_the_dead_letter_read_is_said_once_and_held(qapp: Any) -> None:
+    """RED when: an oidc session's dead-letter refusal, which only the web console can answer,
+    fails the whole poll on every tick (BACKLOG #8525)."""
+    from harness.monitor import MonitorPoller
+
+    class IdpRefusingClient(_DeadLetterRefusingClient):
+        def list_dead_letters(self, **_k: Any) -> Any:
+            self.calls.append("dead")
+            raise IdpStepUpRequired("step up at the identity provider", status=403)
+
+    poller = MonitorPoller("http://127.0.0.1:1", None)
+    client = IdpRefusingClient()
+    poller._client = client  # type: ignore[assignment]
+    snapshots: list[Any] = []
+    failures: list[str] = []
+    step_ups: list[Any] = []
+    poller.snapshot.connect(snapshots.append)
+    poller.failed.connect(failures.append)
+    poller.step_up_required.connect(step_ups.append)
+    try:
+        poller._poll()
+        poller._poll()
+        assert step_ups == []
+        assert len(failures) == 1 and "re-verify in the web console" in failures[0]
+        assert client.calls == ["stats", "connections", "dead", "stats", "connections"]
+        assert [s.dead_letters for s in snapshots] == [None, None]
+    finally:
+        poller._client = None
 
 
 def test_a_poller_restart_fault_after_a_re_proof_still_answers_true(

@@ -22,6 +22,7 @@ import socket
 import sys
 import threading
 import time
+import types
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -151,8 +152,8 @@ def paced[T](items: Iterable[T], stop: threading.Event, rate: float) -> Iterator
     batch before the next item is drawn, so a lazy ``items`` is not asked for one the batch will
     never send.
 
-    However the batch ends, ``items``' iterator is closed if it has a ``close``, as a generator
-    does (BACKLOG #8525). A batch that ends early would otherwise leave a lazy ``items`` suspended,
+    However the batch ends, ``items``' iterator is closed if it is a generator
+    (:func:`close_if_generator`, BACKLOG #8525). A batch that ends early would otherwise leave a lazy ``items`` suspended,
     holding its frame and whatever that has open, for as long as the caller keeps it, and a worker
     keeps it as an attribute."""
     delay = 1.0 / rate if rate > 0 else 0.0
@@ -173,9 +174,15 @@ def paced[T](items: Iterable[T], stop: threading.Event, rate: float) -> Iterator
             gap = delay
             yield item
     finally:
-        close = getattr(iterator, "close", None)
-        if close is not None:
-            close()
+        close_if_generator(iterator)
+
+
+def close_if_generator(items: object) -> None:
+    """Close ``items`` when it is a generator, as a lazily generated batch is, so one ended early
+    does not stay suspended for as long as its worker keeps it (BACKLOG #8525). Anything else is
+    left alone: a file or a cursor passed as a batch is its caller's to close."""
+    if isinstance(items, types.GeneratorType):
+        items.close()
 
 
 def _socket_error(code: int) -> OSError:
