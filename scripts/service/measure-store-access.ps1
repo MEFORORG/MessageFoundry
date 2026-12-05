@@ -74,13 +74,20 @@
     connects at start), bounded retention, and deny-by-default egress. Sign-in stays REQUIRED.
 
     Run elevated on a disposable Windows host, as the windows-service-smoke CI job does. It
-    installs and uninstalls the service and creates -DataDir from scratch.
+    installs and uninstalls the service and creates -DataDir from scratch. It refuses, before
+    deleting -DataDir and before installing anything, when a service named -ServiceName is already
+    registered: it checks at the start, and again right before the delete. Its cleanup uninstalls
+    only a service this run installed.
 
 .PARAMETER Order
     ProvisionFirst, StartFirst or StartFirstEndToEnd.
 
 .PARAMETER DataDir
-    A data directory this script owns for the run. It is DELETED first if it exists.
+    A data directory this script owns for the run. It is DELETED if it exists, at preflight, once
+    the script has found no service already registered under -ServiceName, and before the run
+    makes its working and config folders, so nothing the run makes is inside what it deletes. The
+    service check covers the service NAME only: nothing checks whether another registered service
+    keeps its data here.
 
 .EXAMPLE
     .\measure-store-access.ps1 -Order ProvisionFirst -DataDir C:\ProgramData\MessageFoundry-w0-provision-first
@@ -484,6 +491,61 @@ function Test-EngineSampled {
     return ($PhaseEngineOwners.Count -gt 0)
 }
 
+function Get-RegisteredService([string]$Name) {
+    <#
+      Every service Get-Service -Name matches for $Name, which takes in a service whose DISPLAY name
+      is $Name. Read by install-service.ps1's rule (BACKLOG #5402): only "no such service" reads as
+      none, and any other failure to read the SCM throws, since it says nothing either way.
+    #>
+    try { return @(Get-Service -Name $Name -ErrorAction Stop) } catch {
+        if ("$($_.FullyQualifiedErrorId)" -like 'NoServiceFoundForGivenName,*') { return @() }
+        throw ("could not read '$Name' from the SCM ($($_.Exception.Message)), so whether a service " +
+            "by that name is registered is not known")
+    }
+}
+
+function Assert-ServiceAbsent([string]$Name, [switch]$Recheck) {
+    <#
+      Refuse to start on a host that already has a service under this name (BACKLOG #7216). The arm
+      deletes -DataDir, installs its own service and uninstalls it at the end, so beside a service
+      it did not install it would delete a data directory that service may use and then uninstall
+      that service. Called twice, both times before -DataDir is deleted and before the install: at
+      the start, and again right before the delete, which comes before the run makes its working
+      and config folders.
+
+      A service whose display name is $Name refuses too: SCM names and display names share one
+      namespace, so the install would fail after -DataDir was gone. It checks the NAME only: it
+      does not look for a registered service that keeps its data in -DataDir.
+
+      -Recheck is the second call. The first found no service, so one found now was registered
+      while this run was setting up, possibly by a concurrent run, and the remedy must not send the
+      operator to uninstall it, or to reuse a -DataDir that run may own. Even the first call may
+      find a concurrent run's service, so its remedy asks the operator to confirm whose it is.
+      A match by display name only is some other service: its remedy uninstalls nothing.
+    #>
+    $found = @(Get-RegisteredService $Name)
+    if ($found.Count -gt 0) {
+        $remedy = if ($found[0].Name -ne $Name) {
+            "The display name of the registered service '$($found[0].Name)' collides with " +
+            "-ServiceName '$Name': choose another -ServiceName."
+        } elseif ($Recheck) {
+            "It was registered while this run was setting up, possibly by another run on this host: " +
+            "pass a -ServiceName no registered service uses and a new -DataDir as well, or stop " +
+            "that other run first. Never reuse a -DataDir another run may own."
+        } else {
+            "It may belong to a concurrent run of this script on this host, so confirm whose it is " +
+            "before you remove anything. Only if an earlier run of this script left it, and no run " +
+            "is using it, remove it with uninstall-service.ps1 -ServiceName '$($found[0].Name)'; " +
+            "otherwise run on a disposable host, or pass a -ServiceName no registered service uses " +
+            "and a new -DataDir; never reuse a -DataDir another run may own."
+        }
+        throw ("a service named or displayed as '$Name' ($($found[0].Name)) is already registered on " +
+            "this host. measure-store-access.ps1 installs and uninstalls its own service and deletes " +
+            "-DataDir, so it will not run beside a registration it did not make. -DataDir was not " +
+            "deleted, and no service was installed or uninstalled. " + $remedy)
+    }
+}
+
 function Stop-ServiceProcessTree {
     # Bounded fallback for a service that will not stop: end the service process and every engine
     # process naming this store. Stop-Service is not used here because under Windows PowerShell 5.1
@@ -539,6 +601,28 @@ function Stop-TheService {
         }
         Start-Sleep -Milliseconds 500
     }
+}
+
+function Join-ProcessArguments {
+    <#
+      One command line from an argument list, quoted by the rules a Windows C runtime parses argv
+      with (CommandLineToArgvW), so each element reaches the child as exactly one argument. Hardening
+      (BACKLOG #6185): a plain "..." wrap would break on two inputs no current caller passes, since
+      each path here is a Join-Path child and none holds a quote, but a future one could. A trailing
+      backslash would escape the closing quote and merge the next argument in, and an embedded
+      quote would end the argument early. Backslashes count only in front of a quote, so only
+      those runs are doubled: the run before each embedded quote, which also gets one more to escape
+      it, and the trailing run, so it cannot escape the closing quote. install-service.ps1's
+      ConvertTo-NativeArgument is a close relative, not a substitute: it leaves the quoting to the
+      PowerShell host, and it anchors the trailing run with $, which this does not.
+    #>
+    param([string[]]$Arguments)
+    $parts = foreach ($a in $Arguments) {
+        if ($a -and $a -notmatch '[\s"]') { $a; continue }
+        # \z, not $: in .NET, $ also matches before a final newline, where no quote follows the run.
+        '"' + (($a -replace '(\\*)"', '$1$1\"') -replace '(\\+)\z', '$1$1') + '"'
+    }
+    return (@($parts) -join " ")
 }
 
 function Invoke-ChildProcess {
@@ -612,8 +696,8 @@ function Invoke-OperatorCli {
     param([string[]]$Arguments, [hashtable]$Secrets)
     foreach ($k in $Secrets.Keys) { Set-Item -Path "Env:$k" -Value $Secrets[$k] }
     try {
-        $quoted = @("`"$Probe`"") + ($Arguments | ForEach-Object { "`"$_`"" })
-        $c = Invoke-ChildProcess -FilePath $Python -Arguments ($quoted -join " ") -WorkingDirectory $RepoRoot
+        $c = Invoke-ChildProcess -FilePath $Python -Arguments (Join-ProcessArguments (@($Probe) + $Arguments)) `
+            -WorkingDirectory $RepoRoot
     } finally {
         foreach ($k in $Secrets.Keys) { Remove-Item -Path "Env:$k" -ErrorAction SilentlyContinue }
     }
@@ -733,6 +817,10 @@ $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.Wind
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw "measure-store-access.ps1 installs a service and must run elevated."
 }
+# Before anything is written; checked again right before -DataDir is deleted, further down.
+# Cleanup uninstalls only what this run installed.
+Assert-ServiceAbsent $ServiceName
+$ServiceInstalledByThisRun = $false
 if (-not $AppExe) { $AppExe = (Get-Command messagefoundry).Source }
 # $AppExe stays as passed for gen-key and the installer. protect-key gets the file Start-Process ran:
 # a bare name from PATH, never $PWD (measured on 5.1 and 7.6, as & does for gen-key), and a path
@@ -745,8 +833,12 @@ $TempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
 $Work = Join-Path $TempRoot "w0-store-access-$Order"
 $ConfigDir = Join-Path $TempRoot "w0-store-access-config"
 $Probe = Join-Path $Work "probe.py"
-
+# Checked again right before the delete, and only then is -DataDir deleted, so neither refusal
+# has deleted it. The delete comes before $Work and $ConfigDir are made, so nothing this run makes
+# can be inside what it deletes, whatever -DataDir is.
+Assert-ServiceAbsent $ServiceName -Recheck
 if (Test-Path -LiteralPath $DataDir) { Remove-Item -LiteralPath $DataDir -Recurse -Force }
+
 Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
@@ -810,8 +902,26 @@ def _screen(username, db):
     return 0
 
 
+# Every answer the probe reads is a short JSON document; a larger one is cut, never buffered whole.
+_MAX_BODY = 64 * 1024
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A 3xx comes back as its own status: following it would send the password or the bearer token
+    # on to wherever the Location header points.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _call(method, url, cafile, body=None, token=None):
     ctx = ssl.create_default_context(cafile=cafile)
+    # An empty ProxyHandler, so no system or environment proxy sees the loopback sign-in, its
+    # password or its session token.
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ctx),
+        _NoRedirect(),
+    )
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, method=method)
     if data is not None:
@@ -819,10 +929,13 @@ def _call(method, url, cafile, body=None, token=None):
     if token:
         req.add_header("Authorization", "Bearer " + token)
     try:
-        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
-            return resp.status, resp.read().decode("utf-8", "replace")
+        with opener.open(req, timeout=10) as resp:
+            return resp.status, resp.read(_MAX_BODY).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8", "replace")
+        try:
+            return exc.code, exc.read(_MAX_BODY).decode("utf-8", "replace")
+        finally:
+            exc.close()
 
 
 def _health(base, cafile, seconds):
@@ -918,6 +1031,8 @@ try {
     # service ran from the checkout.
     $installArgs = @{}
     if ($PSBoundParameters.ContainsKey('AppExe')) { $installArgs['AppExe'] = $AppExe }
+    # Set before the installer runs, so a registration it leaves behind on a failure is cleaned up.
+    $ServiceInstalledByThisRun = $true
     & (Join-Path $PSScriptRoot "install-service.ps1") -ServiceName $ServiceName @installArgs `
         -NssmDir $NssmDir -Config $ConfigDir -ServiceConfig $ServiceConfig -ProjectRoot $RepoRoot `
         -DataDir $DataDir -Port $Port -LogLevel INFO -Environment prod -LockConfigDir
@@ -937,8 +1052,8 @@ try {
     $StoreKeyFile = Join-Path $DataDir "store.key.dpapi"
     $env:MEFOR_STORE_ENCRYPTION_KEY = $StoreKey
     try {
-        $protect = (Invoke-ChildProcess -FilePath $AppExeFile `
-            -Arguments "protect-key --out `"$StoreKeyFile`" --grant-account `"$ServiceIdentity`"")
+        $protect = (Invoke-ChildProcess -FilePath $AppExeFile -Arguments (Join-ProcessArguments @(
+                    "protect-key", "--out", $StoreKeyFile, "--grant-account", $ServiceIdentity)))
     } finally {
         Remove-Item Env:MEFOR_STORE_ENCRYPTION_KEY -ErrorAction SilentlyContinue
     }
@@ -1152,11 +1267,30 @@ try {
     Show-LogTail
 } finally {
     try {
-        if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+        # Exact name only: the run never installs under a display name (BACKLOG #5402).
+        if ($ServiceInstalledByThisRun -and @(Get-RegisteredService $ServiceName | Where-Object { $_.Name -eq $ServiceName }).Count) {
             & (Join-Path $PSScriptRoot "uninstall-service.ps1") -ServiceName $ServiceName -DataDir $DataDir
         }
     } catch {
-        Write-Host "::warning title=ADR 0183 Wave 0 ($Order)::$(Format-Annotation "uninstall after the arm failed, so the next arm may find this registration: $($_.Exception.Message)")"
+        Write-Host "uninstall of '$ServiceName' failed: $($_.Exception.Message)"
+    }
+    # A red, not a warning: the next arm refuses to run beside a leftover registration
+    # (Assert-ServiceAbsent), so it is named on the step that left it, from a read of the SCM.
+    # A service only marked for deletion goes once its last handle closes, so the read is retried for
+    # up to 30 s before it counts as left behind.
+    if ($ServiceInstalledByThisRun) {
+        $deadline = (Get-Date).AddSeconds(30)
+        while ($true) {
+            try { $left = @(Get-RegisteredService $ServiceName | Where-Object { $_.Name -eq $ServiceName }).Count }
+            catch { $left = -1 }
+            if ($left -eq 0 -or (Get-Date) -ge $deadline) { break }
+            Start-Sleep -Seconds 1
+        }
+        if ($left -ne 0) {
+            Add-Failure ("'$ServiceName' may still be registered after this arm's cleanup (SCM read: " +
+                "$(if ($left -lt 0) { 'failed' } else { 'present' })), so the next arm on this host " +
+                "will refuse to start. Remove it with uninstall-service.ps1 -ServiceName '$ServiceName'.")
+        }
     }
     Remove-Item -LiteralPath $Probe -Force -ErrorAction SilentlyContinue
 }
