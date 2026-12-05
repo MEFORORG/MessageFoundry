@@ -58,7 +58,6 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-import yaml
 
 from tests._workflow_contexts import jobs_of
 
@@ -705,7 +704,7 @@ _ABSENT_FROM_BUNDLE = (
     re.compile("expandTop"),  # brace-expansion
     re.compile("picomatch", re.IGNORECASE),  # picomatch
     re.compile("micromatch", re.IGNORECASE),  # micromatch
-    re.compile("parseNonShell"),  # cross-spawn, the code GHSA-w3gc-668g-rf8f describes
+    re.compile("parseNonShell"),  # cross-spawn, where 6.0.5 and 7.0.3 send a command to cmd.exe
     re.compile("detectShebang"),  # cross-spawn
     re.compile("isCmdShimRegExp"),  # cross-spawn
     re.compile("needsDoubleEscapeMetaChars"),  # cross-spawn
@@ -868,17 +867,24 @@ def test_the_scheduled_job_runs_the_live_audit() -> None:
 _CLA_ACTION = "cla-assistant-lite"
 
 
-def _is_plain_ubuntu_label(runs_on: object) -> bool:
-    """Whether a job's ``runs-on`` is one literal ``ubuntu-`` label, with no expression in it."""
-    return isinstance(runs_on, str) and runs_on.startswith("ubuntu-") and "${{" not in runs_on
+#: GitHub-hosted Ubuntu runner labels. A self-hosted runner's label is not bound to an OS, so a
+#: custom ``ubuntu-something`` label does not count.
+_HOSTED_UBUNTU = re.compile(r"ubuntu-(?:latest|\d{2}\.\d{2})(?:-arm)?")
+
+
+def _is_hosted_ubuntu_label(runs_on: object) -> bool:
+    """Whether a job's ``runs-on`` is one literal GitHub-hosted Ubuntu label."""
+    return isinstance(runs_on, str) and _HOSTED_UBUNTU.fullmatch(runs_on) is not None
 
 
 @pytest.mark.parametrize(
-    ("runs_on", "plain"),
+    ("runs_on", "hosted"),
     [
         ("ubuntu-latest", True),
         ("ubuntu-24.04", True),
+        ("ubuntu-24.04-arm", True),
         ("windows-latest", False),
+        ("ubuntu-mefor-box", False),
         ("${{ matrix.os }}", False),
         ("ubuntu-${{ matrix.version }}", False),
         (["ubuntu-latest"], False),
@@ -887,23 +893,31 @@ def _is_plain_ubuntu_label(runs_on: object) -> bool:
     ],
 )
 def test_the_runner_check_refuses_what_it_cannot_read_as_ubuntu(
-    runs_on: object, plain: bool
+    runs_on: object, hosted: bool
 ) -> None:
-    """The control for the test below: its runner check reds on a Windows runner and on any form
-    it cannot read as one literal ubuntu- label."""
-    assert _is_plain_ubuntu_label(runs_on) is plain
+    """The control for the test below: its runner check reds on a Windows runner, a custom label,
+    and any form it cannot read as one GitHub-hosted Ubuntu label."""
+    assert _is_hosted_ubuntu_label(runs_on) is hosted
 
 
-#: A local ``uses: ./path`` line, in a workflow or in a composite action's metadata.
-_LOCAL_USES = re.compile(r"""uses:\s*['"]?(\./[^'"\s#]+)""")
+def _yaml_of(path: Path) -> Any:
+    """One YAML file, parsed, so flow style, anchors and aliases read as GitHub reads them."""
+    return pytest.importorskip("yaml").safe_load(path.read_text(encoding="utf-8"))
+
+
+def _step_uses(steps: object) -> list[str]:
+    """The ``uses:`` value of each step in a parsed step list."""
+    if not isinstance(steps, list):
+        return []
+    return [str(step.get("uses", "")) for step in steps if isinstance(step, dict)]
 
 
 def _reaches_the_action(uses: str, root: Path, seen: frozenset[str] = frozenset()) -> bool:
     """Whether a ``uses:`` value is the vendored action, or a local action that reaches it.
 
-    A local action is followed through its ``action.yml``, at any path and any depth, so a
-    composite wrapping the action counts wherever it lives. Its metadata is read as text, so a
-    mention in a comment counts too: that false red only sends someone to redo the reading.
+    A local action is followed through its ``action.yml`` steps, at any path and any depth, so a
+    composite wrapping the action counts wherever it lives. A mention anywhere in its metadata
+    text counts too: that false red only sends someone to redo the reading.
     """
     if _CLA_ACTION in uses:
         return True
@@ -911,15 +925,14 @@ def _reaches_the_action(uses: str, root: Path, seen: frozenset[str] = frozenset(
         return False
     for meta in (root / uses[2:] / "action.yml", root / uses[2:] / "action.yaml"):
         if meta.is_file():
-            return _reaches_any(meta.read_text(encoding="utf-8"), root, seen | {uses})
+            if _CLA_ACTION in meta.read_text(encoding="utf-8"):
+                return True
+            runs = (_yaml_of(meta) or {}).get("runs") or {}
+            return any(
+                _reaches_the_action(nested, root, seen | {uses})
+                for nested in _step_uses(runs.get("steps"))
+            )
     return False
-
-
-def _reaches_any(text: str, root: Path, seen: frozenset[str] = frozenset()) -> bool:
-    """Whether a workflow's or an action's text names the action or a local action reaching it."""
-    return _CLA_ACTION in text or any(
-        _reaches_the_action(uses, root, seen) for uses in _LOCAL_USES.findall(text)
-    )
 
 
 def _jobs_running_the_action(root: Path) -> dict[tuple[str, str], object]:
@@ -928,14 +941,10 @@ def _jobs_running_the_action(root: Path) -> dict[tuple[str, str], object]:
     workflows = root / ".github" / "workflows"
     users: dict[tuple[str, str], object] = {}
     for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
-        text = path.read_text(encoding="utf-8")
-        # Only a file whose text reaches the action can hold a job that does, so only those parse.
-        if not _reaches_any(text, root):
-            continue
-        jobs = (yaml.safe_load(text) or {}).get("jobs") or {}
+        jobs = (_yaml_of(path) or {}).get("jobs") or {}
         for key, job in jobs.items():
-            steps = (job or {}).get("steps") or []
-            if any(_reaches_the_action(str(step.get("uses", "")), root) for step in steps):
+            steps = (job or {}).get("steps")
+            if any(_reaches_the_action(uses, root) for uses in _step_uses(steps)):
                 users[path.name, key] = job.get("runs-on")
     return users
 
@@ -947,8 +956,10 @@ def _plant(root: Path, relative: str, text: str) -> None:
 
 
 def test_the_action_finder_sees_a_second_user_and_a_wrapping_composite(tmp_path: Path) -> None:
-    """The control for the test below: its finder reds on a direct second user, and on a job that
-    reaches the action only through a composite outside .github/actions, two levels down."""
+    """The control for the test below, both ways. Its finder names a direct second user, a job that
+    reaches the action only through a composite outside .github/actions two levels down, and steps
+    written in flow style or through an alias. It does not name a job with no step, one using a
+    composite that does not reach the action, or one using two composites that call each other."""
     _plant(
         tmp_path,
         ".github/workflows/a.yml",
@@ -959,7 +970,13 @@ def test_the_action_finder_sees_a_second_user_and_a_wrapping_composite(tmp_path:
     _plant(
         tmp_path,
         ".github/workflows/b.yaml",
-        "jobs:\n  wrapped:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/outer\n",
+        "x-step: &wrap ./tools/outer\n"
+        "jobs:\n"
+        "  wrapped:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/outer\n"
+        "  flow:\n    runs-on: windows-latest\n    steps: [{uses: ./tools/outer}]\n"
+        "  aliased:\n    runs-on: windows-latest\n    steps:\n      - uses: *wrap\n"
+        "  unrelated:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/other\n"
+        "  cycle:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/ping\n",
     )
     _plant(tmp_path, "tools/outer/action.yml", "runs:\n  steps:\n    - uses: ./tools/inner\n")
     _plant(
@@ -967,10 +984,15 @@ def test_the_action_finder_sees_a_second_user_and_a_wrapping_composite(tmp_path:
         "tools/inner/action.yaml",
         "runs:\n  steps:\n    - uses: './.github/actions/cla-assistant-lite'\n",
     )
+    _plant(tmp_path, "tools/other/action.yml", "runs:\n  steps:\n    - run: echo\n")
+    _plant(tmp_path, "tools/ping/action.yml", "runs:\n  steps:\n    - uses: ./tools/pong\n")
+    _plant(tmp_path, "tools/pong/action.yml", "runs:\n  steps:\n    - uses: ./tools/ping\n")
 
     assert _jobs_running_the_action(tmp_path) == {
         ("a.yml", "direct"): "windows-latest",
         ("b.yaml", "wrapped"): "windows-latest",
+        ("b.yaml", "flow"): "windows-latest",
+        ("b.yaml", "aliased"): "windows-latest",
     }
 
 
@@ -980,16 +1002,16 @@ def test_the_vendored_action_runs_only_on_an_ubuntu_runner() -> None:
     GHSA-w3gc-668g-rf8f and GHSA-ghv9-86vm-4v8m need Windows. The GHSA-w3gc-668g-rf8f comment in
     the baseline records that cla.yml is the only workflow using the action, and both record that
     its job runs on ubuntu-latest. A second workflow job reaching the action, directly or through a
-    local composite action anywhere in the tree, or a runner that is not one literal ``ubuntu-``
-    label, such as Windows, an expression or a list, reds here. The fix is redoing that reading,
-    not widening this test. It does not see the bundle run any other way, such as under Node in a
-    test; the comments' absent-from-the-bundle reading is what covers that.
+    local composite action anywhere in the tree, or a runner that is not one GitHub-hosted Ubuntu
+    label, such as Windows, a custom label, an expression or a list, reds here. The fix is redoing
+    that reading, not widening this test. It does not see the bundle run any other way, such as
+    under Node in a test; the comments' absent-from-the-bundle reading is what covers that.
     """
     users = _jobs_running_the_action(REPO_ROOT)
 
     assert set(users) == {("cla.yml", "cla")}, f"the action's users changed: {sorted(users)}"
     runs_on = users["cla.yml", "cla"]
-    assert _is_plain_ubuntu_label(runs_on), f"cla.yml's cla job runs the action on {runs_on!r}"
+    assert _is_hosted_ubuntu_label(runs_on), f"cla.yml's cla job runs the action on {runs_on!r}"
 
 
 def test_the_runner_asks_for_every_dependency_kind(monkeypatch: pytest.MonkeyPatch) -> None:

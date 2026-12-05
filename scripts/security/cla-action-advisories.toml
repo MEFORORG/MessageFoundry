@@ -291,7 +291,7 @@ package = "cross-spawn"
 # the same absent-from-the-bundle test the 2026-11-05 paragraph describes.
 # AMENDED 2026-12-05 by Claude, a Builder subagent of a Manager seat, on BACKLOG #2492: the "NOT
 # re-run" list above was true when written. For the GHSA-w3gc-668g-rf8f triage below, the gate test
-# now re-runs parseNonShell as well, and pins the runner reading above to one literal ubuntu-
+# now re-runs parseNonShell as well, and pins the runner reading above to one GitHub-hosted Ubuntu
 # label, which ubuntu-latest is.
 
 [[advisory]]
@@ -300,8 +300,9 @@ package = "cross-spawn"
 
 # TRIAGED 2026-12-05 by Claude, a Builder subagent of a Manager seat, on BACKLOG #2492, by the
 # 2026-11-05 paragraph in the header: GHSA-w3gc-668g-rf8f (cross-spawn, Windows-only command
-# injection when the command is not a plain program name or path, which in 6.0.7 and 7.1.0, the
-# releases patched for GHSA-ghv9-86vm-4v8m, bypasses the batch-file escaping that fix added).
+# injection when the command is not a plain program name or path, or when a PATHEXT passed in
+# options.env makes cmd.exe find a batch file, which in 6.0.7 and 7.1.0, the releases patched for
+# GHSA-ghv9-86vm-4v8m, bypasses the batch-file escaping that fix added).
 # GitHub rates it high, CVSS 3.1 score 8.1. Its ranges are "< 6.0.8" and ">= 7.0.0, < 7.1.1",
 # patched in 6.0.8 and 7.1.1. Scheduled Security run 47535039446 (2026-12-05) reported it. This
 # comment does not cover GHSA-ghv9-86vm-4v8m or GHSA-3xgq-45jj-v275; the comments above their
@@ -354,20 +355,20 @@ package = "flatted"
 # 2026-11-05 paragraph in the header: GHSA-c6wh-w8c3-cv3g (glob, an absolute `ignore` pattern
 # silently dropped when the root or cwd path holds braces). GitHub rates it medium, CVSS 4.0 score
 # 6.3, npm moderate. Its range is "<= 14.0.5", patched in 14.0.6. Scheduled Security run
-# 47535039446 (2026-12-05) reported it. NOT DEV-ONLY; ABSENT FROM THE BUNDLE. The lockfile holds one glob, 7.1.6, marked neither `dev`, `peer`
-# nor `optional`. Five packages name it: @jest/reporters, jest-config, jest-runtime and
-# test-exclude, each marked `dev` and `peer`, and rimraf 2.6.3, unmarked, on the chain to
-# actions-toolkit, a root runtime dependency, that the minimatch GHSA-g3hv-75wg-m249 triage at the
-# end of this file traces; this comment does not cover GHSA-g3hv-75wg-m249. Probes, counted as the
-# 2026-11-05 paragraph says but in dist/index.js at engine commit 48997f76675, each 0, with the
-# count of matching lines at the upstream tag: setupIgnores (2) and childrenIgnored (2) in
-# common.js at v7.1.6; glob as a whole word, case-insensitive (50 across glob.js, sync.js and
+# 47535039446 (2026-12-05) reported it. NOT DEV-ONLY; ABSENT FROM THE BUNDLE. The lockfile holds
+# one glob, 7.1.6, marked neither `dev`, `peer` nor `optional`. Five packages name it:
+# @jest/reporters, jest-config, jest-runtime and test-exclude, each marked `dev` and `peer`, and
+# rimraf 2.6.3, unmarked, on the chain to actions-toolkit, a root runtime dependency, that the
+# minimatch GHSA-g3hv-75wg-m249 triage at the end of this file traces; this comment does not cover
+# GHSA-g3hv-75wg-m249. Probes, counted as the 2026-11-05 paragraph says but in dist/index.js at
+# engine commit 48997f76675, each 0, with the count of matching lines at the upstream tag:
+# setupIgnores (2) and childrenIgnored (2) in common.js at v7.1.6; glob as a whole word, case-insensitive (50 across glob.js, sync.js and
 # common.js at v7.1.6; the bundle's case-insensitive substring hits are all global, globalAgent
 # and freeGlobal); and the minimatch triage's glob, rimraf and actions-toolkit probes, GlobSync,
 # nodir, realpathCache, rimraf, maxBusyTries and Toolkit, each 0 again. The @actions/core control
 # returned 2. NOT EVIDENCE FOR 7.1.6, AND NOT OFFERED AS SUCH: absoluteChildren and slashRoot,
-# each 0 in the bundle, return 0 at v7.1.6. They are tripwires for a re-vendor carrying glob 9 or later
-# unminified: absoluteChildren is 4 lines in src/ignore.ts at both v9.0.0 and v14.0.5, and
+# each 0 in the bundle, return 0 at v7.1.6. They are tripwires for a re-vendor carrying glob 9 or
+# later unminified: absoluteChildren is 4 lines in src/ignore.ts at both v9.0.0 and v14.0.5, and
 # slashRoot 5 there at v14.0.5, 0 at v9.0.0. Re-run in the gate test: setupIgnores,
 # childrenIgnored, absoluteChildren and slashRoot, with GlobSync and Toolkit already there. The
 # advisory needs glob code to run. No fix applied: the bundle cannot be rebuilt here.
