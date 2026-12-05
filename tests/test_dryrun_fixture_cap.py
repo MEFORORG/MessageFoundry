@@ -16,6 +16,7 @@ import pytest
 
 from messagefoundry.parsing.peek import DEFAULT_MAX_MESSAGE_BYTES
 from messagefoundry.pipeline import dryrun
+from messagefoundry.redaction import safe_name
 
 _MSG = b"MSH|^~\\&|A|B|C|D|20260101000000||ADT^A01|1|P|2.5\r"
 
@@ -123,8 +124,36 @@ def test_an_over_cap_file_is_never_read_whole(
 
 def test_an_unreadable_fixture_is_a_value_error(tmp_path: Path) -> None:
     (tmp_path / "old.hl7").mkdir()  # a directory named like a fixture, matched by the *.hl7 glob
-    with pytest.raises(ValueError, match=r"cannot read fixture .*old\.hl7"):
+    with pytest.raises(ValueError, match=r"cannot read fixture \[name:[0-9a-f]+\.hl7\]"):
         dryrun.read_message_sets(tmp_path, [])
+
+
+@pytest.mark.parametrize("strerror", [True, False])
+def test_an_unreadable_fixture_names_a_label_not_its_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, strerror: bool
+) -> None:
+    """BACKLOG #3340, the OSError path scope: `check` writes this refusal into a CI log, and a
+    fixture's directory or name can be built from a patient value. A ``safe_name`` label stands in
+    for the path, so neither reaches the text, whether or not the error carries a ``strerror``."""
+    folder = tmp_path / "DOE_JANE"
+    folder.mkdir()
+    path = folder / "MRN123456789_ADT.hl7"
+    path.write_bytes(_MSG)
+    real_open = Path.open
+
+    def _open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == path:
+            if strerror:
+                raise PermissionError(13, "Permission denied", str(self))
+            raise OSError(f"cannot open {self}")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _open)
+    with pytest.raises(ValueError) as caught:
+        dryrun.read_messages([str(path)])
+    text = str(caught.value)
+    assert f"cannot read fixture {safe_name(path.name)}" in text
+    assert "MRN123456789" not in text and "DOE_JANE" not in text
 
 
 def _mkdir(path: Path) -> Path:

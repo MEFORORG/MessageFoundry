@@ -75,6 +75,7 @@ from messagefoundry.pipeline.ingress_guards import (
     strict_validation_due,
 )
 from messagefoundry.pipeline.sandbox import SandboxMode, SandboxSession, run_sandboxed
+from messagefoundry.redaction import safe_name
 from messagefoundry.store import MessageStatus
 from messagefoundry.store.metadata import encode_reference_value
 from messagefoundry.store.reference_keys import (
@@ -136,7 +137,8 @@ def read_fixture(
     Refuses on the size the file reports before reading, then reads at most one byte past what is
     left of the cap, so an oversized file, or one that grows while it is read, never lands in memory
     whole. An unreadable path (a directory named ``*.hl7``, a permission error) is a ``ValueError``
-    naming the file, so every caller reports it rather than raise a traceback. ``advice`` ends the
+    naming the file by its :func:`~messagefoundry.redaction.safe_name` label, so every caller reports
+    it rather than raise a traceback. ``advice`` ends the
     over-cap message; ``check`` passes its own for a fixture's ``.expect`` sidecar."""
     too_big = f"{path} is over the {cap}-byte dry-run file cap; {advice}"
     try:
@@ -148,7 +150,12 @@ def read_fixture(
             if len(data) > size:
                 data += fh.read(cap + 1 - len(data))
     except OSError as exc:
-        raise ValueError(f"cannot read fixture {path}: {exc.strerror or exc}") from exc
+        # A label for the path, and never the error's own text, which quotes it: `check` writes
+        # this into a CI log, and a fixture's folder or name can be built from a patient value
+        # (vault BACKLOG #3340).
+        raise ValueError(
+            f"cannot read fixture {safe_name(path.name)}: {exc.strerror or type(exc).__name__}"
+        ) from exc
     if len(data) > cap:
         raise ValueError(too_big)
     return data

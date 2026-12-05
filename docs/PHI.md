@@ -2356,7 +2356,10 @@ budget before a smaller one is read.
   message again, so an object whose `__repr__` changes or raises on a later call can still raise
   from the log call, or print what the first step did not see.
 - **A file path in an `OSError`.** The path prints whole. A caller that knows the name is
-  partner-chosen passes it to `safe_exc(exc, file_name=...)`.
+  partner-chosen passes it to `safe_exc(exc, file_name=...)`, which swaps the name for its
+  `safe_name()` label and keeps the directory. A caller that wants neither in its text prints the
+  label and the error's `strerror` alone, as the dry-run's unreadable-fixture refusal does
+  (`read_fixture`, BACKLOG #3340).
 
 The source scan in `tests/test_unicode_error_log_paths.py` reads every `except` arm that names a
 Unicode error type. It also reads an arm that catches `ValueError`, `Exception` or everything,
