@@ -49,6 +49,7 @@ from __future__ import annotations
 import http.client
 import importlib.util
 import json
+import os
 import re
 import shutil
 import threading
@@ -942,6 +943,11 @@ def _reaches_the_action(uses: str, root: Path, seen: frozenset[str] = frozenset(
     composite wrapping the action counts wherever it lives. A mention anywhere in its metadata
     text counts too: that false red only sends someone to redo the reading. Paths and names are
     compared case-folded, because a Windows runner resolves a local ``uses:`` path that way.
+
+    Two routes find the metadata, and a use counts if either finds it: the case-folded walk, and
+    the operating system's own lookup of ``root / uses[2:]``. The second keeps every form the host
+    resolves that the walk does not, such as a backslash separator, a ``..`` through a missing
+    component or a trailing dot on a Windows host.
     """
     folded = uses.casefold()
     if _CLA_ACTION in folded:
@@ -952,18 +958,23 @@ def _reaches_the_action(uses: str, root: Path, seen: frozenset[str] = frozenset(
     for part in uses[2:].split("/"):
         if part not in ("", "."):
             dirs = [hit for base in dirs for hit in _named(base, part)]
-    for directory in dirs:
-        for meta in [*_named(directory, "action.yml"), *_named(directory, "action.yaml")]:
-            if not meta.is_file():
-                continue
-            if _CLA_ACTION in meta.read_text(encoding="utf-8").casefold():
-                return True
-            runs = (_yaml_of(meta) or {}).get("runs") or {}
-            if any(
-                _reaches_the_action(nested, root, seen | {folded})
-                for nested in _step_uses(runs.get("steps"))
-            ):
-                return True
+    walked = [
+        meta
+        for directory in dirs
+        for meta in [*_named(directory, "action.yml"), *_named(directory, "action.yaml")]
+    ]
+    looked_up = [root / uses[2:] / "action.yml", root / uses[2:] / "action.yaml"]
+    for meta in [*walked, *looked_up]:
+        if not meta.is_file():
+            continue
+        if _CLA_ACTION in meta.read_text(encoding="utf-8").casefold():
+            return True
+        runs = (_yaml_of(meta) or {}).get("runs") or {}
+        if any(
+            _reaches_the_action(nested, root, seen | {folded})
+            for nested in _step_uses(runs.get("steps"))
+        ):
+            return True
     return False
 
 
@@ -1047,6 +1058,32 @@ def test_the_action_finder_sees_a_second_user_and_a_wrapping_composite(tmp_path:
         ("b.yaml", "mention"): "windows-latest",
         ("b.yaml", "dotdot"): "windows-latest",
     }
+
+
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="only a Windows host resolves a backslash separator, a '..' through a missing "
+    "component or a trailing dot to the directory, so only a Windows leg can exercise these rows",
+)
+@pytest.mark.parametrize("uses", ["./tools\\wrap", "./tools/nonexistent/../wrap", "./tools/wrap."])
+def test_the_action_finder_keeps_the_operating_system_lookup(tmp_path: Path, uses: str) -> None:
+    """The control for the finder's second route. Each form reaches the action only through the
+    operating system's own path lookup, which the case-folded walk does not do, so each row fails
+    if that route is removed. The Linux legs cannot exercise them: there the host does not resolve
+    these forms either, so the rows run only where ``os.name == "nt"``."""
+    _plant(
+        tmp_path,
+        ".github/workflows/w.yml",
+        f"jobs:\n  odd:\n    runs-on: windows-latest\n    steps:\n      - uses: '{uses}'\n",
+    )
+    _plant(tmp_path, "tools/wrap/action.yml", "runs:\n  steps:\n    - uses: ./tools/inner\n")
+    _plant(
+        tmp_path,
+        "tools/inner/action.yaml",
+        "runs:\n  steps:\n    - uses: './.github/actions/cla-assistant-lite'\n",
+    )
+
+    assert _jobs_running_the_action(tmp_path) == {("w.yml", "odd"): "windows-latest"}
 
 
 def test_the_vendored_action_runs_only_on_an_ubuntu_runner() -> None:
