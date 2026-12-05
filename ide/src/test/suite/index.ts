@@ -19,9 +19,13 @@ export async function findTestFiles(testsRoot: string): Promise<string[]> {
   return files.map((file) => path.resolve(testsRoot, file));
 }
 
-/** The suite's mocha. failZero: files that load but register no test fail the run too. */
+/**
+ * The suite's mocha. failZero: files that load but register no test fail the run too. forbidOnly:
+ * a `suite.only` or `test.only` left in a file fails the run, rather than skipping every other test
+ * and passing (BACKLOG #8269).
+ */
 export function newSuiteMocha(): Mocha {
-  return new Mocha({ ui: "tdd", color: true, timeout: 60_000, failZero: true });
+  return new Mocha({ ui: "tdd", color: true, timeout: 60_000, failZero: true, forbidOnly: true });
 }
 
 // The entry point VS Code's test host loads (extensionTestsPath). It boots mocha in the TDD interface

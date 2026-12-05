@@ -13,6 +13,10 @@ suite("test entry point: newSuiteMocha", () => {
   test("fails a run in which the loaded files register no test", () => {
     assert.strictEqual(newSuiteMocha().options.failZero, true);
   });
+
+  test("fails a run in which a file leaves an exclusive .only (BACKLOG #8269)", () => {
+    assert.strictEqual(newSuiteMocha().options.forbidOnly, true);
+  });
 });
 
 suite("test entry point: findTestFiles", () => {
