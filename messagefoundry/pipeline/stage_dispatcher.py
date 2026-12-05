@@ -81,8 +81,9 @@ _CLAIM_ERROR_BACKOFF_SECONDS = 1.0
 # BACKLOG #1844: what a claimer's claim run counts. Not "consecutive": a claim that returns on a lock
 # timeout (#1270) does not close the run, so the run can span claims that returned.
 _CLAIM_RUN_COUNT = IN_THIS_RUN
-# BACKLOG #1609: claimer/sweep respawn pacing. The FIRST respawn is immediate, matching the per_lane
-# worker supervisors (wiring_runner._on_worker_done). A replacement that dies again before it has run
+# BACKLOG #1609: claimer/sweep respawn pacing. The FIRST respawn is immediate; a per_lane worker's
+# replacement instead waits wiring_runner._WORKER_ERROR_BACKOFF_SECONDS before it claims (vault
+# BACKLOG #8252, wiring_runner._recover_then_run). A replacement that dies again before it has run
 # cleanly (iterated, then kept running) for _RESPAWN_STABLE_SECONDS waits base * 2**(streak - 1),
 # capped, so a fault that kills every replacement at once backs off instead of spinning. The window is
 # measured from the first healthy iteration, never from the spawn, so a capped wait cannot pass it.

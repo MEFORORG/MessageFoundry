@@ -626,8 +626,8 @@ async def test_a_respawn_on_a_node_that_no_longer_leads_does_not_re_pend(
 ) -> None:
     """The dead task claimed its row leading under epoch 7. The respawn's re-pend is a deferred
     write for a task that is gone, so it is sent only while this node still leads under that
-    lease; otherwise the row stays in flight for the leader's recovery and the replacement runs at
-    once. ``still-leads`` is the positive control. On the code before this check ``demoted`` and
+    lease; otherwise the row stays in flight for the leader's recovery and the replacement runs
+    after the backoff. ``still-leads`` is the positive control. On the code before this check ``demoted`` and
     ``gate-first`` re-pend: ``RependFence.moved`` reads False when ``current_epoch`` is ``None`` or
     unchanged, and the hold always sends its first write."""
     runner = RegistryRunner(

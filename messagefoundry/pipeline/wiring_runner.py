@@ -7761,6 +7761,9 @@ class RegistryRunner:
                 await self._teardown_unsafe(TeardownReason.SHUTDOWN)
             self._stop.clear()
             self._uncharged_deaths.clear()  # counted per start, as main retried such a row
+            # A record a refused respawn kept (_on_worker_done) names rows this start's reset
+            # recovers, and a task no spawn of this start replaces.
+            self._held_rows_by_task.clear()
             if self._dr_threshold is None:
                 # As in reload: with the profile off the threshold parks no outbound, and a
                 # marker left by a run under it would otherwise refuse doors until the next reload
@@ -8964,11 +8967,14 @@ class RegistryRunner:
         """A delivery worker should only finish on shutdown — its loop swallows + backs off on
         errors. If one somehow dies while the engine is running, log and respawn so the destination
         keeps draining rather than silently stalling (review H-1). The respawn first re-pends the
-        rows the dead task held (:meth:`_recover_then_run`); a task whose respawn is refused drops
-        its held-rows entry, and its rows stay in flight for the next start, which is logged with
-        their count (vault BACKLOG #8252 items 3 and 33). The death is
-        named by its exception's type alone, with no text and no traceback, which can carry the
-        message (section 9; vault BACKLOG #8208 item 24), as :meth:`_record_worker_death` logs it."""
+        rows the dead task held (:meth:`_recover_then_run`). A task whose respawn is refused keeps
+        its held-rows record while it stays the lane's registered worker, so the next spawn over it
+        (the lane coming back by a reload or an operator start) re-pends those rows before it
+        claims; that is logged with their count (vault BACKLOG #8252 items 3 and 33). Any other
+        end drops the record. The death is named by its exception's type alone, with no text and
+        no traceback, which can carry the message (section 9; vault BACKLOG #8208 item 24), as
+        :meth:`_record_worker_death` logs it."""
+        keep = False
         try:
             if self._stop.is_set() or not self._running or task.cancelled():
                 return  # expected shutdown / cancellation
@@ -8982,30 +8988,35 @@ class RegistryRunner:
                     _exc_type_name(exc),
                 )
                 self._spawn_worker(name)
-                # A spawn that went ahead took the record (_take_dead_rows); one still here means
-                # the respawn was refused (dispatcher hand-back, or another engine shard's lane).
+                # A spawn that went ahead took the record (_take_dead_rows) and replaced the task;
+                # one still registered means the respawn was refused, at least for a dispatcher
+                # hand-back, another engine shard's lane or a lane no longer worker-drained.
                 left = self._held_rows_by_task.get(task)
-                if left is not None and left.ids:
+                keep = self._workers.get(name) is task and left is not None
+                if left is not None and left.ids and keep:
                     log.warning(
                         "delivery worker %r: no respawn, so the %d held row(s) the dead worker "
-                        "claimed are left in flight for the next start's reset",
+                        "claimed (those still in flight) wait for the next spawn on this lane, or "
+                        "the next start's reset",
                         name,
                         len(left.ids),
                     )
         finally:
-            self._held_rows_by_task.pop(task, None)
+            if not keep:
+                self._held_rows_by_task.pop(task, None)
 
     def _refuses_live_worker(self, worker: str, name: str, task: asyncio.Task[None] | None) -> bool:
         """Whether a spawn for lane ``name`` must be refused because its registered ``worker``
         task is still alive (vault BACKLOG #8252 items 14 and 22). Every spawn door reaches the
         spawn through here, the done-callback and a reload door among them, so two doors that both
         read the lane's worker as dead across an await cannot put a second claimer on one lane,
-        the per-lane FIFO break (ADR 0073). The live worker keeps the lane, as it had it."""
+        the per-lane FIFO break (ADR 0059 for an inbound stage's serial writer, ADR 0073 for a
+        delivery lane). The live worker keeps the lane, as it had it."""
         if task is None or task.done():
             return False
         log.warning(
             "%s worker %r is still running; not spawning a second one over it (one claimer per "
-            "lane, ADR 0073)",
+            "lane, ADR 0059 / ADR 0073)",
             worker,
             name,
         )
@@ -9100,9 +9111,10 @@ class RegistryRunner:
         lane's own cap applies. A death no row is charged with (one outside the per-item bodies, or
         one whose count the store failed to write) is counted per worker and lane in this start,
         and at :data:`_WORKER_DEATH_LIMIT` the dead task's rows are no longer re-pended: they stay
-        in flight for the next start's reset, and the replacement runs after the backoff, as main
-        respawned the worker and left the rows in flight. So such a death is retried at most that
-        many times in a start, never on an endless backoff.
+        in flight for the next start's reset, and the replacement runs after the backoff (main
+        respawned the worker at once and left the rows in flight). So the dead task's rows are
+        re-pended at most that many times in a start; the respawn itself goes on at the backoff's
+        pace, as the paragraph above says.
 
         The write is a deferred one for a task that is gone, so it is gated as a retry is, not as
         a fault arm's first write: it is sent only while this node still leads under the lease the

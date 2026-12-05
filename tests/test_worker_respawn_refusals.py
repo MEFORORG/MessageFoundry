@@ -9,9 +9,9 @@
   not only after a landed re-pend (items 10 and 27): a worker that dies holding nothing, one whose
   uncharged deaths reached the cap and one on a node that no longer leads all ran the replacement
   at once, so a recurring death spun with no pause.
-* A respawn the spawn refuses (another shard owns the lane, or the lane went back to the
-  dispatcher) leaves the dead worker's rows in flight for the next start; that is logged with the
-  count rather than dropped silently (items 3 and 33)."""
+* A respawn the spawn refuses (at least: another shard owns the lane, or the lane went back to
+  the dispatcher) keeps the dead worker's record for the next spawn on the lane to re-pend, and is
+  logged with the count, rather than dropped silently (items 3 and 33)."""
 
 from __future__ import annotations
 
@@ -66,6 +66,11 @@ async def test_a_spawn_over_a_live_delivery_worker_is_refused(
         runner._spawn_worker("OB")
         assert runner._workers["OB"] is live
         assert len(asyncio.all_tasks()) == before  # no second worker task started
+        # Control: once that worker is finished, the same spawn does replace it.
+        live.cancel()
+        await asyncio.gather(live, return_exceptions=True)
+        runner._spawn_worker("OB")
+        assert runner._workers["OB"] is not live and not runner._workers["OB"].done()
     finally:
         await runner.stop()
 
@@ -86,6 +91,11 @@ async def test_a_spawn_over_a_live_inbound_worker_is_refused(
         runner._spawn_inbound_worker(kind, "IB")
         assert workers["IB"] is live
         assert len(asyncio.all_tasks()) == before
+        # Control: once that worker is finished, the same spawn does replace it.
+        live.cancel()
+        await asyncio.gather(live, return_exceptions=True)
+        runner._spawn_inbound_worker(kind, "IB")
+        assert workers["IB"] is not live and not workers["IB"].done()
     finally:
         await runner.stop()
 
@@ -149,19 +159,29 @@ async def test_the_replacement_backs_off_after_every_death(
     await runner._recover_then_run("router", "IB", dead, work)
     backoff = ("sleep", wiring_runner._WORKER_ERROR_BACKOFF_SECONDS)
     assert events == (["work"] if case == "no-death" else [backoff, "work"])
+    if case in ("uncharged-cap", "not-leading", "re-pended"):
+        # Each case took its own branch: only the re-pend moves the row.
+        cur = await store._db.execute("SELECT status FROM queue WHERE stage=?", ("ingress",))
+        rows = [str(r["status"]) for r in await cur.fetchall()]
+        assert rows == (["pending"] if case == "re-pended" else ["inflight"])
 
 
-async def test_a_refused_respawn_logs_the_rows_it_leaves_in_flight(
+@pytest.mark.parametrize("refused", [True, False], ids=["refused", "control-respawned"])
+async def test_a_refused_respawn_keeps_the_rows_for_the_next_spawn(
     tmp_path: Path,
     store: MessageStore,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    refused: bool,
 ) -> None:
     """The delivery worker dies holding two rows, and the respawn is refused because another
-    engine shard now owns the lane. Its rows stay in flight for the next start, and that is
-    logged with their count. Before this the supervisor dropped the record without a word."""
+    engine shard now owns the lane. That is logged with their count, and the dead worker's record
+    is kept while it stays the lane's registered worker, so the next spawn over it (the lane
+    coming back by a reload or an operator start) re-pends those rows before it claims, rather
+    than claiming past them. Before this the record was dropped, so the next spawn claimed past
+    them. In the control the respawn goes ahead, takes the record and logs nothing."""
     runner = _runner(store, _registry(tmp_path))
-    monkeypatch.setattr(runner, "_owns_destination", lambda name: False)
+    monkeypatch.setattr(runner, "_owns_destination", lambda name: not refused)
     monkeypatch.setattr(runner, "_running", True)
 
     async def hold_then_die() -> None:
@@ -173,8 +193,17 @@ async def test_a_refused_respawn_logs_the_rows_it_leaves_in_flight(
     runner._workers["OB"] = task
     with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
         runner._on_worker_done("OB", task)
+    left = [r for r in caplog.records if "no respawn" in r.getMessage()]
+    if not refused:
+        replacement = runner._workers["OB"]
+        assert replacement is not task  # respawned over the dead worker
+        replacement.cancel()
+        await asyncio.gather(replacement, return_exceptions=True)
+        assert task not in runner._held_rows_by_task
+        assert left == []
+        return
     assert runner._workers["OB"] is task  # nothing spawned
-    assert task not in runner._held_rows_by_task
-    left = [r for r in caplog.records if "left in flight" in r.getMessage()]
     assert len(left) == 1
     assert "2 held row(s)" in left[0].getMessage()
+    taken = runner._take_dead_rows(task)  # what the next spawn over it takes
+    assert taken is not None and taken.ids == ["row-1", "row-2"]
