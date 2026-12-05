@@ -55,7 +55,7 @@ from enum import Enum
 from pathlib import Path, PurePath
 from typing import Any
 
-from messagefoundry.redaction import codec_safe_str
+from messagefoundry.redaction import codec_safe_str, key_shape
 
 __all__ = [
     "CODESETS_DIR_NAME",
@@ -133,13 +133,9 @@ def miss_text(name: str, key: object, *, kind: str = "code set") -> str:
     length, never the key (BACKLOG #5320). The key is usually a message field, so it may carry PHI.
     A raised error's text goes at least to the store's error columns and message events, which are
     ciphered at rest only when a store key is set, and to the log and the alert sinks, which are
-    outside the secured store (CLAUDE.md section 9). A short code is not hidden by a digest, which a
-    lookup over the possible values reverses, so no digest is given."""
-    if isinstance(key, str):
-        shape = f"{len(key)} character" if len(key) == 1 else f"{len(key)} characters"
-    else:
-        shape = f"type {type(key).__name__}"
-    return f"a key of {shape} is not in {kind} {name!r}"
+    outside the secured store (CLAUDE.md section 9). The key is described by
+    :func:`~messagefoundry.redaction.key_shape`, which ``safe_exc`` shares (BACKLOG #8269)."""
+    return f"{key_shape(key)} is not in {kind} {name!r}"
 
 
 # --- #162: declared unmapped-value policy -------------------------------------

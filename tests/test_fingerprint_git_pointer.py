@@ -25,6 +25,7 @@ _REFUSED = [
     r"\\host\share\repo\.git\worktrees\wt",
     r"\\.\pipe\mefor",
     r"\\?\C:\repo\.git",
+    r"\??\C:\repo\.git",
 ]
 
 

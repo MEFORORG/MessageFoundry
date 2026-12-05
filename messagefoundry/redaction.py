@@ -101,6 +101,7 @@ from typing import Any, Final, NamedTuple, TypeGuard
 __all__ = [
     "UNDER_A_DRIVER_ERROR",
     "RepeatedKeyError",
+    "key_shape",
     "args_hold_a_message",
     "clamp_untrusted",
     "codec_safe_line",
@@ -3262,9 +3263,17 @@ def _bare_key_shape(exc: BaseException) -> str | None:
     if type(exc) is not KeyError or len(exc.args) != 1:
         return None
     key = exc.args[0]
+    if isinstance(key, str) and any(ch.isspace() for ch in key):
+        return None
+    return key_shape(key)
+
+
+def key_shape(key: object) -> str:
+    """A key described without its text: ``a key of N characters`` for a string, else ``a key of
+    type T``. A short code is not hidden by a digest, which a lookup over the possible values
+    reverses, so none is given. Shared by :func:`safe_exc` and the code set and reference set miss
+    text (BACKLOG #5320, #8269)."""
     if isinstance(key, str):
-        if any(ch.isspace() for ch in key):
-            return None
         return f"a key of {len(key)} character{'' if len(key) == 1 else 's'}"
     return f"a key of type {type(key).__name__}"
 

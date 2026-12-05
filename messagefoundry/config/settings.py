@@ -5134,9 +5134,10 @@ def is_valid_environment_name(name: object) -> bool:
     """Whether ``name`` may name an environment: non-empty, of :data:`_ENV_NAME_ALLOWED` only, and
     not a name whose ``<name>.toml`` Windows reserves, such as ``nul``, ``con`` or ``com1``
     (:func:`ntpath.isreserved`), on every platform, so a config means the same file everywhere
-    (BACKLOG #8269). The one predicate the settings load and the environment file read share;
+    (BACKLOG #8269). The settings load applies it, and the environment file read,
+    ``config.environments.values_file_path``, refuses the same names with its own two messages.
     ``messagefoundry.service.is_safe_environment``, which stays stdlib-only for the tray, applies
-    the same two tests, and a test holds the three equal."""
+    the same two tests, and a test holds the predicates equal."""
     return (
         isinstance(name, str)
         and bool(name)

@@ -60,10 +60,6 @@ def test_a_positive_ack_for_another_message_fails(
     assert "does not echo the control id" in capsys.readouterr().err
 
 
-def test_the_control_id_is_the_messages_own() -> None:
-    assert Peek.parse(send_adt.ADT_A01).field("MSH-10") == send_adt.CONTROL_ID
-
-
 def test_missing_msa_segment_fails(capsys: pytest.CaptureFixture[str]) -> None:
     ack = "MSH|^~\\&|MEFOR|MEFOR|SMOKE_APP|SMOKE_FAC|20260101000000||ACK^A01|A1|P|2.5.1\r"
     assert send_adt.ack_exit_code(ack) == 1

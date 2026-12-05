@@ -421,13 +421,16 @@ def _local_pointer(text: str) -> bool:
     """Whether a ``.git`` file's ``gitdir:`` value or a ``commondir`` value names a path this reader
     may open (BACKLOG #8269). The value is joined onto the checkout, and an absolute one replaces
     it, so a file in an ancestor folder could point the engine's account anywhere. Refused,
-    lexically and before any path is resolved or opened: a value with two leading separators, which
-    on Windows is a UNC share the account would authenticate to (``\\\\host\\share``) or a device
-    namespace (``\\\\.\\pipe\\x``, ``\\\\?\\``), and on Windows a value with a part Windows reserves
-    (a device such as ``CON`` or ``NUL``; :func:`ntpath.isreserved`). A git worktree on a UNC share
-    is refused with them, and its ``git_head`` is left out. An absolute local path, as git writes
-    for a linked worktree, and a relative one are read as before."""
-    if text.replace("\\", "/").startswith("//"):
+    lexically and before any path is resolved or opened: a value that starts with two separators or
+    a device prefix, which on Windows is a UNC share the account would authenticate to
+    (``\\\\host\\share``) or a device namespace (``\\\\.\\pipe\\x``, ``\\\\?\\``, ``\\??\\``), and on
+    Windows a value with a part Windows reserves (a device such as ``CON`` or ``NUL``;
+    :func:`ntpath.isreserved`). A git worktree on a UNC share is refused with them, and its
+    ``git_head`` is left out. An absolute local path, as git writes for a linked worktree, and a
+    relative one are read as before. The first test is ``transports.db_endpoint.is_remote_spelling``'s
+    rule, restated because importing ``transports`` here would load every connector."""
+    text = text.strip()
+    if len(text) >= 2 and text[0] in "\\/" and text[1] in "\\/?":
         return False
     return not (os.name == "nt" and ntpath.isreserved(text))
 

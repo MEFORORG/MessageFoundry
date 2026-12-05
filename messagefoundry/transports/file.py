@@ -615,6 +615,12 @@ class FileDestination(DestinationConnector):
             return await self._cred_ctx.run(fn, *args, **kwargs)
         return await asyncio.to_thread(fn, *args, **kwargs)
 
+    def _credential_refused(self, exc: OSError) -> bool:
+        """Whether ``exc`` is this connection's alternate credential refused (BACKLOG #8269), which
+        :meth:`send` raises as a credential fault and :meth:`_write` passes up to it. With no
+        alternate credential the identity is the service account's own, so never."""
+        return self._cred_ctx is not None and wincred.is_logon_refusal(exc)
+
     async def send(
         self, payload: str, *, metadata: Mapping[str, str] | None = None
     ) -> None:  # metadata (#68): unused — no per-message header knob here
@@ -624,7 +630,7 @@ class FileDestination(DestinationConnector):
         except OSError as exc:
             # Raised before a name was rendered, but reduced the way _write's arm is (BACKLOG #5302).
             reason = _write_failure_reason(exc)
-            credential_refused = self._cred_ctx is not None and wincred.is_logon_refusal(exc)
+            credential_refused = self._credential_refused(exc)
         except wincred.CredentialError:
             # The credential context was closed under this send by a stop or reload (BACKLOG
             # #8269). Not an OSError, so it would otherwise escape as an internal error; the
@@ -764,7 +770,7 @@ class FileDestination(DestinationConnector):
         try:
             self._write_as(name, target, payload)
         except OSError as exc:
-            if self._cred_ctx is not None and wincred.is_logon_refusal(exc):
+            if self._credential_refused(exc):
                 # A refused credential, which send turns into a credential fault (BACKLOG #8269);
                 # send's arm reduces the text the same way this one does.
                 raise
