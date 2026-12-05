@@ -142,3 +142,142 @@ def test_a_declined_handler_still_names_the_action() -> None:
     finally:
         client.close()
     assert raised.value.action == "purge"
+
+
+# --- BACKLOG #8525: the stash lives for the handler that answers its refusal ----------------------
+
+
+def _granting(bodies: list[dict[str, object]], *, wrong: str = "") -> EngineClient:
+    """A fake engine: ``/me/reauth`` records its body and mints a single-use grant for its purpose
+    (refusing the password ``wrong`` with a 403), and any other path names its last segment as the
+    action it gates, served only on a grant for it."""
+    granted: list[str] = []
+
+    def _answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/me/reauth":
+            body = json.loads(request.content)
+            bodies.append(body)
+            if body["password"] == wrong:
+                return httpx.Response(
+                    403, json={"detail": "re-verification failed"}, request=request
+                )
+            if "purpose" in body:
+                granted.append(str(body["purpose"]))
+            return httpx.Response(200, json={"token": f"rotated{len(bodies)}"}, request=request)
+        action = request.url.path.rsplit("/", 1)[-1]
+        if action in granted:
+            granted.remove(action)
+            return httpx.Response(200, json={}, request=request)
+        headers = {"X-Step-Up-Required": "1", "X-Step-Up-Action": action}
+        return httpx.Response(403, json={"detail": "refused"}, headers=headers, request=request)
+
+    return _client_answering(_answer)
+
+
+def test_a_declined_nested_refusal_leaves_the_outer_refusals_action() -> None:
+    """RED when: a step-up refusal met while the handler's prompt is open overwrites the one-slot
+    stash, and its decline empties it, so the outer re-proof posts no purpose, mints no grant for
+    the outer action, and the outer retry is refused again."""
+    bodies: list[dict[str, object]] = []
+    client = _granting(bodies)
+    nested: list[str | None] = []
+    depth = [0]
+
+    def prompt() -> bool:
+        if depth[0]:
+            return False  # one prompt at a time, as the harness monitor's _step_up declines
+        depth[0] += 1
+        try:
+            # The operator's act inside the prompt's event loop meets its own step-up refusal.
+            with pytest.raises(StepUpRequired) as inner:
+                client._request("GET", "/gate/message_export")
+            nested.append(inner.value.action)
+        finally:
+            depth[0] -= 1
+        client.reauth("pw")
+        return True
+
+    client.set_step_up_handler(prompt)
+    try:
+        client._request("POST", "/gate/purge")  # served on the retry: no raise
+        client.reauth("later")  # a re-proof made afterwards, for something else
+    finally:
+        client.set_step_up_handler(None)
+        client.close()
+    assert nested == ["message_export"]
+    assert bodies == [{"password": "pw", "purpose": "purge"}, {"password": "later"}]
+
+
+def test_a_second_attempt_after_a_mistyped_password_is_bound_to_the_action() -> None:
+    """RED when: reauth() empties the stash before its POST, so a handler that asks again after
+    the engine refused a mistyped password posts its second attempt with no purpose."""
+    bodies: list[dict[str, object]] = []
+    client = _granting(bodies, wrong="typo")
+
+    def prompt() -> bool:
+        with pytest.raises(ApiError) as refused:
+            client.reauth("typo")
+        assert refused.value.status == 403
+        client.reauth("pw")
+        return True
+
+    client.set_step_up_handler(prompt)
+    try:
+        client._request("POST", "/gate/purge")
+    finally:
+        client.set_step_up_handler(None)
+        client.close()
+    assert bodies == [
+        {"password": "typo", "purpose": "purge"},
+        {"password": "pw", "purpose": "purge"},
+    ]
+
+
+def test_a_re_proof_with_no_reply_spends_the_stash() -> None:
+    """The engine may have minted the grant before the reply was lost, so a second re-proof in
+    the same handler is not bound to the action again: one refusal binds one grant at most."""
+    bodies: list[dict[str, object]] = []
+    client = _granting(bodies)
+    real_send: Callable[..., httpx.Response] = client._http.send
+    lost = [True]
+
+    def _send(request: httpx.Request, *args: object, **kwargs: object) -> httpx.Response:
+        if request.url.path == "/me/reauth" and lost[0]:
+            lost[0] = False
+            bodies.append(json.loads(request.content))
+            raise httpx.ReadTimeout("the reply was lost", request=request)
+        return real_send(request, *args, **kwargs)
+
+    client._http.send = _send  # type: ignore[method-assign]
+
+    def prompt() -> bool:
+        with pytest.raises(ApiError) as unanswered:
+            client.reauth("pw")
+        assert unanswered.value.status is None
+        client.reauth("pw")
+        return True
+
+    client.set_step_up_handler(prompt)
+    try:
+        with pytest.raises(StepUpRequired):  # the second re-proof minted no purge grant
+            client._request("POST", "/gate/purge")
+    finally:
+        client.set_step_up_handler(None)
+        client.close()
+    assert bodies == [{"password": "pw", "purpose": "purge"}, {"password": "pw"}]
+
+
+def test_the_token_generation_moves_on_a_re_proof_and_reaches_every_clone() -> None:
+    """RED when: no counter is kept on the shared token cell, so a panel reading through a polling
+    clone cannot see a re-proof made through the primary (BACKLOG #8525 item 9)."""
+    client = _granting([])
+    poll = client.for_polling()
+    try:
+        before = poll.token_generation
+        client.reauth("pw")
+        assert poll.token_generation == client.token_generation == before + 1
+        client.reauth("pw")
+        assert poll.token_generation == before + 2
+    finally:
+        poll.close()
+        client.close()

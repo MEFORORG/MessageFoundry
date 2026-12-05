@@ -800,13 +800,22 @@ class _TokenCell:
     (:meth:`EngineClient.set_token`). :meth:`EngineClient.login` names the token it replaces to the
     engine as superseded only when it is True, because a token from outside may be in use by
     another process.
+
+    ``generation`` moves on with every write through :meth:`EngineClient._hold_issued` or the
+    ``_token`` setter: a sign-in, a rotation (a re-proof, an MFA verify, a passkey ceremony), an
+    adopted token, a sign-out. A reader records it before a request and compares after, so a
+    refusal of a request that went out under an earlier token is known to be that token's, whoever
+    replaced it: the clone's own caller, or the primary's step-up handler (BACKLOG #8525). It is a
+    plain int read without a lock, which is enough for that comparison: the primary is the only
+    writer, and a reader racing a write sees either side of it.
     """
 
-    __slots__ = ("issued_here", "value")
+    __slots__ = ("generation", "issued_here", "value")
 
     def __init__(self, value: str | None = None) -> None:
         self.value = value
         self.issued_here = False
+        self.generation = 0
 
 
 class EngineClient:
@@ -903,9 +912,12 @@ class EngineClient:
         #: Invoked when the engine demands step-up re-verification (403 + X-Step-Up-Required); the GUI
         #: prompts, calls reauth(), and returns True iff re-verified — then the request is retried.
         self._step_up_handler: Callable[[], bool] | None = None
-        #: The action a per-action step-up 403 named in ``X-Step-Up-Action`` (ADR 0077), stashed just
-        #: before the handler runs. None for a plain session-window step-up (no header) — then
-        #: :meth:`reauth` posts no ``purpose`` unless its caller passes one.
+        #: The action the step-up refusal being answered named in ``X-Step-Up-Action`` (ADR 0077),
+        #: set by :meth:`_request` only while it runs the step-up handler, and put back to what it
+        #: held before once the handler returns. :meth:`reauth` with ``purpose`` None posts it, which
+        #: is how the handler binds its re-proof to the refusal without being told the action. None
+        #: outside a handler, and for a refusal that named no action: no header, an empty one, or
+        #: an at-rest gate that is not per-action.
         self._pending_step_up_action: str | None = None
         #: Invoked when the engine demands a second factor (403 + X-MFA-Required, WP-14); the GUI
         #: prompts for a TOTP / recovery code, calls verify_mfa(), and returns True iff verified.
@@ -927,11 +939,22 @@ class EngineClient:
     def _token(self, token: str | None) -> None:
         self._token_cell.issued_here = False
         self._token_cell.value = token
+        self._token_cell.generation += 1
 
     def _hold_issued(self, token: str) -> None:
         """Hold ``token`` as one the engine issued to this client, by a sign-in or a rotation."""
         self._token_cell.value = token
         self._token_cell.issued_here = True
+        self._token_cell.generation += 1
+
+    @property
+    def token_generation(self) -> int:
+        """How many times the held token has been replaced, counted in the cell this client shares
+        with its :meth:`for_polling` clones (see :class:`_TokenCell`). A caller that records it
+        when it sends a request can tell, when that request is refused for its session, whether a
+        sign-in or a re-proof has replaced the token since, made through any client sharing the
+        cell, and send it again rather than ask for a password just typed."""
+        return self._token_cell.generation
 
     def __enter__(self) -> EngineClient:
         return self
@@ -1317,17 +1340,19 @@ class EngineClient:
             and response.headers.get("X-Step-Up-Required")
             and self._step_up_handler is not None
         ):
-            # Stash the action BEFORE the handler runs. None (a session-window step-up) → reauth()
-            # posts no purpose unless its caller passes one.
+            # The handler takes no argument, so the stash is how its reauth() learns the action to
+            # bind the proof to; it is set first because the handler's reauth() reads it. What it
+            # held before is put back whatever the handler did (BACKLOG #8525). A step-up refusal
+            # met inside the handler, through its prompt's event loop, then leaves the outer
+            # refusal's action for the outer reauth(), declined or not; and at the top level it is
+            # put back to None, so no later reauth() made for another reason posts this action
+            # and mints a grant nobody proved for.
+            outer_action = self._pending_step_up_action
             self._pending_step_up_action = step_up_action
-            proved = False
             try:
                 proved = self._step_up_handler()
             finally:
-                if not proved:
-                    # Declined: drop the stash, or a later reauth() made for another reason would
-                    # post this action as its purpose and mint a grant nobody proved for.
-                    self._pending_step_up_action = None
+                self._pending_step_up_action = outer_action
             if proved:
                 return self._request(
                     method,
@@ -1397,44 +1422,48 @@ class EngineClient:
         session's step-up window. Raises :class:`ApiError` (status 403) on a wrong password. Does not
         itself trigger the step-up handler (``/me/reauth`` is not a step-up-gated route).
 
-        A ``purpose`` that is not None is posted as the purpose, whatever is stashed. With
-        ``purpose`` None, whatever action is stashed rides along instead, so the engine mints a
-        grant BOUND to it; with neither, it posts ``{"password": …}`` alone, as for a
-        session-window step-up. The stash is one slot: the per-action refusal
-        (``X-Step-Up-Action``, ADR 0077) that called the step-up handler fills it, but a second
-        refusal on this client while that handler runs overwrites it, and that refusal's own
-        decline or reauth then empties it. Once past the cleartext refusal, every call empties the
-        stash before it posts, so it binds one reauth at most, and a re-proof the engine refuses
-        uses it up too.
+        The purpose posted is ``purpose`` when it is not None. Otherwise it is the action of the
+        step-up refusal whose handler is running (``X-Step-Up-Action``, ADR 0077, which
+        :meth:`_request` stashes only while that handler runs), so the engine mints a grant BOUND
+        to it. With neither, it posts ``{"password": …}`` alone, as for a session-window step-up.
+
+        A re-proof the engine may have accepted spends the stash, so the stash binds one grant at
+        most: a 2xx reply, or a call that got no reply at all. One the engine answered with an
+        error status minted nothing and leaves it, so a handler that asks again after a mistyped
+        password binds its second attempt to the same action (BACKLOG #8525).
 
         At least two callers pass ``purpose``: one that proves BEFORE the call it is about to
         make, so the refusal and the retry never happen (vault BACKLOG #2625: a timed reload must
         not carry a step-up inside its timer), and one answering a refusal this client did not
         stash, such as a worker read through a handler-less polling client, which passes the
         refused call's :attr:`StepUpRequired.action` and then repeats that call itself (BACKLOG
-        #5945). For a session-window refusal that action is None, so such a call falls back to
-        whatever this client has stashed, and posts no purpose only when nothing is.
+        #5945). For a session-window refusal that action is None, so such a call posts the
+        stash when it runs inside this client's step-up handler, and otherwise no purpose.
 
         Raises :class:`ApiError` with ``status`` None when the 2xx reply carries no usable token
         (BACKLOG #5344). The engine may have rotated the session anyway, so the held token may
         already be dead; see :meth:`_adopt_rotated`."""
         self._refuse_credential_on_cleartext("a password")
         action = purpose if purpose is not None else self._pending_step_up_action
-        self._pending_step_up_action = None  # single-use: one reauth per named action
         body: dict[str, str] = {"password": password}
         if action is not None:
             body["purpose"] = action
-        # Vault BACKLOG #2950: it rotates the token and queues behind the account's re-proof lock,
-        # so it gets the sign-in's timeout (see SIGN_IN_TIMEOUT_SECONDS).
-        self._adopt_rotated(
-            self._request(
+        try:
+            # Vault BACKLOG #2950: it rotates the token and queues behind the account's re-proof
+            # lock, so it gets the sign-in's timeout (see SIGN_IN_TIMEOUT_SECONDS).
+            response = self._request(
                 "POST",
                 "/me/reauth",
                 json=body,
                 _allow_step_up=False,
                 timeout=self._sign_in_timeout(),
             )
-        )
+        except ApiError as exc:
+            if exc.status is None:  # no reply: the engine may have minted the grant
+                self._pending_step_up_action = None
+            raise
+        self._pending_step_up_action = None
+        self._adopt_rotated(response)
 
     def set_mfa_handler(self, handler: Callable[[], bool] | None) -> None:
         """Register the callback invoked when the engine demands a second factor (403 +
