@@ -8749,8 +8749,9 @@ and header are that route's.
   line (BACKLOG #1139); none of them fires on a refused sign-in. The list is
   `LOG_SILENT_EVENT_TYPES` in `messagefoundry/auth/notifications.py`.
 - **The audit copies in the log are withheld from a reader without `users:manage`.** The off-box
-  tee writes every audit row into the application log, the lock rows included, each with its row
-  number and its sequence number. `GET /logs/tail` drops all of those copies for such a reader before it pages, so
+  tee writes a copy of each audit row it is handed into the application log, the lock rows
+  included, each with its row number and its sequence number; which committed rows it is not
+  handed is stated under the off-box audit forwarding below. `GET /logs/tail` drops all of those copies for such a reader before it pages, so
   `total_lines` does not count them. Dropping only the lock rows would leave numbered gaps. That
   reader reads the trail, if it may, through `GET /audit`.
 
@@ -9160,11 +9161,25 @@ to the forwarded stream as to stdout (see [PHI.md §7](PHI.md#7-logging--phi-red
   namespace. ADR 0200, Amendment A, records the reasoning and what to do; the owner accepted it
   as built on 2026-10-08.
 
-The **`audit_log`** rows *themselves* are **also** forwarded off-box (sec-offbox-log #361/#363): every
-audit row `serve` or `supervise` commits ships as metadata, with only best-effort PHI redaction
+The **`audit_log`** rows *themselves* are **also** forwarded off-box (sec-offbox-log #361/#363): an
+audit row `serve` or `supervise` commits is teed as metadata, with only best-effort PHI redaction
 ([PHI.md §7](PHI.md#7-logging--phi-redaction)), through the `messagefoundry.audit` logger to the same
-forwarder — so it inherits the TLS transport automatically — across all three store backends, so both the
-operational log and the tamper-evident audit trail survive a host/DB compromise. A row any other CLI
+forwarder — so it inherits the TLS transport automatically — across all three store backends, so the
+copies a collector has received survive a host/DB compromise.
+
+**The tee is best-effort: not every committed audit row reaches it, so the off-box copy can have
+gaps, and the hash-chained `audit_log` in the store stays the record** (vault BACKLOG #5234). At
+least these committed rows are teed nothing:
+
+- a row whose write raises after its commit, such as a cancellation while the pool takes the
+  connection back, or a connection-flag write cut off by its time bound after its commit landed:
+  `record_audit` and `AuditedWrite` in `store/store.py` tee only once the write returns cleanly;
+- a row whose tee line fails to log: `emit_audit_tee` in `store/audit_tee.py` catches that, so the
+  committed write is not failed, and logs only the first such failure in the process;
+- a row committed by a process that stops before its tee runs.
+
+The forwarder can also lose a line it was handed, as `emit_audit_tee`'s docstring states. So a gap
+in a collector's copy does not show on its own that the store lost the row. A row any other CLI
 subcommand commits, such as `admin-unlock`'s, is **not** forwarded: those processes install no
 forwarder, so the row reaches only their stderr, and a collector would see a gap in the anchor
 chain on a first deployment. [PHI.md §7](PHI.md#7-logging--phi-redaction) row 18 states it, and

@@ -20306,9 +20306,12 @@ class MessageStore:
         ambiently: a ContextVar was rejected because it leaks across ``asyncio.create_task`` boundaries
         and would stamp a live operator's address onto unrelated ``system`` rows.
 
-        After the row is durably committed, a **PHI-safe metadata copy** is teed off-box via
-        :func:`~messagefoundry.store.audit_tee.emit_audit_tee` (sec-offbox-log) so the audit trail
-        survives a host/DB compromise — the same shared redaction path used by every backend."""
+        After the row is durably committed, a **metadata copy** is teed off-box via
+        :func:`~messagefoundry.store.audit_tee.emit_audit_tee` (sec-offbox-log), whose redaction is
+        best-effort and leaves it not PHI-free, so the copies a collector receives survive a host/DB
+        compromise — the same shared redaction path used by every backend. Best-effort: an
+        exception after the commit, a cancellation included, tees nothing, and ``docs/SECURITY.md``
+        names the other committed rows the tee misses (vault BACKLOG #5234)."""
         now = time.time() if now is None else now
         async with _writer_guard(self._db, self._lock):
             appended = await self._append_audit_row(

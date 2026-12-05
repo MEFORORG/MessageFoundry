@@ -3069,7 +3069,8 @@ class LoggingSettings(_Section):
     # startup rather than at the first collector handshake.
     forward_tls_crl_file: str | None = None
     # Per-hop insecure-forwarding attestation (#200, ADR 0092 shape — the [logging] sibling of a
-    # connection's `tls_hop_attested`). The off-box forwarder ships a copy of every log + audit row
+    # connection's `tls_hop_attested`). The off-box forwarder ships a copy of the log and audit lines
+    # it is handed (the audit tee is best-effort; docs/SECURITY.md names the committed rows it misses)
     # after the same BEST-EFFORT redaction as stdout (a single-token identifier can survive it), but
     # the default `forward_protocol = "udp"` puts that evidence stream (usernames,
     # message ids, connection names, IPs, the audit chain) on the wire in the clear, and it was the ONE
