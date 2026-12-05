@@ -335,3 +335,75 @@ def test_a_second_table_read_that_fails_clears_nothing(monkeypatch: pytest.Monke
     _host_stubs(monkeypatch, [table, None])
     v = ap.anchor_path_verdict("/syslog-ca/ca.pem")
     assert v.ok is None, v.findings
+
+
+#: Characters ``str.splitlines`` breaks a line at, which the kernel does not escape in a field of
+#: ``/proc/self/mountinfo``: it escapes only space, tab, newline and backslash.
+_LINE_BREAKS = ["\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+#: Unicode whitespace that is no line break, which ``str.split()`` splits a field at.
+_FIELD_SPACES = ["\xa0", "\x1f", "\u2003", "\u3000"]
+
+
+@pytest.mark.parametrize(
+    "char",
+    _LINE_BREAKS + _FIELD_SPACES,
+    ids=[f"U+{ord(c):04X}" for c in _LINE_BREAKS + _FIELD_SPACES],
+)
+def test_a_mount_point_keeps_every_unescaped_character(char: str) -> None:
+    """A mount point holding a character the kernel leaves unescaped is read whole. Red on
+    2f7625b, which split lines with ``str.splitlines`` (the table could not be read, and
+    ``_parse_mountinfo`` dropped the line) and fields with ``str.split()`` (the point was cut)."""
+    point = f"/ca{char}dir"
+    text = "\n".join([ROOT, f"200 100 8:1 /x{char}y {point} ro - ext4 /dev/root rw"]) + "\n"
+    tree = ap.parse_mount_tree(text)
+    assert tree is not None
+    assert [(m.mount_id, m.point, m.fstype) for m in tree] == [
+        (100, "/", "overlay"),
+        (200, point, "ext4"),
+    ]
+    assert (point, "ext4") in ap._parse_mountinfo(text)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "200 100 8:1 /x  /ca ro - ext4 d rw",  # an empty field before the separator
+        "200 100 8:1  /x /ca ro - ext4 d rw",
+        "200 100 8:1 /x /ca ro -  ext4 d rw",  # an empty type
+        "200 100 8:1 /x /ca ro - fuse.a b d rw",  # a type that is not printable ASCII
+        "200 100 8:1 /x /ca ro - fuse.a\xa0b d rw",
+        "２００ 100 8:1 /x /ca ro - ext4 d rw",  # an id that is not ASCII digits
+        "200\xa0 100 8:1 /x /ca ro - ext4 d rw",
+        "2_00 100 8:1 /x /ca ro - ext4 d rw",
+        " ",  # a line of whitespace other than the final empty piece
+        "\x1c\x1d",
+    ],
+)
+def test_a_line_the_kernel_does_not_write_cannot_be_read(line: str) -> None:
+    """Fields are split at a single space and lines at a newline, so a line the kernel never
+    writes is unreadable rather than read with its fields shifted, its ids aliased, a raw line
+    break carried into the type that refusal text quotes, or skipped as blank. Red on 2f7625b,
+    which read each of these lines or skipped it, except the U+2028 type: 2f7625b refused that
+    line by breaking it in two, so that case guards the type check the field split needs."""
+    assert ap.parse_mount_tree("\n".join([ROOT, line, CA_MOUNT]) + "\n") is None
+
+
+def test_an_empty_source_field_is_read() -> None:
+    """The kernel writes an empty field after the type for a mount whose source is empty, so
+    that line is read. Green on 2f7625b too: it pins that the tail is not held to the empty-field
+    rule of the head, under which every host with such a mount would read no table."""
+    tree = ap.parse_mount_tree("\n".join([ROOT, "200 100 0:60 / /syslog-ca rw - tmpfs  rw"]))
+    assert tree is not None
+    assert (tree[1].point, tree[1].fstype) == ("/syslog-ca", "tmpfs")
+
+
+def test_an_nfs_mount_with_a_no_break_space_stacked_on_the_ca_keeps_its_finding() -> None:
+    """An NFS mount stacked on the CA mount, with a no-break space in its root field (the path
+    within the exported file system, which precedes the mount point). Red on 2f7625b, where
+    ``str.split()`` cut that field in two, so the NFS mount's point read as ``port``, the walk
+    reached the CA mount, and the anchor passed (ok=True). The source field holds one too; alone,
+    after the separator, it never moved the type field, so it is no red case on its own."""
+    nfs = "300 200 0:61 /ex\xa0port /syslog-ca ro - nfs4 h:/ex\xa0port rw"
+    v = _verdict("/syslog-ca/ca.pem", [ROOT, PROC, CA_MOUNT, nfs])
+    assert v.ok is not True, v.findings
+    assert ("/syslog-ca", "nfs4") in [(f.path, f.fstype) for f in v.findings], v.findings

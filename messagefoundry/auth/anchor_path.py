@@ -1485,11 +1485,19 @@ def _crossings_hold(
 # =================================================================================================
 
 
+def _mountinfo_lines(text: str) -> list[str]:
+    """The lines of a ``/proc/self/mountinfo`` text. The kernel escapes only space, tab, newline
+    and backslash in a field, so a line ends at ``\\n`` and nowhere else. ``str.splitlines`` also
+    breaks at ``\\r``, ``\\x0b``, ``\\x0c``, ``\\x1c`` to ``\\x1e``, ``\\x85``, U+2028 and U+2029,
+    each of which a mount point may hold as it is."""
+    return text.split("\n")
+
+
 def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
     """``(mount point, type)`` per line of ``/proc/self/mountinfo``, octal escapes decoded."""
     return [
         (entry.point, entry.fstype)
-        for line in text.splitlines()
+        for line in _mountinfo_lines(text)
         if (entry := _mountinfo_line(line, ids=False)) is not None
     ]
 
@@ -1528,27 +1536,36 @@ def _decode_point(point: str) -> str:
 def _mountinfo_line(line: str, *, ids: bool) -> MountEntry | None:
     """One ``/proc/self/mountinfo`` line, or ``None`` where it cannot be read. With ``ids`` off the
     two ids are not read and are -1, for :func:`_parse_mountinfo`, which reads only points and
-    types."""
+    types.
+
+    Fields are split at a literal space only, the one byte the kernel puts between them, so a
+    field keeps every other byte, Unicode whitespace such as a no-break space included. At least
+    these lines cannot be read: an empty field before the separator, which the kernel never
+    writes; a type that is empty or not printable ASCII, since a FUSE subtype is the mounter's
+    choice and the type is quoted in refusal text; and, with ``ids`` on, an id that is not ASCII
+    digits. An empty field after the type is read, as the kernel writes one for an empty
+    source."""
     head, sep, tail = line.partition(" - ")
-    fields = head.split()
-    rest = tail.split()
-    if not sep or len(fields) < 5 or not rest:
+    fields = head.split(" ")
+    fstype = tail.split(" ")[0]
+    if not sep or len(fields) < 5 or "" in fields:
+        return None
+    if not (fstype and fstype.isascii() and fstype.isprintable()):
         return None
     mount_id = parent_id = -1
     if ids:
-        try:
-            mount_id, parent_id = int(fields[0]), int(fields[1])
-        except ValueError:
+        if not all(f.isascii() and f.isdigit() for f in fields[:2]):
             return None
-    return MountEntry(mount_id, parent_id, _decode_point(fields[4]), rest[0])
+        mount_id, parent_id = int(fields[0]), int(fields[1])
+    return MountEntry(mount_id, parent_id, _decode_point(fields[4]), fstype)
 
 
 def parse_mount_tree(text: str) -> list[MountEntry] | None:
     """Every line of a ``/proc/self/mountinfo`` text as a :class:`MountEntry`, or ``None`` if any
     line cannot be read: a line left out could be the mount that hides another."""
     tree: list[MountEntry] = []
-    for line in text.splitlines():
-        if not line.strip():
+    for line in _mountinfo_lines(text):
+        if not line:  # the piece after the last newline; a line of other whitespace is unreadable
             continue
         entry = _mountinfo_line(line, ids=True)
         if entry is None:
