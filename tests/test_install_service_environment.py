@@ -115,6 +115,33 @@ def test_an_unreadable_list_is_named_rather_than_read_as_empty(tmp_path: Path) -
     assert "could not be read" in str(found[0]), found
 
 
+def test_an_unreadable_service_environment_value_is_named_plainly(tmp_path: Path) -> None:
+    setup = r"""
+    New-Item -Path $key -Force | Out-Null
+    New-ItemProperty -LiteralPath $key -Name Environment -PropertyType Binary -Value ([byte[]](1, 2, 3)) | Out-Null
+"""
+    got = _residue(tmp_path, setup, _key())
+    found = got["found"]
+    assert isinstance(found, list) and len(found) == 1, found
+    assert "could not be read" in str(found[0]), found
+    assert "the the" not in str(found[0]) and "value list" not in str(found[0]), found
+
+
+def test_what_could_not_be_read_is_refused_even_when_kept() -> None:
+    """-KeepServiceEnvironment keeps the variables the installer named, not lists it could not
+    read: those still refuse the reinstall."""
+    text = _text()
+    call = text.index("$EnvironmentResidue = @(Get-ServiceEnvironmentResidue -ServiceKey ")
+    unread = text.index(
+        "$EnvironmentUnread = @($EnvironmentResidue | Where-Object { $_ -like '*could not be read*' })",
+        call,
+    )
+    refusal = text.index("if ($EnvironmentUnread) {", unread)
+    assert "throw" in text[refusal : refusal + 600]
+    assert "-KeepServiceEnvironment" in text[refusal : refusal + 600]
+    assert refusal < text.index("if ($EnvironmentResidue) {", call)
+
+
 def test_the_installer_refuses_a_kept_environment_before_anything_acts() -> None:
     text = _text()
     assert re.search(r"^\s*\[switch\]\$KeepServiceEnvironment,?\s*$", text, re.M)

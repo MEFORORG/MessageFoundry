@@ -81,8 +81,11 @@ it reads no mirror or proxy a `pip.ini` names. `Build-EngineInstall` in the scri
 of record for the steps and their order.
 
 **On a host with no `pypi.org` access, pass `-Wheelhouse <folder>`** (vault BACKLOG #4597): a
-folder holding the dependency wheels, such as one `pip download --only-binary :all: -r
-requirements.lock -d <folder>` filled on another machine. The installer copies its `*.whl` files
+folder holding the dependency wheels, such as one `pip download --only-binary :all:
+--platform win_amd64 --python-version 3.14 --implementation cp -r requirements.lock -d <folder>`
+filled on another machine. Without those three flags pip fetches wheels for the machine it runs
+on, and reads the lock's markers there, so a wheelhouse filled on Linux or another Python lacks
+the host's wheels and the build fails. The installer copies its `*.whl` files
 into the root, beside the copies of the wheel and the lock, and pip installs from that copy with
 `--no-index`, so no index is asked. The lock's `--require-hashes` still pins every dependency, so a
 wheel the lock does not name by hash is refused, not installed.
@@ -94,8 +97,12 @@ not match the release SBOM, which lists the core runtime closure in
 is where that gap is recorded (vault BACKLOG #4597). For a root that holds the core runtime only,
 pass `-RequirementsLock` with that file from the release's tag
 (`git show v<version>:docker/locks/requirements-core.lock`), and its hash as
-`-RequirementsLockSha256`. Its `requirements-sqlserver.lock` and `requirements-postgres.lock`
-siblings add a server store's driver.
+`-RequirementsLockSha256`. That pin does not tie the file to the release, which publishes no
+separate hash for it: it checks only that the file is the one you hashed. So check the file
+against the tag yourself, and write it byte for byte: in Windows PowerShell 5.1 a `>` redirect
+writes UTF-16, so use `cmd /c "git show v<version>:docker/locks/requirements-core.lock > <file>"`.
+Its `requirements-sqlserver.lock` and `requirements-postgres.lock` siblings add a server store's
+driver.
 
 It refuses to build into a root that already exists, so it never upgrades in place; see
 [Update to a new build](#update-to-a-new-build-restart-vs-reinstall). An unfinished build deletes
@@ -206,11 +213,15 @@ installer checked.
 
 **The installer refuses a `-DataDir` its lockdown could carry past the data directory** (vault
 BACKLOG #6309, #4594), before it acts. It refuses at least a volume root, a path that is, is
-inside or holds the engine install root, a path that is a junction, a link or a mounted volume or
-has one above it, and, inside an existing directory, a junction or link, a file with a second name
-(a hard link), or a file whose name count it cannot read. Each refusal names its own remedy. Remove
-a link itself, not what it points to, with `cmd /c rmdir <path>`, never `Remove-Item -Recurse`,
-which in Windows PowerShell 5.1 deletes the contents of the folder a junction points to. The
+inside or holds the engine install root or `-NssmDir`, a path that is or holds a folder Windows or
+its programs use (the Windows folder, Program Files, ProgramData itself or the users folder), a path
+that is a junction, a link or a mounted volume or has one above it, and, inside an existing
+directory, a junction or link, any other reparse point, a file with a second name (a hard link), or
+a file whose name count it cannot read. Each refusal names its own remedy. Remove a link itself,
+not what it points to, with `cmd /c rmdir <path>`, never `Remove-Item -Recurse`, which in Windows
+PowerShell 5.1 deletes the contents of the folder a junction points to. Delete a file only once
+`fsutil reparsepoint query <path>` names it a symbolic link: a deduplicated, compressed or cloud
+file is a reparse point too, and holds data. The
 install-root test reads an 8.3 short name, a `\\?\` prefix and a trailing dot as the folder they
 name, and refuses a path it cannot read in one spelling. It does not catch every spelling of the
 same folder: at least a substituted or mapped drive, a UNC path to this machine, and a junction

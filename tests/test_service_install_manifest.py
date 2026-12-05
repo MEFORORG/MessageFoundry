@@ -1869,7 +1869,15 @@ def test_a_file_link_whose_type_is_hidden_does_not_reach_its_target(tmp_path: Pa
     )
 
 
-@_windows_only
+def test_each_windows_only_test_carries_the_mark_once() -> None:
+    """A doubled mark means one test lost its own: the owner read-back below runs icacls and
+    Get-Acl, so without the mark it would go red on a non-Windows leg that has pwsh."""
+    source = Path(__file__).read_text(encoding="utf-8")
+    assert "@_windows_only\n@_windows_only\n" not in source
+    owner = source.index("\ndef test_every_owner_in_the_config_tree_is_read_back(") + 1
+    assert source[:owner].endswith("@_windows_only\n"), "the owner read-back lost its Windows mark"
+
+
 @_windows_only
 def test_a_file_whose_name_count_cannot_be_read_is_named_not_reset(tmp_path: Path) -> None:
     """An empty LinkType is what a one-name file and an unread one both show, so the walk reads the
@@ -1885,6 +1893,7 @@ def test_a_file_whose_name_count_cannot_be_read_is_named_not_reset(tmp_path: Pat
     assert not any("inner.py" in p and "could not be read" in p for p in got["problems"])
 
 
+@_windows_only
 def test_every_owner_in_the_config_tree_is_read_back(tmp_path: Path) -> None:
     """The guard refuses a dir or *.py whose owner it cannot trust, so an owner the lockdown could
     not set is returned, not left under the lockdown line. Unelevated, nothing can be made

@@ -51,6 +51,7 @@ _DATA_FNS = [
     "Get-DataDirProblem",
 ]
 _TREE_FNS = [
+    *_PATH_FNS,
     "Get-WellKnownBroadSids",
     "Get-BroadAclResidue",
     "Get-DaclEntry",
@@ -363,7 +364,81 @@ def test_link_state_reads_single_hard_and_unread(tmp_path: Path) -> None:
         },
         tmp_path,
     )
-    assert got == {"single": "single", "hard": "hardlink", "missing": "unread"}, got
+    # A file gone by the time it is read (a log rotated while the service still runs) has nothing
+    # to lock, so it is absent, not unread; a file in a folder that cannot be listed stays unread.
+    assert got == {"single": "single", "hard": "hardlink", "missing": "absent"}, got
+
+
+def test_a_file_gone_since_the_listing_is_skipped_not_refused(tmp_path: Path) -> None:
+    data = tmp_path / "MessageFoundry"
+    data.mkdir()
+    (data / "service.out.log").write_text("x", encoding="utf-8")
+    stub = "  function Get-FileLinkState { param($Path) 'absent' }\n"
+    assert _SCRIPT is not None
+    body = (
+        stub
+        + f"  $res = [ordered]@{{ p = [string](Get-DataDirProblem -Path {_psq(str(data))} "
+        + f"-LogDir {_psq(str(data / 'logs'))} -InstallRoot @({_psq(str(tmp_path / 'pf'))})) }}\n"
+        + "  $res | ConvertTo-Json -Compress\n"
+    )
+    got = _json(_DATA_FNS, body, tmp_path)
+    assert got["p"] == "", got
+
+
+def test_the_data_directory_may_not_be_or_hold_a_folder_windows_uses(tmp_path: Path) -> None:
+    system = tmp_path / "Windows"
+    system.mkdir()
+    cases = {
+        "equal": (
+            f"Get-DataDirProblem -Path {_psq(str(system))} -LogDir {_psq(str(system / 'logs'))} "
+            f"-InstallRoot @() -NotHolding @({_psq(str(system))})"
+        ),
+        "holds": (
+            f"Get-DataDirProblem -Path {_psq(str(tmp_path))} -LogDir {_psq(str(tmp_path / 'logs'))} "
+            f"-InstallRoot @() -NotHolding @({_psq(str(system))})"
+        ),
+        "inside": (
+            f"Get-DataDirProblem -Path {_psq(str(system / 'MessageFoundry'))} "
+            f"-LogDir {_psq(str(system / 'MessageFoundry' / 'logs'))} "
+            f"-InstallRoot @() -NotHolding @({_psq(str(system))})"
+        ),
+    }
+    got = _cases(_DATA_FNS, cases, tmp_path)
+    for case in ("equal", "holds"):
+        assert str(system) in str(got[case]) and "Windows or a program" in str(got[case]), got
+        assert "below" in _remedy(str(got[case])), got
+    assert got["inside"] == "", got
+
+
+def test_the_installer_keeps_the_data_directory_off_nssm_and_system_folders() -> None:
+    text = _text()
+    call = text.index("$dataProblem = Get-DataDirProblem -Path $DataDir -LogDir $LogDir")
+    line = text[call : text.index("\n", call)]
+    assert "$NssmDir" in line and "-NotHolding $DataNotHolding" in line, line
+    held = text.index("$DataNotHolding = @(")
+    assert held < call
+    block = text[held : text.index("\n\n", held)]
+    for folder in ("$env:SystemRoot", "$env:ProgramFiles", "$env:ProgramData"):
+        assert folder in block, (folder, block)
+
+
+def test_a_file_reparse_point_is_not_called_a_link_to_delete_unless_it_reads_as_one() -> None:
+    """A deduplicated, compressed or cloud file is a reparse point too, and it is data: the
+    remedy to delete it is given only for a file whose LinkType reads SymbolicLink."""
+    text = _text()
+    start = text.index("function Get-DataDirProblem {")
+    body = text[start : text.index("\n}\n", start)]
+    assert '"SymbolicLink"' in body, body
+    assert "fsutil reparsepoint query" in body, body
+    warn = text.index("The lockdown of '$DataDir' did not reach everything already in it")
+    assert "fsutil reparsepoint query" in text[warn : warn + 800]
+
+
+def test_the_lockdown_reads_a_queued_folder_again_before_listing_it() -> None:
+    text = _text()
+    start = text.index("function Set-DataDirTreeAcl {")
+    body = text[start : text.index("\n}\n", start)]
+    assert "changed while it was being locked" in body, body
 
 
 def test_each_refusal_carries_its_own_remedy(tmp_path: Path) -> None:
@@ -415,16 +490,18 @@ def test_an_acl_that_cannot_be_read_is_not_a_clean_one(tmp_path: Path) -> None:
 # --- the lockdown reaches the log directory and the files already there (BACKLOG #6309) -------------
 
 
-def _tree_lockdown(tmp_path: Path) -> dict[str, object]:
+def _tree_lockdown(tmp_path: Path, log_spelling: str = "") -> dict[str, object]:
     data = tmp_path / f"dd-{uuid.uuid4().hex[:8]}" / "MessageFoundry"
     logs = data / "logs"
     logs.mkdir(parents=True)
     (logs / "service.out.log").write_text("x", encoding="utf-8")
     (data / "messagefoundry.db").write_bytes(b"")
+    log_dir = log_spelling.replace("{data}", str(data)) if log_spelling else str(logs)
     body = rf"""
   $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
   $data = {_psq(str(data))}
   $logs = {_psq(str(logs))}
+  $logDir = {_psq(log_dir)}
   $log = Join-Path $logs 'service.out.log'
   $db = Join-Path $data 'messagefoundry.db'
   $users = 'S-1-5-32-545'
@@ -438,7 +515,7 @@ def _tree_lockdown(tmp_path: Path) -> dict[str, object]:
     }}
     $before = [ordered]@{{ logs = @(& $sids $logs); log = @(& $sids $log); db = @(& $sids $db) }}
     $null = & {{ Set-SecureDataDirAcl -Path $data -Account $me }} 3>&1
-    $problems = @(Set-DataDirTreeAcl -Path $data -LogDir $logs -Account $me)
+    $problems = @(Set-DataDirTreeAcl -Path $data -LogDir $logDir -Account $me)
     $res = [ordered]@{{
       before = $before
       logs = @(& $sids $logs); log = @(& $sids $log); db = @(& $sids $db)
@@ -470,6 +547,14 @@ def test_the_log_directory_and_the_files_already_there_lose_a_broad_grant(
     assert got["logsProtected"] is False and got["logProtected"] is False, got
     # Any other file keeps its own list, less the broad entries: the engine may have made it tighter.
     assert got["dbProtected"] is True, got
+    assert got["problems"] == [], got
+
+
+def test_the_log_directory_is_known_in_another_spelling(tmp_path: Path) -> None:
+    """The log directory is matched in its comparable form, not as raw text, so a -DataDir with
+    a '..' segment or another case still has its logs reset to inherit."""
+    got = _tree_lockdown(tmp_path, log_spelling="{data}\\x\\..\\LOGS")
+    assert got["logsProtected"] is False and got["logProtected"] is False, got
     assert got["problems"] == [], got
 
 
@@ -567,3 +652,22 @@ def test_the_service_doc_says_at_least_and_names_the_spellings_it_misses() -> No
     assert "at least" in para, para
     for missed in ("substituted", "mapped", "UNC path to this machine", "junction"):
         assert missed in para, (missed, para)
+
+
+def _service_doc_para(opening: str) -> str:
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "SERVICE.md").read_text(encoding="utf-8")
+    start = doc.index(opening)
+    return doc[start : doc.index("\n\n", start)]
+
+
+def test_the_wheelhouse_recipe_names_the_hosts_platform() -> None:
+    """pip download fetches wheels for the machine it runs on unless told otherwise."""
+    para = _service_doc_para("**On a host with no `pypi.org` access, pass `-Wheelhouse <folder>`**")
+    for flag in ("--platform win_amd64", "--python-version 3.14", "--implementation cp"):
+        assert flag in para, (flag, para)
+
+
+def test_the_core_lock_route_says_what_its_pin_does_not_check() -> None:
+    para = _service_doc_para("**The default lock installs every optional extra.**")
+    assert "does not tie" in para, para
+    assert "UTF-16" in para, para
