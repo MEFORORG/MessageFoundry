@@ -75,7 +75,7 @@
 # the unchanged tag that day, with Python 3.14.10, and that its Debian base moved from 2026-10-27 to
 # 2026-11-04. Its "supply chain checks out" covers which digest the tag served and that the bump
 # changes one line, not what the image trusts.
-FROM python:3.14-slim-bookworm@sha256:3fe1a0b6c2d6b2ebb572906cdabeca75aeb558c0c17db5ffefbcf8094871c32b AS python-base
+FROM python:3.14-slim-bookworm@sha256:e60ad028afdcdd14772a3d46decf0eaf616720f9102aeb4397a2045ff6718c3d AS python-base
 
 # ---- builder-base: build the engine wheel from source (shared by every profile) -----------------
 FROM python-base AS builder-base
