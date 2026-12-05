@@ -20,6 +20,7 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -183,12 +184,21 @@ class ApiHandshakeRecord:
     a browser before the operator trusts it, is counted and logged at WARNING too. Kept at WARNING
     by owner ruling 2026-10-26 (vault BACKLOG #3785 item 6): the throttle bounds it. A client that
     refuses by closing the socket with no alert looks like a hang-up and is not counted.
+
+    Where the last cause has a remedy the operator can apply, the line names it
+    (:func:`_handshake_remedy`): ``tls_min_version`` is ``[api].tls_min_version``, and
+    ``placeholder`` is true when the listener serves the minted placeholder, not an operator
+    certificate.
     """
 
-    def __init__(self, ctx: ssl.SSLContext) -> None:
+    def __init__(self, ctx: ssl.SSLContext, *, tls_min_version: str, placeholder: bool) -> None:
         # A plain emitter, so a line is logged at once and never waits on a task that uvicorn's
-        # closing loop could cancel before it ran.
-        self.failures = HandshakeFailures(_log_api_handshake_failures)
+        # closing loop could cancel before it ran. A partial holds two values and not this object,
+        # so the context's hook still makes no cycle through it.
+        self._emit = partial(
+            _log_api_handshake_failures, tls_min_version=tls_min_version, placeholder=placeholder
+        )
+        self.failures = HandshakeFailures(self._emit)
         self.failures.watch(ctx)
 
     def close(self) -> None:
@@ -196,11 +206,42 @@ class ApiHandshakeRecord:
         self.failures.close()
         held = self.failures.take_held()
         if held is not None:
-            _log_api_handshake_failures(*held)
+            self._emit(*held)
 
 
-def _log_api_handshake_failures(_peer_host: str | None, reason: str) -> None:
-    log.warning("TLS handshake failed on the API listener: %s", reason)
+#: The last causes a client below the API's TLS 1.3 floor leaves: a ClientHello offering no version
+#: the floor allows, or the client's own protocol_version alert.
+_PROTOCOL_VERSION_CAUSES = frozenset({"UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION"})
+
+
+def _handshake_remedy(reason: str, *, tls_min_version: str, placeholder: bool) -> str:
+    """The remedy to append to an API handshake WARNING whose last cause is in ``reason``, or ``""``.
+
+    ``reason`` ends with the cause :func:`messagefoundry.tls_handshake_failures.handshake_cause`
+    built, whose last word is OpenSSL's mnemonic when it has one. The 1.2 floor's remedy is named
+    only at the 1.3 floor: below a 1.2 floor no setting admits the client. The P-384 note is named
+    only while the minted placeholder is served, since an operator certificate's curve is the
+    operator's. Both are stated beside the floor in ``docs/SERVICE.md``, *Verify it's running*."""
+    mnemonic = reason.rsplit(" ", 1)[-1]
+    if mnemonic in _PROTOCOL_VERSION_CAUSES and tls_min_version == "1.3":
+        return (
+            "; the client may not speak TLS 1.3, the API's floor. If it cannot move to a TLS stack "
+            'that does, set [api].tls_min_version = "1.2", a named loosening'
+        )
+    if mnemonic == "NO_SHARED_CIPHER" and placeholder:
+        return (
+            "; the cause may be the minted placeholder certificate's P-384 curve, which a TLS 1.2 "
+            "client that does not offer secp384r1 cannot use. Supply an operator certificate "
+            "([api].tls_cert_file), or have the client offer secp384r1"
+        )
+    return ""
+
+
+def _log_api_handshake_failures(
+    _peer_host: str | None, reason: str, *, tls_min_version: str, placeholder: bool
+) -> None:
+    remedy = _handshake_remedy(reason, tls_min_version=tls_min_version, placeholder=placeholder)
+    log.warning("TLS handshake failed on the API listener: %s%s", reason, remedy)
 
 
 def _attach_issuer_index(ctx: ssl.SSLContext, cadata: str, cert_map: Mapping[str, object]) -> None:

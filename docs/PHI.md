@@ -1775,12 +1775,14 @@ TLS contexts negotiate for key exchange. The code is
 [config/tls_policy.py](../messagefoundry/config/tls_policy.py): `APPROVED_KEX_GROUPS`, `harden_kex_groups`
 and `kex_groups_report`, which `GET /security/posture` returns as `kex_groups`.
 
-- **Forward secrecy comes from the suites, not from the version floor.** TLS 1.3 key exchange is
-  ephemeral: (EC)DHE, finite-field DHE, or a hybrid group. OpenSSL does not accept a PSK-only TLS 1.3
-  resumption, which has none, unless `SSL_OP_ALLOW_NO_DHE_KEX` is set, and the engine sets it
-  nowhere. At TLS 1.2 a version floor alone does not exclude static-RSA key transport. What excludes it is the approved suite list each built
-  context narrows to (`narrow_to_approved_suites`, whose docstring says which contexts) and the
-  `tls_ciphers` validator below.
+- **At a TLS 1.3 floor, the floor guarantees forward secrecy; at a TLS 1.2 floor, the suites do.**
+  TLS 1.3 key exchange is ephemeral: (EC)DHE, finite-field DHE, or a hybrid group. OpenSSL does not
+  accept a PSK-only TLS 1.3 resumption, which has none, unless `SSL_OP_ALLOW_NO_DHE_KEX` is set, and
+  the engine sets it nowhere. So at the API's default floor, `[api].tls_min_version = "1.3"`, the
+  floor is what guarantees it. A TLS 1.2 floor alone does not exclude static-RSA key transport.
+  There, what excludes it is the approved suite list each built context narrows to
+  (`narrow_to_approved_suites`, whose docstring says which contexts) and the `tls_ciphers`
+  validator below.
 - **The approved list prefers the hybrid ML-KEM groups (BACKLOG #8724).** `APPROVED_KEX_GROUPS` is two
   tuples in OpenSSL 3.5 syntax: `X25519MLKEM768`, `SecP384r1MLKEM1024` and `SecP256r1MLKEM768`, then
   `X25519`, `secp384r1`, `secp256r1` and `secp521r1`. A client sends key shares for `X25519MLKEM768`
@@ -1788,7 +1790,11 @@ and `kex_groups_report`, which `GET /security/posture` returns as `kex_groups`.
   10024, whose groups these three are. The same action asks for TLS 1.3, which
   `[api].tls_min_version` ([CONFIGURATION.md](CONFIGURATION.md)) carries, and for the removal of
   weaker curves and deprecated DH. This list removes the finite-field groups from TLS 1.3 only and
-  keeps the weaker curves, for partners that offer nothing else. It does not govern TLS 1.2 DHE: the
+  keeps the weaker curves, for partners that offer nothing else. **`secp521r1` is a deliberate
+  widening** over the previous list, kept by decision d20261205T034021874-c81679: at TLS 1.2 the
+  `supported_groups` extension also limits which ECDSA certificate curves a peer may present
+  (RFC 8422), so a list without `secp521r1` refuses every TLS 1.2 peer whose certificate is on
+  P-521. `tests/test_tls_policy.py` reds if either list drops it. It does not govern TLS 1.2 DHE: the
   approved TLS 1.2 suite list still holds `DHE-RSA-AES256-GCM-SHA384`, so on 3.15 an engine client
   at a TLS 1.2 minimum would still negotiate 2048-bit finite-field DH with a server that offers only
   that suite (measured 2026-12-04 with `s_client` carrying the pin). It is not CNSA-compliant and
@@ -1833,8 +1839,8 @@ and `kex_groups_report`, which `GET /security/posture` returns as `kex_groups`.
   `secp384r1` costs one, as it did under the previous list, and one with only `secp521r1` costs one
   where the previous list failed the handshake. At TLS 1.2 it reaches a server whose ECDSA
   certificate is on P-256, P-384 or P-521. The previous list failed every TLS 1.2 handshake with a
-  P-521 ECDSA server, because at TLS 1.2 the client's group list also limits the certificate's
-  curve. `tests/test_tls_kex_hybrid.py` repeats these handshakes with the `openssl` command, not with
+  P-521 ECDSA server, for the reason the approved-list bullet above gives.
+  `tests/test_tls_kex_hybrid.py` repeats these handshakes with the `openssl` command, not with
   an engine-built client context, and it skips wherever that command is older than 3.5, so a green
   run there has not repeated them.
 - **An OpenSSL older than 3.5 gets the classical groups.** OpenSSL refuses a group list naming a

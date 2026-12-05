@@ -1351,6 +1351,15 @@ only for a client that cannot speak 1.3, such as a re-encrypting proxy that uses
 those versions; it is then a named loosening
 ([SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#apitls_min_version--12--the-api-also-accepts-tls-12)).
 
+The log's `TLS handshake failed on the API listener` WARNING names these remedies itself:
+
+- **`UNSUPPORTED_PROTOCOL` or `TLSV1_ALERT_PROTOCOL_VERSION`** at the 1.3 floor: the client may not
+  speak TLS 1.3. The line names `[api].tls_min_version = "1.2"`, the loosening above.
+- **`NO_SHARED_CIPHER`** while the engine serves its minted placeholder: the cause may be the
+  placeholder's P-384 curve. At TLS 1.2 a client that does not offer the `secp384r1` group cannot
+  use a P-384 certificate, even with the floor at 1.2. Supply an operator certificate
+  (`[api].tls_cert_file`), or have the client offer `secp384r1`.
+
 Send a test message and confirm it flows through:
 
 ```powershell

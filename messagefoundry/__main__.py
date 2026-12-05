@@ -5791,7 +5791,19 @@ def _serve(args: argparse.Namespace) -> int:
             return 2
         run_kwargs["ssl_context_factory"] = lambda config, default_factory: ctx
         # Vault BACKLOG #3302: the loop runs every API handshake, so a failed one left no record.
-        api_handshakes = ApiHandshakeRecord(ctx)
+        # The WARNING names a remedy where it has one, which depends on the floor and on whether
+        # the minted placeholder is served, decided by the same rule that chose the material.
+        from messagefoundry.api_tls_source import api_tls_source
+
+        api_handshakes = ApiHandshakeRecord(
+            ctx,
+            tls_min_version=settings.api.tls_min_version,
+            placeholder=api_tls_source(
+                cert_file=settings.api.tls_cert_file,
+                tls_terminated_upstream=settings.api.tls_terminated_upstream,
+            )
+            == "generated",
+        )
         # ADR 0083 activation: only when in-process mTLS (client CA) AND a cert-identity map are BOTH
         # configured, swap in the scope-populating HTTP protocol so a verified peer cert reaches
         # resolve_client_cert_identity. Gated on both so a mutual-auth-only bind (console mTLS, no map)

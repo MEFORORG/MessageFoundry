@@ -243,8 +243,9 @@ shipping interpreter (Python 3.14.6 / OpenSSL 3.5.7):
 A skip was concealing a false assertion, and this ADR cited it as proof. That is worse than an untested
 claim, because it reads as evidence.
 
-**What this ADR relies on is unaffected.** The forward-secrecy property does not come from the TLS
-version floor; [PHI.md](../PHI.md) section 4 says what gives it. The inherited default list is itself
+**What this ADR relies on is unaffected.** At a TLS 1.2 floor, the forward-secrecy property does not
+come from the TLS version floor; at a TLS 1.3 floor, the API's default, the floor is what guarantees
+it. [PHI.md](../PHI.md) section 4 says what gives it at each. The inherited default list is itself
 forward-secret — the residual is *wider than policy*. §4(a) (the `service_cert_auth` audit row) and §4(c) (the real mutual-TLS handshake
 against the built `CERT_REQUIRED` context) were re-confirmed and stand.
 
@@ -273,4 +274,6 @@ would refuse two of the three approved groups. It is a costed hardening option, 
 >
 > **Corrected 2026-12-04.** The paragraph that begins "What this ADR relies on is unaffected" read
 > that the forward-secrecy property comes from the TLS 1.2+ floor. A TLS 1.2 floor alone does not
-> exclude static-RSA key transport. These two notes change no other wording in this ADR.
+> exclude static-RSA key transport. Its "does not come from the TLS version floor" is limited to a
+> TLS 1.2 floor: a TLS 1.3 floor does guarantee forward secrecy. These two notes change no other
+> wording in this ADR.

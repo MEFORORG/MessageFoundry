@@ -273,6 +273,15 @@ def test_approved_groups_prefer_hybrid_ml_kem_then_classical_ecdhe() -> None:
     # API; do not "normalise" them to one.
 
 
+def test_p521_stays_in_both_group_lists() -> None:
+    """Decision d20261205T034021874-c81679 keeps secp521r1 in both literals, a deliberate widening
+    whose reason docs/PHI.md section 4 states. Removing it is a decision of its own, not a tidy-up,
+    so this reds on either list losing it."""
+    classical = APPROVED_KEX_GROUPS.split("/")[1]
+    assert "secp521r1" in classical.split(":"), APPROVED_KEX_GROUPS
+    assert "secp521r1" in CLASSICAL_KEX_GROUPS.split(":"), CLASSICAL_KEX_GROUPS
+
+
 # --- kex_groups_report: report-only KEX read-out (#338, ASVS 11.6.2) ----------------------------
 @PY315_TLS_TRIPWIRE
 def test_kex_groups_report_reports_inherited_today() -> None:
