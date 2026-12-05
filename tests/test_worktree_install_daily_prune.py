@@ -1016,16 +1016,68 @@ def test_the_trim_removes_only_receipt_files_older_than_24_hours(tmp_path: Path)
         assert files[key][0].exists(), f"{key} was deleted"
 
 
-def test_the_deadline_is_checked_before_the_console_echo() -> None:
-    """A console write can block (a QuickEdit selection), so the wait loop must check the deadline,
-    and reach the kill, before it echoes; past the deadline nothing is echoed in the loop."""
+def test_the_wait_loop_and_kill_path_do_no_console_io() -> None:
+    """A console write can block (a QuickEdit selection), and a blocked write in the wait loop or the
+    kill path would hold the deadline kill and lose the TIMED OUT record. The echo runs on its own
+    runspace; from the loop to the log write the runner writes nothing to the console, and a killed
+    child's echo is stopped quietly before the log write."""
     src = RUNNER.read_text(encoding="utf-8")
-    loop = src[src.index("while (-not $p.WaitForExit(250)) {") :]
-    loop = loop[: loop.index("$p.Kill($true)")]
-    calls = [line.strip() for line in loop.splitlines() if "Show-ChildProgress" in line]
-    assert calls == [
-        "if ([DateTime]::UtcNow -lt $deadline) { Show-ChildProgress $err $tail; continue }"
-    ], calls
+    body = src[src.index("function Invoke-BoundedPrune(") :]
+    path = body[body.index("while (-not $p.WaitForExit(250)) {") :]
+    path = path[: path.index("$logged = $true")]
+    for console_io in (
+        "Write-ProgressText",
+        "Write-RunProgress",
+        "[Console]::Error.",
+        "[Console]::Out.",
+        "[Console]::Write",
+        "Write-Host",
+        "Write-Error",
+        "Show-ChildProgress",
+    ):
+        assert console_io not in path, console_io
+    assert "if ($timedOut) { Stop-ChildProgressEcho $echo -Quiet; $echo = $null }" in path
+    assert path.index("Stop-ChildProgressEcho $echo -Quiet") < path.index("Add-Content")
+    # Anti-vacuity: the slice holds the kill.
+    assert "$p.Kill($true)" in path
+
+
+# A stand-in that prints a progress line every 100 ms and never exits, so the echo is running when the
+# deadline kill lands.
+PROGRESS_HANGING_PRUNE_STUB = (
+    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours)\n"
+    "'stub before the hang'\n"
+    "$i = 0\n"
+    'while ($true) { $i++; [Console]::Error.WriteLine("[progress] stub: tick $i");'
+    " [Console]::Error.Flush(); Start-Sleep -Milliseconds 100 }\n"
+)
+
+
+@requires_windows
+def test_a_deadline_kill_with_the_echo_running_still_logs_timed_out_and_the_exit_line(
+    tmp_path: Path,
+) -> None:
+    """With the echo busy at the deadline, the kill still lands, the log gets the TIMED OUT line and
+    then the exit line, the progress lines reached the console, and none of them is in the log."""
+    proc, text = run_copied_runner(
+        tmp_path,
+        "-RepoRoot",
+        str(tmp_path),
+        "-StopAfterMinutes",
+        "0.1",
+        prune_stub=PROGRESS_HANGING_PRUNE_STUB,
+    )
+    assert text is not None, proc.stdout + proc.stderr
+    lines = text.splitlines()
+    assert "stub before the hang" in lines, text
+    timed_out = [i for i, line in enumerate(lines) if TIMED_OUT_LINE.match(line)]
+    assert len(timed_out) == 1, text
+    assert re.match(r"=== exit 4 \(DEADLINE -- .*\) at \d\d:\d\d:\d\d ===$", lines[-1]), text
+    assert timed_out[0] < len(lines) - 1, text
+    assert "[progress] stub: tick 1" in proc.stderr.splitlines(), proc.stderr
+    assert "[progress]" not in text, text
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+    assert not list((tmp_path / "logs").glob("prune-child-*")), "the logged output files were left"
 
 
 @requires_windows

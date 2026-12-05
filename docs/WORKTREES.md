@@ -792,7 +792,9 @@ failed. Without a deadline the run is started with `&`, unbounded, as before.
 **The logs and the receipt files are trimmed separately.** `-KeepLogs` (default 30) keeps that many
 dated `prune-*.log` files and counts nothing else. The `prune-receipt-*.json` files a killed run left,
 and the `.prune-receipt-*.tmp` files a run killed mid-write leaves, are deleted once they were last
-written more than 24 hours before a run started, so no run deletes a concurrent run's live one.
+written more than 24 hours before a run started. A receipt is live only between the child writing it
+and the parent reading it; a run that stalls more than 24 hours in that window loses its receipt, and
+its step logs `SKIPPED`. A run refused before Exit-Run does not trim.
 **`-KeepLogs 0` is now refused at binding, before anything runs**, because it would keep no logs. Use
 `-KeepLogs 1` or more.
 

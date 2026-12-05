@@ -191,15 +191,16 @@
     ESTABLISHED OVER THE AST RATHER THAN BY GREP, because a grep for ^\s*exit misses four keywords
     and any wrapper that reads the exit variable. Parsing the file and classifying every Exit,
     Return, Throw, Break and Continue statement by whether an ancestor is a FunctionDefinitionAst
-    gives 89. Outside a function: 5 Exit, 1 Throw, 20 Continue, 2 Return. Inside one: 47 Return,
-    13 Continue, 1 Break.
+    gives 86 (re-counted 2026-12-04). Outside a function: 5 Exit, 3 Throw, 21 Continue, 2 Return.
+    Inside one: 38 Return, 16 Continue, 1 Break.
 
     THE 2 RETURNS OUTSIDE A FUNCTION ARE NOT SCRIPT-LEVEL EITHER, and the line is worth spending
     because a reader re-running the predicate above will meet them. They are the `return $true` /
     `return $false` of the `$matchesName` scriptblock literal, and they return from that
     scriptblock. Counting a ScriptBlockExpressionAst as a nesting level too moves exactly those two
     rows and nothing else, which is the whole of what the two predicates disagree about. This
-    paragraph published the broader reading, 49 Return nested, while naming the narrower predicate.
+    paragraph published the broader reading, 49 Return nested, while naming the narrower predicate;
+    the broader reading gives 40 Return nested on the 2026-12-04 count.
 
     WHAT THE ARGUMENT RESTS ON SURVIVES BOTH READINGS: 0 Exit sits inside a function under either,
     so no `exit` here is scoped to anything narrower than the process, and the two that end an

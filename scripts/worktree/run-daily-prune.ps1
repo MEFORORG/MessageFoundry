@@ -177,8 +177,8 @@ $receiptFile = $null
 # as they arrive. None of them is written to the log.
 $PROGRESS_PREFIX = '[progress] '
 $runClock = [System.Diagnostics.Stopwatch]::StartNew()
-# Exit-Run's trim removes only receipt and receipt temp files written more than 24 hours before this,
-# so a concurrent run's live one is never touched.
+# Exit-Run's trim removes only receipt and receipt temp files written more than 24 hours before this;
+# the comment there says what that leaves.
 $runStartUtc = [DateTime]::UtcNow
 # A progress write NEVER throws: under ErrorActionPreference Stop a failed stderr write would reach the
 # trap, which can change the exit code, skip the step, or lose a row's log line. Every failure here is
@@ -210,8 +210,10 @@ function Exit-Run([int]$Code) {
         Remove-Item -Force -ErrorAction SilentlyContinue
     # The receipts a killed run left, and the temp files (.<receipt leaf>.<guid>.tmp) a run killed
     # between its receipt write and the rename left. Not counted against -KeepLogs: a count would reach
-    # a concurrent run's live file. Only those written more than 24 hours before this run started go,
-    # far longer than any run lasts, so no live file is touched.
+    # a concurrent run's live file. Only those written more than 24 hours before this run started go.
+    # A receipt is live only between the child writing it and the parent reading it; a run that stalls
+    # more than 24 hours in that window loses its receipt, and its step logs SKIPPED. A run refused
+    # before Exit-Run does not trim.
     $receiptCutoff = $runStartUtc.AddHours(-24)
     foreach ($pattern in 'prune-receipt-*.json', '.prune-receipt-*.tmp') {
         Get-ChildItem -LiteralPath $LogDir -Filter $pattern -File -Force -ErrorAction SilentlyContinue |
@@ -239,45 +241,85 @@ function Exit-Run([int]$Code) {
 # A child still running at the deadline is killed with its whole process tree, since a hung `git fetch`
 # under it is the likely hang.
 #
-# While it waits it reads the child's stderr file as it grows and echoes each complete `[progress] `
-# line to this run's console (Show-ChildProgress); the log is still written only from the full read
-# after the child ends, less those lines.
-function Show-ChildProgress([string]$Path, [pscustomobject]$State, [switch]$Flush) {
-    # Never throws, for the reason Write-ProgressText gives: the whole read is display only.
-    try { Show-ChildProgressCore $Path $State -Flush:$Flush } catch { $null = $_ }
+# While it waits, a separate runspace (Start-ChildProgressEcho) reads the child's stderr file as it
+# grows and echoes each complete `[progress] ` line to this run's console. The wait loop and the kill
+# path do no console I/O at all: a console write can block (a QuickEdit selection holds it), and a
+# blocked write there would hold the deadline kill and lose the TIMED OUT record. The log is still
+# written only from the full read after the child ends, less those lines.
+$CHILD_PROGRESS_ECHO = {
+    param([string]$Path, [hashtable]$Sync, [string]$Prefix, [System.Text.Encoding]$Encoding)
+    $pos = 0L
+    # A stateful decoder, so a character split across two reads is not garbled.
+    $decoder = $Encoding.GetDecoder()
+    $partial = ''
+    while ($true) {
+        # Read before the slice that sees the stop, so the last read covers everything written by then.
+        $stopping = $Sync.Stop
+        if ($stopping -and $Sync.Quiet) { break }
+        if (Test-Path -LiteralPath $Path) {
+            try {
+                $fs = [System.IO.FileStream]::new($Path, 'Open', 'Read', 'ReadWrite, Delete')
+                try {
+                    $len = $fs.Length
+                    if ($len -gt $pos) {
+                        $null = $fs.Seek($pos, 'Begin')
+                        $buf = [byte[]]::new([int]($len - $pos))
+                        $n = $fs.Read($buf, 0, $buf.Length)
+                        $pos += $n
+                        $chars = [char[]]::new($decoder.GetCharCount($buf, 0, $n))
+                        $got = $decoder.GetChars($buf, 0, $n, $chars, 0)
+                        $partial += [string]::new($chars, 0, $got)
+                    }
+                }
+                finally { $fs.Dispose() }
+            }
+            # Display only: a read that fails here is tried again on the next slice.
+            catch [System.IO.IOException], [System.UnauthorizedAccessException] { $null = $_ }
+        }
+        $parts = $partial -split "`n"
+        $partial = $parts[-1]
+        $complete = @($parts | Select-Object -SkipLast 1)
+        if ($stopping -and $partial) { $complete += $partial; $partial = '' }
+        foreach ($line in $complete) {
+            $line = $line.TrimEnd("`r")
+            if ($line.StartsWith($Prefix)) {
+                # Never throws, for the reason Write-ProgressText gives.
+                try { [Console]::Error.WriteLine($line) } catch { $null = $_ }
+            }
+        }
+        if ($stopping) { break }
+        $null = $Sync.Wake.WaitOne(250)
+    }
 }
 
-function Show-ChildProgressCore([string]$Path, [pscustomobject]$State, [switch]$Flush) {
-    if (Test-Path -LiteralPath $Path) {
-        try {
-            $fs = [System.IO.FileStream]::new($Path, 'Open', 'Read', 'ReadWrite, Delete')
-            try {
-                $len = $fs.Length
-                if ($len -gt $State.Pos) {
-                    $null = $fs.Seek($State.Pos, 'Begin')
-                    $buf = [byte[]]::new([int]($len - $State.Pos))
-                    $n = $fs.Read($buf, 0, $buf.Length)
-                    $State.Pos += $n
-                    # A stateful decoder, so a character split across two reads is not garbled.
-                    $chars = [char[]]::new($State.Decoder.GetCharCount($buf, 0, $n))
-                    $got = $State.Decoder.GetChars($buf, 0, $n, $chars, 0)
-                    $State.Partial += [string]::new($chars, 0, $got)
-                }
-            }
-            finally { $fs.Dispose() }
+# Starts the echo; returns the handle Stop-ChildProgressEcho takes. Never throws: progress is display only.
+function Start-ChildProgressEcho([string]$Path) {
+    try {
+        $sync = [hashtable]::Synchronized(@{ Stop = $false; Quiet = $false; Wake = [System.Threading.ManualResetEvent]::new($false) })
+        $ps = [powershell]::Create()
+        $null = $ps.AddScript($CHILD_PROGRESS_ECHO.ToString()).AddArgument($Path).AddArgument($sync).AddArgument($PROGRESS_PREFIX).AddArgument([Console]::OutputEncoding)
+        [pscustomobject]@{ PS = $ps; Async = $ps.BeginInvoke(); Sync = $sync }
+    }
+    catch { $null = $_; $null }
+}
+
+# Stops the echo. -Quiet stops it with no further echo and does not wait. Otherwise the echo makes one
+# last read, echoes what it holds, and is waited on for at most -WaitMs. An echo still running then (a
+# blocked console write) is asked to stop and left; its thread does not hold the process open. Never
+# throws.
+function Stop-ChildProgressEcho([pscustomobject]$Echo, [switch]$Quiet, [int]$WaitMs = 2000) {
+    if ($null -eq $Echo) { return }
+    try {
+        if ($Quiet) { $Echo.Sync.Quiet = $true }
+        $Echo.Sync.Stop = $true
+        $null = $Echo.Sync.Wake.Set()
+        if (-not $Quiet -and $Echo.Async.AsyncWaitHandle.WaitOne($WaitMs)) {
+            try { $null = $Echo.PS.EndInvoke($Echo.Async) } catch { $null = $_ }
+            $Echo.PS.Dispose()
         }
-        # Display only: a read that fails here is tried again on the next slice, and the log does not
-        # depend on it.
-        catch [System.IO.IOException], [System.UnauthorizedAccessException] { }
+        else { $null = $Echo.PS.BeginStop($null, $null) }
     }
-    $parts = $State.Partial -split "`n"
-    $State.Partial = $parts[-1]
-    $complete = @($parts | Select-Object -SkipLast 1)
-    if ($Flush -and $State.Partial) { $complete += $State.Partial; $State.Partial = '' }
-    foreach ($line in $complete) {
-        $line = $line.TrimEnd("`r")
-        if ($line.StartsWith($PROGRESS_PREFIX)) { Write-ProgressText $line }
-    }
+    catch { $null = $_ }
 }
 
 function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$StderrPrefix = '') {
@@ -299,20 +341,18 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
     $killFault = $null
     $stillRunning = $false
     $logged = $false
-    $tail = [pscustomobject]@{ Pos = 0L; Decoder = [Console]::OutputEncoding.GetDecoder(); Partial = '' }
+    $echo = $null
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         $p = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $argLine -NoNewWindow -PassThru `
             -WorkingDirectory (Get-Location -PSProvider FileSystem).ProviderPath -RedirectStandardOutput $out -RedirectStandardError $err
         # Read once now: a Process from Start-Process that never had its handle read can report no exit code.
         $null = $p.Handle
+        $echo = Start-ChildProgressEcho $err
         # In slices, so a Stop of this runspace (Ctrl+C, a host's Stop) is not held up until the child ends.
+        # No console I/O from here to the log write below: the echo runs on its own thread.
         while (-not $p.WaitForExit(250)) {
-            # The deadline first, then the echo: a console write can block (a QuickEdit selection holds it).
-            # Checking first means no echo starts once the deadline has passed, but a write that started
-            # before the deadline and blocks can still hold the loop, and so the kill, past it. Past the
-            # deadline the echo is left to the flush below.
-            if ([DateTime]::UtcNow -lt $deadline) { Show-ChildProgress $err $tail; continue }
+            if ([DateTime]::UtcNow -lt $deadline) { continue }
             $killedAt = Get-Date
             try { $p.Kill($true) }
             catch [System.InvalidOperationException], [System.ComponentModel.Win32Exception], [System.AggregateException], [System.NotSupportedException] {
@@ -329,7 +369,9 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
             break
         }
         $sw.Stop()
-        Show-ChildProgress $err $tail -Flush
+        # A killed child's run ends with its output and the TIMED OUT line in the log before any console
+        # echo, so the echo stops here with no further output and no wait.
+        if ($timedOut) { Stop-ChildProgressEcho $echo -Quiet; $echo = $null }
         $lines = @(foreach ($f in @(@{ Path = $out; Stderr = $false }, @{ Path = $err; Stderr = $true })) {
             if (-not (Test-Path -LiteralPath $f.Path)) { continue }
             # ReadWrite sharing: a descendant the kill missed may still hold the file open for writing.
@@ -343,6 +385,9 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
         $toLog = @($lines | Where-Object { ($_.Stderr -or $LogStdout) -and -not $_.Text.StartsWith($PROGRESS_PREFIX) } | ForEach-Object { if ($_.Stderr) { "$StderrPrefix$($_.Text)" } else { $_.Text } })
         if ($toLog.Count -gt 0) { $toLog | Add-Content -LiteralPath $log }
         $logged = $true
+        # After the log write: the echo's last read and flush, for a child that exited on its own.
+        Stop-ChildProgressEcho $echo
+        $echo = $null
         [pscustomobject]@{
             TimedOut     = $timedOut
             StillRunning = $stillRunning
@@ -355,6 +400,8 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
         }
     }
     finally {
+        # On a throw or a Stop the echo is stopped with no further output and no wait.
+        Stop-ChildProgressEcho $echo -Quiet
         # Reached on a throw or a runspace Stop too: never leave the child running behind the run.
         if ($null -ne $p -and -not $p.HasExited) {
             try { $p.Kill($true) }
