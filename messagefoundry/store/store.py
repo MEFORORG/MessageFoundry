@@ -20467,7 +20467,7 @@ class MessageStore:
                 params.append(value)
                 return "?"
 
-            clauses.extend(exclude.clauses(bind))
+            clauses.extend(exclude.clauses(bind, dialect=StoreBackend.SQLITE))
         if before_id is not None:
             clauses.append("id < ?")
             params.append(before_id)

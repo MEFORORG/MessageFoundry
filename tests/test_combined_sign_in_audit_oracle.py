@@ -59,7 +59,7 @@ from messagefoundry.auth.audit_visibility import (
 )
 from messagefoundry.auth.identity import ALL_CHANNELS, Identity
 from messagefoundry.auth.service import AuthService, _opened_totp_state
-from messagefoundry.config.settings import AuthSettings, EgressSettings
+from messagefoundry.config.settings import AuthSettings, EgressSettings, StoreBackend
 from messagefoundry.pipeline import Engine
 from messagefoundry.store.audit_exclusion import AuditExclusion
 from messagefoundry.store.base import Store
@@ -915,7 +915,7 @@ def test_the_exclusion_binds_every_value_in_placeholder_order() -> None:
         params.append(value)
         return f"${len(params)}"
 
-    clauses = HIDDEN_FROM_READERS_WITHOUT_USERS_MANAGE.clauses(bind)
+    clauses = HIDDEN_FROM_READERS_WITHOUT_USERS_MANAGE.clauses(bind, dialect=StoreBackend.POSTGRES)
     text = " AND ".join(clauses)
     for n, value in enumerate(params[1:], start=2):
         assert f"${n}" in text, (n, value, text)

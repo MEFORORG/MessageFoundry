@@ -7312,6 +7312,14 @@ async def test_concurrent_keyed_opens_of_one_database_settle_on_one_store_salt(s
                 )
 
 
+async def test_audit_exclusion_is_exact_mssql(store) -> None:
+    """BACKLOG #6496: a row differing from an excluded one only in case or trailing spaces stays
+    visible on the real backend."""
+    from tests._audit_exclusion_exact_contract import check_exclusion_is_exact
+
+    await check_exclusion_is_exact(store, "mssql")
+
+
 async def test_list_audit_exclusion_runs_in_sql_before_limit_mssql(store) -> None:
     """BACKLOG #1131: the users:manage-only exclusion on the real backend. A whole-action hide, an
     exact (action, detail) hide, a NULL-detail row of the same action that must survive, and a

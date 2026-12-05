@@ -10282,7 +10282,7 @@ class PostgresStore(ServerCipherWalk):
                 params.append(value)
                 return f"${len(params)}"
 
-            clauses.extend(exclude.clauses(bind))
+            clauses.extend(exclude.clauses(bind, dialect=StoreBackend.POSTGRES))
         if before_id is not None:
             params.append(before_id)
             clauses.append(f"id < ${len(params)}")
