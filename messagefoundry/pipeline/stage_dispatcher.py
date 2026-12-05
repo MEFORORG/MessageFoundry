@@ -71,7 +71,7 @@ log = logging.getLogger(__name__)
 
 def task_death_text(exc: BaseException) -> str:
     """What a supervisor logs for a task that died by ``exc``: its type, and the file, line and
-    function of the frame that raised it. Never its text or a traceback, which can carry the
+    function of the innermost engine frame it passed (:func:`raise_place`). Never its text or a traceback, which can carry the
     message (section 9; vault BACKLOG #8208 item 24). A file name and a line number are layout,
     not data."""
     where = raise_place(exc)
@@ -1103,12 +1103,12 @@ class StageDispatcher:
                     claimer.abandoned.append(lane)
         log.error(
             "StageDispatcher %s task %r exited unexpectedly; respawning (consecutive death %d, "
-            "delay %.2fs)",
+            "delay %.2fs): %s",
             self._stage.value,
             name,
             sup.streak,
             delay,
-            exc_info=exc,
+            task_death_text(exc),  # type and place only (section 9)
         )
         self._spawn_task(index, delay=delay)
 

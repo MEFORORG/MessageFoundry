@@ -357,10 +357,10 @@ async def test_a_delivery_death_is_capped_by_the_lanes_retry_policy(
     tmp_path: Path, store: MessageStore, claim_mode: str
 ) -> None:
     """An outbound death counts as a failed send under the lane's own policy (owner ruling
-    2026-11-11): its count is ``attempts``, and its cap the lane's ``max_attempts``. Below the cap
-    the row goes through ``mark_failed`` in both claim modes, which re-pends it with the lane's
-    backoff, keeps ``attempts`` and writes a ``failed`` event and ``last_error`` (vault BACKLOG
-    #8208 items 1 and 7: a dispatcher-drained lane used to write nothing)."""
+    2026-11-11): its count is ``attempts``, and its cap the lane's ``max_attempts``. Below the cap a
+    per-lane lane re-pends the row through ``mark_failed`` (#1611 step 2), keeping ``attempts`` for
+    the respawned worker to re-claim; a dispatcher-drained lane writes nothing, since a dispatcher
+    task keeps no record of the rows its pass already failed or handed back."""
     runner = _runner(_registry(tmp_path), store, claim_mode)
     runner._retry["OB"] = RetryPolicy(max_attempts=2, backoff_seconds=0.01)
     runner._destinations["OB"] = _KillingConnector()  # type: ignore[assignment]
@@ -369,9 +369,11 @@ async def test_a_delivery_death_is_capped_by_the_lanes_retry_policy(
 
     with pytest.raises(_Kill):
         await drive("OB", await _claim(store, "OB", Stage.OUTBOUND))
-    assert await _row(store, mid, Stage.OUTBOUND) == ("pending", 1, 0)
+    below_cap = "pending" if claim_mode == "per_lane" else "inflight"
+    assert await _row(store, mid, Stage.OUTBOUND) == (below_cap, 1, 0)
     has_error, events = await _last_error_and_events(store, mid)
-    assert has_error and "failed" in events
+    per_lane = claim_mode == "per_lane"
+    assert has_error is per_lane and ("failed" in events) is per_lane
     await _restart(store)
     with pytest.raises(_Kill):
         await drive("OB", await _claim(store, "OB", Stage.OUTBOUND))
@@ -388,14 +390,14 @@ class _BatchKill:
 
 
 @pytest.mark.parametrize("claim_mode", ["per_lane", "pooled"])
-async def test_a_batching_lane_death_is_counted_and_a_pooled_one_pages_and_holds(
+async def test_a_batching_lane_death_is_counted_and_a_pooled_one_pages(
     tmp_path: Path, store: MessageStore, claim_mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Vault BACKLOG #8208 item 1, #4607 step 6's gap: a death inside a batching outbound lane's
     :meth:`_process_delivery_batch` is counted under the lane's retry policy in both claim modes,
-    and on a dispatcher-drained lane it fires ``connection_stopped`` and holds the lane (item 2).
-    Before, the pooled branch re-raised without either, so the head stayed in flight uncounted
-    and a pooled batching lane's serializer death paged nothing."""
+    so the head dead-letters at the cap, and on a dispatcher-drained lane it fires
+    ``connection_stopped``. Before, the pooled branch re-raised without either, so a head that
+    killed every pass was never dead-lettered and its serializer death paged nothing."""
     runner = _runner(_registry(tmp_path), store, claim_mode)
     stopped = _spy_stopped(runner, monkeypatch)
     runner._retry["OB"] = RetryPolicy(max_attempts=2, backoff_seconds=0.01)
@@ -409,32 +411,13 @@ async def test_a_batching_lane_death_is_counted_and_a_pooled_one_pages_and_holds
         with pytest.raises(_Kill):
             await runner._process_delivery_batch("OB", head, cfg, extras_out=extras_out)
 
+    pooled = claim_mode == "pooled"
     await die_once()
-    assert await _row(store, mid, Stage.OUTBOUND) == ("pending", 1, 0)
+    assert await _row(store, mid, Stage.OUTBOUND) == ("inflight" if pooled else "pending", 1, 0)
+    await _restart(store)  # a pooled serializer is not respawned; the next start re-pends
     await die_once()
     assert await _row(store, mid, Stage.OUTBOUND) == ("dead", 2, 0)
-    pooled = claim_mode == "pooled"
     assert stopped == (["OB", "OB"] if pooled else [])
-    assert (("outbound", "OB") in runner._stop_held) is pooled
-
-
-@pytest.mark.parametrize("claim_mode", ["per_lane", "pooled"])
-async def test_a_pooled_serializer_death_holds_its_lane_against_the_calendar(
-    tmp_path: Path, store: MessageStore, claim_mode: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Vault BACKLOG #8208 item 2: a pooled serializer death fires ``connection_stopped`` and holds
-    the lane, as the dispatcher's own STOPs are held (:meth:`_pooled_stop_hold`), so a later
-    ``connection_started`` cannot clear the alert while nothing drains the lane. A per-lane death
-    is respawned in-process and holds nothing: the control arm."""
-    runner = _runner(_registry(tmp_path, router=_kill_on("KILL")), store, claim_mode)
-    stopped = _spy_stopped(runner, monkeypatch)
-    await store.enqueue_ingress(channel_id="IB", raw=_hl7("KILL"))
-    with pytest.raises(_Kill):
-        await _driver(runner, claim_mode, "ingress")("IB", await _claim(store, "IB", Stage.INGRESS))
-    pooled = claim_mode == "pooled"
-    assert stopped == (["IB"] if pooled else [])
-    assert (("inbound", "IB") in runner._stop_held) is pooled
-    assert runner._stop_held_stages.get("IB") == ({Stage.INGRESS} if pooled else None)
 
 
 async def test_a_delivery_death_at_the_cap_writes_the_retry_cap_line(

@@ -42,6 +42,7 @@ __all__ = [
     "ExceptionChainTooLong",
     "exception_chain",
     "is_ssl_error",
+    "raise_place",
     "raise_statement_file",
     "raised_by_the_engine",
     "raised_only_by_the_engine",
@@ -134,12 +135,14 @@ def raised_by_the_engine(exc: BaseException) -> bool:
 
 
 def raise_place(exc: BaseException) -> str | None:
-    """``file:line in function`` of the innermost frame of ``exc``'s traceback, the file by its base
-    name, or ``None`` for an exception never raised. Layout, not data: never the exception's text."""
+    """``file:line in function`` of the innermost frame of ``exc``'s traceback that is this
+    package's own code, or of the innermost frame when none is, the file by its base name; ``None``
+    for an exception never raised. An engine frame names the engine call that failed, where a
+    driver's or asyncio's frame would not. Layout, not data: never the exception's text."""
     entries = _entries(exc)
     if not entries:
         return None
-    tb = entries[-1]
+    tb = next((e for e in reversed(entries) if _in_the_engine(e)), entries[-1])
     code = tb.tb_frame.f_code
     return f"{os.path.basename(code.co_filename)}:{tb.tb_lineno} in {code.co_name}"
 

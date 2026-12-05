@@ -1092,9 +1092,11 @@ def _note_stop_dead_letter(worker: str, name: str, failed: FailOutcome, stage: s
 
 
 class _EngineCause(Enum):
-    """Why a row dead-lettered at the retry cap when no peer raised anything, so there is no
-    exception class or code to log (vault BACKLOG #3211). Its own type, so it never equals a code a
-    peer sends. The value is the line's wording."""
+    """Why a row dead-lettered at the retry cap when the cause is the engine's, not a peer's
+    reply, so there is no peer exception class or code to log (vault BACKLOG #3211). Its own type,
+    so it never equals a code a peer sends. The value is the line's wording. ``WORKER_DEATH``
+    (vault BACKLOG #8208 item 3) says nothing about whether the row was sent: a death can come
+    before, during or after the send."""
 
     NO_CONNECTOR = "found no running connector"
     STORE_READ = "hit a store read fault before sending"
@@ -15409,7 +15411,9 @@ class RegistryRunner:
         or a ``mark_batch_failed`` (``batch``) just dead-lettered at a finite ``max_attempts``
         (BACKLOG #3108). Before that item the store wrote DEAD with no log line at all. Call it AFTER
         that write, with what it returned. ``exc`` is the transient failure, or the
-        :class:`_EngineCause` when nothing was sent: no running connector, or a store read fault.
+        :class:`_EngineCause` when the cause is the engine's: at least no running connector or a
+        store read fault, where nothing was sent, or a worker death, where the row may have been
+        sent.
 
         The store reads the attempts and writes DEAD in one transaction, and its outcome says what
         it did (vault BACKLOG #3211). So the line names the row the store decided from and the
@@ -15947,15 +15951,18 @@ class RegistryRunner:
         **An outbound row** counts the death as a failed send under the lane's own retry policy
         (owner ruling 2026-11-11), in both claim modes. Its count is the ``attempts`` the claim
         raised, which also holds its failed sends, and which a FIFO batch claim raises on every row
-        it takes, so a batch tail carries the count too. The row goes through ``mark_failed``. At
-        the lane's ``max_attempts`` its DEAD branch dead-letters the row, or leaves one already
-        DONE, DEAD or CANCELLED as it is, and a dead-letter writes the retry-cap line every other
-        ``mark_failed`` dead-letter writes. Below the cap its retry branch re-pends the row with the
-        lane's backoff, keeps ``attempts`` and writes the ``failed`` event and ``last_error``
-        (vault BACKLOG #8208 item 7). On a per-lane lane the respawn's guarded re-pend then skips
-        the row, so its count is not undone; on a dispatcher-drained lane the row waits, pending,
-        for the next start, since its serializer is not respawned. Where the store counted fewer
-        attempts than the claim, ``mark_failed`` takes its retry branch at the cap too.
+        it takes, so a batch tail carries the count too. At the lane's ``max_attempts`` the row goes
+        through ``mark_failed``, whose DEAD branch dead-letters it, or leaves one already DONE, DEAD
+        or CANCELLED as it is; a dead-letter writes the retry-cap line every other ``mark_failed``
+        dead-letter writes (vault BACKLOG #8208 item 3). Below the cap, on a lane a per-lane worker
+        drains, it goes through ``mark_failed`` as well, whose retry branch re-pends it with the
+        lane's backoff and keeps ``attempts``; the respawn's guarded re-pend then skips it, so its
+        count is not undone. Below the cap on a dispatcher-drained lane nothing is written: a
+        dispatcher task keeps no per-pass record of the rows it already failed or handed back, so a
+        failed send there could charge a row twice or charge one nobody sent. The claim's
+        ``attempts`` still counts the death, and the row comes back with it at the next start.
+        Where the store counted fewer attempts than the claim, ``mark_failed`` takes its retry
+        branch at the cap too.
         :meth:`_arm_retry` arms the retry wake only on a lane a per-lane worker drains, and only
         while ``_per_lane_wake`` is on. A lane that retries forever (``max_attempts = None``) never
         dead-letters on a death. A row the dying per-lane worker already sent through
@@ -15969,11 +15976,11 @@ class RegistryRunner:
 
         **A pooled lane's serializer is not respawned**: that half of #4607 (its step 2) stays held
         for the owner, so its lane claims nothing until a restart. A death on a dispatcher-drained
-        lane fires ``connection_stopped`` and holds the lane as the dispatcher's own STOPs are held
-        (:meth:`_pooled_stop_hold`), so the calendar cannot resume it and a ``connection_started``
-        cannot clear the alert while nothing drains it (vault BACKLOG #8208 item 2). A death inside
-        a batching outbound lane's :meth:`_process_delivery_batch` reaches this method in both
-        claim modes (item 1).
+        lane fires ``connection_stopped``. It does not hold the lane against the calendar: every
+        hold release keys on a STOPPED lane, and the dead serializer's lane never reaches STOPPED,
+        so a sibling stage's re-arm would release the hold (vault BACKLOG #8208 item 2 stays
+        open). A death inside a batching outbound lane's :meth:`_process_delivery_batch` reaches
+        this method in both claim modes (item 1).
 
         Raises nothing of its own: a store, alert or log fault here is logged by type and dropped,
         so it cannot replace the death the caller re-raises. A cancellation that arrives during one
@@ -15994,10 +16001,6 @@ class RegistryRunner:
                     name,
                     _exc_type_name(fault),
                 )
-            # Held whether or not the alert raised: unlike a STOP site, the lane is down either way.
-            hold = self._pooled_stop_hold(stage)
-            if hold is not None:
-                hold(name)
         error = f"{worker} worker killed by {kind}"
         outbound = stage is Stage.OUTBOUND
         retry = self._retry.get(name) or RetryPolicy()
@@ -16019,6 +16022,23 @@ class RegistryRunner:
             if outbound:
                 cap = retry.max_attempts
                 below = cap is None or item.attempts < cap
+                if below and self._drained_by_dispatcher(stage, name):
+                    # A dispatcher task keeps no record of the rows this pass already failed or
+                    # handed back, so a failed send here could charge one twice or charge one
+                    # nobody sent. The claim's attempts already counts the death.
+                    log.error(
+                        "%s worker %r: row %s (message %s) killed the worker with %s on attempt %d "
+                        "of %s; the claim's attempt counts it and nothing else is written, so a "
+                        "row still in flight comes back at least at the next start's recovery",
+                        worker,
+                        name,
+                        item.id,
+                        item.message_id,
+                        kind,
+                        item.attempts,
+                        "unlimited" if cap is None else cap,
+                    )
+                    return
                 if below and held is not None and item.id in held.released:
                     # The dying pass already handed this row back unsent, un-errored and with its
                     # attempt given back: a failed send here would add a backoff and an error to a
@@ -16034,11 +16054,10 @@ class RegistryRunner:
                     )
                     return
                 # Through _mark_failed_and_arm, so a re-pend arms the lane's retry wake where
-                # _arm_retry arms one (a per-lane-drained lane, per-lane wake on). Below the cap
-                # this IS the failed send: it re-pends the row with the lane's backoff and keeps
-                # the claim's attempts. On a per-lane lane the respawn's reschedule_claimed would
-                # undo them, so the lane's cap is reached in-process (#1611 step 2); on a
-                # dispatcher-drained lane the row waits, pending, for the next start.
+                # _arm_retry arms one (a per-lane-drained lane, per-lane wake on). On a per-lane
+                # lane below the cap this IS the failed send: it re-pends the row with the lane's
+                # backoff and keeps the claim's attempts, which the respawn's reschedule_claimed
+                # would undo, so the lane's cap is reached in-process (#1611 step 2).
                 failed = await self._mark_failed_and_arm(name, item.id, error, retry)
                 if held is not None:
                     held.charged = True
@@ -16095,17 +16114,24 @@ class RegistryRunner:
                 kind,
                 deaths,
             )
-            if failed is not None:
+            if failed is not None:  # an outbound dead-letter
                 try:
                     # The retry-cap line every mark_failed dead-letter writes (vault BACKLOG #8208
-                    # item 3, #3108), then the buildup and stall checks.
+                    # item 3, #3108).
                     self._note_retry_exhausted(
                         name, _EngineCause.WORKER_DEATH, failed, message_id=item.message_id
                     )
+                except Exception as fault:  # noqa: BLE001 - must not replace the death; see above
+                    log.warning(
+                        "delivery worker %r: the retry-cap line raised (%s)",
+                        name,
+                        _exc_type_name(fault),
+                    )
+                try:
                     await self._delivery_failure_alert_checks(name)
                 except Exception as fault:  # noqa: BLE001 - must not replace the death; see above
                     log.warning(
-                        "delivery worker %r: the dead-letter's log or alert checks raised (%s)",
+                        "delivery worker %r: failure alert checks raised (%s)",
                         name,
                         _exc_type_name(fault),
                     )
