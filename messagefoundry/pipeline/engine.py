@@ -2185,7 +2185,9 @@ class Engine:
     async def _expiry_enforced_held_ids(self) -> frozenset[str]:
         """The secret-class ids the engine holds AND fingerprints right now, for the opt-in non-DEK
         expiry refusal (BACKLOG #1932). Empty without an opt-in, off ENFORCE, or on a store that cannot
-        fingerprint (keyless), where a missing stamp is the ordinary state. Ids only; the values read to
+        fingerprint (keyless), where a missing stamp is the ordinary state. A store without the
+        rotation-meta slice gets every held id, though it fingerprints none, so each refuses as an
+        undetermined age (BACKLOG #6690). Ids only; the values read to
         find them are dropped here and never persisted or logged. Called OUTSIDE the reconcile's
         blanket handler, so a failure here refuses the start: that is the fail-closed direction, and it
         can only happen for an operator who opted in. A secrets directory that cannot be read raises
@@ -2196,9 +2198,13 @@ class Engine:
             return frozenset()
         if self._security_enforcement is not SecurityEnforcement.ENFORCE:
             return frozenset()
-        if not isinstance(self.store, SecretRotationMetaStore):
-            return frozenset()
-        if self.store.secret_rotation_cipher() is None:
+        # A store without the rotation-meta slice keeps no stamp, and it is not the keyless case
+        # below, which states it fingerprints nothing: its held classes are returned, so each reads
+        # as an undetermined age and refuses (BACKLOG #6690). An empty set here was a skipped gate.
+        if (
+            isinstance(self.store, SecretRotationMetaStore)
+            and self.store.secret_rotation_cipher() is None
+        ):
             # Keyless, or `vault_transit`, where fingerprinting stays off (BACKLOG #3472; whether it
             # should start is vault BACKLOG #3473): no secret is
             # fingerprinted, so no class can carry an age and the opt-in cannot fire. Say so rather
@@ -3071,12 +3077,63 @@ class Engine:
     async def _reconcile_and_refuse_secret_expiry(self) -> None:
         """Reconcile the [secret_rotation] stamps and run the expiry refusals. :meth:`start` calls it
         before the coordinator starts and before any listener binds (BACKLOG #5615); run after the
-        graph, a refused start had already accepted traffic. A no-op without ``[secret_rotation]``
-        or on a store that does not keep the stamps."""
-        if self._secret_rotation_settings is None or not isinstance(
-            self.store, SecretRotationMetaStore
-        ):
+        graph, a refused start had already accepted traffic. A no-op without ``[secret_rotation]``.
+
+        A store that does not keep the stamps (no :class:`SecretRotationMetaStore` slice) skips the
+        reconcile and still runs the refusals, over empty stamps (BACKLOG #6690). Every age is then
+        undetermined, which under ENFORCE refuses the store key unless
+        ``store_key_last_rotated`` dates it, and refuses each opted-in class the engine holds: the
+        failed-reconcile path, not a skipped gate."""
+        if self._secret_rotation_settings is None:
             return
+        if isinstance(self.store, SecretRotationMetaStore):
+            await self._reconcile_rotation_stamps(self.store, self._secret_rotation_settings)
+        else:
+            log.error(
+                "[secret_rotation] is configured but this store does not keep [secret_rotation] "
+                "stamps (it does not implement SecretRotationMetaStore), so no secret's rotation "
+                "age can be determined. Under [security].enforcement=enforce the store key refuses "
+                "unless [secret_rotation].store_key_last_rotated dates it, and so does each class "
+                "in [secret_rotation].enforce_secret_expiry_classes the engine holds"
+            )
+        # ASVS 13.3.4 / BACKLOG #1004 — the DEK's CALENDAR expiry refusal, and its placement is
+        # the control. It sits OUTSIDE the `except Exception` in `_reconcile_rotation_stamps` ON
+        # PURPOSE: that handler's entire body is a log call, so a refusal raised beneath it would
+        # be logged and stepped over, and the engine would start normally on an expired key. A
+        # gate a handler swallows is a traceback, not a control. From here it propagates out of
+        # Engine.start() and aborts the ASGI lifespan.
+        #
+        # It also covers the SECOND-ORDER swallow: when the reconcile fails, or a store without
+        # the slice never ran one, the stamps stay empty, so a gate written to read them would
+        # silently not fire. An undetermined age REFUSES rather than reading as a young one (the
+        # item's ruling). `cipher_info()` is re-read rather than hoisted so the reconcile's own
+        # guarded call keeps its behaviour; if it were to fail here the engine refuses to start,
+        # which is the fail-closed direction.
+        enforce_store_key_expiry(
+            self._secret_rotation_settings,
+            self._secret_rotation_stamps,
+            enforcement=self._security_enforcement,
+            dek_key_id=self.store.cipher_info().active_key_id,
+            alert_sink=self._alert_sink,
+        )
+        # BACKLOG #1932 — the same refusal for the NON-DEK classes the operator opted into
+        # [secret_rotation].enforce_secret_expiry_classes, sited here for the same reason. It is a
+        # no-op on the shipped default (an empty opt-in), and `_expiry_enforced_held_ids`
+        # computes nothing in that case, so a default config's start is unchanged.
+        enforce_secret_expiry(
+            self._secret_rotation_settings,
+            self._secret_rotation_stamps,
+            enforcement=self._security_enforcement,
+            held=await self._expiry_enforced_held_ids(),
+            alert_sink=self._alert_sink,
+        )
+
+    async def _reconcile_rotation_stamps(
+        self, store: SecretRotationMetaStore, settings: SecretRotationSettings
+    ) -> None:
+        """Reconcile the persisted [secret_rotation] stamps into ``_secret_rotation_stamps``. A
+        failure is logged and leaves the stamps as they were, which the refusals after it read as an
+        undetermined age; a secrets directory the engine must not use is raised."""
         # Reconcile the NON-SECRET fingerprint/tracked-since stamps once at start (ASVS 13.3.4): the
         # DEK is tracked live-by-default off a persisted key-id stamp; each held connector/AD/SMTP/
         # Vault/OIDC secret is fingerprinted with a keyed MAC sealed as a store-cipher cell
@@ -3084,13 +3141,11 @@ class Engine:
         # here (at restart) for a DEK past max_age + grace.
         # The upserts are idempotent (keyed-MAC + dates only, never a value). All three shipped
         # backends (SQLite, SQL Server, Postgres) implement the narrow SecretRotationMetaStore
-        # (#1186), so this isinstance gate engages on each and the reconcile + ENFORCE escalation
-        # runs; a backend that did NOT would degrade to the operator-configured dates without
-        # persistence — never an error.
+        # (#1186), so the caller's isinstance gate engages on each.
         try:
             self._secret_rotation_stamps = await reconcile_rotation_meta(
-                self.store,
-                self._secret_rotation_settings,
+                store,
+                settings,
                 dek_key_id=self.store.cipher_info().active_key_id,
                 enforcement=self._security_enforcement,
                 alert_sink=self._alert_sink,
@@ -3112,37 +3167,6 @@ class Engine:
             # A reconcile failure must never take the engine down — the runner still works off the
             # operator-configured dates (empty stamps). Logged, not raised.
             log.exception("secret-rotation stamp reconcile failed; continuing with config dates")
-        # ASVS 13.3.4 / BACKLOG #1004 — the DEK's CALENDAR expiry refusal, and its placement is
-        # the control. It sits OUTSIDE the `except Exception` directly above ON PURPOSE: that
-        # handler's entire body is a log call, so a refusal raised beneath it would be logged
-        # and stepped over, and the engine would start normally on an expired key. A gate a
-        # handler swallows is a traceback, not a control. From here it propagates out of
-        # Engine.start() and aborts the ASGI lifespan.
-        #
-        # It also covers the SECOND-ORDER swallow: when the reconcile above fails, the stamps
-        # stay empty, so a gate written to read them would silently not fire. An undetermined
-        # age REFUSES rather than reading as a young one (the item's ruling). `cipher_info()`
-        # is re-read rather than hoisted so the reconcile's own guarded call keeps its
-        # behaviour; if it were to fail here the engine refuses to start, which is the
-        # fail-closed direction.
-        enforce_store_key_expiry(
-            self._secret_rotation_settings,
-            self._secret_rotation_stamps,
-            enforcement=self._security_enforcement,
-            dek_key_id=self.store.cipher_info().active_key_id,
-            alert_sink=self._alert_sink,
-        )
-        # BACKLOG #1932 — the same refusal for the NON-DEK classes the operator opted into
-        # [secret_rotation].enforce_secret_expiry_classes, sited here for the same reason. It is a
-        # no-op on the shipped default (an empty opt-in), and `_expiry_enforced_held_ids`
-        # computes nothing in that case, so a default config's start is unchanged.
-        enforce_secret_expiry(
-            self._secret_rotation_settings,
-            self._secret_rotation_stamps,
-            enforcement=self._security_enforcement,
-            held=await self._expiry_enforced_held_ids(),
-            alert_sink=self._alert_sink,
-        )
 
     async def _start_graph(
         self,
