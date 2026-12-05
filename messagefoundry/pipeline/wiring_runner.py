@@ -10072,13 +10072,17 @@ class RegistryRunner:
                 and not oc.schedule.is_active(self._schedule_clock())
                 and not self._dr_passive
                 and not self._below_dr_threshold(oc.priority)
+                and self._owns_for_pause(name)
             ):
                 # This reload would resume the lane, and its window is closed. So the park passes
                 # to the calendar and the lane stays paused (vault BACKLOG #3262). Lifting it
                 # here delivered held rows outside the window, until the scheduler's own stop
-                # got the reload lock. The scheduler starts the lane when its window opens. On an
-                # engine shard that does not own the lane the park stays: its calendar never runs
-                # the lane (_reconcile_schedule), and its dispatcher never holds it (ADR 0073).
+                # got the reload lock. The scheduler starts the lane when its window opens.
+                # Only on the engine shard that owns the lane: another's calendar never runs it
+                # (_reconcile_schedule), so the park would stay for good, and the pause would
+                # silence that shard's watchdog pages for it (_pages_suppressed). There the
+                # reload lifts the park, and its dispatcher still never holds the lane (ADR 0073,
+                # BACKLOG #8214 item 28). An ownership read that raises keeps the handoff.
                 self._gate_parked.discard(name)
                 self._schedule_parked.add(name)
             if self._leaves_passive_park(name, oc):
@@ -13123,8 +13127,10 @@ class RegistryRunner:
         base = head.created_at if head.created_at is not None else time.time()
         deadline = base + cfg.max_wait_ms / 1000.0
         # BACKLOG #5706: an operator pause or the #122 halt ends the window too, so the window claims
-        # no further row under either; the gate below the loop hands back what it already holds.
-        while len(items) < cfg.max_count and self._lane_may_deliver(name):
+        # no further row under either; the gate below the loop hands back what it already holds. It
+        # asks the send's own gate, so a node that stopped leading claims no further row either
+        # (BACKLOG #8214 item 2).
+        while len(items) < cfg.max_count and self._may_send(name):
             more = await self.store.claim_next_fifo(name)
             if more is not None:
                 items.append(more)

@@ -143,10 +143,13 @@ async def test_a_non_owner_does_not_resume_a_lane_its_handoff_took(
             )
             for dest in dests
         }
-        # auto_start back on with the window closed: the handoff passes the park to the calendar,
-        # on every engine shard. Only the owner's calendar runs the lane.
+        # auto_start back on with the window closed: the handoff passes the park to the calendar
+        # on the owner only, whose calendar runs the lane. A non-owner lifts its park instead
+        # (BACKLOG #8214 item 28), and must still arm nothing.
         await runner.reload(_registry(tmp_path, dests, auto_start=True, schedule=_WINDOW))
-        assert {owned, foreign} <= runner._schedule_parked
+        assert owned in runner._schedule_parked
+        assert foreign not in runner._schedule_parked
+        assert runner._dispatchers[Stage.OUTBOUND].phase(foreign) is None
         # The schedule goes: the owner resumes its lane, and this engine shard must not arm the other.
         await runner.reload(_registry(tmp_path, dests, auto_start=True, schedule=None))
         # The control: the resume path is live here, for the lane this engine shard owns.
@@ -158,6 +161,39 @@ async def test_a_non_owner_does_not_resume_a_lane_its_handoff_took(
         # The invariant itself, timing-free: this engine shard's dispatcher holds no state for the
         # lane, so nothing there can claim it.
         assert runner._dispatchers[Stage.OUTBOUND].phase(foreign) is None
+    finally:
+        await runner.stop()
+
+
+async def test_a_non_owner_closed_window_reload_leaves_no_park_and_keeps_paging(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """BACKLOG #8214 item 28. A closed-window reload that would lift an engine park hands the park
+    to the calendar, and a non-owner's calendar never runs the lane (``_reconcile_schedule``). On a
+    non-owner the park stayed for good, and the paused lane silenced this engine shard's watchdog
+    pages for it (``_pages_suppressed``), the sibling check that covers a lane its owner drains.
+    Only the owner hands the park to the calendar now; a non-owner lifts it, as a reload with the
+    window open would, and its dispatcher still holds nothing for the lane."""
+    owned, foreign = _pick_dest("a"), _pick_dest("b")
+    dests = [owned, foreign]
+    runner = _runner(
+        store,
+        _registry(tmp_path, dests, auto_start=False, schedule=_WINDOW),
+        schedule_clock=lambda: _OUT_OF_WINDOW,
+    )
+    await runner.start()
+    try:
+        assert {owned, foreign} <= runner._gate_parked  # the boot gate parked both
+        await runner.reload(_registry(tmp_path, dests, auto_start=True, schedule=_WINDOW))
+        # The control: the owner's calendar holds its own lane, and that pause is silent by design.
+        assert owned in runner._schedule_parked and owned in runner._outbound_paused
+        assert runner._pages_suppressed(owned)
+        # The non-owner keeps no park that no later event lifts, and pages for the lane again.
+        assert foreign not in runner._schedule_parked
+        assert foreign not in runner._gate_parked
+        assert foreign not in runner._outbound_paused
+        assert not runner._pages_suppressed(foreign)
+        assert runner._dispatchers[Stage.OUTBOUND].phase(foreign) is None  # still never armed
     finally:
         await runner.stop()
 
