@@ -84,6 +84,103 @@ async def test_an_operator_door_re_arms_an_inbound_a_router_stop_halted(
         await runner.stop()
 
 
+@pytest.mark.parametrize("claim_mode", CLAIM_MODES)
+@pytest.mark.parametrize(
+    "door", ["scheduler_start_listening", "scheduler_start_bind", "alert_restart"]
+)
+async def test_an_engine_door_leaves_a_router_stop_held_as_main_did(
+    store: MessageStore,  # noqa: F811
+    tmp_path: Path,
+    claim_mode: str,
+    door: str,
+) -> None:
+    """Only an operator start or restart re-arms a STOP-held inbound. The engine doors call the
+    same runner methods without ``operator``: the scheduler's ``start_inbound(name)``, which can
+    find the inbound still listening when it ran queued behind a reload that bound it, and an alert
+    rule's ``restart_inbound(name)`` (``api/app.py`` ``_alert_restart``), which unbinds and binds.
+
+    None of them may undo the STOP, except where origin/main already did: a fresh per_lane bind
+    respawns the worker the STOP ended (:meth:`RegistryRunner._ensure_inbound_workers`) and so
+    releases the hold, which this keeps as it was."""
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    calls: list[str] = []
+    runner = RegistryRunner(
+        _router_faulting_once_registry(outdir, calls),
+        store,
+        poll_interval=0.02,
+        claim_mode=claim_mode,
+        internal_error_default=InternalErrorPolicy.STOP,
+        delivery_defaults=RetryPolicy(max_attempts=5, backoff_seconds=0.02),
+        egress=EgressSettings(deny_by_default=False),
+    )
+    await runner.start()
+    try:
+        await store.enqueue_ingress(channel_id=INBOUND, raw=RAW)
+        assert await _until(lambda: ("inbound", INBOUND) in runner._stop_held), "no STOP hold"
+        assert await _until(lambda: _lane_down(runner, claim_mode)), "the STOP never took it down"
+
+        if door == "scheduler_start_listening":
+            assert INBOUND in runner._sources  # the control: the start finds it listening
+            await runner.start_inbound(INBOUND)
+        elif door == "scheduler_start_bind":
+            await runner.stop_inbound(INBOUND)
+            assert INBOUND not in runner._sources  # the control: the start binds it
+            await runner.start_inbound(INBOUND)
+        else:
+            await runner.restart_inbound(INBOUND)
+        await asyncio.sleep(0.3)
+
+        assert INBOUND in runner._sources
+        main_rearmed = claim_mode == "per_lane" and door != "scheduler_start_listening"
+        assert (("inbound", INBOUND) in runner._stop_held) is not main_rearmed
+        assert _lane_down(runner, claim_mode) is not main_rearmed
+        assert calls == (["r", "r"] if main_rearmed else ["r"])
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.parametrize("sibling_mid_episode", [True, False])
+async def test_a_per_lane_start_keeps_the_hold_a_mid_episode_sibling_stop_recorded(
+    store: MessageStore,  # noqa: F811
+    tmp_path: Path,
+    sibling_mid_episode: bool,
+) -> None:
+    """The per_lane twin of the pooled test below. A router STOP ended its worker; the transform's
+    STOP has recorded its hold (stage ROUTED) but its worker has not returned yet. The operator
+    start respawns the router worker only, so the shared hold stays. The control is the same start
+    with no sibling record, which releases it."""
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    calls: list[str] = []
+    runner = RegistryRunner(
+        _router_faulting_once_registry(outdir, calls),
+        store,
+        poll_interval=0.02,
+        claim_mode="per_lane",
+        internal_error_default=InternalErrorPolicy.STOP,
+        delivery_defaults=RetryPolicy(max_attempts=5, backoff_seconds=0.02),
+        egress=EgressSettings(deny_by_default=False),
+    )
+    await runner.start()
+    try:
+        await store.enqueue_ingress(channel_id=INBOUND, raw=RAW)
+        assert await _until(lambda: ("inbound", INBOUND) in runner._stop_held), "no STOP hold"
+        assert await _until(lambda: _lane_down(runner, "per_lane")), "the STOP never took it down"
+        transform = runner._transform_workers[INBOUND]
+        assert not transform.done()  # the sibling worker is still running its episode
+        if sibling_mid_episode:
+            runner._hold_for_operator(INBOUND, "inbound", Stage.ROUTED)
+
+        await runner.start_inbound(INBOUND, operator=True)
+
+        assert not runner._router_workers[INBOUND].done()  # the router worker was respawned
+        assert runner._transform_workers[INBOUND] is transform
+        assert (("inbound", INBOUND) in runner._stop_held) is sibling_mid_episode
+    finally:
+        await runner.stop()
+
+
 @pytest.mark.parametrize("door", ["start", "restart"])
 async def test_a_pooled_door_keeps_a_lane_holding_unlanded_rows_and_its_hold(
     store: MessageStore,  # noqa: F811

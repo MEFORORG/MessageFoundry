@@ -5175,10 +5175,33 @@ class RegistryRunner:
         """:meth:`_checked_inbound_start`, then, when ``resolve`` (an operator's start or restart),
         raise ``connection_started`` (BACKLOG #1741). The caller holds the reload lock. Covers a
         fresh bind, an inbound already listening, and a log-write refusal that undid its own bind,
-        which :meth:`_emit_inbound_started` reads as not running."""
+        which :meth:`_emit_inbound_started` reads as not running.
+
+        An operator's start or restart (``resolve``) also re-arms the internal lanes a STOP halted
+        (:meth:`_rearm_operator_start`, vault BACKLOG #8214 item 9), before the alert reads them. An
+        engine door, the scheduler, an alert rule's restart or a reload, re-arms only what its bind
+        does: under per_lane a fresh bind respawns a worker a STOP ended, and under pooled nothing."""
         await self._checked_inbound_start(name)
         if resolve and self._running:  # the doors refuse a downed graph first; a second line
+            self._rearm_operator_start(name)
             self._emit_inbound_started(name)
+
+    def _rearm_operator_start(self, name: str) -> None:
+        """Re-arm inbound ``name``'s internal lanes that a content STOP halted, for an operator's
+        start or restart only (vault BACKLOG #8214 item 9). A STOP leaves the listener bound, so an
+        operator start of such an inbound used to return at once, and a pooled restart rebound the
+        listener over a lane nothing re-armed; both reported success with the STOP's row still at
+        its stage. Skipped when the start left the inbound unbound, as a log-write refusal does.
+
+        Per_lane this is :meth:`_ensure_inbound_workers`, which a fresh bind has already run (so the
+        second run finds live workers and does nothing); pooled it is
+        :meth:`_rearm_stopped_inbound_lanes`."""
+        if not self.inbound_running(name):
+            return
+        if self._claim_mode == "pooled":
+            self._rearm_stopped_inbound_lanes(name)
+        else:
+            self._ensure_inbound_workers(name)
 
     async def _checked_inbound_start(self, name: str) -> None:
         """:meth:`_start_inbound_unsafe` after the lane check. A failed start records the inbound
@@ -6796,7 +6819,7 @@ class RegistryRunner:
         re-arms a lane it found STOPPED (:meth:`_broadcast_to`, sent by more than an operator: see
         :meth:`outbound_stop_held`; during a log halt it keeps an inbound record a sibling stage
         still needs), a pooled resume of a PAUSED or STOPPED lane
-        (:meth:`_resume_pooled_lane`), the pooled inbound re-arm a start makes
+        (:meth:`_resume_pooled_lane`), the pooled inbound re-arm an operator start makes
         (:meth:`_rearm_stopped_inbound_lanes`, vault BACKLOG #8214 item 9), and a full teardown. An operator start that re-arms nothing,
         such as ``start_outbound`` on a pooled lane still finishing the episode its STOP ends,
         leaves the hold in place."""
@@ -6854,13 +6877,10 @@ class RegistryRunner:
         not-deployed inbound is skipped silently there, not treated as a fault), so this raise is the
         operator/API path: deploying is a config change, not a runtime action.
 
-        An inbound already listening is not bound again, but its internal lanes are still re-armed
-        (:meth:`_ensure_inbound_workers`), as a fresh bind re-arms them below (vault BACKLOG #8214
-        item 9). A content STOP leaves the listener bound, so without this an operator start of
-        such an inbound reported success and left the STOP's row at its stage."""
+        An inbound already listening is not bound again and nothing is re-armed here, whichever door
+        called: an operator start re-arms its STOPPED lanes in :meth:`_resolving_start` (vault
+        BACKLOG #8214 item 9), and an engine door leaves a STOP hold where it was."""
         if name in self._sources:
-            if self._running:
-                self._ensure_inbound_workers(name)
             return
         if not self._deployed(name, "inbound"):
             raise NotDeployedError(name)
@@ -7289,7 +7309,7 @@ class RegistryRunner:
         restart that rebinds its listener did before the halt became a claim gate, when the halt
         paused them and this resumed them (BACKLOG #5704), except a pooled lane kept STOPPED
         because it holds claimed rows whose return to the queue never landed. Sync and await-free. A restart of an
-        inbound the halt never gated does not come here; under pooled its start re-arms a STOPPED
+        inbound the halt never gated does not come here; under pooled an operator start re-arms a STOPPED
         lane through :meth:`_rearm_stopped_inbound_lanes`, which keeps the same lanes this keeps
         (vault BACKLOG #8214 item 9).
 
@@ -9181,9 +9201,9 @@ class RegistryRunner:
         # ADR 0066 D5: pooled mode replaces the per-inbound router/transform (+ loopback response)
         # workers with the per-stage StageDispatchers, so no worker is spawned — the gate lives HERE so
         # no call site (start / start_inbound / reload) can leak a per_lane inbound worker under pooled.
-        # The re-arm still happens, on the dispatchers (vault BACKLOG #8214 item 9).
+        # No STOPPED lane is re-armed here either: only an operator start or restart does that, through
+        # :meth:`_rearm_operator_start` (vault BACKLOG #8214 item 9).
         if self._claim_mode == "pooled":
-            self._rearm_stopped_inbound_lanes(name)
             return
         kinds = ["router", "transform"]
         ic = self.registry.inbound.get(name)
@@ -9196,18 +9216,23 @@ class RegistryRunner:
         # The next ungated door re-arms it. A worker that RAISED is respawned by its done-callback.
         gated = self._inbound_log_halted(name)
         rearmed = False
+        respawned: set[Stage] = set()
         for kind in kinds:
             task = self._inbound_worker_dict(kind).get(name)
             held = self._log_halt_keeps_stopped(_WORKER_STAGE[kind], name)
             if task is None or (task.done() and not held):
                 self._spawn_inbound_worker(kind, name)
+                respawned.add(_WORKER_STAGE[kind])
                 rearmed = rearmed or kind != "response"
         # A respawned router or transform worker re-arms the lane a STOP halted (only those two STOP
         # on content), whichever door called this: an operator start, a reload, a rollback. Not when
         # both were alive: a STOP records its hold before its worker returns, so that hold is live.
+        # Nor when only one was respawned and the other's stage recorded the hold: that sibling's
+        # STOP is still mid-episode, as :meth:`_rearm_stopped_inbound_lanes` reads it for pooled.
         # Not while the log halt gates the inbound either: a worker whose own stage holds was not
         # respawned, and its hold must stand.
-        if rearmed and not gated:
+        recorded = self._stop_held_stages.get(name, set())
+        if rearmed and not gated and all(s is None or s in respawned for s in recorded):
             self._release_operator_hold(name, "inbound")
 
     def _rearm_stopped_inbound_lanes(self, name: str) -> None:
