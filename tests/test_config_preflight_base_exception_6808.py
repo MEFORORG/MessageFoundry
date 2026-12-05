@@ -166,6 +166,47 @@ def test_an_exception_whose_message_exits_is_still_a_failed_preflight(
     assert capsys.readouterr().err == f"{_config_preflight.SUMMARY_PREFIX}Exits\n"
 
 
+def test_an_exception_named_by_a_str_subclass_that_exits_is_still_a_failed_preflight(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An author can set a class's ``__name__`` to a ``str`` subclass, whose own ``__str__`` and
+    ``__format__`` would run when the name is used."""
+
+    class Exits(str):
+        def __str__(self) -> str:
+            raise SystemExit(0)
+
+        def __format__(self, spec: str) -> str:
+            raise SystemExit(0)
+
+    class Named(Exception):
+        pass
+
+    Named.__name__ = Exits("Named")
+
+    def fails(directory: str) -> None:
+        raise Named("refused")
+
+    monkeypatch.setattr(wiring, "load_config", fails)
+    assert _config_preflight.main(["preflight", "unused"]) == _config_preflight.EXIT_OTHER
+    assert capsys.readouterr().err == f"{_config_preflight.SUMMARY_PREFIX}Named: refused\n"
+
+
+def test_an_import_error_whose_message_exits_keeps_its_import_advice(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Exits(ModuleNotFoundError):
+        def __str__(self) -> str:
+            raise SystemExit(0)
+
+    def fails(directory: str) -> None:
+        raise Exits
+
+    monkeypatch.setattr(wiring, "load_config", fails)
+    assert _config_preflight.main(["preflight", "unused"]) == _config_preflight.EXIT_IMPORT
+    assert capsys.readouterr().err == f"{_config_preflight.SUMMARY_PREFIX}Exits\n"
+
+
 def test_an_import_error_still_reports_as_an_import_failure(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

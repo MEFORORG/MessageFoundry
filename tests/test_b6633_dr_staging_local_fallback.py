@@ -182,13 +182,18 @@ async def test_a_full_local_volume_that_refuses_every_probe_still_frees_the_left
     tmp_path, monkeypatch
 ) -> None:
     """The default Windows install keeps the OS temp dir on the data dir's volume, so a full volume
-    refuses the OS temp probe that reads the process's owner as well. The fallback on a local
-    volume reads a new entry's owner without a write, so the leftover still goes."""
+    refuses the OS temp probe that reads the process's owner as well. On a local volume both the
+    data dir's and the OS temp dir's owner are read without a write, so a killed run's leftover in
+    each still goes. On POSIX the OS temp dir's owner is the effective uid, read without a probe, so
+    this is red-then-green on Windows only; the control below says the probes were refused."""
     store, runner, dead, _refused = await _full_data_dir_another_account_owns(tmp_path, monkeypatch)
+    temp_dead = _abandoned((tmp_path / "ostemp").absolute(), dr_backup._VERIFY_STAGING_PREFIX)
     _volume_reads(monkeypatch, local=True)
+    refused: list[Path | None] = []
 
     @contextlib.contextmanager
     def no_probe(root: Path | None) -> Iterator[tuple[int, Path]]:
+        refused.append(root)
         raise OSError(errno.ENOSPC, "No space left on device")
         yield  # pragma: no cover - a generator, for contextmanager
 
@@ -200,6 +205,10 @@ async def test_a_full_local_volume_that_refuses_every_probe_still_frees_the_left
         await store.close()
     assert result is not None and result.verify is not None and result.verify.ok
     assert dead_at_open[0] is False
+    assert not temp_dead.exists()
+    # The control: the staging root's probe was refused, and on Windows the OS temp dir's too.
+    assert (tmp_path / "data").absolute() in [Path(r).absolute() for r in refused if r is not None]
+    assert (None in refused) is (sys.platform == "win32")
 
 
 async def test_the_same_full_data_dir_on_a_share_still_refuses_with_space(

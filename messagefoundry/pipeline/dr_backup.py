@@ -857,9 +857,10 @@ class BackupRunner:
         # root cannot choose it. Not the process's own owner while a probe answers: on a share
         # whose server sets the owner, a directory carrying that one may have been made by another
         # principal (BACKLOG #4988). The probe is a write, so on a volume it cannot be created on,
-        # such as one a killed run filled, `_fallback_root_owner` keys the sweep on the process's
-        # owner: on a volume proven local as such, elsewhere only when the staging root itself
-        # carries it, which a root this account made on such a share does not (BACKLOG #6633).
+        # such as one a killed run filled, `_fallback_root_owner` keys the sweep: on a volume proven
+        # local, on the owner a new entry there gets, read without a write; elsewhere on the
+        # process's owner, only when the staging root itself carries it, which a root this account
+        # made on such a share does not (BACKLOG #6633).
         # When neither answers, this sweep is off; the space check below probes once more when
         # the run is short, and this run's own directory's owner sweeps once it is open. A run
         # whose open fails still sweeps. Off the loop, like the rest.
@@ -4292,12 +4293,43 @@ def _process_owner() -> object | None:
     file made in the OS temp dir by :func:`_probe_owner`, since a local NTFS entry takes the token's
     default owner wherever it is made. On a share whose server sets the owner this answer differs
     from what a directory there gets, so the backup keys its OS-temp sweep on it, and sweeps its
-    staging root by :func:`_probe_owner` of that root, or by this answer only as
-    :func:`_fallback_root_owner` allows (BACKLOG #4988). On Windows this is ``None`` when the probe
-    cannot be made; the backup then skips its OS-temp sweep."""
+    staging root by :func:`_probe_owner` of that root, or, when that probe fails, as
+    :func:`_fallback_root_owner` says (BACKLOG #4988, #6633). When the OS temp dir's probe cannot be
+    made, as on a full volume, the answer is read without a write where the OS temp dir is on a
+    volume proven local (:func:`_local_owner_without_a_write`); otherwise it is ``None`` and the
+    backup skips its OS-temp sweep."""
     if sys.platform != "win32":
         return os.geteuid()
-    return _probe_owner(None)
+    probed = _probe_owner(None)
+    if probed is not None:
+        return probed
+    try:
+        temp = _standalone_staging_root()
+    except OSError as exc:
+        log.warning("DR staging: no OS temp dir to read an owner in: %s", safe_exc(exc))
+        return None
+    return _local_owner_without_a_write(temp)
+
+
+def _local_owner_without_a_write(root: Path) -> object | None:
+    """The owner a new entry under the directory ``root`` gets, read without making one
+    (:func:`_local_entry_owner`), where ``root`` is not a link or junction and is on a volume
+    :func:`_volume_is_local` proves local. ``None`` otherwise, or when it cannot be read (logged).
+    Read through a descriptor opened on ``root`` (:func:`_open_for_owner`)."""
+    try:
+        fd = _open_for_owner(root)
+    except OSError as exc:
+        log.warning("DR staging: could not open %s to read its volume: %s", root, safe_exc(exc))
+        return None
+    try:
+        if _names_another_path(fd) or not _volume_is_local(fd, root):
+            return None
+        return _local_entry_owner()
+    except OSError as exc:
+        log.warning("DR staging: could not read the volume of %s: %s", root, safe_exc(exc))
+        return None
+    finally:
+        os.close(fd)
 
 
 @functools.cache
@@ -4696,7 +4728,14 @@ def _fallback_root_owner(root: Path, process: object | None) -> object | None:
                 root,
             )
             return local
-        if process is not None and _owner_of_fd(fd, root) == process:
+        if process is None:
+            log.warning(
+                "DR staging: no owner probe answered in %s, which is not on a volume proven local, "
+                "and this process's owner could not be read, so its early sweep is off",
+                root,
+            )
+            return None
+        if _owner_of_fd(fd, root) == process:
             log.info(
                 "DR staging: no owner probe answered in %s, which carries this process's owner, so "
                 "its early sweep goes by that owner",
@@ -4728,7 +4767,8 @@ def _volume_is_local(fd: int, opened_as: Path) -> bool:
     followed to the volume it reaches. Never raises.
 
     Windows: :mod:`messagefoundry.restricted_file`'s rule for a key file's volume, a local disk
-    device that is not remote and holds NTFS or ReFS. Linux: by its ``fstatfs`` magic, a local disk
+    device that is not remote and holds NTFS or ReFS; as that rule says, a user-mode file system
+    that calls itself NTFS on a local device is not caught. Linux: by its ``fstatfs`` magic, a local disk
     file system that module allows for a key host file, or tmpfs or ramfs, so a network, cluster,
     FUSE or overlay file system is not local. ``opened_as`` is never read here: it is the seam a
     test's stand-in for a share keys on, as it keys :func:`_owner_of_fd`."""
@@ -4736,24 +4776,17 @@ def _volume_is_local(fd: int, opened_as: Path) -> bool:
     reason: str | None
     try:
         if sys.platform == "win32":
-            from messagefoundry.restricted_file import _read_handle_volume
+            from messagefoundry.restricted_file import _read_handle_volume, _volume_problem
 
+            # The decision is the key file rule's, so a tightening there reaches this sweep too. Its
+            # own sentence is about key files, so what was read is logged instead.
             volume = _read_handle_volume(_os_handle(fd))
-            local = (
-                volume.error is None
-                and volume.device_type == _FILE_DEVICE_DISK
-                and not volume.characteristics & _FILE_REMOTE_DEVICE
-                and volume.file_system.upper() in ("NTFS", "REFS")
-            )
-            reason = (
-                None
-                if local
-                else (
-                    volume.error
-                    or f"file system {volume.file_system!r}, device type {volume.device_type:#04x}, "
+            reason = None
+            if _volume_problem(volume) is not None:
+                reason = volume.error or (
+                    f"file system {volume.file_system!r}, device type {volume.device_type:#04x}, "
                     f"characteristics {volume.characteristics:#010x}"
                 )
-            )
         elif sys.platform == "linux":
             from messagefoundry.restricted_file import (
                 LINUX_CREDENTIAL_FILE_SYSTEMS,
@@ -4770,11 +4803,6 @@ def _volume_is_local(fd: int, opened_as: Path) -> bool:
     if reason is not None:
         log.info("DR staging: a staging root's volume is not proven local: %s", reason)
     return reason is None
-
-
-#: ``FileFsDeviceInformation``'s answers that, with NTFS or ReFS, prove a local Windows volume.
-_FILE_DEVICE_DISK = 0x00000007
-_FILE_REMOTE_DEVICE = 0x00000010
 
 
 def _local_entry_owner() -> object | None:
@@ -4873,8 +4901,8 @@ def _sweep_abandoned_staging(root: Path, *, owner: object | None, own: Path) -> 
     (BACKLOG #4988). A backup sweeps both the OS
     temp dir and its own staging root, whose `.mefor-staging` inherits what the destination grants,
     with :func:`_sweep_owned` by the same rule: the staging root keyed on the owner a probe there
-    gets (:func:`_probe_owner`), or on the process's owner only as :func:`_fallback_root_owner`
-    allows, and the OS temp dir on :func:`_process_owner`.
+    gets (:func:`_probe_owner`), or, when that probe fails, on the owner
+    :func:`_fallback_root_owner` answers, and the OS temp dir on :func:`_process_owner`.
     Another account could plant a directory in either holding a lock file and a marker, and the
     teardown must never run on a tree it controls."""
     if owner is None:

@@ -11,10 +11,10 @@ Exit 0 means the config loaded. :data:`EXIT_IMPORT` means an import failed; :dat
 means the load failed some other way, a ``SystemExit`` leaving it included (BACKLOG #6808). Either
 way one line on stderr says what failed. It names the exception and its message and nothing else:
 no traceback, and no config source. For an exception that is not an ``Exception``, it names the
-type alone, as it does when reading the message raises. A ``KeyboardInterrupt`` is not reported: it stops the child. The line starts with
-:data:`SUMMARY_PREFIX`, and the parent selects the last line that does. It is not always the last
-line: the last-resort unraisable hook can write after it, from an ``atexit`` callback for one
-(BACKLOG #4035).
+type alone, as it does when reading the message raises. A ``KeyboardInterrupt`` is not reported:
+it stops the child. The line starts with :data:`SUMMARY_PREFIX`, and the parent selects the last
+line that does. It is not always the last line: the last-resort unraisable hook can write after
+it, from an ``atexit`` callback for one (BACKLOG #4035).
 """
 
 from __future__ import annotations
@@ -68,18 +68,22 @@ def _read_failure(exc: BaseException) -> tuple[str, bool]:
     ``__class__``), and what that raises, a ``SystemExit(0)`` included, must not leave here either:
     the summary is then the type alone. A ``KeyboardInterrupt`` raised by such a read still leaves."""
     kind = type(exc)
-    # type.__name__ read off ``type`` itself, so a metaclass of the author's runs nothing here.
-    name = str(type.__dict__["__name__"].__get__(kind))
+    # Read off ``type`` itself, so a metaclass of the author's runs nothing, and copied to an exact
+    # ``str`` without its own ``__str__``: an author can set ``__name__`` to a ``str`` subclass.
+    name = str.__str__(type.__dict__["__name__"].__get__(kind))
     if not issubclass(kind, Exception):
         return name, False
+    failed_import = issubclass(kind, ImportError)
     try:
         # The loader wraps a config module's failure, so the import error is the cause.
-        failed_import = issubclass(kind, ImportError) or isinstance(exc.__cause__, ImportError)
-        return f"{name}: {' '.join(str(exc).split())}", failed_import
+        failed_import = failed_import or isinstance(exc.__cause__, ImportError)
+        # An exact ``str``: ``__str__`` can return a subclass, whose own methods would run below.
+        message = str.__str__(str(exc))
+        return f"{name}: {' '.join(message.split())}", failed_import
     except KeyboardInterrupt:
         raise
     except BaseException:  # noqa: BLE001 - see the docstring
-        return name, False
+        return name, failed_import
 
 
 if __name__ == "__main__":
