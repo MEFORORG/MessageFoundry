@@ -278,7 +278,7 @@ The separation above stands: `harden_cipher_suites` asserts and never narrows, a
 call-site guard still sees it by name at every seam. It also asserts on library-built contexts that
 the engine cannot narrow, which is why it must not apply the list itself. Key-exchange groups are not
 touched: Python 3.14 cannot set them, so every hop still inherits OpenSSL's group list, which accepts
-`ffdhe2048` (see `harden_kex_groups`). Counterparty key floors and the OpenSSL security level are out of scope.
+`ffdhe2048` (see [PHI.md](../PHI.md) section 4). Counterparty key floors and the OpenSSL security level are out of scope.
 
 ---
 

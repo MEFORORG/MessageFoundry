@@ -107,8 +107,8 @@ from typing import Any
 #: older or partial caller gets the interstitial on every absolute destination, never none.
 #: seam v18 (ASVS 11.6.2, #338): SecurityPosture gained the additive REPORT-ONLY `kex_groups` field — a
 #: read-out of whether the approved TLS key-exchange groups are PINNED on built contexts or INHERITED
-#: from OpenSSL's default group list (today always inherited: `SSLContext.set_groups` is a Python 3.15
-#: API). Report-only, reflects/changes NO live TLS behaviour; additive with a default, so an older
+#: from OpenSSL's default group list (inherited on Python 3.14, which has no `SSLContext.set_groups`).
+#: Report-only, reflects/changes NO live TLS behaviour; additive with a default, so an older
 #: console simply ignores it. Bumped because the golden seam snapshot introspects SecurityPosture's
 #: field set, so any added field trips the handshake even when it is purely additive.
 #: seam v20 (ASVS 8.2.2, BACKLOG #1152): ``UploadedFileList`` gained a REQUIRED

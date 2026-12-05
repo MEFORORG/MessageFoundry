@@ -739,7 +739,7 @@ def _build_parser() -> tuple[argparse.ArgumentParser, Dispatch]:
 
     cert_self_signed = cert_sub.add_parser(
         "self-signed",
-        help="mint a self-signed EC P-256 cert+key (cert.pem / key.pem) as a TLS PLACEHOLDER (no "
+        help="mint a self-signed EC P-384 cert+key (cert.pem / key.pem) as a TLS PLACEHOLDER (no "
         "chain of trust: better than cleartext, worse than an operator-supplied chain, so replace "
         "it); key.pem is written owner-only (mode 0600 on POSIX, a restrictive access list on "
         "Windows). It refuses to overwrite an existing cert.pem or key.pem, refuses a directory "
@@ -5733,7 +5733,11 @@ def _serve(args: argparse.Namespace) -> int:
         "ws": floored_ws,
         "timeout_graceful_shutdown": _UVICORN_DRAIN_SECONDS,  # BACKLOG #3256; see the constant
     }
-    from messagefoundry.api.tls import ApiHandshakeRecord, build_api_ssl_context
+    from messagefoundry.api.tls import (
+        ApiHandshakeRecord,
+        build_api_ssl_context,
+        serves_p384_placeholder,
+    )
 
     api_handshakes: ApiHandshakeRecord | None = None
     if _material is not None:
@@ -5791,7 +5795,11 @@ def _serve(args: argparse.Namespace) -> int:
             return 2
         run_kwargs["ssl_context_factory"] = lambda config, default_factory: ctx
         # Vault BACKLOG #3302: the loop runs every API handshake, so a failed one left no record.
-        api_handshakes = ApiHandshakeRecord(ctx)
+        # The WARNING names a remedy where it has one, which depends on the context's floor and
+        # on whether the served certificate is the minted P-384 placeholder.
+        api_handshakes = ApiHandshakeRecord(
+            ctx, p384_placeholder=serves_p384_placeholder(settings.api, _cert)
+        )
         # ADR 0083 activation: only when in-process mTLS (client CA) AND a cert-identity map are BOTH
         # configured, swap in the scope-populating HTTP protocol so a verified peer cert reaches
         # resolve_client_cert_identity. Gated on both so a mutual-auth-only bind (console mTLS, no map)
@@ -7415,7 +7423,7 @@ def _san_labels(names: list[str]) -> str:
 
 
 def _cert_self_signed(args: argparse.Namespace) -> int:
-    """`cert self-signed` — mint a self-signed EC P-256 cert+key, a TLS PLACEHOLDER.
+    """`cert self-signed` — mint a self-signed EC P-384 cert+key, a TLS PLACEHOLDER.
 
     Writes cert.pem + key.pem to ``--out-dir``. It refuses an existing cert.pem, key.pem or
     ca-chain.pem before it mints, and both writes are exclusive, so a file that appears meanwhile

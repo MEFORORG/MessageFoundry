@@ -222,6 +222,7 @@ def _api(tmp_path: Path, cas: tuple[_Ca, _Ca], anchor: Path, pin: str | None) ->
         tls_key_file=good.key,
         tls_client_ca_file=str(anchor),
         tls_client_ca_pin=pin,
+        tls_min_version="1.2",  # the client is TLS 1.2 (see _mtls_client); the default is 1.3
     )
 
 
