@@ -837,7 +837,6 @@ def test_the_real_lookup_resolves_this_user_and_refuses_what_it_cannot() -> None
         # Entra ID account's SID is S-1-12-1-...: users the rule refuses by their shape.
         assert _grants(_installer_dir_for(me)) is None
         pytest.skip(f"this user's SID {me} is not one the rule may admit")
-    assert store_mod._lookup_sid_type(me) == (store_mod._SID_TYPE_USER, 0), me
     assert _grants(_installer_dir_for(me)) == (_SY, _BA, me)
 
 

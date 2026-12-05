@@ -772,44 +772,54 @@ async def report_queue_tag_failure(
     ``ERROR``. A caller whose dead-letter write raised reports the tag failure all the same, with
     ``outcome`` saying so (BACKLOG #5735). Names the row by a short id prefix and its stage, never
     a row value. An audit or alert failure is logged and swallowed: reporting must never undo the
-    dead-letter. The audit detail's ``cause`` is ``error.cause``, whose values
-    :data:`QUEUE_TAG_CAUSES` defines (BACKLOG #5884), and its ``stage`` is :func:`_stage_label`'s.
+    dead-letter. The audit detail's ``cause`` is :func:`_reported_cause`'s, one of
+    :data:`QUEUE_TAG_CAUSES` (BACKLOG #5884), the same the alert names, and its ``stage`` is the
+    row's own value, JSON-encoded, kept as the evidence the WARNING and the alert leave out.
 
     The alert follows the audit write however that write ends, a cancellation included, which
     then propagates once the alert is raised (BACKLOG #8264): the row is already dead-lettered,
-    and its alert must not wait on the audit row."""
+    and its alert must not wait on the audit row. A row missing ``channel_id`` or ``stage`` raises
+    ``KeyError`` before the audit write, so it is not logged as that write's failure; its alert is
+    still raised, but for a missing ``stage``, which the alert itself reads."""
     ref = str(row["id"])[:_ROW_REF_LEN]
-    # Outside the try, so a missing column is not logged as the audit write's failure.
-    stage, channel_id = _stage_label(row), row["channel_id"]
     try:
-        await store.record_audit(
-            QUEUE_TAG_FAILED_ACTION,
-            actor="system",
-            channel_id=channel_id,
-            detail=json.dumps(
-                {"cause": error.cause, "queue_row": ref, "stage": stage}, sort_keys=True
-            ),
-        )
-    except Exception as exc:  # noqa: BLE001 -- the dead-letter stands whatever the audit write does
-        # Class, an error code and, for the engine's own bug, its frames, as cell_tag's audit
-        # failure logs them; no message and no exc_info: the error's traceback and __context__
-        # reach the claim frame, whose locals can hold other rows' opened bodies, and a driver's
-        # text is not this function's to vouch for (BACKLOG #5884, #8264).
-        from messagefoundry.store.cell_tag import (  # noqa: PLC0415 -- it imports this module
-            error_code,
-            own_bug_frames,
-        )
+        # Outside the audit write's own try, so a missing column is not logged as its failure.
+        stage, channel_id = row["stage"], row["channel_id"]
+        detail = {"cause": _reported_cause(error), "queue_row": ref, "stage": stage}
+        try:
+            await store.record_audit(
+                QUEUE_TAG_FAILED_ACTION,
+                actor="system",
+                channel_id=channel_id,
+                detail=json.dumps(detail, sort_keys=True),
+            )
+        except Exception as exc:  # noqa: BLE001 -- the dead-letter stands whatever the audit does
+            # Class, an error code and, for the engine's own bug, its frames, as cell_tag's audit
+            # failure logs them; no message and no exc_info: the error's traceback and __context__
+            # reach the claim frame, whose locals can hold other rows' opened bodies, and a
+            # driver's text is not this function's to vouch for (BACKLOG #5884, #8264).
+            from messagefoundry.store.cell_tag import (  # noqa: PLC0415 -- it imports this module
+                error_code,
+                own_bug_frames,
+            )
 
-        _log.error(
-            "the %s audit row for queue row %s could not be written (%s, code %s)%s",
-            QUEUE_TAG_FAILED_ACTION,
-            ref,
-            type(exc).__name__,
-            error_code(exc),
-            own_bug_frames(exc),
-        )
+            _log.error(
+                "the %s audit row for queue row %s could not be written (%s, code %s)%s",
+                QUEUE_TAG_FAILED_ACTION,
+                ref,
+                type(exc).__name__,
+                error_code(exc),
+                own_bug_frames(exc),
+            )
     finally:
         alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
+
+
+def _reported_cause(error: QueueTagError) -> QueueTagCause:
+    """``error.cause``, or ``unknown`` for a cause outside :data:`QUEUE_TAG_CAUSES`, which
+    :class:`QueueTagError` refuses to be built with but a later assignment can still set. The
+    audit detail and the alert both name this one (BACKLOG #8264)."""
+    return error.cause if error.cause in QUEUE_TAG_CAUSES else "unknown"
 
 
 def alert_queue_tag_failure(
@@ -828,7 +838,7 @@ def alert_queue_tag_failure(
     it, a short id prefix, the cause's words and ``outcome``. Unlike the tagged-cell path's
     WARNING, none of these is rate-limited. Never raises for the row or the cause."""
     ref = str(row["id"])[:_ROW_REF_LEN]
-    cause: QueueTagCause = error.cause if error.cause in QUEUE_TAG_CAUSES else "unknown"
+    cause = _reported_cause(error)
     words = QUEUE_TAG_CAUSES[cause]
     reason = f"a {_stage_label(row)} queue row {words} and {outcome} (row {ref})"
     _log.warning("%s", reason)
@@ -840,7 +850,8 @@ def alert_queue_tag_failure(
 def _stage_label(row: Any) -> str:
     """``row``'s stage as a queue-tag report names it: the stage when it is a ``Stage`` value, else
     ``unrecognised-stage``. A database writer chooses the column's text, and the report puts it
-    into a WARNING, an audit detail and an alert a notifier sends on (BACKLOG #8264)."""
+    into a WARNING and an alert a notifier sends on (BACKLOG #8264); the audit detail keeps the
+    value itself, JSON-encoded."""
     from messagefoundry.store.store import Stage  # noqa: PLC0415 -- store.store imports this module
 
     stage = row["stage"]

@@ -144,10 +144,23 @@ def test_a_cause_outside_the_mapping_is_refused_and_never_breaks_the_alert() -> 
     table, reason = cipher.alerts[0]
     assert table == queue_alert_table("unknown") and QUEUE_TAG_CAUSES["unknown"] in reason
 
+    # The audit row names the same cause the alert does (review round 1).
+    class _Sink:
+        def __init__(self) -> None:
+            self.details: list[str] = []
+
+        async def record_audit(self, action: str, *, detail: str | None = None, **_kw: Any) -> None:
+            self.details.append(detail or "")
+
+    sink = _Sink()
+    asyncio.run(report_queue_tag_failure(sink, _Cipher(), _row(), error=error))
+    assert json.loads(sink.details[0])["cause"] == "unknown"
+
 
 def test_an_unrecognised_stage_is_named_by_a_fixed_word() -> None:
     """Round 1: ``row['stage']`` went into the alert text unvalidated; a database writer chooses
-    it. A known stage is named; anything else is named ``unrecognised``."""
+    it. A known stage is named; anything else is named ``unrecognised-stage``. The audit detail
+    keeps the value itself, JSON-encoded, as evidence."""
     cipher = _Cipher()
     error = QueueTagError("t", cause="tag")
     for stage in Stage:  # every stage the store writes is named, as a value or a member
@@ -160,6 +173,19 @@ def test_an_unrecognised_stage_is_named_by_a_fixed_word() -> None:
     assert cipher.alerts[0][1].startswith("a outbound queue row ")
     assert cipher.alerts[1][1].startswith("a unrecognised-stage queue row ")
     assert "SYNTH" not in cipher.alerts[1][1]
+
+    class _Sink:
+        def __init__(self) -> None:
+            self.details: list[str] = []
+
+        async def record_audit(self, action: str, *, detail: str | None = None, **_kw: Any) -> None:
+            self.details.append(detail or "")
+
+    sink = _Sink()
+    planted = _row(stage="SYNTH-INJECTED\r\nline")
+    asyncio.run(report_queue_tag_failure(sink, _Cipher(), planted, error=error))
+    assert json.loads(sink.details[0])["stage"] == "SYNTH-INJECTED\r\nline"
+    assert "\r" not in sink.details[0] and "\n" not in sink.details[0]
 
 
 def test_a_cancelled_audit_write_still_raises_the_alert() -> None:
@@ -184,7 +210,8 @@ def test_a_missing_channel_is_not_logged_as_the_audit_writes_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """R4-1: ``row['channel_id']`` was read inside the audit try, so a reader that forgot the
-    column logged a failed audit write. It is read before the write, as ``stage`` is."""
+    column logged a failed audit write. It is read before the write, as ``stage`` is, and the
+    already dead-lettered row's alert is still raised (review round 1)."""
     caplog.set_level(logging.DEBUG, logger="messagefoundry.store.queue_tag")
 
     class _Sink:
@@ -193,11 +220,13 @@ def test_a_missing_channel_is_not_logged_as_the_audit_writes_failure(
 
     row = _row()
     del row["channel_id"]
+    cipher = _Cipher()
     with pytest.raises(KeyError):
         asyncio.run(
-            report_queue_tag_failure(_Sink(), _Cipher(), row, error=QueueTagError("t", cause="tag"))
+            report_queue_tag_failure(_Sink(), cipher, row, error=QueueTagError("t", cause="tag"))
         )
     assert not [r for r in caplog.records if "could not be written" in r.getMessage()]
+    assert [table for table, _reason in cipher.alerts] == [queue_alert_table("tag")]
 
 
 def test_an_audit_write_failing_on_an_engine_bug_logs_its_frames(

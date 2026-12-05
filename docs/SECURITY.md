@@ -9173,7 +9173,8 @@ least these committed rows are teed nothing:
 
 - a row whose write raises after its commit, such as a cancellation while the pool takes the
   connection back, or a connection-flag write cut off by its time bound after its commit landed:
-  `record_audit` and `AuditedWrite` in `store/store.py` tee only once the write returns cleanly;
+  each backend's `record_audit` (`store/store.py`, `store/postgres.py`, `store/sqlserver.py`) and
+  `AuditedWrite` in `store/store.py` tee only once the write returns cleanly;
 - a row whose tee line fails to log: `emit_audit_tee` in `store/audit_tee.py` catches that, so the
   committed write is not failed, and logs only the first such failure in the process;
 - a row committed by a process that stops before its tee runs.

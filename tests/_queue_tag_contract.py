@@ -66,12 +66,12 @@ class _Hook:
 
     def misrouted(self) -> list[tuple[str, str]]:
         """Each queue alert raised under a table other than the one for the cause its reason
-        states, or whose reason states no one cause. An alert under a table that is not a queue
-        table is not a queue alert, and is not judged here."""
-        queue_tables = {queue_alert_table(cause) for cause in QUEUE_TAG_CAUSES}
+        states, or whose reason states no one cause. The bare ``queue`` table, which every cause
+        but ``corrupt`` used before BACKLOG #8264, is judged too, so a return to it is caught. An
+        alert under any other table is not a queue alert, and is not judged here."""
         wrong: list[tuple[str, str]] = []
         for table, reason in self.alerts:
-            if table not in queue_tables:
+            if table != "queue" and not table.startswith("queue-"):
                 continue
             causes = [cause for cause, words in QUEUE_TAG_CAUSES.items() if f" {words} " in reason]
             if len(causes) != 1 or table != queue_alert_table(causes[0]):

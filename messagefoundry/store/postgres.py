@@ -10106,9 +10106,12 @@ class PostgresStore(ServerCipherWalk):
         ``client`` is the caller's network address (ADR 0150), NULL for engine-internal writes; see
         :meth:`~messagefoundry.store.base.AuditStore.record_audit`.
 
-        After the row commits, a **PHI-safe metadata copy** is teed off-box via the shared
+        After the row commits, a **metadata copy** is teed off-box via the shared
         :func:`~messagefoundry.store.audit_tee.emit_audit_tee` (sec-offbox-log) — the same redaction
-        path the SQLite and SQL Server backends use."""
+        path the SQLite and SQL Server backends use, best-effort and not PHI-free. The tee is
+        best-effort too: an exception after the commit, such as a cancellation while the pool takes
+        the connection back, tees nothing; ``docs/SECURITY.md`` names the cases (vault BACKLOG
+        #5234)."""
         now = time.time() if now is None else now
         async with self._timed_acquire() as conn, conn.transaction(isolation=_AUDIT_ISOLATION):
             appended = await self._append_audit_row(

@@ -6,6 +6,7 @@
   cause alerts under `queue-<cause>`, for example `queue-unknown`, `queue-blank` and
   `queue-ref-not-delivered`, as `queue_alert_table` in `store/queue_tag.py` names them. An alert
   rule or route keyed on `queue-tag` for those causes needs the new subjects. The report also
-  names a stage the store does not write as `unrecognised-stage`, still raises its alert when the
-  audit write is cancelled, logs an engine bug in the audit write with its frames, and a corrupt
-  cell's error now begins `integrity:` as the others do. (`BACKLOG #8264`)
+  names a stage the store does not write as `unrecognised-stage` in its WARNING and alert (the
+  audit row keeps the value), still raises its alert when its own audit write is cancelled, and
+  logs an engine bug in that write with its frames, and a corrupt cell's error now begins
+  `integrity:` as the others do. (`BACKLOG #8264`)
