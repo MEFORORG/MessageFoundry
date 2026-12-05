@@ -5,9 +5,9 @@
 The behaviour runs here on SQLite. No Postgres or SQL Server is reachable from a plain test run, so
 the SQL each of those backends gets is pinned as text below, and their own suites run the shared
 contract in ``tests/_audit_exclusion_exact_contract.py`` when ``MEFOR_TEST_POSTGRES`` or
-``MEFOR_TEST_SQLSERVER`` is set. The only exclusion the engine builds,
-``HIDDEN_FROM_READERS_WITHOUT_USERS_MANAGE``, is constructed when this module imports it, so the
-constructor checks accepting it is proved by collection.
+``MEFOR_TEST_SQLSERVER`` is set. ``HIDDEN_FROM_READERS_WITHOUT_USERS_MANAGE`` is constructed when
+this module imports it, so collection proves the constructor checks accept that constant; it says
+nothing about an exclusion built in a module this one does not import.
 """
 
 from __future__ import annotations
@@ -97,8 +97,7 @@ _MSSQL_VAL = "(CAST(? AS NVARCHAR(MAX)) + N'|')"
             ],
             id="postgres-c",
         ),
-        # SQL Server pads trailing spaces before ``=`` under every collation, binary ones included,
-        # so BIN2 alone would still hide ``'a.one '``: the sentinel makes the space count.
+        # The sentinel is the trailing-space half; the module docstring says why BIN2 alone is not.
         pytest.param(
             StoreBackend.SQLSERVER,
             [
@@ -121,16 +120,26 @@ def test_no_value_reaches_the_sql_text(dialect: StoreBackend) -> None:
 
 
 @pytest.mark.parametrize(
-    ("actions", "rows"),
+    ("actions", "rows", "reason"),
     [
-        pytest.param(frozenset({""}), frozenset(), id="empty-action"),
-        pytest.param(frozenset(), frozenset({("", "d")}), id="empty-pair-action"),
-        pytest.param(frozenset(), frozenset({("a.one", "")}), id="empty-pair-detail"),
-        pytest.param(frozenset({"a.one"}), frozenset({("a.one", "d")}), id="redundant-pair"),
+        pytest.param(frozenset({""}), frozenset(), "excluded action must", id="empty-action"),
+        pytest.param(frozenset({" "}), frozenset(), "excluded action must", id="blank-action"),
+        pytest.param(
+            frozenset(), frozenset({("", "d")}), "non-empty action", id="empty-pair-action"
+        ),
+        pytest.param(
+            frozenset(), frozenset({("a.one", "")}), "non-empty detail", id="empty-pair-detail"
+        ),
+        pytest.param(
+            frozenset(), frozenset({("a.one", "  ")}), "non-empty detail", id="blank-pair-detail"
+        ),
+        pytest.param(
+            frozenset({"a.one"}), frozenset({("a.one", "d")}), "redundant", id="redundant-pair"
+        ),
     ],
 )
 def test_a_malformed_exclusion_is_refused(
-    actions: frozenset[str], rows: frozenset[tuple[str, str]]
+    actions: frozenset[str], rows: frozenset[tuple[str, str]], reason: str
 ) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=reason):
         AuditExclusion(actions=actions, rows=rows)
