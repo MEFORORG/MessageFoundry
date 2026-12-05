@@ -151,14 +151,15 @@ def _probe_creation_fails_in(data: Path, monkeypatch: pytest.MonkeyPatch) -> lis
 async def test_a_full_volume_still_frees_a_killed_runs_leftover_before_space_refuses(
     tmp_path, monkeypatch, caplog
 ) -> None:
-    """On a volume a killed run filled, no probe can be created there. The early sweep goes by the
-    process's owner, which the staging root carries, as it did before the probe, so the leftover
-    goes before the space check and the run proceeds instead of refusing with `space`. The failed
-    probe is logged."""
+    """On a volume a killed run filled, no probe can be created there. On a volume not proven local
+    (BACKLOG #6633) the early sweep goes by the process's owner, which the staging root carries, as
+    it did before the probe, so the leftover goes before the space check and the run proceeds
+    instead of refusing with `space`. The failed probe is logged."""
     store, runner = await _store_and_runner(tmp_path, monkeypatch)
     data = (tmp_path / "data").absolute()
     dead = _abandoned(data, "mefor-backup-")
     refused = _probe_creation_fails_in(data, monkeypatch)
+    monkeypatch.setattr(dr_backup, "_volume_is_local", lambda fd, opened_as: False)
 
     class _Usage:
         def __init__(self, free: int) -> None:

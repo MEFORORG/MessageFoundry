@@ -7,17 +7,21 @@ sweep went by the process's owner only where the staging root itself carried it.
 Windows install the data dir is owned by Administrators, not the service account, so that gate
 failed, the sweep was off, and every later run would refuse with kind `space` until someone
 deleted the leftover by hand. The owner ruled on engine PR 2764 (2026-11-04): on a local volume,
-fall back to the process owner; keep the gate on network shares. A volume whose kind cannot be
-read is gated, as a share is.
+fall back to the process owner; keep the gate on network shares. On a local volume that owner is
+the one a new entry gets, read without a write; a volume whose kind cannot be read is gated, as a
+share is.
 
 Every test uses synthetic bytes only. Severity is conditional (CLAUDE.md section 0)."""
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import logging
 import os
 import shutil
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -59,40 +63,69 @@ def _volume_reads(monkeypatch: pytest.MonkeyPatch, *, local: bool) -> list[Path]
     return seen
 
 
-def test_on_a_local_volume_the_fallback_is_the_process_owner_whoever_owns_the_root(
+def _local_entry_owner_is(monkeypatch: pytest.MonkeyPatch, owner: object | None) -> None:
+    monkeypatch.setattr(dr_backup, "_local_entry_owner", lambda: owner)
+
+
+def test_on_a_local_volume_the_fallback_is_a_new_entrys_owner_whoever_owns_the_root(
     tmp_path, monkeypatch
 ) -> None:
     root = (tmp_path / "root").absolute()
     root.mkdir()
     _root_owned_by_another(root, monkeypatch)
     seen = _volume_reads(monkeypatch, local=True)
-    assert dr_backup._fallback_root_owner(root, "process-owner") == "process-owner"
+    _local_entry_owner_is(monkeypatch, "new-entry-owner")
+    assert dr_backup._fallback_root_owner(root, "process-owner") == "new-entry-owner"
     assert seen == [root]
 
 
-def test_on_a_share_the_fallback_keeps_the_root_owner_gate(tmp_path, monkeypatch) -> None:
+def test_on_a_local_volume_the_fallback_needs_no_process_owner(tmp_path, monkeypatch) -> None:
+    """On Windows the process's owner is read by a probe in the OS temp dir, a write that a full
+    volume refuses too. The owner a new local entry gets is read without one."""
+    root = (tmp_path / "root").absolute()
+    root.mkdir()
+    _volume_reads(monkeypatch, local=True)
+    _local_entry_owner_is(monkeypatch, "new-entry-owner")
+    assert dr_backup._fallback_root_owner(root, None) == "new-entry-owner"
+
+
+def test_on_a_local_volume_an_unreadable_new_entry_owner_turns_the_sweep_off(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    root = (tmp_path / "root").absolute()
+    root.mkdir()
+    _volume_reads(monkeypatch, local=True)
+    _local_entry_owner_is(monkeypatch, None)
+    with caplog.at_level(logging.WARNING, logger=dr_backup.__name__):
+        assert dr_backup._fallback_root_owner(root, "process-owner") is None
+    assert any("early sweep is off" in r.getMessage() for r in caplog.records)
+
+
+def test_on_a_share_the_fallback_keeps_the_root_owner_gate(tmp_path, monkeypatch, caplog) -> None:
     root = (tmp_path / "root").absolute()
     root.mkdir()
     real = dr_backup._owner_of(root)
     assert real is not None
     _volume_reads(monkeypatch, local=False)
-    # The gate passes where the root carries the process's owner, as before ...
-    assert dr_backup._fallback_root_owner(root, real) == real
-    # ... and fails where it does not.
+    _local_entry_owner_is(monkeypatch, "never-read-on-a-share")
+    # The gate passes where the root carries the process's owner, as before, and says so ...
+    with caplog.at_level(logging.INFO, logger=dr_backup.__name__):
+        assert dr_backup._fallback_root_owner(root, real) == real
+    assert any("goes by that owner" in r.getMessage() for r in caplog.records)
+    # ... and fails where it does not, or where the process's owner could not be read.
+    assert dr_backup._fallback_root_owner(root, None) is None
     _root_owned_by_another(root, monkeypatch)
     assert dr_backup._fallback_root_owner(root, real) is None
 
 
-def test_the_fallback_still_needs_the_process_owner_on_a_local_volume(
-    tmp_path, monkeypatch, caplog
-) -> None:
-    root = (tmp_path / "root").absolute()
-    root.mkdir()
-    seen = _volume_reads(monkeypatch, local=True)
-    with caplog.at_level(logging.WARNING, logger=dr_backup.__name__):
-        assert dr_backup._fallback_root_owner(root, None) is None
-    assert seen == []
-    assert any("early sweep is off" in r.getMessage() for r in caplog.records)
+def test_the_local_entry_owner_is_a_new_directorys_owner(tmp_path) -> None:
+    """Measured, not stubbed: what the fallback goes by on a local volume is the owner a directory
+    this process makes there gets, in the form the sweep compares."""
+    made = tmp_path / "made"
+    made.mkdir()
+    owner = dr_backup._local_entry_owner()
+    assert owner is not None
+    assert owner == dr_backup._owner_of(made)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows opens a link root as itself")
@@ -104,8 +137,9 @@ def test_a_junction_root_is_refused_on_a_local_volume_too(tmp_path, monkeypatch)
     link = (tmp_path / "link").absolute()
     _link_dir(target, link)
     _volume_reads(monkeypatch, local=True)
-    assert dr_backup._fallback_root_owner(target, "process-owner") == "process-owner"  # control
-    assert dr_backup._fallback_root_owner(link, "process-owner") is None
+    _local_entry_owner_is(monkeypatch, "new-entry-owner")
+    assert dr_backup._fallback_root_owner(target, None) == "new-entry-owner"  # the control
+    assert dr_backup._fallback_root_owner(link, None) is None
 
 
 async def _full_data_dir_another_account_owns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -133,6 +167,7 @@ async def test_a_full_local_data_dir_another_account_owns_frees_a_killed_runs_le
     goes by the process's owner, the leftover goes before the space check, and the run proceeds
     rather than refusing with `space`."""
     store, runner, dead, refused = await _full_data_dir_another_account_owns(tmp_path, monkeypatch)
+    _volume_reads(monkeypatch, local=True)
     dead_at_open = _exists_at_open(monkeypatch, dead)
     try:
         result = await runner.run_once(now=1.0)
@@ -141,6 +176,30 @@ async def test_a_full_local_data_dir_another_account_owns_frees_a_killed_runs_le
     assert result is not None and result.verify is not None and result.verify.ok
     assert refused  # the control: the probe really was refused
     assert dead_at_open[0] is False  # freed before this run's directory was opened
+
+
+async def test_a_full_local_volume_that_refuses_every_probe_still_frees_the_leftover(
+    tmp_path, monkeypatch
+) -> None:
+    """The default Windows install keeps the OS temp dir on the data dir's volume, so a full volume
+    refuses the OS temp probe that reads the process's owner as well. The fallback on a local
+    volume reads a new entry's owner without a write, so the leftover still goes."""
+    store, runner, dead, _refused = await _full_data_dir_another_account_owns(tmp_path, monkeypatch)
+    _volume_reads(monkeypatch, local=True)
+
+    @contextlib.contextmanager
+    def no_probe(root: Path | None) -> Iterator[tuple[int, Path]]:
+        raise OSError(errno.ENOSPC, "No space left on device")
+        yield  # pragma: no cover - a generator, for contextmanager
+
+    monkeypatch.setattr(dr_backup, "_owner_probe", no_probe)
+    dead_at_open = _exists_at_open(monkeypatch, dead)
+    try:
+        result = await runner.run_once(now=1.0)
+    finally:
+        await store.close()
+    assert result is not None and result.verify is not None and result.verify.ok
+    assert dead_at_open[0] is False
 
 
 async def test_the_same_full_data_dir_on_a_share_still_refuses_with_space(

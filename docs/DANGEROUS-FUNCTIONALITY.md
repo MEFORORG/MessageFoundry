@@ -535,8 +535,12 @@ pure-Python equivalent:
   a staging root's owner from with `kernel32`'s `CreateFileW`, with a protected access list built by
   `advapi32` attached and `CREATE_NEW`, and reads that probe's owner, a staging root's, and its own
   lock file's from the open handle with `advapi32`'s `GetSecurityInfo`, never by path, so a rename
-  in the staging root cannot choose the owner a sweep goes by (BACKLOG #4988). POSIX needs no
-  `ctypes` for this; it reads `fstat` of each one's open descriptor
+  in the staging root cannot choose the owner a sweep goes by (BACKLOG #4988). When no probe can be
+  made, it reads the staging root's volume from the open handle through `restricted_file.py`'s
+  `GetVolumeInformationByHandleW` and `ntdll`'s `NtQueryVolumeInformationFile`, and the process
+  token's default owner with `advapi32`'s `OpenProcessToken` and `GetTokenInformation` (BACKLOG
+  #6633). POSIX reads `fstat` of each one's open descriptor, and on Linux, for the volume, calls the
+  C library's `fstatfs` through `ctypes`, by `restricted_file.py`'s reader
 - Key file creation: `restricted_file.py`, which on Windows calls at least `kernel32`'s
   `CreateFileW` with the file's access list attached and `CREATE_NEW`, so a file that holds a key
   is restricted in the call that creates it and an existing file or link is refused. It asks

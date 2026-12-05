@@ -4638,32 +4638,30 @@ def _names_another_path(fd: int) -> bool:
 
 def _fallback_root_owner(root: Path, process: object | None) -> object | None:
     """The owner the backup's early staging-root sweep goes by when :func:`_probe_owner` of ``root``
-    answers ``None``, such as on a volume a killed run filled: ``process``, the process's own owner
-    as :func:`_process_owner` reads it. On a volume :func:`_volume_is_local` proves local it is that
-    owner as such; on any other, a network share included, only when ``root`` itself carries it
-    (owner ruling of 2026-11-04 on engine PR 2764, BACKLOG #6633). ``None`` otherwise, and the
-    early sweep is then off, which is logged at WARNING. A root that does not exist answers ``None``
-    with no log line, since there is nothing to sweep. The failed probe has logged its own cause.
+    answers ``None``, such as on a volume a killed run filled (owner ruling of 2026-11-04 on engine
+    PR 2764, BACKLOG #6633). On a volume :func:`_volume_is_local` proves local, the owner a new entry
+    there gets, read without making one (:func:`_local_entry_owner`), whoever owns the root. On any
+    other volume, a network share and one whose kind cannot be read included, ``process``, the
+    process's own owner as :func:`_process_owner` reads it, and only when ``root`` itself carries
+    it. ``None`` otherwise, and the early sweep is then off. Each outcome is logged, what the sweep
+    goes by at INFO and an early sweep that is off at WARNING, except a root that does not exist,
+    which answers ``None`` with no log line, since there is nothing to sweep. The failed probe has
+    logged its own cause.
 
     The gate on a share is what keeps BACKLOG #4988 closed there. On a share whose server sets the
     owner, what this account makes there, its staging root among it, carries the server's choice, so
     the gate fails and no directory carrying the process's own owner, which another principal may
-    have made there, is swept by it. On a local volume a new entry takes the process's own owner, so
-    a directory carrying it is one this account made, or one an account able to give an object
-    another account's owner made, and the sweep frees a killed run's leftover before the space check
-    whoever owns the root, as the default Windows install's data dir is owned by Administrators. A
-    volume whose kind cannot be read counts as a share. The root is opened (:func:`_open_for_owner`)
-    and both its volume and its owner are read from that descriptor; on Windows a link or junction
-    root is refused, as :func:`_owner_of` refuses one. What the fallback leaves open is listed once,
-    in docs/PHI.md section 2's ``mefor-backup-*`` / ``mefor-verify-*`` staging row."""
+    have made there, is swept by it. On a local volume a new entry takes the owner
+    :func:`_local_entry_owner` reads, so a directory carrying it is one an account that gets that
+    owner made, or one an account able to give an object another account's owner made, and the
+    sweep frees a killed run's leftover before the space check whoever owns the root, as the
+    default Windows install's data dir is owned by Administrators. That read is not a write, so a
+    full volume holding the OS temp dir too does not stop it. The root is opened
+    (:func:`_open_for_owner`) and its volume, and on a share its owner, are read from that
+    descriptor; on Windows a link or junction root is refused, as :func:`_owner_of` refuses one.
+    What the fallback leaves open is listed once, in docs/PHI.md section 2's ``mefor-backup-*`` /
+    ``mefor-verify-*`` staging row."""
     if not os.path.isdir(root):
-        return None
-    if process is None:
-        log.warning(
-            "DR staging: no owner probe answered in %s and this process's owner could not be read, "
-            "so its early sweep is off",
-            root,
-        )
         return None
     try:
         fd = _open_for_owner(root)
@@ -4684,13 +4682,26 @@ def _fallback_root_owner(root: Path, process: object | None) -> object | None:
             )
             return None
         if _volume_is_local(fd, root):
+            local = _local_entry_owner()
+            if local is None:
+                log.warning(
+                    "DR staging: no owner probe answered in %s, a local volume, and the owner a new "
+                    "entry there gets could not be read, so its early sweep is off",
+                    root,
+                )
+                return None
             log.info(
                 "DR staging: no owner probe answered in %s, a local volume, so its early sweep goes "
-                "by this process's owner",
+                "by the owner a new entry there gets",
                 root,
             )
-            return process
-        if _owner_of_fd(fd, root) == process:
+            return local
+        if process is not None and _owner_of_fd(fd, root) == process:
+            log.info(
+                "DR staging: no owner probe answered in %s, which carries this process's owner, so "
+                "its early sweep goes by that owner",
+                root,
+            )
             return process
         log.warning(
             "DR staging: no owner probe answered in %s, which is not on a volume proven local and "
@@ -4711,30 +4722,114 @@ def _fallback_root_owner(root: Path, process: object | None) -> object | None:
 
 def _volume_is_local(fd: int, opened_as: Path) -> bool:
     """Whether the object open as ``fd`` is on a volume this host's own kernel keeps, where a new
-    entry takes the process's own owner. ``False`` whenever that is not proven: a network share, a
-    volume whose kind cannot be read, and every POSIX platform but Linux. Read from the descriptor,
-    never by path, so a junction in a parent directory is followed to the volume it reaches.
+    entry takes the owner :func:`_local_entry_owner` reads. ``False`` whenever that is not proven:
+    a network share, a volume whose kind cannot be read, and every POSIX platform but Linux; why is
+    logged. Read from the descriptor, never by path, so a junction in a parent directory is
+    followed to the volume it reaches. Never raises.
 
-    The rules are :mod:`messagefoundry.restricted_file`'s for a key file's volume. Windows: a local
-    disk device that is not remote, holding NTFS or ReFS. Linux: a local disk or in-memory file
-    system by its ``fstatfs`` magic, so a network, cluster, FUSE or overlay file system is not
-    local. ``opened_as`` is never read here: it is the seam a test's stand-in for a share keys on,
-    as it keys :func:`_owner_of_fd`."""
+    Windows: :mod:`messagefoundry.restricted_file`'s rule for a key file's volume, a local disk
+    device that is not remote and holds NTFS or ReFS. Linux: by its ``fstatfs`` magic, a local disk
+    file system that module allows for a key host file, or tmpfs or ramfs, so a network, cluster,
+    FUSE or overlay file system is not local. ``opened_as`` is never read here: it is the seam a
+    test's stand-in for a share keys on, as it keys :func:`_owner_of_fd`."""
     del opened_as
-    if sys.platform == "win32":
-        from messagefoundry.restricted_file import _read_handle_volume, _volume_problem
+    reason: str | None
+    try:
+        if sys.platform == "win32":
+            from messagefoundry.restricted_file import _read_handle_volume
 
-        return _volume_problem(_read_handle_volume(_os_handle(fd))) is None
-    if sys.platform != "linux":
-        return False
-    from messagefoundry.restricted_file import (
-        LINUX_CREDENTIAL_FILE_SYSTEMS,
-        LINUX_HOST_FILE_SYSTEMS,
-        linux_file_system_refusal,
-    )
+            volume = _read_handle_volume(_os_handle(fd))
+            local = (
+                volume.error is None
+                and volume.device_type == _FILE_DEVICE_DISK
+                and not volume.characteristics & _FILE_REMOTE_DEVICE
+                and volume.file_system.upper() in ("NTFS", "REFS")
+            )
+            reason = (
+                None
+                if local
+                else (
+                    volume.error
+                    or f"file system {volume.file_system!r}, device type {volume.device_type:#04x}, "
+                    f"characteristics {volume.characteristics:#010x}"
+                )
+            )
+        elif sys.platform == "linux":
+            from messagefoundry.restricted_file import (
+                LINUX_CREDENTIAL_FILE_SYSTEMS,
+                LINUX_HOST_FILE_SYSTEMS,
+                linux_file_system_refusal,
+            )
 
-    local = {**LINUX_HOST_FILE_SYSTEMS, **LINUX_CREDENTIAL_FILE_SYSTEMS}
-    return linux_file_system_refusal(fd, local, "DR staging root") is None
+            allowed = {**LINUX_HOST_FILE_SYSTEMS, **LINUX_CREDENTIAL_FILE_SYSTEMS}
+            reason = linux_file_system_refusal(fd, allowed, "local volume")
+        else:
+            reason = "no volume is proven local on this platform"
+    except OSError as exc:
+        reason = safe_exc(exc)
+    if reason is not None:
+        log.info("DR staging: a staging root's volume is not proven local: %s", reason)
+    return reason is None
+
+
+#: ``FileFsDeviceInformation``'s answers that, with NTFS or ReFS, prove a local Windows volume.
+_FILE_DEVICE_DISK = 0x00000007
+_FILE_REMOTE_DEVICE = 0x00000010
+
+
+def _local_entry_owner() -> object | None:
+    """The owner a new entry this process makes on a local volume gets, as :func:`_owner_of`
+    reports it, read without making one, so a full volume does not stop it. ``None`` when it cannot
+    be read (logged). POSIX: the effective uid. Windows: the default owner in the process token
+    (``TokenOwner``), which for an elevated process is Administrators."""
+    if sys.platform != "win32":
+        return os.geteuid()
+    try:
+        return _win_token_default_owner()
+    except OSError as exc:
+        log.warning("DR staging: could not read this process's default owner: %s", safe_exc(exc))
+        return None
+
+
+def _win_token_default_owner() -> object | None:
+    """:func:`_local_entry_owner` on Windows. The token's SID is rendered through an SDDL owner, as
+    :func:`_owner_of` reads one, so the two answer in one form. Raises ``OSError`` when the token
+    cannot be read."""
+    if sys.platform != "win32":  # pragma: no cover - guard for the type checker on POSIX
+        raise OSError("the token's default owner is read only on Windows")
+    from ctypes import wintypes
+
+    from messagefoundry.win32_sid import sid_libraries, sid_text
+
+    advapi32, kernel32 = sid_libraries()
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())  # TOKEN_QUERY, above
+    try:
+        token_owner = 4  # TOKEN_INFORMATION_CLASS TokenOwner
+        size = wintypes.DWORD(0)
+        # The sizing call fails by design and fills ``size``.
+        advapi32.GetTokenInformation(token, token_owner, None, 0, ctypes.byref(size))
+        buf = ctypes.create_string_buffer(max(size.value, 1))
+        if not advapi32.GetTokenInformation(
+            token, token_owner, buf, size.value, ctypes.byref(size)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        # TOKEN_OWNER is { PSID Owner; }.
+        sid = sid_text(advapi32, kernel32, ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0])
+    finally:
+        kernel32.CloseHandle(token)
+    if sid is None:
+        raise OSError("the token's default owner could not be rendered")
+    descriptor = ctypes.c_void_p()
+    if not _win_security_api().ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        f"O:{sid}", 1, ctypes.byref(descriptor), None
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return _owner_from_sddl(_win_sd_as_sddl(descriptor, 0x00000001))  # OWNER
+    finally:
+        _win_api().LocalFree(descriptor)
 
 
 def _owner_of(path: Path) -> object | None:
@@ -5039,9 +5134,10 @@ def _decode_store_key(key_b64: str) -> bytes:
         reason = str(exc)
     else:
         key = bytes(decoded)
-        # Clears only the decoder's buffer, so freed memory does not keep a second copy. It keeps
-        # nothing from memory: the bytes returned hold the same key, cannot be wiped, and live as
-        # long as a caller keeps them, as does the base64 text passed in (BACKLOG #6633 item 11).
+        # Clears the decoder's own buffer, and nothing else. Other copies of the key stay in memory,
+        # at least: the bytes returned, which cannot be wiped and live while a caller keeps them,
+        # the base64 text passed in, and the decoder's intermediate, freed unwiped (BACKLOG #6633
+        # item 11).
         decoded[:] = bytes(len(decoded))
         return key
     raise StoreCipherConfigError(reason)

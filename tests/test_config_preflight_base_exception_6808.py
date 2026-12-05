@@ -9,13 +9,17 @@ supervisor read a config that never finished loading as one that loaded. A confi
 author code is under that guard: graph validation reads an ``accepts=`` partial's ``func``, which a
 ``functools.partial`` subclass can override, and what that raises leaves ``load_config`` as raised.
 
-Each test here but the ``KeyboardInterrupt`` one fails on the tree before the change.
+Each test here fails on the tree before the change, except the two the docstrings call controls:
+the import-failure one and the ``KeyboardInterrupt`` one.
 """
 
 from __future__ import annotations
 
 import subprocess
+import sys
 import textwrap
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -26,6 +30,17 @@ from messagefoundry.pipeline import _config_preflight
 
 #: A value that must never reach the summary line: a ``SystemExit``'s argument is author text.
 _PLANTED = "DOE^JANE-6808"
+
+
+@pytest.fixture(autouse=True)
+def _keep_process_hooks() -> Iterator[None]:
+    """``main`` installs the last-resort hooks process-wide; put back what was there, so a later
+    test in this worker keeps pytest's own."""
+    saved = (sys.excepthook, threading.excepthook, sys.unraisablehook)
+    try:
+        yield
+    finally:
+        sys.excepthook, threading.excepthook, sys.unraisablehook = saved
 
 
 def _config_whose_validation_exits(tmp_path: Path, code: int) -> Path:
@@ -131,6 +146,24 @@ def test_another_base_exception_leaving_the_load_is_a_failed_preflight(
     assert _config_preflight.main(["preflight", "unused"]) == _config_preflight.EXIT_OTHER
     err = capsys.readouterr().err
     assert err == f"{_config_preflight.SUMMARY_PREFIX}AuthorStop\n"
+
+
+def test_an_exception_whose_message_exits_is_still_a_failed_preflight(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Reading the message of an ``Exception`` that left the load runs its ``__str__``, author code
+    that can call ``sys.exit(0)``. The summary is then the type alone, and the preflight fails."""
+
+    class Exits(Exception):
+        def __str__(self) -> str:
+            raise SystemExit(0)
+
+    def fails(directory: str) -> None:
+        raise Exits
+
+    monkeypatch.setattr(wiring, "load_config", fails)
+    assert _config_preflight.main(["preflight", "unused"]) == _config_preflight.EXIT_OTHER
+    assert capsys.readouterr().err == f"{_config_preflight.SUMMARY_PREFIX}Exits\n"
 
 
 def test_an_import_error_still_reports_as_an_import_failure(
