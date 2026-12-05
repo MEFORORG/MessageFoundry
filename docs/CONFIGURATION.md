@@ -2598,7 +2598,7 @@ refuse to build its TLS context with the file, after a label naming the file: `C
 <n> cannot be judged: <error>. The CRL's issuer name does not parse: reissue the CRL with an issuer
 name whose every value is a valid string of a type that allows it, such as a UTF8String holding
 valid UTF-8, and reissue the CA certificate the same way where its subject holds the same value`,
-where `<error>` is `cryptography`'s parse error. It names only the first block that fails, and only
+where `<error>` is the error `cryptography` raised. It names only the first block that fails, and only
 the first fault the engine meets in it, so another rule 1 fault in the same CRL can be named
 instead. At the PostgreSQL store's open, its refusal replaces this text with a fixed one that does not show it. On
 a reload, the running hops keep the copy they hold, the ERROR line carries the refusal, and the

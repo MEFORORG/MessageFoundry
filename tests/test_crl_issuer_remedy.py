@@ -25,6 +25,7 @@ from cryptography.x509.name import _ASN1Type
 from cryptography.x509.oid import NameOID
 
 from messagefoundry import pki as pki_module
+from messagefoundry.config.loaded_crls import held_crl_copies
 from messagefoundry.config.tls_policy import crl_label, harden_crl_check, judge_crl_bytes
 from messagefoundry.pki import judge_every_crl
 from tests import test_crl_reload as _reload_suite
@@ -160,6 +161,8 @@ def test_a_start_refuses_a_bit_string_issuer_with_the_label_and_the_remedy(tmp_p
     text = str(refused.value)
     assert text.startswith(f"{label}: CRL block 1 of 1 cannot be judged: "), text
     assert text.endswith(f". {_REMEDY}"), text
+    # cryptography's own text ends in a full stop here, and the remedy joins it with one.
+    assert ".." not in text, text
 
 
 def test_a_reload_of_a_bit_string_issuer_is_a_file_to_fix(pki: _Pki) -> None:
@@ -167,6 +170,7 @@ def test_a_reload_of_a_bit_string_issuer_is_a_file_to_fix(pki: _Pki) -> None:
     restart applies the file, while a start refuses it. Now it is ``fix_file``, as a start's
     refusal is, and the running hop keeps the copy it holds."""
     hop = pki.outbound_hop()
+    (old,) = held_crl_copies(pki.crl)
     pki.crl.write_bytes(_bit_string_crl_pem())
 
     outcome = _reload(pki)
@@ -174,7 +178,8 @@ def test_a_reload_of_a_bit_string_issuer_is_a_file_to_fix(pki: _Pki) -> None:
     assert outcome is not None and outcome.refusal is not None, outcome
     assert (outcome.reloaded, outcome.remedy_class) == (0, "fix_file"), outcome
     assert _REMEDY in outcome.refusal.reason, outcome.refusal.reason
-    assert hop.verify_flags & ssl.VERIFY_CRL_CHECK_LEAF  # the hop still checks its old copy
+    assert held_crl_copies(pki.crl) == [old]  # the hop keeps the copy it held
+    del hop  # held weakly by the registry, so alive until here
 
 
 @pytest.mark.parametrize("error", [ValueError, TypeError])
@@ -182,9 +187,9 @@ def test_a_next_update_fault_does_not_name_the_issuer_remedy(
     monkeypatch: pytest.MonkeyPatch, error: type[Exception]
 ) -> None:
     """The negative control for the issuer read: only that read takes the remedy, so a fault from
-    the ``nextUpdate`` handling after it leaves without it. The ValueError case is red before the
-    fix, whose catch also held the ``nextUpdate`` handling; the TypeError case is the control that
-    the issuer catch does not reach it either."""
+    the ``nextUpdate`` handling after it leaves without it. Each case turns red if the remedy's
+    catch is widened to hold that handling again, the ValueError case under a ValueError catch and
+    the TypeError case under the TypeError one."""
 
     def fails(_when: datetime.datetime, _now: float) -> int:
         raise error("synthetic nextUpdate fault")

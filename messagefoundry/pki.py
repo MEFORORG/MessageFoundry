@@ -353,6 +353,12 @@ _ISSUER_REMEDY = (
 _NAME_VALUE_AT_LOAD = "AttributeTypeValue::value"
 
 
+def _issuer_refusal(exc: Exception) -> ValueError:
+    """The refusal for ``exc``, an issuer name ``cryptography`` cannot parse: its text, then
+    :data:`_ISSUER_REMEDY`. A full stop that ends ``exc``'s own text is dropped, so one joins them."""
+    return ValueError(f"{str(exc).rstrip('.')}. {_ISSUER_REMEDY}")
+
+
 def judge_every_crl(
     pem: bytes,
     *,
@@ -431,7 +437,7 @@ def judge_every_crl(
             except ValueError as exc:
                 if _NAME_VALUE_AT_LOAD not in str(exc):
                     raise
-                raise ValueError(f"{exc}. {_ISSUER_REMEDY}") from exc
+                raise _issuer_refusal(exc) from exc
             try:
                 extensions = _crl_extensions(crl)
             except _UNREAD_EXTENSIONS as exc:
@@ -472,7 +478,7 @@ def judge_every_crl(
                 name = crl.issuer
                 issuer = name.rfc4514_string()
             except (ValueError, TypeError) as exc:
-                raise ValueError(f"{exc}. {_ISSUER_REMEDY}") from exc
+                raise _issuer_refusal(exc) from exc
             facts = _crl_facts(issuer, nxt, now)
             judged.append(
                 (
