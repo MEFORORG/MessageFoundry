@@ -284,6 +284,8 @@ package = "cross-spawn"
 # by hand and NOT re-run by the gate test: spawn(, parseNonShell, resolveCommand, escapeArgument,
 # handleArgs and npmRunPath. The @actions/core control returned 2. cla.yml runs on ubuntu-latest
 # only, so it is also not reachable by OS. No fix applied: the bundle cannot be rebuilt here.
+# AMENDED 2026-12-05: the "NOT re-run" list above was true when written. The gate test now re-runs
+# parseNonShell as well, for the GHSA-w3gc-668g-rf8f triage below.
 # ACCEPTED 2026-12-02 by the Lander under the owner's delegation of 2026-12-02 (asked "Reply A, B
 # or /driver on the vendored CLA action's cross-spawn advisory", the owner answered "/driver"),
 # decision d20261202T020647615-e94aba, after a fresh-context adversarial review. The entry meets
@@ -291,6 +293,35 @@ package = "cross-spawn"
 
 [[advisory]]
 id = "GHSA-ghv9-86vm-4v8m"
+package = "cross-spawn"
+
+# TRIAGED 2026-12-05 by Claude, a Builder subagent, by the 2026-11-05 paragraph in the header:
+# GHSA-w3gc-668g-rf8f (cross-spawn, Windows-only command injection when the command is not a plain
+# program name or path, which in patched releases bypasses the batch-file escaping the
+# GHSA-ghv9-86vm-4v8m fix added). GitHub rates it high, CVSS 3.1 score 8.1. Its ranges are
+# "< 6.0.8" and ">= 7.0.0, < 7.1.1", patched in 6.0.8 and 7.1.1. Scheduled Security run
+# 47535039446 (2026-12-05) reported it. NOT DEV-ONLY; ABSENT FROM THE BUNDLE. Both locked nodes are
+# in range: cross-spawn 6.0.5, unmarked, on the execa chain to actions-toolkit the
+# GHSA-3xgq-45jj-v275 triage above traces, and 7.0.3 under jest-changed-files, marked `dev` and
+# `peer`. GitHub lists no vulnerable function. The locked tags predate the GHSA-ghv9 fix, so they
+# have no batch-file detection to bypass: their lib/parse.js parseNonShell sends any command that
+# is not a .com or .exe through cmd.exe with the generic argument escaping. Probes, counted as the
+# 2026-11-05 paragraph says but in dist/index.js at engine commit 48997f76675, each 0, with the
+# count of matching lines at the upstream tag: parseNonShell, detectShebang, isCmdShimRegExp and
+# needsDoubleEscapeMetaChars, each 2 in lib/parse.js at both v6.0.5 and v7.0.3; cmd.exe or
+# comspec, case-insensitive (4 in lib/parse.js at v6.0.5, 3 at v7.0.3); hookChildProcess (2) and
+# verifyENOENT (5) in lib/enoent.js at v7.0.3, as the GHSA-3xgq-45jj-v275 triage records them at
+# v6.0.5; and that triage's chain probes, joinCmd, windowsRelease, osName, Toolkit and
+# child_process, each 0 again. The @actions/core control returned 2. Re-run in the gate test:
+# parseNonShell, detectShebang, isCmdShimRegExp and needsDoubleEscapeMetaChars, with the chain's
+# probes already there. cla.yml uses the action, and a search of .github/workflows on 2026-12-05
+# found no other workflow that does. Its one job runs on ubuntu-latest, and the advisory needs
+# Windows, so it is also not reachable by OS while that holds. That is a reading, not a control:
+# no test pins the runner. No fix applied: the bundle cannot be rebuilt here.
+# ACCEPTANCE: recorded on the pull request that adds this entry.
+
+[[advisory]]
+id = "GHSA-w3gc-668g-rf8f"
 package = "cross-spawn"
 
 # TRIAGED 2026-11-05 by Claude, the batch 608 Builder, by the 2026-11-05 paragraph in the header:
@@ -312,6 +343,33 @@ package = "flatted"
 [[advisory]]
 id = "GHSA-rf6f-7fwh-wjgh"
 package = "flatted"
+
+# TRIAGED 2026-12-05 by Claude, a Builder subagent, by the 2026-11-05 paragraph in the header:
+# GHSA-c6wh-w8c3-cv3g (glob, an absolute `ignore` pattern silently dropped when the root or cwd
+# path holds braces). GitHub rates it medium, CVSS 4.0 score 6.3, npm moderate. Its range is
+# "<= 14.0.5", patched in 14.0.6. Scheduled Security run 47535039446 (2026-12-05) reported it. NOT
+# DEV-ONLY; ABSENT FROM THE BUNDLE. The lockfile holds one glob, 7.1.6, marked neither `dev`, `peer`
+# nor `optional`. Five packages name it: @jest/reporters, jest-config, jest-runtime and
+# test-exclude, each marked `dev` and `peer`, and rimraf 2.6.3, unmarked, on the chain to
+# actions-toolkit, a root runtime dependency, that the minimatch GHSA-g3hv-75wg-m249 triage at the
+# end of this file traces; this comment does not cover GHSA-g3hv-75wg-m249. The advisory names
+# src/ignore.ts in glob 14.0.4, which pastes an escaped root into a glob string. The v7.1.6 tag
+# holds no such file; its library is glob.js, sync.js and common.js, slashRoot returned 0 in each,
+# and common.js compiles each ignore pattern on its own. That is context read at the tag, and the
+# entry does not rest on it. Probes, counted as the 2026-11-05 paragraph says but in dist/index.js
+# at engine commit 48997f76675, each 0, with the count of matching lines at tag v7.1.6:
+# setupIgnores (2) and childrenIgnored (2) in common.js; glob as a whole word, case-insensitive
+# (50 across the three files; the bundle's case-insensitive substring hits are all global,
+# globalAgent and freeGlobal); and the minimatch triage's glob, rimraf and actions-toolkit probes,
+# GlobSync, nodir,
+# realpathCache, rimraf, maxBusyTries and Toolkit, each 0 again. The @actions/core control returned
+# 2. Re-run in the gate test: setupIgnores and childrenIgnored, with GlobSync and Toolkit already
+# there. The advisory needs glob code to run. No fix applied: the bundle cannot be rebuilt here.
+# ACCEPTANCE: recorded on the pull request that adds this entry.
+
+[[advisory]]
+id = "GHSA-c6wh-w8c3-cv3g"
+package = "glob"
 
 # TRIAGED 2026-11-05 by Claude, the batch 608 Builder, by the 2026-11-05 paragraph in the header:
 # these five js-yaml entries. NOT DEV-ONLY; ABSENT FROM THE BUNDLE. The lockfile holds one js-yaml,

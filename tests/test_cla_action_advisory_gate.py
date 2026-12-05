@@ -662,6 +662,9 @@ def test_the_committed_baseline_still_acknowledges_the_recorded_reading() -> Non
 #:   not re-run: the words are common in other code's comments. semver's own identifiers below
 #:   stand in for it. braces' stand-in, ``CHAR_ZERO_WIDTH_NOBREAK_SPACE``, is not braces' alone:
 #:   picomatch defines it too, so it fires on either package's code.
+#: - The 2026-12-05 triage of cross-spawn GHSA-w3gc-668g-rf8f and glob GHSA-c6wh-w8c3-cv3g: what it
+#:   settles is stated in each entry's comment. Re-run here are the probes those comments name as
+#:   re-run. glob's whole-word name is not, because the word is common in other code's comments.
 _ABSENT_FROM_BUNDLE = (
     re.compile("sprintf", re.IGNORECASE),  # sprintf-js
     re.compile("ArgumentParser"),  # argparse
@@ -691,6 +694,12 @@ _ABSENT_FROM_BUNDLE = (
     re.compile("expandTop"),  # brace-expansion
     re.compile("picomatch", re.IGNORECASE),  # picomatch
     re.compile("micromatch", re.IGNORECASE),  # micromatch
+    re.compile("parseNonShell"),  # cross-spawn, the code GHSA-w3gc-668g-rf8f describes
+    re.compile("detectShebang"),  # cross-spawn
+    re.compile("isCmdShimRegExp"),  # cross-spawn
+    re.compile("needsDoubleEscapeMetaChars"),  # cross-spawn
+    re.compile("setupIgnores"),  # glob 7.x, where it builds the ignore matchers
+    re.compile("childrenIgnored"),  # glob 7.x
 )
 
 #: The control: two @actions/core functions the bundle does carry, so the probes can find code.
@@ -705,8 +714,7 @@ def _probes_found_in(text: str) -> list[str]:
 def test_the_recorded_bundle_reading_still_holds() -> None:
     """The baseline's recorded bundle readings, of the braces and js-yaml chains, still hold.
 
-    So do the later readings of deepmerge, taken 2026-10-28, and minimatch, taken 2026-10-31, and
-    the 2026-11-05 triage (BACKLOG #2492).
+    So does every later reading the comment above :data:`_ABSENT_FROM_BUNDLE` lists.
 
     The provenance gate lets ``dist/index.js`` change whenever its record changes with it, so a
     re-vendored bundle could carry that code while the baseline still said it was absent. This reds
@@ -766,6 +774,17 @@ def test_the_recorded_bundle_reading_still_holds() -> None:
         ("function expandTop(str) {", "expandTop"),
         ("const picomatch = (glob, options, returnState = false) => {", "picomatch"),
         ("const micromatch = (list, patterns, options) => {", "micromatch"),
+        # Lines read 2026-12-05 at upstream tags: node-cross-spawn v7.0.3 lib/parse.js, which has
+        # the same four lines as v6.0.5, and node-glob v7.1.6 common.js.
+        ("function parseNonShell(parsed) {", "parseNonShell"),
+        ("function detectShebang(parsed) {", "detectShebang"),
+        ("const isCmdShimRegExp = /node_modules", "isCmdShimRegExp"),
+        (
+            "const needsDoubleEscapeMetaChars = isCmdShimRegExp.test(commandFile);",
+            "needsDoubleEscapeMetaChars",
+        ),
+        ("function setupIgnores (self, options) {", "setupIgnores"),
+        ("function childrenIgnored (self, path) {", "childrenIgnored"),
     ],
 )
 def test_the_walk_names_a_chain_probe_on_planted_source(planted: str, pattern: str) -> None:
