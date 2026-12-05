@@ -689,10 +689,12 @@ value.
 > by all three shipped backends (SQLite, SQL Server, Postgres) since #1186 — so the reconcile persists and
 > runs on each; a backend that did not implement it would degrade to the operator-configured dates without
 > persistence, and under enforce the engine would refuse to start on its store key unless
-> `store_key_last_rotated` records the key's real rotation date within `store_key_max_age_days +
-> enforce_grace_days`, or
+> `store_key_last_rotated` holds a date no more than `store_key_max_age_days + enforce_grace_days`
+> days before today, or
 > `enforce_store_key_expiry = false` accepts the risk, a loosening the boot posture names (BACKLOG
-> #6690). `rotate-key` records no date on such a backend, so a rotation would clear that refusal only
+> #6690). The engine checks only that date: it cannot verify that the date is the key's real rotation
+> date, so a wrong date recorded there would clear the refusal too. `rotate-key` records no date on
+> such a backend, so a rotation would clear that refusal only
 > once its day is recorded in `store_key_last_rotated`.
 
 ### TLS key-exchange & cipher posture (ASVS 11.6.2)

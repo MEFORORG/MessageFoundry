@@ -2599,13 +2599,15 @@ class AuthStore(Protocol):
 
         **IT DIVERGES FROM ITS FEDERATED SIBLING ON WHERE THE VALUE COMES FROM AND WHEN IT IS
         WRITTEN, and the difference is the source of the claim, not a disagreement about
-        strictness.** The engine reads no federated ``sub`` itself: an administrator supplies it,
-        under the configured issuer, for an account that already exists, and
-        ``set_user_federated_subject`` writes the ``(issuer, sub)`` pair then, as an administrative
-        bind (``AuthService.bind_federated_subject``, BACKLOG #1143, ADR 0184). ``create_user`` takes
-        no such pair, and a federated login never writes it. The directory id is different in kind: the
-        engine READS it itself, from its own service-account search, at the instant the row is
-        created. Because it is available at creation, an account that lacks it was created without a
+        strictness.** The engine reads the ``sub`` of every token presented at federated sign-in,
+        but only to look the account up by its ``(issuer, sub)`` pair; it never binds a ``sub`` the
+        first time a token presents it, and a federated login never writes the pair. No pair is
+        written at account creation either: ``create_user`` takes none. Only an administrator's bind
+        writes one: the administrator supplies the ``sub``, under the configured issuer, for an
+        account that already exists, and ``set_user_federated_subject`` writes the pair then, as an
+        administrative bind (``AuthService.bind_federated_subject``, BACKLOG #1143, ADR 0184). The
+        directory id is different in kind: the engine READS it itself, from its own service-account
+        search, at the instant the row is created. Because it is available at creation, an account that lacks it was created without a
         directory read, and accepting one later would be accepting it on the strength of a name —
         which is the thing being replaced.
         """
