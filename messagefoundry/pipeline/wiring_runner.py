@@ -7079,17 +7079,26 @@ class RegistryRunner:
                 for name in self.registry.inbound
                 if self._log_write_stopped or name in stopping or name not in self._sources
             )
+            # An inbound whose stop failed here with no earlier record was just recorded failed by
+            # _record_failed, which alerted it; the halt does not alert it a second time.
+            alerted: set[str] = set()
             for name in inbounds:
+                before = self._failed.get(("inbound", name))
                 try:
                     await self._stop_inbound_unsafe(name, wants_down=True)
                 except Exception:
                     # One connection refusing to stop must not leave the others running: this is a
                     # fail-closed halt, so a partial stop is strictly better than an abandoned one.
                     log.exception("log-failure stop: inbound %r did not stop cleanly", name)
+                after = self._failed.get(("inbound", name))
+                # A cut stop's new record raised no alert and is in _cut_unalerted; any other new
+                # record came from _record_failed, which alerted.
+                if after is not None and after is not before and name not in self._cut_unalerted:
+                    alerted.add(name)
             self._pause_delivery_lanes(outbounds)
         # Each inbound alerts below, so a park's clear or a later failure need not alert it again.
         self._cut_unalerted.difference_update(inbounds)
-        for name in inbounds + outbounds:
+        for name in [n for n in inbounds if n not in alerted] + outbounds:
             try:
                 # ADR 0014's connection_stopped reports a stop but was never DRIVEN by a log-write
                 # failure (#122's own Nearest-existing-mechanism note). Driving it here is what makes
