@@ -32,7 +32,6 @@ from messagefoundry.config.wiring import (
     Send,
     SetMeta,
     SetState,
-    WiringError,
     handler_result_items,
 )
 from messagefoundry.parsing.message import Message, RawMessage
@@ -783,7 +782,9 @@ def test_parent_rebuild_wraps_constructor_faults() -> None:
     authoring fault, and a ``WiringError`` would put a FALSE diagnosis in the operator's last_error."""
     with pytest.raises(SandboxCodecError) as excinfo:
         _dec_item({"o": "state", "ns": "", "key": "k", "v": 1}, _Reader(()))
-    assert isinstance(excinfo.value.__cause__, WiringError)
+    # Named through safe_exc and raised outside the handler, so not chained (BACKLOG #6030).
+    assert "StateKeyError: SetState namespace must be a non-empty string" in str(excinfo.value)
+    assert excinfo.value.__cause__ is None and excinfo.value.__context__ is None
     assert isinstance(excinfo.value, SandboxError)  # the documented contract still holds
 
 
@@ -793,7 +794,7 @@ def test_parent_rebuild_wraps_a_trailing_space_refusal(ns: str, key: str) -> Non
     rebuild as the same codec rejection as the non-empty check above, and names no value."""
     with pytest.raises(SandboxCodecError) as excinfo:
         _dec_item({"o": "state", "ns": ns, "key": key, "v": 1}, _Reader(()))
-    assert isinstance(excinfo.value.__cause__, WiringError)
+    assert excinfo.value.__cause__ is None and excinfo.value.__context__ is None
     assert "must not end with a space" in str(excinfo.value)
     assert "MRN" not in str(excinfo.value)
 
