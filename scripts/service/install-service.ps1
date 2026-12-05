@@ -957,6 +957,39 @@ function Get-FileLinkName {
     return @($lines | ForEach-Object { $volume.TrimEnd('\') + '\' + "$_".TrimEnd("`r", "`n").TrimStart().TrimStart('\') })
 }
 
+function Get-FileIdentity {
+    <#
+      The file ID of the file the name $Path opens, as fsutil file queryfileid prints it, or $null
+      when it cannot be read. Get-FileLinkName spells each name on the drive of the file it read,
+      and on a substituted or remapped drive that spelling can open another file, so a caller
+      compares this ID with the one the file it found reads before it prints a command for a name.
+
+      A file ID is unique only on its volume, so $null is returned too when $Path, or a folder
+      above it below its drive root, is a junction, a link or a mounted volume: with none, a name
+      on the same drive letter as a file the walk reached without entering a link is on that
+      file's volume. The ID is read as the one 0x hex value fsutil prints, not by its wording.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $null }
+    } catch {
+        return $null
+    }
+    if (Get-ReparsePointAncestor -Path $Path) { return $null }
+    $fsutil = Join-Path ([Environment]::SystemDirectory) "fsutil.exe"
+    try {
+        $global:LASTEXITCODE = $null
+        $lines = @(& $fsutil file queryfileid $Path 2>$null | Where-Object { "$_".Trim() })
+        if ($LASTEXITCODE -ne 0 -or $lines.Count -ne 1) { return $null }
+    } catch {
+        return $null
+    }
+    $ids = @([regex]::Matches("$($lines[0])", '\b0x[0-9A-Fa-f]+\b') | ForEach-Object { $_.Value.ToLowerInvariant() })
+    if ($ids.Count -ne 1) { return $null }
+    return $ids[0]
+}
+
 function ConvertTo-PowerShellLiteral {
     <#
       $Value as one PowerShell single-quoted literal, for a command a refusal prints for an
@@ -1169,9 +1202,12 @@ function Get-DataDirProblem {
             }
             switch (Get-FileLinkState -Path $child.FullName) {
                 "hardlink" {
-                    # Refused only for a name outside $Path. Which name to remove is the operator's
-                    # call: the name the walk reached may be the live store's own (BACKLOG #6309),
-                    # and the one outside may be a program's own file.
+                    # Refused when its names cannot be read, when a name has a part ending in a dot
+                    # or a space, or when a name is outside $Path; a command is printed only in the
+                    # last case, and only once every name opens the file the walk reached. Which
+                    # name to remove is the operator's call: the name the walk reached may be the
+                    # live store's own (BACKLOG #6309), and the one outside may be a program's own
+                    # file.
                     $names = Get-FileLinkName -Path $child.FullName
                     if ($null -eq $names) {
                         return ("$named has a second name (a hard link), and where its other names are " +
@@ -1192,6 +1228,21 @@ function Get-DataDirProblem {
                     $outside = @($names | Where-Object {
                             (Get-PathContainment -Path $_ -Root $Path) -ne "inside" })
                     if ($outside) {
+                        # Each name is spelled on the drive of the file the walk reached, and on a
+                        # substituted or remapped drive that spelling can open another file, which
+                        # a printed Remove-Item would then delete. A command is printed only when
+                        # every name opens the file the walk reached.
+                        $found = Get-FileIdentity -Path $child.FullName
+                        $other = @($names | Where-Object {
+                                -not $found -or (Get-FileIdentity -Path $_) -ne $found })
+                        if ($other) {
+                            return ("$named has a name outside the data directory (a hard link), and " +
+                                "its listed name '$($other[0])' does not open the same file as the item " +
+                                "found, or could not be shown to. This happens on a substituted or " +
+                                "remapped drive. No command is given, because one could act on another " +
+                                "file. Re-run with -DataDir spelled on the real volume, or remove the name " +
+                                "that was not made on purpose with a tool, on its real path")
+                        }
                         $removes = @($names | ForEach-Object {
                                 "    Remove-Item -LiteralPath $(ConvertTo-PowerShellLiteral $_)" }) -join "`n"
                         return ("$named has a name outside the data directory (a hard link), and its " +

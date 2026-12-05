@@ -90,6 +90,10 @@ marker left out. The build then fails. The installer copies its `*.whl` files
 into the root, beside the copies of the wheel and the lock, and pip installs from that copy with
 `--no-index`, so no index is asked. The lock's `--require-hashes` still pins every dependency, so a
 wheel the lock does not name by hash is refused, not installed.
+The installer refuses, before it builds, a `-Wheelhouse` that is not a folder or holds no `*.whl`
+file: pass the folder that holds the dependency wheels. It also refuses `-Wheelhouse` without
+`-EngineWheel`, since only the build reads it: add `-EngineWheel` and its two hashes, or leave
+`-Wheelhouse` out.
 
 **The default lock installs every optional extra.** `requirements.lock` is exported with
 `--all-extras`, so a root built from it also holds the development tools and PySide6, and does
@@ -183,7 +187,7 @@ Defaults:
 
 | Setting | Default |
 |---|---|
-| Service name | `MessageFoundry` |
+| Service name (`-ServiceName`) | `MessageFoundry`. PowerShell refuses, before the script runs, a name over 255 characters, the longest registry key name, or one that does not start with a letter or a digit and hold only letters, digits, spaces, dots, underscores and hyphens: pass a name that fits |
 | Engine launcher (`-AppExe`) | `C:\Program Files\MessageFoundry\engine\Scripts\messagefoundry.exe`. It names the install; the service does not run it. The installer refuses any install, the default or a passed one, when another account can write the launcher, the `python.exe` the service runs, the package's `__init__.py` or a venv's `pyvenv.cfg`, or a folder above them. It reads no other file, such as the base interpreter a venv's `python.exe` starts; `serve` reports the interpreter and package at start |
 | Interpreter the service runs (`-PythonExe`) | the `python.exe` beside the launcher, or one folder up |
 | Config dir (`-Config`) | *(required)* |

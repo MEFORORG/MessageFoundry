@@ -50,6 +50,7 @@ _DATA_FNS = [
     "Get-ReparsePointAncestor",
     "Get-FileLinkState",
     "Get-FileLinkName",
+    "Get-FileIdentity",
     "ConvertTo-PowerShellLiteral",
     "Test-PathSegmentDotOrSpace",
     "Get-DataDirProblem",
@@ -617,7 +618,8 @@ def test_a_remedy_carries_a_hostile_name_as_one_literal(
     }.get(case, "@{ PSIsContainer = $false; Attributes = 'Normal'; LinkType = '' }")
     stubs = {
         "names_unread": "function Get-FileLinkState { 'hardlink' }; function Get-FileLinkName { $null }",
-        "outside": "function Get-FileLinkState { 'hardlink' }; function Get-FileLinkName { @($weird, $outside) }",
+        "outside": "function Get-FileLinkState { 'hardlink' }; function Get-FileLinkName { @($weird, $outside) }; "
+        "function Get-FileIdentity { '0x1' }",
         "unread": "function Get-FileLinkState { 'unread' }",
     }.get(case, "")
     body = (
@@ -673,7 +675,8 @@ def _stubbed_problem(tmp_path: Path, leaf: str, kind: str) -> tuple[str, str]:
         "walked": "function Get-FileLinkState { 'unread' }",
         "junction": "function Get-FileLinkState { 'unread' }",
         "fsutil": "function Get-FileLinkState { 'hardlink' }; "
-        "function Get-FileLinkName { @($file.FullName, $hostile) }",
+        "function Get-FileLinkName { @($file.FullName, $hostile) }; "
+        "function Get-FileIdentity { '0x1' }",
     }[kind]
     listing = {
         "walked": (
@@ -865,6 +868,88 @@ def test_a_listed_name_with_a_middle_part_ending_in_a_dot_or_a_space_is_refused(
     for token in _REMEDY_TOKENS:
         assert token not in got, (token, got)
     assert not [line for line in got.splitlines() if line.startswith("    ")], got
+
+
+# fsutil stubbed for both reads: "hardlink list" emits $lines, and "file queryfileid <path>" prints
+# the ID $ids holds for that path, or fails with exit code 1 when it holds none.
+_FSUTIL_ID_STUB = (
+    "    function Invoke-StubFsutil {\n"
+    "      if ($args[0] -eq 'file') {\n"
+    "        $id = $ids[[string]$args[2]]\n"
+    '        if ($id) { $global:LASTEXITCODE = 0; "File ID is $id" }\n'
+    "        else { $global:LASTEXITCODE = 1; 'Error 2: The system cannot find the file specified.' }\n"
+    "        return\n"
+    "      }\n"
+    "      $global:LASTEXITCODE = 0; foreach ($l in $lines) { $l }\n"
+    "    }\n"
+    "    Set-Alias -Name (Join-Path ([Environment]::SystemDirectory) 'fsutil.exe')"
+    " -Value Invoke-StubFsutil\n"
+)
+
+
+def _identity_problem(tmp_path: Path, host: str, second_id: str) -> tuple[str, str, str]:
+    """The refusal for a stubbed file store.db in the data directory whose second name, outside
+    it, the real Get-FileLinkName reads from a stubbed fsutil. Both names are real files, as a
+    name on a substituted drive is; the stubbed fsutil gives store.db the ID 0x00a1 and the second
+    name $second_id, or no ID when $second_id is empty."""
+    data = tmp_path / "MessageFoundry"
+    data.mkdir()
+    store = data / "store.db"
+    store.write_bytes(b"")
+    (tmp_path / "elsewhere").mkdir()
+    second = tmp_path / "elsewhere" / "program.dat"
+    second.write_bytes(b"")
+    ids = f"@{{ {_psq(str(store))} = '0x00a1'" + (
+        f"; {_psq(str(second))} = {_psq(second_id)} }}" if second_id else " }"
+    )
+    body = (
+        f"  $data = {_psq(str(data))}\n"
+        + f"  $lines = {_fsutil_lines([str(store), str(second)])}\n"
+        + f"  $ids = {ids}\n"
+        + "  $file = [pscustomobject]@{ PSIsContainer = $false; "
+        + "Attributes = [System.IO.FileAttributes]'Normal'; LinkType = ''; "
+        + f"FullName = {_psq(str(store))} }}\n"
+        + "  $p = & {\n"
+        + "    function Get-ChildItem { param($LiteralPath, [switch]$Force) "
+        + "if ($LiteralPath -eq $data) { $file } }\n"
+        + "    function Get-FileLinkState { 'hardlink' }\n"
+        + _FSUTIL_ID_STUB
+        + "    [string](Get-DataDirProblem -Path $data -LogDir (Join-Path $data 'logs') -InstallRoot @())\n"
+        + "  }\n"
+        + "  [ordered]@{ p = $p } | ConvertTo-Json -Compress\n"
+    )
+    return str(_json(_DATA_FNS, body, tmp_path, host)["p"]), str(store), str(second)
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+@pytest.mark.parametrize("second_id", ["0x00b2", ""], ids=["differs", "unread"])
+def test_a_listed_name_that_opens_another_file_gets_no_command(
+    tmp_path: Path, host: str, second_id: str
+) -> None:
+    """On a substituted or remapped drive, a name fsutil lists, spelled on the drive of the file
+    the walk reached, can open another file. When a listed name's file ID differs from the found
+    file's, or cannot be read, the refusal names it and prints no command, which could delete that
+    other file."""
+    got, _store, second = _identity_problem(tmp_path, host, second_id)
+    assert "does not open the same file as the item found" in got, got
+    assert f"'{second}'" in got, got
+    assert "substituted or remapped drive" in got and "real volume" in got, got
+    for token in _REMEDY_TOKENS:
+        assert token not in got, (token, got)
+    assert not [line for line in got.splitlines() if line.startswith("    ")], got
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_listed_names_that_open_the_found_file_get_their_commands(
+    tmp_path: Path, host: str
+) -> None:
+    """The control for the refusal above: when every listed name reads the found file's ID, each
+    name gets its one Remove-Item line, as before."""
+    got, store, second = _identity_problem(tmp_path, host, "0x00A1")
+    assert "does not open the same file" not in got, got
+    lines = got.splitlines()
+    assert f"    Remove-Item -LiteralPath '{store}'" in lines, got
+    assert f"    Remove-Item -LiteralPath '{second}'" in lines, got
 
 
 @pytest.mark.parametrize("host", ["pwsh", "powershell"])
