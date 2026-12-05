@@ -16,6 +16,7 @@ The functions are lifted out of the script by AST and run through pwsh; nothing 
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import subprocess
@@ -49,6 +50,7 @@ _DATA_FNS = [
     "Get-ReparsePointAncestor",
     "Get-FileLinkState",
     "Get-FileLinkName",
+    "ConvertTo-PowerShellLiteral",
     "Get-DataDirProblem",
 ]
 _TREE_FNS = [
@@ -305,8 +307,8 @@ def test_a_junction_under_logs_is_refused_with_a_removal_that_keeps_its_target(
     got = _problem(tmp_path, str(data), [str(tmp_path / "pf")])
     assert str(data / "logs" / "old") in got, got
     remedy = _remedy(got)
-    assert "rmdir" in remedy, got
-    assert "never Remove-Item -Recurse" in remedy, got
+    assert f"    (Get-Item -LiteralPath '{data / 'logs' / 'old'}' -Force).Delete()" in remedy, got
+    assert "Never use Remove-Item -Recurse" in remedy, got
     assert (elsewhere / "keep.txt").exists()
 
 
@@ -318,7 +320,7 @@ def test_a_logs_path_that_is_a_link_is_refused(tmp_path: Path) -> None:
     _junction(data / "logs", elsewhere)
     got = _problem(tmp_path, str(data), [str(tmp_path / "pf")])
     assert str(data / "logs") in got and "the logs directory" in got, got
-    assert "rmdir" in _remedy(got), got
+    assert f"(Get-Item -LiteralPath '{data / 'logs'}' -Force).Delete()" in _remedy(got), got
 
 
 def test_a_hard_linked_file_in_the_data_directory_is_refused(tmp_path: Path) -> None:
@@ -330,9 +332,11 @@ def test_a_hard_linked_file_in_the_data_directory_is_refused(tmp_path: Path) -> 
     got = _problem(tmp_path, str(data), [str(tmp_path / "pf")])
     assert "hard link" in got and "service.out.log" in got, got
     remedy = _remedy(got)
-    # The name to remove is the one outside the data directory, never the data directory's own.
-    assert f"Remove-Item -LiteralPath '{outside}'" in remedy, got
-    assert f"Remove-Item -LiteralPath '{data / 'logs' / 'service.out.log'}'" not in got, got
+    # Every name is printed, and the operator chooses: the name outside may be a program's own
+    # file, so the remedy never says to remove it only because it is outside.
+    assert f"    Remove-Item -LiteralPath '{outside}'" in remedy, got
+    assert f"    Remove-Item -LiteralPath '{data / 'logs' / 'service.out.log'}'" in remedy, got
+    assert "not made on purpose" in remedy and "program's own file" in remedy, got
 
 
 def test_a_hard_link_whose_names_all_stay_inside_is_not_refused(tmp_path: Path) -> None:
@@ -438,19 +442,49 @@ def test_the_data_directory_may_not_be_or_hold_a_folder_windows_uses(tmp_path: P
     assert got["inside"] == "", got
 
 
+@pytest.mark.parametrize("where", ["equal", "data_inside_config", "config_inside_data", "apart"])
+def test_the_data_directory_stays_apart_from_config_in_both_directions(
+    tmp_path: Path, where: str
+) -> None:
+    """-Config holds modules the service loads and administrators run through check and dryrun,
+    so -DataDir may not be it, sit inside it or hold it; each refusal says to keep -DataDir
+    outside -Config, never to put it below -Config. Two separate folders are the control."""
+    config = tmp_path / "hl7" / "config"
+    config.mkdir(parents=True)
+    data = {
+        "equal": config,
+        "data_inside_config": config / "MessageFoundry",
+        "config_inside_data": tmp_path / "hl7",
+        "apart": tmp_path / "MessageFoundry",
+    }[where]
+    call = (
+        f"Get-DataDirProblem -Path {_psq(str(data))} -LogDir {_psq(str(data / 'logs'))} "
+        f"-InstallRoot @() -ConfigDir {_psq(str(config))}"
+    )
+    got = str(_cases(_DATA_FNS, {"p": call}, tmp_path)["p"])
+    if where == "apart":
+        assert got == "", got
+        return
+    assert "-Config" in got and str(config) in got, got
+    assert "Keep -DataDir outside -Config" in _remedy(got), got
+    assert "below" not in got, got
+
+
 def test_the_installer_keeps_the_data_directory_off_nssm_and_system_folders() -> None:
     text = _text()
     call = text.index("$dataProblem = Get-DataDirProblem -Path $DataDir -LogDir $LogDir")
     line = text[call : text.index("\n", call)]
     assert "$NssmDir" in line, line
     assert "-NotHolding $DataNotHolding" in line and "-NotWithin $DataNotWithin" in line, line
+    # Administrators run the config through check and dryrun, so it is kept apart in both
+    # directions, by its own check rather than the not-holding list's "below it" remedy.
+    assert "-ConfigDir $Config" in line, line
     held = text.index("$DataNotHolding = @(")
     within = text.index("$DataNotWithin = @(")
     assert held < call and within < call
     block = text[held : text.index("\n\n", held)]
     assert "$env:ProgramData" in block and "$RepoRoot" in block, block
-    # Administrators run the config through check and dryrun, so it is kept out like the checkout.
-    assert "$Config" in block and "is not refused" not in block, block
+    assert "$Config" not in text[held : text.index("\n", held)], block
     block = text[within : text.index("\n\n", within)]
     for folder in ("$env:SystemRoot", "$env:ProgramFiles", "${env:ProgramFiles(x86)}"):
         assert folder in block, (folder, block)
@@ -520,6 +554,97 @@ def test_each_refusal_carries_its_own_remedy(tmp_path: Path) -> None:
     assert len(set(remedies)) == len(remedies), remedies
     for p in problems:
         assert "folder of its own" not in p, p
+
+
+# --- a remedy an administrator pastes carries each name as one literal ------------------------------
+
+# A name read from the data directory, or from fsutil's link list, holding a quote, a subexpression,
+# a backtick and a smart quote: each one ended or broke out of the old quoting, so pasting the old
+# remedy into an elevated PowerShell would have run the embedded command or re-targeted the remedy.
+_HOSTILE = "o'k $(Write-Output pwned) `n ’x"
+
+# Each command line of a refusal, which starts with four spaces, is parsed, never run. A line fails
+# when it does not parse, holds other than one command, or holds a subexpression, a variable or an
+# expandable string; and a constant holding part of the name but not all of it is a fragment.
+_PARSE_REMEDY = r"""
+  $check = {
+    param([string]$Problem, [string[]]$Expected)
+    $lines = @($Problem -split "`r?`n" | Where-Object { $_.StartsWith('    ') })
+    $hits = New-Object int[] $Expected.Count
+    $bad = @()
+    foreach ($line in $lines) {
+      $tokens = $null; $errs = $null
+      $ast = [System.Management.Automation.Language.Parser]::ParseInput($line, [ref]$tokens, [ref]$errs)
+      if (@($errs).Count) { $bad += 'parse' }
+      $cmds = @($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true))
+      if ($cmds.Count -ne 1) { $bad += "commands=$($cmds.Count)" }
+      foreach ($t in @([System.Management.Automation.Language.SubExpressionAst],
+                       [System.Management.Automation.Language.VariableExpressionAst],
+                       [System.Management.Automation.Language.ExpandableStringExpressionAst])) {
+        if (@($ast.FindAll({ param($a) $a -is $t }.GetNewClosure(), $true)).Count) { $bad += $t.Name }
+      }
+      foreach ($c in @($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true))) {
+        for ($i = 0; $i -lt $Expected.Count; $i++) {
+          if ("$($c.StringConstantType)" -eq 'SingleQuoted' -and $c.Value -ceq $Expected[$i]) { $hits[$i]++ }
+        }
+        if ($c.Value.Contains('pwned') -and -not ($Expected -ccontains $c.Value)) { $bad += 'fragment' }
+      }
+    }
+    [ordered]@{ lines = $lines.Count; bad = @($bad); hits = @($hits)
+      text = ($Problem -replace '[^\x20-\x7E\r\n]', '?') }
+  }
+"""
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+@pytest.mark.parametrize(
+    "case", ["reparse_file", "link_file", "link_folder", "names_unread", "outside", "unread"]
+)
+def test_a_remedy_carries_a_hostile_name_as_one_literal(
+    tmp_path: Path, host: str, case: str
+) -> None:
+    """Every remedy that names a real item renders its path as one single-quoted literal equal to
+    the path. The walk's listing and the link reads are stubbed, so the hostile names exist only
+    in memory; nothing is run but the parser."""
+    data = tmp_path / "MessageFoundry"
+    data.mkdir()
+    encoded = base64.b64encode(_HOSTILE.encode("utf-8")).decode("ascii")
+    child = {
+        "reparse_file": "@{ PSIsContainer = $false; Attributes = 'ReparsePoint'; LinkType = '' }",
+        "link_file": "@{ PSIsContainer = $false; Attributes = 'ReparsePoint'; LinkType = 'SymbolicLink' }",
+        "link_folder": "@{ PSIsContainer = $true; Attributes = 'Directory, ReparsePoint'; LinkType = 'Junction' }",
+    }.get(case, "@{ PSIsContainer = $false; Attributes = 'Normal'; LinkType = '' }")
+    stubs = {
+        "names_unread": "function Get-FileLinkState { 'hardlink' }; function Get-FileLinkName { $null }",
+        "outside": "function Get-FileLinkState { 'hardlink' }; function Get-FileLinkName { @($weird, $outside) }",
+        "unread": "function Get-FileLinkState { 'unread' }",
+    }.get(case, "")
+    body = (
+        _PARSE_REMEDY
+        + f"  $name = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))\n"
+        + f"  $data = {_psq(str(data))}\n"
+        + "  $weird = Join-Path $data $name\n"
+        + f"  $outside = Join-Path {_psq(str(tmp_path / 'elsewhere'))} $name\n"
+        + f"  $props = {child}\n"
+        + "  $props.FullName = $weird\n"
+        + "  $props.Attributes = [System.IO.FileAttributes]$props.Attributes\n"
+        + "  $fake = [pscustomobject]$props\n"
+        + "  $p = & {\n"
+        + "    function Get-ChildItem { param($LiteralPath, [switch]$Force)"
+        + " if ($LiteralPath -eq $data) { $fake } }\n"
+        + f"    {stubs}\n"
+        + "    [string](Get-DataDirProblem -Path $data -LogDir (Join-Path $data 'logs') -InstallRoot @())\n"
+        + "  }\n"
+        + "  $expected = if ("
+        + _psq(case)
+        + " -eq 'outside') { @($weird, $outside) } else { @($weird) }\n"
+        + "  & $check $p $expected | ConvertTo-Json -Compress\n"
+    )
+    got = _json(_DATA_FNS, body, tmp_path, host)
+    assert got["lines"], f"no remedy command on a line of its own: {got}"
+    assert got["bad"] == [], got
+    hits = got["hits"]
+    assert isinstance(hits, list) and all(h >= 1 for h in hits), got
 
 
 # --- Get-BroadAclResidue reads an unread ACL as unread (BACKLOG #6309) --------------------------------

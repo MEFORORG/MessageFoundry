@@ -216,16 +216,18 @@ installer checked.
 BACKLOG #6309, #4594), before it acts. It refuses at least a volume root, a path that is, is
 inside or holds the engine install root or `-NssmDir`, a path that is, is inside or holds the
 Windows folder, Program Files or ProgramData\Microsoft, a path that is or holds ProgramData itself,
-the users folder, the checkout the installer runs from or `-Config`, whose modules administrators
-also run through `check` and `dryrun`, a path
+the users folder or the checkout the installer runs from, a path that is, is inside or holds
+`-Config`, whose modules administrators also run through `check` and `dryrun`, so keep `-DataDir`
+outside `-Config`, a path
 that is a junction, a link or a mounted volume or has one above it, and, inside an existing
 directory, a junction or link, any other reparse point, a file with a name outside the data
-directory (a hard link), whose remedy names that outside name to remove, or a file whose name count
-it cannot read. The count is read with `fsutil hardlink list`, which
+directory (a hard link), whose remedy names every name of the file, for you to remove the one that
+was not made on purpose, or a file whose name count it cannot read. The count is read with `fsutil hardlink list`, which
 reads only a local NTFS volume, so keep the data directory on a local NTFS volume: on exFAT, FAT
 or a share every file reads as uncounted and the reinstall is refused. Each refusal names its own
-remedy. Remove a link itself,
-not what it points to, with `cmd /c rmdir <path>`, never `Remove-Item -Recurse`, which in Windows
+remedy, and prints each command on a line of its own with the path as one single-quoted literal,
+so a name cannot add a command to what you paste. Remove a link itself,
+not what it points to, with `(Get-Item -LiteralPath '<path>' -Force).Delete()`, never `Remove-Item -Recurse`, which in Windows
 PowerShell 5.1 deletes the contents of the folder a junction points to. Delete a file only once
 `fsutil reparsepoint query <path>` names it a symbolic link: a deduplicated, compressed or cloud
 file is a reparse point too, and holds data. The

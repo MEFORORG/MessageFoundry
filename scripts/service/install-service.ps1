@@ -955,6 +955,17 @@ function Get-FileLinkName {
     return @($lines | ForEach-Object { $volume.TrimEnd('\') + '\' + "$_".Trim().TrimStart('\') })
 }
 
+function ConvertTo-PowerShellLiteral {
+    <#
+      $Value as one PowerShell single-quoted literal, for a command a refusal prints for an
+      administrator to paste elevated. A name read from disk or from fsutil may hold a quote, `$(`,
+      a backtick or a typographic quote, which PowerShell also reads as a single quote; each quote
+      character is doubled, so the name stays one literal and runs nothing.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value)
+    return "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value) + "'"
+}
+
 function Get-DataDirProblem {
     <#
       Why $Path must not be the data directory, or "" when it may (BACKLOG #6309, #4594). Read
@@ -966,6 +977,9 @@ function Get-DataDirProblem {
         - $Path is, is inside, or holds one of $InstallRoot, or cannot be compared with one: the
           grant would reach the engine the service runs, or a tool folder such as NSSM's, whose
           nssm.exe administrators run elevated.
+        - $Path is, is inside or holds $ConfigDir (-Config), or cannot be compared with it: the
+          grant would reach the modules the service loads and administrators run through check
+          and dryrun.
         - $Path is, or holds, one of $NotHolding, and is, is inside or holds one of $NotWithin:
           the folders Windows and its programs use.
         - Below an existing $Path, a file reparse point that does not read as a symbolic link is
@@ -975,8 +989,8 @@ function Get-DataDirProblem {
           above it: the lockdown would land wherever it points.
         - Below an existing $Path: a junction, a link or a mounted folder, which the lockdown
           neither changes nor enters, so what it points at keeps its own access; a file with a
-          name outside $Path (hard link), whose access list every name shares, which names that
-          name to remove (Get-FileLinkName); and a file whose name
+          name outside $Path (hard link), whose access list every name shares, which names every
+          name it has (Get-FileLinkName) for the operator to choose from; and a file whose name
           count cannot be read (Get-FileLinkState). The walk does not enter a link.
 
       NOT CAUGHT: at least the spellings ConvertTo-ComparablePath keeps apart, such as a
@@ -986,7 +1000,8 @@ function Get-DataDirProblem {
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$LogDir,
         [AllowEmptyCollection()][string[]]$InstallRoot = @(),
         [AllowEmptyCollection()][string[]]$NotHolding = @(),
-        [AllowEmptyCollection()][string[]]$NotWithin = @())
+        [AllowEmptyCollection()][string[]]$NotWithin = @(),
+        [string]$ConfigDir = "")
     $comparable = ConvertTo-ComparablePath $Path
     if (-not $comparable) {
         return ("it could not be read in one spelling, so it cannot be compared with the folders it " +
@@ -1011,6 +1026,24 @@ function Get-DataDirProblem {
             return ("it is, is inside or holds the engine install or tool folder '$root', so the service " +
                 "account's Modify grant there would reach a program the service or an administrator runs. " +
                 "Pass -DataDir with a folder outside '$root'")
+        }
+    }
+    if ($ConfigDir) {
+        # Its own message: the general "below it or elsewhere" remedy would steer an operator to a
+        # -DataDir inside -Config, which this refuses too.
+        $inside = Get-PathContainment -Path $Path -Root $ConfigDir
+        $holds = Get-PathContainment -Path $ConfigDir -Root $Path
+        if ($inside -eq "unread" -or $holds -eq "unread") {
+            return ("it could not be compared with -Config '$ConfigDir'. Spell -DataDir and -Config " +
+                "as plain drive paths, with no \\?\ prefix and no name ending in a dot or a space, " +
+                "and keep -DataDir outside -Config")
+        }
+        if ($inside -eq "inside" -or $holds -eq "inside") {
+            return ("it is, is inside or holds -Config '$ConfigDir', whose modules the service loads " +
+                "and administrators run through check and dryrun, and the lockdown would give the " +
+                "service account Modify in the folder those modules are loaded from. Keep -DataDir " +
+                "outside -Config: pass -DataDir with a folder that neither is, is inside nor holds " +
+                "'$ConfigDir'")
         }
     }
     foreach ($folder in @($NotWithin | Where-Object { $_ })) {
@@ -1075,27 +1108,33 @@ function Get-DataDirProblem {
             $isLogDir = $child.PSIsContainer -and $logComparable -and
                 ((ConvertTo-ComparablePath $child.FullName) -eq $logComparable)
             $named = if ($isLogDir) { "the logs directory '$($child.FullName)'" } else { "'$($child.FullName)'" }
+            # Each command a refusal prints sits on a line of its own, with the path as one
+            # literal, so an administrator pasting it elevated runs that command and nothing a name
+            # holds.
+            $literal = ConvertTo-PowerShellLiteral $child.FullName
             if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
                 $type = ""
                 try { $type = "$($child.LinkType)" } catch { }
+                # Delete() removes the link itself and never enters what it points to, and
+                # -LiteralPath keeps a wildcard character in a name from naming anything else.
+                $remove = "    (Get-Item -LiteralPath $literal -Force).Delete()"
                 if (-not $child.PSIsContainer -and $type -ne "SymbolicLink") {
                     # A deduplicated, compressed or cloud file is a reparse point too, and data, and
                     # a link this account could not open reads the same, so nothing is deleted on
                     # the strength of this read.
                     return ("$named is a reparse point that does not read as a link: it may be a " +
                         "deduplicated, compressed or cloud file, which holds data, or a link the " +
-                        "installer could not open. Read its kind with 'fsutil reparsepoint query " +
-                        """$($child.FullName)""'. Delete it only if that names a symbolic link, with " +
-                        "cmd /c del ""$($child.FullName)""; otherwise keep it, take the data directory " +
-                        "out of deduplication, compression or cloud sync, and re-run")
+                        "installer could not open. Read its kind with this command:`n" +
+                        "    fsutil reparsepoint query $literal`n" +
+                        "Delete it only if that names a symbolic link, with this command:`n$remove`n" +
+                        "Otherwise keep it, take the data directory out of deduplication, compression " +
+                        "or cloud sync, and re-run")
                 }
-                $remove = if ($child.PSIsContainer) { "cmd /c rmdir ""$($child.FullName)""" }
-                          else { "cmd /c del ""$($child.FullName)""" }
                 return ("$named is a junction, a link or a mounted folder in the data directory, which " +
                     "the lockdown would not follow, so what it points at would keep its own access. " +
-                    "Remove the link itself, not what it points to, with $remove, never " +
-                    "Remove-Item -Recurse, which in Windows PowerShell 5.1 deletes the contents of the " +
-                    "folder a junction points to. Then re-run")
+                    "Remove the link itself, not what it points to, with this command:`n$remove`n" +
+                    "Never use Remove-Item -Recurse, which in Windows PowerShell 5.1 deletes the " +
+                    "contents of the folder a junction points to. Then re-run")
             }
             if ($child.PSIsContainer) {
                 $pending.Enqueue($child.FullName)
@@ -1103,32 +1142,41 @@ function Get-DataDirProblem {
             }
             switch (Get-FileLinkState -Path $child.FullName) {
                 "hardlink" {
-                    # Refused only for a name outside $Path, and that name is the one to remove: the
-                    # name the walk reached may be the live store's own (BACKLOG #6309).
+                    # Refused only for a name outside $Path. Which name to remove is the operator's
+                    # call: the name the walk reached may be the live store's own (BACKLOG #6309),
+                    # and the one outside may be a program's own file.
                     $names = Get-FileLinkName -Path $child.FullName
                     if ($null -eq $names) {
                         return ("$named has a second name (a hard link), and where its other names are " +
-                            "could not be read. Check that 'fsutil hardlink list ""$($child.FullName)""' " +
-                            "reads it, and re-run")
+                            "could not be read. Check that this command reads it:`n" +
+                            "    fsutil hardlink list $literal`n" +
+                            "Then re-run")
                     }
                     $outside = @($names | Where-Object {
                             (Get-PathContainment -Path $_ -Root $Path) -ne "inside" })
                     if ($outside) {
-                        $removes = ($outside | ForEach-Object { "Remove-Item -LiteralPath '$_'" }) -join ", then "
+                        $removes = @($names | ForEach-Object {
+                                "    Remove-Item -LiteralPath $(ConvertTo-PowerShellLiteral $_)" }) -join "`n"
                         return ("$named has a name outside the data directory (a hard link), and its " +
-                            "access list, which every name shares, would change with the lockdown. Remove " +
-                            "the name outside it with $removes, which leaves the file under its name in " +
-                            "the data directory, and re-run")
+                            "access list, which every name shares, would change with the lockdown. Each " +
+                            "of its names is below, as the command that removes that name and leaves " +
+                            "the file under its others. The name outside may be a program's own file, " +
+                            "so do not remove a name only because it is outside: remove the name that " +
+                            "was not made on purpose, by running its line alone:`n$removes`n" +
+                            "Then re-run")
                     }
                 }
                 "unread" {
                     return ("how many names $named has could not be read, so it cannot be shown not to " +
-                        "share its access list with a file elsewhere. Check that " +
-                        "'fsutil hardlink list ""$($child.FullName)""' reads it, and re-run. That " +
+                        "share its access list with a file elsewhere. Check that this command reads it:`n" +
+                        "    fsutil hardlink list $literal`n" +
+                        "Then re-run. That " +
                         "reads only a local NTFS volume, so a data directory on another volume or " +
                         "a share is refused: keep it on a local NTFS volume. A file whose access " +
                         "list leaves Administrators out reads the same: make Administrators its owner " +
-                        "with 'icacls ""$($child.FullName)"" /L /setowner *S-1-5-32-544', and re-run")
+                        "with this command:`n" +
+                        "    icacls $literal /L /setowner *S-1-5-32-544`n" +
+                        "Then re-run")
                 }
             }
         }
@@ -3876,11 +3924,12 @@ $DataNotWithin = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)},
     $(if ($env:ProgramData) { Join-Path $env:ProgramData "Microsoft" }))
 
 # The folders -DataDir may sit below but never be or hold: ProgramData, where it lives by default,
-# the profiles folder, the checkout whose scripts administrators run elevated, and -Config, whose
-# modules administrators also run, through check and dryrun, as well as the service.
-$DataNotHolding = @($env:ProgramData, $(if ($env:PUBLIC) { Split-Path -Parent $env:PUBLIC }), $RepoRoot, $Config)
+# the profiles folder, and the checkout whose scripts administrators run elevated. -Config, whose
+# modules administrators also run, through check and dryrun, as well as the service, is kept apart
+# in both directions by -ConfigDir, with a message of its own.
+$DataNotHolding = @($env:ProgramData, $(if ($env:PUBLIC) { Split-Path -Parent $env:PUBLIC }), $RepoRoot)
 
-$dataProblem = Get-DataDirProblem -Path $DataDir -LogDir $LogDir -InstallRoot @($AppDirectory, $NssmDir, $(if ($BuildsInstall) { $DefaultInstallRoot }), $(if ($BuildsInstall -and $BasePython) { Split-Path -Parent $BasePython })) -NotHolding $DataNotHolding -NotWithin $DataNotWithin
+$dataProblem = Get-DataDirProblem -Path $DataDir -LogDir $LogDir -InstallRoot @($AppDirectory, $NssmDir, $(if ($BuildsInstall) { $DefaultInstallRoot }), $(if ($BuildsInstall -and $BasePython) { Split-Path -Parent $BasePython })) -NotHolding $DataNotHolding -NotWithin $DataNotWithin -ConfigDir $Config
 if ($dataProblem) { throw "-DataDir '$DataDir' cannot be the data directory: $dataProblem. Nothing was changed." }
 $SecretsHolds = @($DataDir, $LogDir, (Split-Path -Parent $DbPath), $Config, $NssmDir, $AppDirectory,
     $RepoRoot, (Join-Path $ValuesAnchor "environments"), $(if ($ServiceConfig) { Split-Path -Parent $ServiceConfig }))
