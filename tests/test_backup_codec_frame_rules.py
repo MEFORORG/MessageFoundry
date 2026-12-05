@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import sqlite3
 from pathlib import Path
@@ -283,18 +284,45 @@ async def test_a_failed_read_of_the_invocation_total_is_a_named_refusal(
     store, _ = await _live_store(db, key)
 
     async def _locked(key_id: str) -> int:
-        raise sqlite3.OperationalError("synthetic: database is locked")
+        # Long, so the cut would reach the remedy if the cause came first.
+        raise sqlite3.OperationalError("synthetic: database is locked " + "x " * 200)
+
+    audits: list[dict[str, Any]] = []
+    real_audit = store.record_audit
+
+    async def _audit(action: str, *args: Any, **kwargs: Any) -> Any:
+        if action == "dr_backup":
+            audits.append(json.loads(kwargs["detail"]))
+        return await real_audit(action, *args, **kwargs)
+
+    alerts: list[str] = []
+
+    class _Sink:
+        def backup_failed(self, _subject: str, *, kind: str, detail: str) -> None:
+            alerts.append(detail)
 
     monkeypatch.setattr(store, "cipher_invocations", _locked)
+    monkeypatch.setattr(store, "record_audit", _audit)
+    runner = _runner(store, tmp_path, key, db)
+    runner._alert_sink = _Sink()  # type: ignore[assignment]
     try:
-        with pytest.raises(BackupError, match="could not read the store key's AES-GCM") as caught:
-            await _runner(store, tmp_path, key, db).run_once(now=1000.0)
+        with pytest.raises(
+            BackupError, match="could not read the key's invocation total"
+        ) as caught:
+            await runner.run_once(now=1000.0)
         assert caught.value.kind == "encrypt"
-        # The refusal names its remedy, not only its cause.
-        assert str(caught.value).endswith(
-            "make sure the store is reachable and not locked, then run the backup again; "
-            "a scheduled site also retries at its next run"
+        # The remedy comes before the cause, so the 200-character cut of the failure record and the
+        # alert keeps it whole whatever the cause is.
+        remedy = (
+            "Check the store and rerun the backup by hand; the scheduler does not retry until its "
+            "next scheduled day"
         )
+        (detail,) = audits
+        for recorded in (str(detail["error"]), *alerts):
+            assert remedy in recorded
+            assert recorded.index(remedy) + len(remedy) < 200
+            assert recorded.index(remedy) < recorded.index("Cause:")
+        assert len(alerts) == 1
     finally:
         await store.close()
 
