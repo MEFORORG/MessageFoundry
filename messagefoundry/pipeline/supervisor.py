@@ -45,6 +45,7 @@ graceful in-flight drain on restart.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import math
@@ -302,6 +303,15 @@ async def preflight_shard_config(config: str) -> str | None:
             f"config {config!r} did not finish loading under an engine shard's import path "
             f"within {PREFLIGHT_SECONDS:g}s; no engine shard was started"
         )
+    except asyncio.CancelledError:
+        # The supervisor is stopping while the child still loads the config. Kill and reap it
+        # before re-raising, so it does not outlive the preflight with nothing left to wait on it.
+        # Shielded, so a second cancel during the wait still leaves the reap running to its end.
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+        await asyncio.shield(process.wait())
+        raise
     if process.returncode == 0:
         return None
     lines = [line for line in err.decode("utf-8", "replace").splitlines() if line.strip()]

@@ -196,6 +196,9 @@ class _RefusingRunner:
     async def park_intake(self, *_args: object, **_kwargs: object) -> None:
         return None
 
+    def alert_held_out_park_stops(self, _names: object) -> None:
+        return None
+
     async def close_passive_connectors(self) -> None:
         return None
 
