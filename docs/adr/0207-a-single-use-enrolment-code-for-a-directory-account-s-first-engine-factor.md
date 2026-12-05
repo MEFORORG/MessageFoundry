@@ -338,8 +338,10 @@ Context item 1, so none can call the issuing route.
   the database's write lock before its read, so no other process can commit between its read and
   its write; where no transaction is open yet, as for the host command's issue, it waits out
   another process's writer, and in a transaction that has already read it fails at once instead.
-  A Transit sealer skips that lock and keeps the compare, which loses the write and reverts
-  nothing. PostgreSQL and SQL Server already read the row under a row lock in the write's own
+  A Transit sealer, and only that type, skips that lock and keeps the compare. What a write that
+  loses the race then does turns on its caller, a lost write or a raised error among others, and
+  is stated once, beside the lock statement, `_USER_WRITE_LOCK` in `messagefoundry/store/store.py`.
+  PostgreSQL and SQL Server already read the row under a row lock in the write's own
   transaction (`FOR UPDATE`, `UPDLOCK`). This covers at least the record `_write_user` reads, not
   a value its caller read before calling it. The decision above is kept as history.)*
 - **Whether it may run beside a live engine is not settled here.** That turns on whether a second

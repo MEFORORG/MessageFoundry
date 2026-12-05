@@ -19,7 +19,7 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import fields
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -28,7 +28,7 @@ from messagefoundry.auth.service import AUTHORITY_SEAL_FAILED_ACTION, AuthServic
 from messagefoundry.auth.tokens import hash_token, mint_token
 from messagefoundry.config.settings import AuthSettings
 from messagefoundry.store.crypto import generate_key, make_cipher
-from messagefoundry.store.row_seal import RowSealer
+from messagefoundry.store.row_seal import RowSealer, TransitRowSealer
 from messagefoundry.store.store import (
     PASSKEY_DIGEST_EXCLUDED,
     USER_SEAL_EXCLUDED,
@@ -41,6 +41,7 @@ from messagefoundry.store.store import (
     user_seal_ok,
 )
 from tests._enrolment_code_store_contract import _directory_account
+from tests._transit_seal_fake import FakeBackend
 from tests._user_seal_contract import (
     assert_user_columns,
     assert_user_record_round_trips,
@@ -233,6 +234,51 @@ async def test_a_write_that_loses_a_race_to_another_process_reverts_nothing(
             assert (epoch, locked_until) == (41, 9e9), "the write put the old values back"
         else:
             assert (epoch, locked_until) == (0, None)
+    finally:
+        await store.close()
+
+
+class _UnknownSealer:
+    """A sealer of a type ``_write_user`` was not written for: neither local nor Transit."""
+
+
+class _StopAtRead(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("make_sealer", "locks"),
+    [
+        (lambda: None, True),
+        (lambda: RowSealer(bytes(32)), True),
+        (lambda: cast(Any, _UnknownSealer()), True),
+        (lambda: TransitRowSealer(FakeBackend()), False),
+    ],
+    ids=["none", "local", "unknown", "transit"],
+)
+async def test_only_a_transit_sealer_skips_the_user_write_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_sealer: Any, locks: bool
+) -> None:
+    """BACKLOG #4701: which sealers take ``_USER_WRITE_LOCK`` (its comment says why). Seen at the
+    read: under ``_writer_guard`` the read runs inside a transaction only when the lock statement
+    opened one."""
+    from messagefoundry.store.store import _writer_guard
+
+    store = await MessageStore.open(tmp_path / "lock.db")
+    try:
+        store._row_sealer = make_sealer()
+        seen: list[bool] = []
+
+        async def read(uid: str, db: Any = None) -> UserAuthzRecord | None:
+            seen.append(store._db.in_transaction)
+            raise _StopAtRead
+
+        monkeypatch.setattr(store, "_read_user_record", read)
+        with pytest.raises(_StopAtRead):
+            async with _writer_guard(store._db, store._lock):
+                await store._write_user("u", lambda r: r)
+        assert seen == [locks]
+        assert not store._db.in_transaction
     finally:
         await store.close()
 
@@ -720,7 +766,9 @@ def test_every_user_table_write_is_sealed_or_listed(module: str) -> None:
 def test_the_write_lock_statement_takes_the_lock_and_writes_no_row(tmp_path: Path) -> None:
     """``_USER_WRITE_LOCK`` is listed beside the sealing statements because only ``_write_user``
     may run it, but it seals nothing. Run as the store's writer runs it, it changes no row, leaves a
-    transaction open, and keeps another connection from writing until that transaction ends."""
+    transaction open, and keeps another connection from writing until that transaction ends. The
+    negative control runs first: after a plain read, as a short writer's read runs without the
+    lock, another connection writes freely, which is the race the lock closes."""
     from messagefoundry.store.store import _USER_WRITE_LOCK
 
     path = tmp_path / "lock.db"
@@ -730,6 +778,14 @@ def test_the_write_lock_statement_takes_the_lock_and_writes_no_row(tmp_path: Pat
         conn.execute("CREATE TABLE users (id TEXT PRIMARY KEY, session_epoch INTEGER)")
         conn.execute("INSERT INTO users VALUES ('u', 0)")
         conn.commit()
+        conn.execute("SELECT session_epoch FROM users WHERE id='u'").fetchone()
+        assert not conn.in_transaction
+        other = sqlite3.connect(path, timeout=0)
+        try:
+            other.execute("UPDATE users SET session_epoch=session_epoch")
+            other.commit()
+        finally:
+            other.close()
         before = conn.total_changes
         conn.execute(_USER_WRITE_LOCK)
         assert conn.total_changes == before

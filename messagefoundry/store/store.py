@@ -228,6 +228,7 @@ from messagefoundry.store.row_seal import (
     RowSealError,
     RowSealKeyRetiredError,
     SealPager,
+    TransitRowSealer,
     TransitSealUnavailableError,
     cipher_bulk_call,
     cipher_call,
@@ -4409,9 +4410,17 @@ _USER_RESEAL: Final = (
 #: the lock it changes nothing. In a deferred transaction that has already read, SQLite does not
 #: wait: it fails at once if another process holds the lock or committed since that read, as the
 #: write itself would. It covers the record ``_write_user`` reads, not a value its caller read
-#: before calling it. A Transit sealer skips it, so its Vault round trips are not made under the
-#: file lock, and keeps the compare, which loses the write rather than revert anything. ``BEGIN``
-#: itself stays in ``_writer_txn``.
+#: before calling it. ``BEGIN`` itself stays in ``_writer_txn``.
+#:
+#: Only a :class:`TransitRowSealer` skips it, so its Vault round trips are not made under the file
+#: lock; any other sealer takes it, a type added later included. Without the lock the write puts
+#: back nothing another sealing writer committed, but what it does instead turns on its caller, at
+#: least: under ``_writer_guard`` the read ran in autocommit, so the compare on the seal refuses
+#: the write, ``_write_user`` returns ``None``, and the write is lost; under a deferred
+#: ``_writer_txn`` that has read and not yet written, the write raises
+#: ``sqlite3.OperationalError`` at once, ``SQLITE_BUSY_SNAPSHOT`` where the other process committed
+#: since that read or ``SQLITE_BUSY`` where it holds the lock, and ``_writer_txn`` rolls back the
+#: caller's whole transaction. ADR 0207's section 6 note points here rather than restating this.
 _USER_WRITE_LOCK: Final = "UPDATE users SET session_epoch=session_epoch WHERE 0"
 _USER_ROLES_CLEAR: Final = "DELETE FROM user_roles WHERE user_id=?"
 _USER_ROLE_INSERT: Final = (
@@ -21454,7 +21463,8 @@ class MessageStore:
         says why and when). Under :func:`_writer_guard` that opens the transaction, so the caller
         commits whether or not anything was written; a clean exit without a commit raises
         :class:`UncommittedWriteError`."""
-        if self._row_sealer is None or isinstance(self._row_sealer, RowSealer):
+        # Fail closed; see _USER_WRITE_LOCK (BACKLOG #4701).
+        if not isinstance(self._row_sealer, TransitRowSealer):
             await self._db.execute(_USER_WRITE_LOCK)
             if not self._db.in_transaction:
                 # The lock holds only inside the transaction sqlite3 opens before the statement; a
