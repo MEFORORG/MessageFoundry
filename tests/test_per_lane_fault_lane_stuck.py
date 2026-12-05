@@ -42,20 +42,24 @@ class _RecordingSink(LoggingAlertSink):
         self.stuck.append((name, detail))
 
 
+def _row(n: int, stage: str) -> OutboxItem:
+    return OutboxItem(
+        id=f"row-{n}",
+        message_id=f"msg-{n}",
+        channel_id="IB",
+        destination_name="OB",
+        payload=RAW,
+        attempts=1,
+        stage=stage,
+    )
+
+
 class _EveryPassStore:
     """Hands the same claimed row out on every claim, so a per-item body that raises makes the
     worker fault on every pass. Records every ``reschedule_claimed``."""
 
     def __init__(self, stage: str) -> None:
-        self.item = OutboxItem(
-            id="row-1",
-            message_id="msg-1",
-            channel_id="IB",
-            destination_name="OB",
-            payload=RAW,
-            attempts=1,
-            stage=stage,
-        )
+        self.item = _row(1, stage)
         self.rescheduled = 0
 
     async def claim_next_fifo(self, *a: Any, **k: Any) -> OutboxItem | None:
@@ -97,8 +101,36 @@ async def _drive(
 ) -> tuple[_RecordingSink, int]:
     """Run one per-lane worker until its body has raised ``faults_wanted`` times, then stop it.
     Returns the sink and how many times the body raised."""
-    monkeypatch.setattr(wiring_runner, "_WORKER_ERROR_BACKOFF_SECONDS", 0.005)
     store = _EveryPassStore(stage)
+    raised = {"n": 0}
+
+    async def raiser(*a: Any, **k: Any) -> Any:
+        raised["n"] += 1
+        raise RuntimeError("simulated fault after the claim committed")
+
+    sink = await _run_worker(
+        worker_attr,
+        store,
+        monkeypatch,
+        {body_attr: raiser},
+        lambda: raised["n"] >= faults_wanted and store.rescheduled >= faults_wanted,
+    )
+    return sink, raised["n"]
+
+
+async def _run_worker(
+    worker_attr: str,
+    store: _EveryPassStore,
+    monkeypatch: pytest.MonkeyPatch,
+    patches: dict[str, Any],
+    done: Any,
+    *,
+    batch: bool = False,
+) -> _RecordingSink:
+    """Run one per-lane worker on ``store``, with ``patches`` replacing runner methods, until
+    ``done()`` holds, then stop it. Returns the alert sink. ``batch`` makes each worker claim
+    two rows a pass: a FIFO batch of two, and an UNORDERED delivery lane."""
+    monkeypatch.setattr(wiring_runner, "_WORKER_ERROR_BACKOFF_SECONDS", 0.005)
     sink = _RecordingSink()
     runner = RegistryRunner(
         Registry(),
@@ -108,25 +140,23 @@ async def _drive(
         infra_fault_stop_after=_BOUND,
         alert_sink=sink,
         egress=EgressSettings(deny_by_default=False),
+        fifo_claim_batch=2 if batch else 1,
     )
     runner._running = True
-    raised = {"n": 0}
-
-    async def raiser(*a: Any, **k: Any) -> Any:
-        raised["n"] += 1
-        raise RuntimeError("simulated fault after the claim committed")
-
-    monkeypatch.setattr(runner, body_attr, raiser)
+    if batch:
+        runner._ordering["IB"] = OrderingMode.UNORDERED
+    for attr, fn in patches.items():
+        monkeypatch.setattr(runner, attr, fn)
     task = asyncio.ensure_future(getattr(runner, worker_attr)("IB"))
     try:
-        await _until(lambda: raised["n"] >= faults_wanted and store.rescheduled >= faults_wanted)
+        await _until(done)
     finally:
         runner._stop.set()
         for ev in (runner._work, runner._ingress_work, runner._routed_work, runner._response_work):
             ev.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-    return sink, raised["n"]
+    return sink
 
 
 @pytest.mark.parametrize(("worker_attr", "body_attr", "stage"), _WORKERS)
@@ -234,20 +264,25 @@ def test_the_page_rearms_when_the_fault_run_closes(monkeypatch: pytest.MonkeyPat
     assert pages == [2, 2]
 
 
+def _broken_sink_log(calls: list[int]) -> Any:
+    """A fault log paging at the first fault through a sink that records the call and raises."""
+
+    def broken(count: int) -> None:
+        calls.append(count)
+        raise RuntimeError("sink down")
+
+    return wiring_runner._WorkerFaultLog(
+        "delivery", "OB", stuck_after=1, stuck_horizon=0.0, on_stuck=broken
+    )
+
+
 def test_a_page_that_raises_is_swallowed_and_not_tried_again(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The streak is marked paged before the sink is called, so a sink that raises is not
     called, and its traceback not logged, again at every later fault of the same streak."""
     calls: list[int] = []
-
-    def broken(count: int) -> None:
-        calls.append(count)
-        raise RuntimeError("sink down")
-
-    faults = wiring_runner._WorkerFaultLog(
-        "delivery", "OB", stuck_after=1, stuck_horizon=0.0, on_stuck=broken
-    )
+    faults = _broken_sink_log(calls)
     with caplog.at_level("WARNING", logger=wiring_runner.log.name):
         for _ in range(5):
             faults.failed(_EXC, _MSG)  # the page raises; it must not escape the fault arm
@@ -259,14 +294,7 @@ def test_a_page_that_raises_is_swallowed_and_not_tried_again(
 def test_a_page_that_raised_rearms_after_progress() -> None:
     """Marking the streak paged early still re-arms the page with the next streak."""
     calls: list[int] = []
-
-    def broken(count: int) -> None:
-        calls.append(count)
-        raise RuntimeError("sink down")
-
-    faults = wiring_runner._WorkerFaultLog(
-        "delivery", "OB", stuck_after=1, stuck_horizon=0.0, on_stuck=broken
-    )
+    faults = _broken_sink_log(calls)
     faults.failed(_EXC, _MSG)
     faults.healthy(progressed=True)
     faults.failed(_EXC, _MSG)
@@ -281,15 +309,7 @@ class _TwoRowStore(_EveryPassStore):
 
     def __init__(self, stage: str) -> None:
         super().__init__(stage)
-        self.second = OutboxItem(
-            id="row-2",
-            message_id="msg-2",
-            channel_id="IB",
-            destination_name="OB",
-            payload=RAW,
-            attempts=1,
-            stage=stage,
-        )
+        self.second = _row(2, stage)
 
     async def claim_next_fifo_batch(self, *a: Any, **k: Any) -> list[OutboxItem]:
         return [self.item, self.second]
@@ -300,42 +320,23 @@ class _TwoRowStore(_EveryPassStore):
 
 async def _drive_progressing(
     worker_attr: str,
-    store: _EveryPassStore,
+    stage: str,
     monkeypatch: pytest.MonkeyPatch,
     patches: dict[str, Any],
     raised: dict[str, int],
-    *,
-    faults_wanted: int,
 ) -> _RecordingSink:
     """Run one per-lane worker whose every pass resolves a row and then raises, until it has
-    raised ``faults_wanted`` times; ``patches`` replace runner methods to make it so."""
-    monkeypatch.setattr(wiring_runner, "_WORKER_ERROR_BACKOFF_SECONDS", 0.005)
-    sink = _RecordingSink()
-    runner = RegistryRunner(
-        Registry(),
-        store,  # type: ignore[arg-type]
-        poll_interval=0.02,
-        claim_mode="per_lane",
-        infra_fault_stop_after=_BOUND,
-        fifo_claim_batch=2,
-        alert_sink=sink,
-        egress=EgressSettings(deny_by_default=False),
+    raised ``3 * _BOUND`` times; ``patches`` replace runner methods to make it so. Waits on the
+    raise count, not the re-pend count: a fault after the pass cleared its rows re-pends nothing.
+    """
+    return await _run_worker(
+        worker_attr,
+        _TwoRowStore(stage),
+        monkeypatch,
+        patches,
+        lambda: raised["n"] > 3 * _BOUND,
+        batch=True,
     )
-    runner._running = True
-    runner._ordering["IB"] = OrderingMode.UNORDERED  # the delivery worker claims a batch
-    for attr, fn in patches.items():
-        monkeypatch.setattr(runner, attr, fn)
-    task = asyncio.ensure_future(getattr(runner, worker_attr)("IB"))
-    try:
-        # Not the re-pend count: a fault after the pass cleared its rows re-pends nothing.
-        await _until(lambda: raised["n"] > faults_wanted)
-    finally:
-        runner._stop.set()
-        for ev in (runner._work, runner._ingress_work, runner._routed_work, runner._response_work):
-            ev.set()
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-    return sink
 
 
 _MID_BATCH = [
@@ -361,24 +362,13 @@ async def test_a_fault_after_a_resolved_row_does_not_page(
         raise RuntimeError("simulated fault on the second row")
 
     sink = await _drive_progressing(
-        worker_attr,
-        _TwoRowStore(stage),
-        monkeypatch,
-        {body_attr: first_resolves},
-        raised,
-        faults_wanted=3 * _BOUND,
+        worker_attr, stage, monkeypatch, {body_attr: first_resolves}, raised
     )
-    assert raised["n"] >= 3 * _BOUND
     assert sink.stuck == []
 
 
-@pytest.mark.parametrize(
-    ("worker_attr", "body_attr", "stage"),
-    [
-        ("_router_worker", "_process_ingress_item", Stage.INGRESS.value),
-        ("_transform_worker", "_process_routed_item", Stage.ROUTED.value),
-    ],
-)
+# The delivery worker runs no build-up check.
+@pytest.mark.parametrize(("worker_attr", "body_attr", "stage"), _MID_BATCH[:2])
 async def test_a_fault_after_the_whole_pass_resolved_does_not_page(
     worker_attr: str, body_attr: str, stage: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -396,13 +386,11 @@ async def test_a_fault_after_the_whole_pass_resolved_does_not_page(
 
     sink = await _drive_progressing(
         worker_attr,
-        _TwoRowStore(stage),
+        stage,
         monkeypatch,
         {body_attr: resolves, "_maybe_alert_buildup": buildup_raises},
         raised,
-        faults_wanted=3 * _BOUND,
     )
-    assert raised["n"] >= 3 * _BOUND
     assert sink.stuck == []
 
 
