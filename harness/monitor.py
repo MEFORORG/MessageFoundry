@@ -506,6 +506,10 @@ class MonitorPanel(QWidget):
                 f"re-verified, but polling stopped ({type(exc).__name__}): reconnect to resume",
                 error=True,
             )
+            # The status line goes with the next act's report; the note stays with the table.
+            self._note_dead_letters_held(
+                "polling stopped after a re-verification", then="Reconnect to resume."
+            )
         return True
 
     def _disconnect(self) -> None:
@@ -574,8 +578,7 @@ class MonitorPanel(QWidget):
     def _stop_poller(self) -> None:
         poller, thread = self._poller, self._thread
         self._poller = self._thread = None
-        # The held refusal was that poller's: a restarted one reads the dead letters afresh.
-        self._dead_refusal = None
+        self._drop_dead_letter_hold()
         if poller is not None:
             # Cancel first (from this GUI thread) so an in-flight _poll abandons its remaining calls;
             # then the blocking stop() runs on the worker, stopping its QTimer and closing its
@@ -589,6 +592,18 @@ class MonitorPanel(QWidget):
             if not thread.wait(8000):  # stop() already released resources; ensure the thread exits
                 thread.terminate()
                 thread.wait()
+
+    def _drop_dead_letter_hold(self) -> None:
+        """The held refusal was the stopped poller's: a restarted one reads the dead letters
+        afresh. The note stays over the old table until that read lands (``_on_snapshot``), but
+        no longer asks for a click that would now do nothing."""
+        self._dead_refusal = None
+        note = self._dead_note
+        if note is not None and not note.isHidden():
+            note.setText(
+                "Dead letters are being read again. Until that read lands, the table shows what "
+                "it last read."
+            )
 
     # --- connected view ------------------------------------------------------
 
@@ -782,8 +797,8 @@ class MonitorPanel(QWidget):
     def _ask_dead_letter_step_up(self) -> None:
         """Answer the held dead-letter refusal with the GUI-thread re-proof the message panels
         use, on a visit to the Dead Letters tab. Once re-proved, ``_step_up`` restarts the poller,
-        whose new read carries the fresh proof, and the note goes. Declined, refused or failed,
-        the note stays, says why, and the next visit asks again."""
+        whose new read carries the fresh proof, and the note goes when that read lands. Declined,
+        refused or failed, the note stays, says why, and the next visit asks again."""
         refusal, client = self._dead_refusal, self._client
         if refusal is None or client is None:
             return  # answered, or the poller restarted, since this ask was queued
@@ -792,11 +807,9 @@ class MonitorPanel(QWidget):
             return self._step_up(refused_action, asks="Reading the dead letters")
 
         answer = ask_step_up(prompt, refusal, client, what="the dead-letter read")
-        if answer is True:  # _step_up's poller restart has already dropped the refusal
-            if self._dead_note is not None:
-                self._dead_note.setVisible(False)
-            return
-        if self._dead_refusal is refusal:  # not superseded while the prompt was up
+        # Re-proved, _step_up's poller restart has already dropped the refusal and reworded the
+        # note; otherwise say why, unless something superseded the refusal while the prompt was up.
+        if answer is not True and self._dead_refusal is refusal:
             reason = "the engine wants your password again" if answer is False else answer
             self._note_dead_letters_held(reason)
 
@@ -810,8 +823,8 @@ class MonitorPanel(QWidget):
         self._dead_refusal = None
         self._note_dead_letters_held(
             message,
-            then="This sign-in re-verifies only in the web console; the dead letters are read "
-            "again on a reconnect after that.",
+            then="This harness cannot re-verify a sign-in at its identity provider; the dead "
+            "letters are read again on a reconnect.",
         )
 
     def _from_current_poller(self) -> bool:

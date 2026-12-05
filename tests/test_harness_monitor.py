@@ -300,7 +300,7 @@ class _DeadLetterView:
 
         def stop(panel: MonitorPanel) -> None:
             panel._poller = None
-            panel._dead_refusal = None
+            panel._drop_dead_letter_hold()  # what the real _stop_poller does with the hold
 
         def start(panel: MonitorPanel) -> None:
             self.restarts += 1
@@ -399,8 +399,11 @@ def test_a_re_proof_from_the_tab_restarts_the_poller_and_clears_the_note(
     qapp: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """RED when: a re-proof made from the Dead Letters tab does not post the refusal's action,
-    restart the poller on the rotated session, or clear the note; or the next visit asks again
+    restart the poller on the rotated session, or clear the note once the restarted poller's read
+    lands; or the note goes before that read, over an old table; or the next visit asks again
     though nothing is held (BACKLOG #8525)."""
+    from harness.monitor import MonitorPoller, MonitorSnapshot
+
     view = _DeadLetterView(monkeypatch, ("typed-pw", True))
     try:
         view.poller.step_up_required.emit("message_open")
@@ -409,11 +412,22 @@ def test_a_re_proof_from_the_tab_restarts_the_poller_and_clears_the_note(
         assert view.client.passwords == ["typed-pw"]
         assert view.client.purposes == ["message_open"]
         assert view.restarts == 1
-        assert view.note.isHidden()
+        assert not view.note.isHidden()
+        assert view.note.text().startswith("Dead letters are being read again.")
         view.tabs.setCurrentIndex(0)
         view.click_dead_letters_tab(qapp)
         assert len(view.prompts) == 1
+        # The restarted poller's first read lands.
+        table = SimpleNamespace(
+            begin_populate=lambda: None, setRowCount=lambda _n: None, end_populate=lambda: None
+        )
+        view.panel._stats = SimpleNamespace(setText=lambda _t: None)  # type: ignore[assignment]
+        view.panel._live_table = view.panel._dead_table = table  # type: ignore[assignment]
+        view.panel._poller = MonitorPoller("http://127.0.0.1:1", None)
+        view.panel._on_snapshot(MonitorSnapshot(stats={}, connections=[], dead_letters=[]))
+        assert view.note.isHidden()
     finally:
+        view.panel._stats = view.panel._live_table = view.panel._dead_table = None
         view.close()
 
 
@@ -481,7 +495,7 @@ def test_an_idp_dead_letter_hold_is_noted_and_never_prompts(
         assert view.note.text().startswith(
             "Dead letters are not being refreshed: step up at the identity provider."
         )
-        assert "web console" in view.note.text()
+        assert "read again on a reconnect" in view.note.text()
         view.click_dead_letters_tab(qapp)
         assert view.prompts == []
     finally:
@@ -526,9 +540,13 @@ def test_a_poller_restart_fault_after_a_re_proof_still_answers_true(
     """RED when: a poller restart that raises after reauth() rotated the session escapes the step-up
     handler, so the main client's refused action is never repeated though the proof was made, and
     the stopped poll goes unreported (BACKLOG #8525)."""
+    from PySide6.QtWidgets import QLabel
+
     panel = MonitorPanel()
     client = _ReauthClient()
     panel._client = client  # type: ignore[assignment]
+    panel._dead_note = QLabel()
+    panel._dead_note.setVisible(False)
 
     def broken_start(self: MonitorPanel) -> None:
         raise RuntimeError("no thread")
@@ -540,8 +558,15 @@ def test_a_poller_restart_fault_after_a_re_proof_still_answers_true(
         assert panel._step_up() is True
         assert client.passwords == ["typed-pw"]
         assert panel._status.text().startswith("re-verified, but polling stopped (RuntimeError)")
+        # The status line goes with the next act's report, so the dead-letter note keeps it.
+        assert not panel._dead_note.isHidden()
+        assert panel._dead_note.text() == (
+            "Dead letters are not being refreshed: polling stopped after a re-verification. "
+            "Reconnect to resume."
+        )
     finally:
         panel._client = None
+        panel._dead_note = None
         panel.shutdown()
 
 
