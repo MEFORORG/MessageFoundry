@@ -9,16 +9,29 @@ Arms:
    subclass inherits without a word from mypy: ``require_rcsi_for_pooled`` returned ``None``, so a
    backend that subclassed the protocol and forgot the method would have skipped the pooled
    snapshot-isolation check rather than failing to type-check.
+2. ``AuditStore``'s methods take the parameters each shipped backend takes (BACKLOG #6688), so a
+   caller typed against the protocol can use what every backend implements, ``expect_prev``
+   included.
 
-Reads source only; no store is opened.
+Reads source and signatures only; no store is opened.
 """
 
 from __future__ import annotations
 
 import ast
+import inspect
 from pathlib import Path
 
+import pytest
+
+from messagefoundry.store.base import AuditStore, Store
+from messagefoundry.store.postgres import PostgresStore
+from messagefoundry.store.queue_tag import _AuditSink
+from messagefoundry.store.sqlserver import SqlServerStore
+from messagefoundry.store.store import MessageStore
+
 _BASE_PY = Path(__file__).resolve().parents[1] / "messagefoundry" / "store" / "base.py"
+_BACKENDS = (MessageStore, SqlServerStore, PostgresStore)
 
 
 def _is_protocol(node: ast.ClassDef) -> bool:
@@ -72,3 +85,26 @@ def test_the_body_check_flags_a_default() -> None:
     assert isinstance(new.body[0], ast.AsyncFunctionDef)
     assert not _trivial(old.body[0].body)
     assert _trivial(new.body[0].body)
+
+
+def _parameters(fn: object) -> list[tuple[str, str]]:
+    return [(p.name, p.kind.name) for p in inspect.signature(fn).parameters.values()]  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("backend", _BACKENDS, ids=lambda c: c.__name__)
+def test_audit_store_methods_take_what_each_backend_takes(backend: type) -> None:
+    methods = [n for n, f in vars(AuditStore).items() if callable(f) and not n.startswith("_")]
+    assert "record_audit" in methods, "premise: the scan reads AuditStore's methods"
+    drift = {
+        name: sorted(set(_parameters(getattr(AuditStore, name))) ^ set(_parameters(impl)))
+        for name in methods
+        if (impl := getattr(backend, name, None)) is not None
+        and _parameters(getattr(AuditStore, name)) != _parameters(impl)
+    }
+    assert drift == {}, f"AuditStore and {backend.__name__} disagree on parameters: {drift}"
+
+
+def _a_store_is_a_queue_tag_audit_sink(store: Store) -> _AuditSink:
+    """Type-level, read by mypy's tests leg: ``report_queue_tag_failure`` takes a sink whose
+    ``record_audit`` has ``expect_prev``, and a ``Store`` must be one (BACKLOG #6688)."""
+    return store

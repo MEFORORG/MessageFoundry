@@ -2177,6 +2177,7 @@ class AuditStore(Protocol):
         detail: str | None = None,
         client: str | None = None,
         now: float | None = None,
+        expect_prev: str | None = None,
     ) -> None:
         """Append a general audit row (the PHI-access + admin-action trail).
 
@@ -2189,7 +2190,13 @@ class AuditStore(Protocol):
 
         The address is inside the tamper-evident hash chain, as one of the fixed, typed fields each
         row's digest covers, so NULL and an empty address are different rows -- see
-        :func:`~messagefoundry.store.store.audit_row_hash`."""
+        :func:`~messagefoundry.store.store.audit_row_hash`.
+
+        ``expect_prev``, when given, makes the append conditional on the chain head: the row is
+        written only while the newest row's hash is ``expect_prev``, and ``""`` means only to an
+        empty log. Otherwise it raises :class:`~messagefoundry.store.store.AuditHeadMovedError`
+        before anything is written. The genesis row and ``rotate-key``'s range row use it; ``None``,
+        the default, appends wherever the head is. Every shipped backend takes it (BACKLOG #6688)."""
         ...
 
     async def recent_audit_of(self, actions: Sequence[str], *, limit: int) -> list[dict[str, Any]]:
