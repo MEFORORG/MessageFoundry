@@ -345,6 +345,12 @@ ConvertTo-Json -Compress -InputObject @{
         "using it, remove it with uninstall-service.ps1 -ServiceName 'Present'"
     ) in present, r
     assert "-ServiceName" in present, r  # the remedy names the knob
+    # Changing only the name beside a concurrent run would pass both checks, and the delete would
+    # then remove that run's live -DataDir: the fallback asks for a new -DataDir too.
+    assert (
+        "otherwise run on a disposable host, or pass a -ServiceName no registered service uses "
+        "and a new -DataDir; never reuse a -DataDir another run may own."
+    ) in present, r
     # The re-check found what the first check did not, so it may belong to a concurrent run: the
     # remedy must not send the operator to uninstall it, nor let them reuse that run's -DataDir.
     recheck = str(r["recheck"])

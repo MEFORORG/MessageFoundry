@@ -536,7 +536,8 @@ function Assert-ServiceAbsent([string]$Name, [switch]$Recheck) {
             "It may belong to a concurrent run of this script on this host, so confirm whose it is " +
             "before you remove anything. Only if an earlier run of this script left it, and no run " +
             "is using it, remove it with uninstall-service.ps1 -ServiceName '$($found[0].Name)'; " +
-            "otherwise run on a disposable host, or pass a -ServiceName no registered service uses."
+            "otherwise run on a disposable host, or pass a -ServiceName no registered service uses " +
+            "and a new -DataDir; never reuse a -DataDir another run may own."
         }
         throw ("a service named or displayed as '$Name' ($($found[0].Name)) is already registered on " +
             "this host. measure-store-access.ps1 installs and uninstalls its own service and deletes " +
