@@ -222,7 +222,8 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     this keeps the linked OpenSSL's default group list. While it returns ``None``, do not describe the
     engine's key-exchange groups as "pinned" anywhere: they are inherited. What the inherited list and
     the pinned lists negotiate, as measured, is stated once, in ``docs/PHI.md`` section 4, which also
-    names at least the contexts that call this, so no count is written here (BACKLOG #1105).
+    names at least some of the contexts that call this. The call sites are derived by the co-location
+    scan in ``tests/test_tls_policy.py``, so no count is written here (BACKLOG #1105).
 
     Where ``set_groups`` exists, the full list is tried first. An OpenSSL that cannot read it refuses
     the whole string rather than the names it does not know, so the classical tuple alone is pinned
@@ -233,7 +234,7 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     success forever; that is how a call with zero effect at every site survived three assessments.
     ``tests/test_tls_policy.py`` asserts the ``None`` on Python 3.14. On 3.15 that test is a strict
     expected failure, not a red: ``tests/_py315_tripwires.py`` says what that mark does and does not
-    catch. The test's own assertion message lists what must be re-derived once the pin takes.
+    catch. That test's source lists what must be re-derived once the pin takes.
 
     Two traps for whoever does the re-derivation:
 

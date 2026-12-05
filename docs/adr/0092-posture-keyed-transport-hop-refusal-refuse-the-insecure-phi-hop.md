@@ -260,12 +260,11 @@ and stand.
 > [PHI.md](../PHI.md) section 4 gives the security strength of a group the inherited list accepts.
 
 **Fixed alongside this amendment:** `harden_kex_groups` now **returns the group list it actually pinned**
-(`None` today), so the inertness is observable rather than silent. Where `set_groups` exists and
-refuses both group lists, it returns `None` too; a failed pin used to fall through as if it had
-succeeded. The skipping test is replaced by one that probes a fixed set of groups and cannot skip,
-plus a receipt asserting the `None` on Python 3.14. `tests/_py315_tripwires.py` says what both
-report on Python 3.15, and the receipt's assertion message lists what must then be re-derived. See
-[PHI.md](../PHI.md) §4.
+(`None` today), so the inertness is observable rather than silent. A failed pin returns `None` too;
+it used to fall through as if it had succeeded. Since BACKLOG #8724 there are two group lists, and a
+failed pin means `set_groups` exists and refuses both. The skipping test is replaced by one that
+probes a fixed set of groups and cannot skip, plus a receipt asserting the `None` on Python 3.14.
+`tests/_py315_tripwires.py` says what both report on Python 3.15. See [PHI.md](../PHI.md) §4.
 
 **Do not re-assert a KEX pin anywhere until `harden_kex_groups` returns non-`None`, and then only
 the list it returned.**
@@ -287,7 +286,10 @@ would refuse two of the three approved groups. It is a costed hardening option, 
 > its `tls_min_version` values are server minimums and its accepted groups are a lower bound. The
 > paragraph that begins "What this ADR relies on is unaffected" no longer describes the inherited
 > list itself, and points to PHI.md section 4 for it. The one that begins "Fixed alongside this
-> amendment" no longer says the suite turns red on Python 3.15 or that the receipt is unconditional,
-> and now says when a failed pin returns `None`. The "Do not re-assert" line gained its last clause.
-> The 2026-12-01 note now says why it removed its two claims, and no earlier note says any longer
-> that it changes no other wording.
+> amendment" no longer says the suite turns red on Python 3.15, and now says when a failed pin
+> returns `None`. The receipt's assertion is still unconditional; on Python 3.15 a strict
+> expected-failure mark masks only its outcome. The "Do not re-assert" line gained its last clause.
+> The 2026-12-01 note now gives a reason for each removal. For "not *weak*", the reason it gives is
+> not the one the claim rested on: `be2fc08c354`, which wrote it, rested it on item 3's claim that
+> `secp224r1` and `sect571r1` are refused, the claim the same note removed. No earlier note says any
+> longer that it changes no other wording.
