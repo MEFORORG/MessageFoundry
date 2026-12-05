@@ -384,8 +384,7 @@ class AlertSink(Protocol):
         and failed re-pends reach ``infra_fault_stop_after`` with no progress between them, over at
         least the pooled backoff's horizon for that count (BACKLOG #6785): such a worker has no STOP
         path for the fault, so this page is its signal. A row that keeps faulting while other rows
-        on the same pass resolve (an UNORDERED lane) does not page, in per-lane or pooled mode; the
-        operator sees it through that row's own attempts and status. Once per streak; ``name`` is
+        on the same pass resolve (an UNORDERED lane) does not page, in per-lane or pooled mode. Once per streak; ``name`` is
         then the worker's lane, an inbound or an outbound name."""
         ...
 
