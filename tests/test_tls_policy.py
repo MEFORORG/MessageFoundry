@@ -21,6 +21,7 @@ from messagefoundry.config.tls_policy import (
     _APPROVED_TLS_SUITES,
     _MIN_TLS_STRENGTH_BITS,
     APPROVED_KEX_GROUPS,
+    CLASSICAL_KEX_GROUPS,
     SYSTEM_TRUST_ANCHOR,
     TLS_REVOCATION_ATTESTED_ENV,
     HopDisposition,
@@ -224,8 +225,49 @@ def test_a_pin_that_raises_reports_nothing_pinned() -> None:
     assert harden_kex_groups(_Rejecting()) is None  # type: ignore[arg-type]
 
 
-def test_approved_groups_are_ecdhe_curves() -> None:
-    assert APPROVED_KEX_GROUPS.split(":") == ["X25519", "secp384r1", "secp256r1"]
+def test_an_openssl_without_the_hybrid_groups_gets_the_classical_pin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BACKLOG #8724: an OpenSSL older than 3.5 refuses the whole hybrid string, not the names it
+    lacks. The helper must then pin the classical tuple and say so, rather than pin nothing and leave
+    the context on that OpenSSL's default list, which carries finite-field groups."""
+
+    class _PreHybrid:
+        def __init__(self) -> None:
+            self.offered: list[str] = []
+
+        def set_groups(self, grouplist: str) -> None:
+            self.offered.append(grouplist)
+            if grouplist != CLASSICAL_KEX_GROUPS:
+                raise ssl.SSLError("unknown group")
+
+    monkeypatch.setattr(tls_policy, "_KEX_PIN_WARNED", False)  # restored after: the flag is global
+    ctx = _PreHybrid()
+    assert harden_kex_groups(ctx) == CLASSICAL_KEX_GROUPS  # type: ignore[arg-type]
+    assert ctx.offered == [APPROVED_KEX_GROUPS, CLASSICAL_KEX_GROUPS], (
+        "the full list was not tried first"
+    )
+
+
+def test_a_classical_only_pin_is_reported_as_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``kex_groups_report`` must not read "pinned" alone where the hybrid groups were refused."""
+    monkeypatch.setattr(tls_policy, "harden_kex_groups", lambda ctx: CLASSICAL_KEX_GROUPS)
+    report = kex_groups_report()
+    assert report.startswith(f"pinned: {CLASSICAL_KEX_GROUPS}") and "classical only" in report
+    monkeypatch.setattr(tls_policy, "harden_kex_groups", lambda ctx: APPROVED_KEX_GROUPS)
+    assert kex_groups_report() == f"pinned: {APPROVED_KEX_GROUPS}"
+
+
+def test_approved_groups_prefer_hybrid_ml_kem_then_classical_ecdhe() -> None:
+    """BACKLOG #8724. Fails if a hybrid group is dropped, if a hybrid group stops being preferred, or
+    if the classical tuple loses a member. Why each member is there is in docs/PHI.md section 4; the
+    handshakes behind it are in tests/test_tls_kex_hybrid.py."""
+    hybrid, classical = APPROVED_KEX_GROUPS.split("/")
+    # The hybrid tuple comes first, so a server picks a hybrid group whenever the peer offers one.
+    assert hybrid.split(":") == ["*X25519MLKEM768", "SecP384r1MLKEM1024", "SecP256r1MLKEM768"]
+    # Key shares for X25519MLKEM768 and X25519, the two groups OpenSSL 3.5 sends by default.
+    assert classical.split(":") == ["*X25519", "secp384r1", "secp256r1", "secp521r1"]
+    assert classical.replace("*", "") == CLASSICAL_KEX_GROUPS
     # NB `secp256r1` is a valid OpenSSL group-list alias but NOT a valid EC curve name — that spelling
     # is `prime256v1`, and set_ecdh_curve("secp256r1") raises ValueError. Both are correct in their own
     # API; do not "normalise" them to one.

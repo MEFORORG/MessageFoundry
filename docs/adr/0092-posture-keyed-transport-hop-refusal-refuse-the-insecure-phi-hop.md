@@ -265,3 +265,8 @@ interpreter to grow the API turns the suite red and forces this amendment, `PHI.
 `SSLContext.set_ecdh_curve` does exist and genuinely constrains the TLS 1.3 `supported_groups`, but it
 takes exactly one OpenSSL curve short name — it cannot express a preference list, and pinning through it
 would refuse two of the three approved groups. It is a costed hardening option, not a drop-in.
+
+> **Note 2026-12-04 (BACKLOG #8724).** The approved list changed: it now leads with the hybrid ML-KEM
+> groups and adds `secp521r1`, so "the three approved groups" above counts the old list. What the
+> engine's contexts negotiate, on Python 3.14 and once the pin takes effect, is stated in
+> [PHI.md](../PHI.md) section 4, not here. This note changes no other wording in this ADR.

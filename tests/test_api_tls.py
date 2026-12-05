@@ -3833,13 +3833,13 @@ def _verifying_client_ctx(ca: Path) -> ssl.SSLContext:
 
 
 #: Key-exchange groups OUTSIDE `APPROVED_KEX_GROUPS` that a client can pin via `set_ecdh_curve`.
-#: `x448` and `X25519MLKEM768` are deliberately absent — they are TLS groups but not EC curve NAMES, so
-#: `set_ecdh_curve` raises on them and this technique cannot measure them.
-_NON_APPROVED_KEX_PROBES = ("ffdhe2048", "ffdhe3072", "secp521r1", "secp224r1", "sect571r1")
+#: `x448` and the hybrid ML-KEM groups are absent: they are TLS groups but not EC curve NAMES, so
+#: `set_ecdh_curve` raises on them. tests/test_tls_kex_hybrid.py measures the hybrid groups instead.
+_NON_APPROVED_KEX_PROBES = ("ffdhe2048", "ffdhe3072", "secp224r1", "sect571r1")
 
-#: The approved groups, spelled for `set_ecdh_curve` — `prime256v1`, never `secp256r1` (see
-#: APPROVED_KEX_GROUPS: the group-list alias and the EC curve name differ for exactly this curve).
-_APPROVED_KEX_PROBES = ("X25519", "secp384r1", "prime256v1")
+#: The approved classical groups, spelled for `set_ecdh_curve` — `prime256v1`, never `secp256r1`
+#: (see APPROVED_KEX_GROUPS: the group-list alias and the EC curve name differ for exactly this curve).
+_APPROVED_KEX_PROBES = ("X25519", "secp384r1", "prime256v1", "secp521r1")
 
 
 #: OpenSSL ``verify_code`` values a refusal is pinned to: ``X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT``
@@ -3911,8 +3911,9 @@ def test_which_kex_groups_the_built_context_actually_accepts(tmp_path: Path) -> 
     approved list is not enforced). The assertions on the verdicts print the measured table when they
     fail. A probe that fails first does not.
 
-    Mutation: make ``_kex_group_verdict`` return "accepted" unconditionally. Red — the "genuinely weak curves
-    stay out" assertions fail, so a probe that cannot distinguish anything is caught.
+    Mutation: make ``_kex_group_verdict`` return "accepted" unconditionally. Red: the two weak-curve
+    assertions fail, so a probe that reads every handshake as accepted is caught. Those assertions
+    do not show that the server refuses either curve; the comment above them says why.
     """
     ca, cert, key = _strict_ca_and_leaf(tmp_path)
     server_ctx = build_api_ssl_context(

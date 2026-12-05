@@ -689,17 +689,16 @@ value.
 
 ### TLS key-exchange & cipher posture (ASVS 11.6.2)
 
-For the off-loopback transports the TLS floor is **1.2+** (`tls_min_version`), which constrains key
-exchange to forward-secret **(EC)DHE** suites. The **code-half is now built** (WP-L3-10 free lift):
+For the off-loopback transports the TLS floor is **1.2+** (`tls_min_version`). The floor alone does
+not make TLS 1.2 key exchange forward-secret; the approved suite list and the cipher validator below
+do. The **code-half is built** (WP-L3-10 free lift):
 [config/tls_policy.py](../messagefoundry/config/tls_policy.py) *attempts* the approved key-exchange
-group pin (`X25519:secp384r1:secp256r1` via `SSLContext.set_groups`) on every built API + MLLP TLS
-context (`harden_kex_groups`) — but **corrected 2026-07-29: `set_groups` is a Python 3.15 API, not 3.13,
-so today it pins nothing and those contexts inherit OpenSSL's default group list** (forward-secret, but
-wider than the approved three — see [PHI.md](PHI.md) §4 for the measured accepted set). The helper now
-reports what it pinned so the gap is visible rather than assumed. A `[api].tls_ciphers`
-settings validator (`validate_tls_ciphers`) rejects any non-forward-secret (static-RSA/DH) operator
-cipher string at config load. On the default `127.0.0.1` bind no TLS is presented, so this is immaterial
-today; the controls take effect once the engine terminates TLS off-loopback.
+group pin (`APPROVED_KEX_GROUPS`, hybrid ML-KEM groups first since BACKLOG #8724) on the contexts that
+call `harden_kex_groups`. **`SSLContext.set_groups` is a Python 3.15 API, so on Python 3.14 it pins
+nothing** and those contexts inherit OpenSSL's default group list. [PHI.md](PHI.md) section 4 states
+what each list negotiates. The helper reports what it pinned, so the gap is visible rather than
+assumed. A `[api].tls_ciphers` settings validator (`validate_tls_ciphers`) rejects any
+non-forward-secret (static-RSA/DH) operator cipher string at config load.
 
 ### Cryptographic migration & agility (ASVS 11.1.4 — incl. post-quantum)
 
@@ -715,7 +714,7 @@ maintainer wears every hat today; the label fixes accountability, not headcount)
 | Vault Transit at-rest (`vault_transit`) | Bulk crypto runs inside Vault, so a PQC data key is a new Transit key in Vault. Existing values cannot move to it: no command moves Transit ciphertext between keys (BACKLOG #2109) | Trigger: OpenBao/Vault Transit ships a PQC key type · **review 2027-01** | store-crypto maintainer |
 | Password hashing | argon2id `needs_rehash`-on-login upgrades params or the primitive transparently on next sign-in | Trigger: OWASP/NIST password-hash guidance change · **review 2027-01** | auth maintainer |
 | Hashing / signing chokepoints | SHA-256 (session-token storage, audit chain, integrity digests) → a longer digest / SHA-3 is a one-line primitive swap per chokepoint; the audit chain re-anchors from the swap point | Trigger: a SHA-2 deprecation signal · **review 2027-01** | store-crypto maintainer |
-| Transport TLS → hybrid-KEM | Adopt X25519 + ML-KEM once stdlib `ssl` / platform OpenSSL ship it and add it to the approved group/cipher policy (WP-L3-10); immaterial on the default loopback bind | Trigger: platform OpenSSL hybrid-KEM support · **track 2026-H2, review 2027-01** | transport/TLS maintainer |
+| Transport TLS → hybrid-KEM | The hybrid ML-KEM groups lead `APPROVED_KEX_GROUPS` (BACKLOG #8724); the pin takes effect on Python 3.15, on the contexts that call `harden_kex_groups` only, and an OpenSSL 3.5 default list already negotiates `X25519MLKEM768` on 3.14 with a peer that offers it ([PHI.md](PHI.md) section 4) | Trigger: platform OpenSSL hybrid-KEM support · **track 2026-H2, review 2027-01** | transport/TLS maintainer |
 | WebAuthn COSE public keys (at rest) | Verification material via the `webauthn` library + a registered algorithm allow-list; a PQC COSE alg is an allow-list addition once authenticators + the library ship it | Trigger: FIDO2/WebAuthn PQC alg support in the `[webauthn]` extra · **review 2027-01** | auth/WebAuthn maintainer |
 | OIDC RP id-token verification | Cached IdP verifying keys behind the closed `SignatureAlgorithm` enum + the JWKS floor (`auth/oidc/jwks.py`); a PQC JOSE alg is an enum addition once IdPs issue it | Trigger: JOSE PQC signature standardization + IdP issuance · **review 2027-01** | auth/federation maintainer |
 | Per-message JWS (RS256/PS256/ES256) | `kid`-carried key rotation + the KeyProvider seam (`transports/signing.py`); a PQC JOSE signature alg is added additively per connection | Trigger: a JOSE PQC signature RFC + partner support · **review 2027-01** | transport/signing maintainer |
