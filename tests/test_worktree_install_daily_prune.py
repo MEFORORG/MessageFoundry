@@ -1016,6 +1016,27 @@ def test_the_trim_removes_only_receipt_files_older_than_24_hours(tmp_path: Path)
         assert files[key][0].exists(), f"{key} was deleted"
 
 
+@requires_windows
+def test_the_runs_own_log_survives_keep_logs_one_when_another_log_is_newer(
+    tmp_path: Path,
+) -> None:
+    """The log trim sorts by LastWriteTime, so with -KeepLogs 1 a newer log beside this run's own
+    would have been the one kept. The run's own log is excluded from the trim and counts as the one
+    kept, so it survives and the newer other log goes."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    other = log_dir / "prune-2000-01-01.log"
+    other.write_text("other run\n", encoding="utf-8")
+    an_hour_ahead = time.time() + 3600
+    os.utime(other, (an_hour_ahead, an_hour_ahead))
+    proc, _ = run_copied_runner(tmp_path, "-RepoRoot", str(tmp_path), "-KeepLogs", "1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    own = [p for p in log_dir.glob("prune-*.log") if p != other]
+    assert len(own) == 1, own
+    assert re.match(r"=== exit 0 ", own[0].read_text(encoding="utf-8").splitlines()[-1])
+    assert not other.exists(), "the other log was kept in place of none"
+
+
 def test_the_deadline_is_checked_before_the_console_echo() -> None:
     """A console write can block (a QuickEdit selection), so the wait loop must check the deadline,
     and reach the kill, before it echoes; past the deadline nothing is echoed in the loop."""

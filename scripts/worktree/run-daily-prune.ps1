@@ -204,9 +204,14 @@ function Exit-Run([int]$Code) {
     Write-RunProgress "done, exit $Code ($(($meaning -split ' -- ')[0]))"
     # Keep the log directory bounded. -ErrorAction SilentlyContinue because a log a human has open must
     # not turn a successful prune into a failed task run.
+    # This run's own log is never trimmed, even when other logs are newer, and counts as one of the
+    # -KeepLogs kept, hence the - 1. Compared as a full path, because -LogDir may be relative and
+    # FullName never is.
+    $ownLog = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($log)
     Get-ChildItem -LiteralPath $LogDir -Filter 'prune-*.log' -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -ne $ownLog } |
         Sort-Object LastWriteTime -Descending |
-        Select-Object -Skip $KeepLogs |
+        Select-Object -Skip ($KeepLogs - 1) |
         Remove-Item -Force -ErrorAction SilentlyContinue
     # The receipts a killed run left, and the temp files (.<receipt leaf>.<guid>.tmp) a run killed
     # between its receipt write and the rename left. Not counted against -KeepLogs: a count would reach
@@ -214,7 +219,7 @@ function Exit-Run([int]$Code) {
     # far longer than any run lasts, so no live file is touched.
     $receiptCutoff = $runStartUtc.AddHours(-24)
     foreach ($pattern in 'prune-receipt-*.json', '.prune-receipt-*.tmp') {
-        Get-ChildItem -LiteralPath $LogDir -Filter $pattern -Force -ErrorAction SilentlyContinue |
+        Get-ChildItem -LiteralPath $LogDir -Filter $pattern -File -Force -ErrorAction SilentlyContinue |
             Where-Object { $_.LastWriteTimeUtc -lt $receiptCutoff } |
             Remove-Item -Force -ErrorAction SilentlyContinue
     }
