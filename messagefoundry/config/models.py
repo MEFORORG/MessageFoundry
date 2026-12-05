@@ -18,6 +18,7 @@ import errno
 from collections.abc import Mapping
 from datetime import datetime, time
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Final
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -275,6 +276,48 @@ def bool_setting(settings: Mapping[str, Any], key: str, *, default: bool) -> boo
     another setting that defaults off and must refuse an empty string too."""
     value = settings.get(key)
     return default if value is None or value == "" else require_flag(value, key)
+
+
+#: The client TLS settings ``Tcp()`` and ``X12()`` take, each at the value an unset one has. Only
+#: their destinations read them: a raw-TCP or X12 listener has no TLS (BACKLOG #311).
+RAW_CLIENT_TLS_DEFAULTS: Mapping[str, object] = MappingProxyType(
+    {
+        "tls": False,
+        "tls_cert_file": None,
+        "tls_key_file": None,
+        "tls_key_password": None,  # nosec B105 -- the unset value, not a secret
+        "tls_ca_file": None,
+        "tls_ca_pin": None,
+        "tls_verify": True,
+        "tls_check_hostname": True,
+        "tls_allow_expired": False,
+        "tls_ciphers": None,
+    }
+)
+
+
+def raw_listener_tls_settings(settings: Mapping[str, Any]) -> list[str]:
+    """The client TLS settings of :data:`RAW_CLIENT_TLS_DEFAULTS` that ``settings`` sets to other
+    than its unset value, in that order. A raw-TCP or X12 inbound that sets one is refused, since
+    its listener never reads it and would accept cleartext while the config reads as TLS. An
+    ``env()`` reference counts as set; ``None`` counts as unset."""
+    return [
+        key
+        for key, unset in RAW_CLIENT_TLS_DEFAULTS.items()
+        if (value := settings.get(key)) is not None and value != unset
+    ]
+
+
+def refuse_listener_tls(settings: Mapping[str, Any], *, transport: str) -> None:
+    """Refuse a client TLS setting on a raw-TCP or X12 LISTENER (BACKLOG #311), one text for the
+    wiring's inbound refusal and the listener's own backstop. Raises ``ValueError`` naming the
+    settings (:func:`raw_listener_tls_settings`), never their values."""
+    if keys := raw_listener_tls_settings(settings):
+        raise ValueError(
+            f"{transport} listener has no TLS, so it would never read {', '.join(keys)}. Terminate "
+            "TLS in front of it and declare tls_hop_attested, or remove the setting; TLS is an "
+            "outbound setting here"
+        )
 
 
 def _check_flag_with_reason(
@@ -1033,10 +1076,9 @@ class Destination(_InputHidingModel, NumbersRefuseBool):
     # never ALLOW — the hop is crossed, but loudly logged at EVERY construction and audited, because an
     # accepted risk that stops being visible has stopped being accepted. DESTINATION-ONLY: inbound
     # binds are governed by _inbound_insecure_bind_permitted + the four exposed-gates, so the same pair
-    # on Source would be a setting nothing consumes. For Tcp()/X12() — which have no TLS support at all
-    # — this is a PERMANENT, STRUCTURAL declaration, not a transitional one: there is no `tls = true`
-    # for them to migrate to (BACKLOG #311). Default off → nothing changes shape until an operator
-    # declares something. Surfaced as a loosening (security_loosenings / GET /security/posture) and
+    # on Source would be a setting nothing consumes. Transitional on every outbound that has `tls =
+    # true` to migrate to, Tcp()/X12() included since BACKLOG #311. Default off → nothing changes
+    # shape until an operator declares something. Surfaced as a loosening (security_loosenings / GET /security/posture) and
     # listed by `messagefoundry check`, so the accepted set is never invisible.
     cleartext_accepted: bool = False
     cleartext_reason: str | None = None

@@ -43,7 +43,6 @@ row; any other method is ``405``.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import ipaddress
 import json
 import logging
@@ -51,7 +50,8 @@ import re
 import socket
 import ssl
 import time
-from collections.abc import Callable, Mapping
+import traceback
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, assert_never, cast
 
 from messagefoundry.config.listener_proxies import (
@@ -117,8 +117,10 @@ if TYPE_CHECKING:
 __all__ = [
     "DEFAULT_BIND_HOST",
     "DEFAULT_MAX_BODY_BYTES",
+    "BODY_BUDGET_RETRY_AFTER_SECONDS",
     "DEFAULT_MAX_HANDSHAKES_PER_HOST",
     "DEFAULT_MAX_HEADER_BYTES",
+    "DEFAULT_MAX_INFLIGHT_BODY_BYTES",
     "HttpRequest",
     "HttpRequestError",
     "HttpSource",
@@ -148,6 +150,26 @@ DEFAULT_MAX_HEADER_BYTES = (
 #: first and one stalling address could hold every slot. ``docs/DEPLOYMENT.md``, *Per-address
 #: listener caps behind the VIP*, holds the rationale and the L4 load-balancer counter-case.
 DEFAULT_MAX_HANDSHAKES_PER_HOST = 32
+#: The most body bytes the whole listener holds at once, across every request whose body is being
+#: read or handed to the engine (BACKLOG #6978). ``max_body_bytes`` bounds one body and
+#: ``max_connections`` the connections, so without this the bodies in flight were bounded only by
+#: their product, 4 GiB at the defaults. 256 MiB is sixteen bodies at the default
+#: ``max_body_bytes``: room for a burst of large ones, a sixteenth of that product.
+DEFAULT_MAX_INFLIGHT_BODY_BYTES = 256 * 1024 * 1024
+#: The most body bytes one read takes while the budget is charged, so a share grows with the bytes
+#: actually received rather than with what a peer declared.
+_BODY_CHUNK_BYTES = 64 * 1024
+#: The intake_auth modes this listener enforces: ``_authorize_head`` checks the two key modes and
+#: ``_authorize_peer_cert`` the certificate one. Any other value is refused when the source is built
+#: (BACKLOG #6979). Written here rather than read from the config layer, so a mode added there and
+#: not enforced here is refused rather than served unauthenticated; a test pins the two equal.
+_INTAKE_AUTH_MODES = ("none", "api_key", "bearer", "mtls_subject")
+#: Added to the unknown-mode refusal when the value is a ``str`` subclass, such as an enum member,
+#: which is refused for its type alone; it names the remedy without naming the value.
+_PLAIN_STR_HINT = ", as a plain str: pass the string itself, such as an enum member's .value"
+#: The ``Retry-After`` seconds on the ``503`` refusing a body the in-flight budget has no room for.
+#: The budget frees as soon as the bodies ahead of it are committed, so a short wait is enough.
+BODY_BUDGET_RETRY_AFTER_SECONDS = 5
 _HEADER_CAP_OFF_HINT = (
     "this cap cannot be switched off; leave it unset or None for the 64 KiB default"
 )
@@ -188,7 +210,15 @@ class HttpRequest:
     metadata (ADR 0004 §4), never executed; the body is handed verbatim to the pipeline handler.
     """
 
-    __slots__ = ("method", "target", "headers", "body", "repeated", "forwarded_header")
+    __slots__ = (
+        "method",
+        "target",
+        "headers",
+        "body",
+        "repeated",
+        "forwarded_header",
+        "expects_continue",
+    )
 
     def __init__(
         self,
@@ -198,6 +228,7 @@ class HttpRequest:
         body: bytes,
         repeated: frozenset[str],
         forwarded_header: str = "",
+        expects_continue: bool = False,
     ) -> None:
         self.method = method
         self.target = target
@@ -212,10 +243,14 @@ class HttpRequest:
         #: them. ``headers`` keeps only the last line, and the walk in
         #: ``HttpSource._forwarded_client`` must cross line boundaries (BACKLOG #5525).
         self.forwarded_header = forwarded_header
+        #: Whether the client holds its body back for a ``100 Continue`` (BACKLOG #6476): a
+        #: single ``Expect: 100-continue`` on a version above HTTP/1.0. See :func:`_expects_continue`.
+        self.expects_continue = expects_continue
 
 
 def _status_line(status: int) -> str:
     reason = {
+        100: "Continue",
         200: "OK",
         202: "Accepted",
         204: "No Content",
@@ -267,6 +302,27 @@ _HEALTH_PROBE_METHODS = frozenset({"GET", "HEAD"})
 #: and desyncs nothing, and it is the shape a health checker actually sends. A non-zero length is
 #: refused, because those are the declared bytes this listener would never read.
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+
+
+def _expects_continue(version: str, expect: str | None, lines: int) -> bool:
+    """Whether a request asks for ``100 Continue`` before its body: one ``Expect`` line, on a
+    version above HTTP/1.0, whose whole value is ``100-continue`` in any case (RFC 9110 section
+    10.1.1).
+
+    Anything else is not answered, and its body is read as before BACKLOG #6476: an HTTP/1.0
+    request, which a server MUST NOT send a 1xx to (section 15.2); any other expectation,
+    rather than a ``417``, which section 10.1.1 allows but does not require; and, deliberately, an
+    ``Expect`` sent on two lines or holding a list. A front end may read only the first line, or
+    not parse the list, and then not anticipate an interim answer this listener would send, which
+    is the shape the duplicate ``Host`` and credential refusals exist to prevent (BACKLOG #1972,
+    #2051). Ignoring such a request costs its client only the wait it has without this answer."""
+    return (
+        version != "HTTP/1.0"
+        and lines == 1
+        and expect is not None
+        and expect.lower() == "100-continue"
+    )
+
 
 #: The ``error`` text of every answer to a body the receipt handler refused AFTER recording it with
 #: status ERROR. ``RegistryRunner._handle_inbound_http`` holds the guards that do this. The receipt
@@ -371,6 +427,19 @@ _BASELINE_RESPONSE_HEADERS: tuple[tuple[str, str], ...] = (
     ("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'"),
 )
 
+#: The interim answer to ``Expect: 100-continue`` (RFC 9110 section 15.2.1, BACKLOG #6476). Built
+#: here rather than by :func:`build_response`, which writes final answers with ``Content-Length``
+#: and ``Connection: close``; a 1xx carries neither. It still carries the baseline above, as the
+#: harness sink's interim answer does, so every response this listener writes has it.
+_CONTINUE = "\r\n".join(
+    [
+        _status_line(100),
+        *(_validated_header(name, value) for name, value in _BASELINE_RESPONSE_HEADERS),
+        "",
+        "",
+    ]
+).encode("ascii")
+
 
 def build_response(
     status: int,
@@ -387,8 +456,9 @@ def build_response(
     ``WWW-Authenticate`` on a ``401``, ``Retry-After`` on a ``429``.
 
     **Every response also carries :data:`_BASELINE_RESPONSE_HEADERS`** (ASVS 3.4.4 / 3.4.6). This
-    function is the chokepoint all twelve call sites feed, so the baseline is a property of the
-    serializer rather than a list of remembered call sites. It matters most on the ADR 0154 sync-reply
+    function is the chokepoint every final answer feeds, so the baseline is a property of the
+    serializer rather than a list of remembered call sites. The one other response, the interim
+    :data:`_CONTINUE`, is built beside the baseline from the same tuple. It matters most on the ADR 0154 sync-reply
     path below, which echoes a DOWNSTREAM PARTNER'S ``Content-Type`` verbatim beside partner-supplied
     bytes: without ``nosniff`` and a framing decision that response can serve a partner-derived
     ``text/html`` document over this listener's own TLS. ``extra_headers`` still wins on a name
@@ -616,7 +686,17 @@ async def _read_head(
         raise HttpRequestError(400, "missing Host header", kind="framing_error")
 
     repeated = frozenset(name for name, count in folded_counts.items() if count > 1)
-    return HttpRequest(method, target, headers, b"", repeated, ",".join(forwarded_lines))
+    return HttpRequest(
+        method,
+        target,
+        headers,
+        b"",
+        repeated,
+        ",".join(forwarded_lines),
+        expects_continue=_expects_continue(
+            version, headers.get("expect"), header_counts.get("expect", 0)
+        ),
+    )
 
 
 async def _read_body(
@@ -624,11 +704,20 @@ async def _read_body(
     head: HttpRequest,
     *,
     max_body_bytes: int | None,
+    before_read: Callable[[int], Awaitable[None]] | None = None,
+    charge: Callable[[int], None] | None = None,
 ) -> bytes:
     """Read the body belonging to an already-parsed ``head``, applying the body cap.
 
     Split out of :func:`_read_request` so authentication can run between the two halves (see
     :func:`_read_head`).
+
+    ``before_read`` is awaited with the declared length once a non-empty one has passed the cap,
+    before the first body byte is read. ``HttpSource._serve_one`` checks there that the length fits
+    the listener's in-flight budget (BACKLOG #6978), then sends ``100 Continue``, having authorised
+    the head first (BACKLOG #6476); either may refuse by raising. It is not called for an empty body
+    or for a method that reads none. ``charge``, when given, is called with the size of each chunk
+    as it is read, and may refuse by raising; see :func:`_read_exactly`.
 
     **This function no longer decides framing, and the ordering warning that used to live here is
     gone because the thing it warned about was done deliberately** (BACKLOG #1125, ASVS 4.2.1). It
@@ -656,7 +745,9 @@ async def _read_body(
     if max_body_bytes is not None and content_length > max_body_bytes:
         # Refuse on the DECLARED size before reading a single body byte (don't buffer to find out).
         raise HttpRequestError(413, "body exceeds cap", kind="frame_oversize")
-    return await _read_exactly(reader, content_length)
+    if before_read is not None and content_length:
+        await before_read(content_length)
+    return await _read_exactly(reader, content_length, charge=charge)
 
 
 async def _read_request(
@@ -675,19 +766,68 @@ async def _read_request(
     return head
 
 
-async def _read_exactly(reader: asyncio.StreamReader, n: int) -> bytes:
+async def _read_exactly(
+    reader: asyncio.StreamReader, n: int, *, charge: Callable[[int], None] | None = None
+) -> bytes:
     """Read exactly ``n`` declared Content-Length body bytes, or refuse.
 
     A peer that closes before sending all of it has broken its own declared framing — the same
     class of defect :func:`_read_head` already refuses via :class:`HttpRequestError`, just on the
     body side. Silently returning the short ``exc.partial`` bytes would let a truncated body flow
-    on to become an ingress row and a 202, understating what the sender actually declared."""
+    on to become an ingress row and a 202, understating what the sender actually declared.
+
+    The body is read in chunks of at most :data:`_BODY_CHUNK_BYTES` into one growing buffer, and
+    ``charge``, when given, is called with each chunk's size as it arrives, before it is kept
+    (BACKLOG #6978). So a share of the in-flight budget is bytes received, never bytes promised: a
+    peer that declares a large body and sends none of it holds nothing. One buffer rather than a
+    list of chunks, so a peer sending tiny segments costs no per-segment object the charge misses.
+
+    However the read ends, this frame lets go of the bytes it read before it is left.
+    ``HttpSource._serve_one`` gives the request's share back as soon as the read raises, and the
+    exception's traceback can keep this frame alive through the writes that follow; a buffer still
+    held there would be resident payload the budget no longer counts. ``_serve_one`` also clears
+    the raising frames (:func:`_release_frames`); this is the half that does not rely on it. Bytes
+    the stream has buffered but this function has not yet read are not charged: docs/CONNECTIONS.md,
+    the ``max_inflight_body_bytes`` row, states how far they can reach."""
     if n == 0:
         return b""
-    # Refused outside the handler: IncompleteReadError.partial holds the body read so far (#2085).
-    with contextlib.suppress(asyncio.IncompleteReadError):
-        return await reader.readexactly(n)
-    raise HttpRequestError(400, "incomplete request body", kind="framing_error")
+    body = bytearray()
+    try:
+        while len(body) < n:
+            chunk = await reader.read(min(n - len(body), _BODY_CHUNK_BYTES))
+            if not chunk:
+                raise HttpRequestError(400, "incomplete request body", kind="framing_error")
+            if charge is not None:
+                charge(len(chunk))
+            body += chunk
+        return bytes(body)
+    finally:
+        # The return value is built before this runs, so a completed read loses nothing.
+        body.clear()
+        chunk = b""
+
+
+def _release_frames(exc: BaseException) -> None:
+    """Clear the locals of the finished frames that raised ``exc`` and the errors it chains.
+
+    BACKLOG #6978: a request's share of the in-flight budget is given back as soon as its read or
+    its handler raises, and the writes that follow can be slow. The raising frames may still hold
+    the body: as plain locals, which leaving the ``except`` block frees, or in a reference cycle,
+    which only the cyclic collector frees. At least aiosqlite makes one, keeping the failed future,
+    and so the error, as a local of the frame that raised it. Clearing the locals frees the body
+    either way. The walk follows ``__cause__`` and ``__context__``, skips a frame still executing,
+    and does not open exception groups. ``messagefoundry.apiclient.client._release_raising_frames``
+    is the same walk for the client side, with a stop the listener does not need."""
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if current.__traceback__ is not None:
+            traceback.clear_frames(current.__traceback__)
+        pending.extend((current.__cause__, current.__context__))
 
 
 def _header_cap(value: Any) -> int:
@@ -974,6 +1114,31 @@ class HttpSource(SourceConnector):
         self.port: int = port_setting(s["port"], transport="HTTP source")
         #: How this source names itself in a log line.
         self._log_name: str = config.name or f"{self.host}:{self.port}"
+        intake_auth = s.get("intake_auth", "none")
+        if type(intake_auth) is not str or intake_auth not in _INTAKE_AUTH_MODES:
+            # BACKLOG #6979, as the Http() factory refuses it, for a Source built any other way:
+            # every check below reads a mode it does not know as no authentication, so a typo
+            # would check no credential. Only an absent key reads as "none"; an explicit None,
+            # an empty value, a False or a 0 is refused, as the factory refuses it. Only a plain
+            # str passes: a str subclass, such as a (str, Enum) member equal to "api_key", is
+            # equal to a mode yet str() may render it as another string, so the value checked
+            # here is exactly the value stored and enforced below, with no str() between them.
+            # The value is withheld, as the factory withholds it.
+            subclass = isinstance(intake_auth, str) and type(intake_auth) is not str
+            hint = _PLAIN_STR_HINT if subclass else ""
+            raise ValueError(
+                f"HTTP source {self._log_name}: intake_auth must be one of "
+                f"{'/'.join(_INTAKE_AUTH_MODES)}{hint} (value withheld)"
+            )
+        if intake_auth == "mtls_subject" and s.get("intake_auth_health") == "allow":
+            # BACKLOG #6979, as the Http() factory refuses it, for a Source built any other way, and
+            # before the TLS build below can log or refuse first. `_authorize_peer_cert` runs at
+            # accept, before the request method is read, so no probe could be exempted.
+            raise ValueError(
+                f"HTTP source {self._log_name}: intake_auth_health='allow' cannot apply under "
+                "intake_auth='mtls_subject', because the client certificate is checked before the "
+                "request method is read; remove intake_auth_health"
+            )
         # Caps below: key absent → secure default; None/0 in any spelling (including the string "0"
         # an uncast env() yields) → disabled where allowed; a negative or NaN → refused at build
         # (BACKLOG #1872).
@@ -996,6 +1161,28 @@ class HttpSource(SourceConnector):
             transport="HTTP source",
         )
         self.max_header_bytes: int = _header_cap(s.get("max_header_bytes"))
+        # BACKLOG #6978: the listener-wide bound on body bytes in flight; None/0 switches it off.
+        self.max_inflight_body_bytes: int | None = positive_cap(
+            s.get("max_inflight_body_bytes", DEFAULT_MAX_INFLIGHT_BODY_BYTES),
+            int,
+            knob="max_inflight_body_bytes",
+            transport="HTTP source",
+        )
+        if (
+            self.max_inflight_body_bytes is not None
+            and self.max_body_bytes is not None
+            and self.max_body_bytes > self.max_inflight_body_bytes
+        ):
+            # A body max_body_bytes admits could then never fit even an idle listener's budget,
+            # and every such request would be told to retry a refusal that never clears.
+            raise ValueError(
+                "HTTP source max_inflight_body_bytes must be at least max_body_bytes "
+                "(values withheld)"
+            )
+        #: Body bytes received by the requests now holding a share of the budget, and each one's
+        #: share by its writer, so whichever path ends the request gives back exactly what it took.
+        self._inflight_body_bytes = 0
+        self._body_shares: dict[asyncio.StreamWriter, int] = {}
         # Message-rate pacing (BACKLOG #1114), read through the shared helper so this connector
         # cannot drift from MLLP on what "unset" means. Absent -> OFF, unlike the caps above. The
         # port changed REACHABILITY, never the default -- a stock HTTP inbound still has no bound.
@@ -1046,7 +1233,7 @@ class HttpSource(SourceConnector):
         # this inbound, mints no identity and opens no session. Defaults to "none", which makes every
         # path below a no-op and every shipped configuration byte-identical. The env() refs are already
         # resolved to strings by the time a Source reaches here (_source_config → resolve_env_settings).
-        self.intake_auth: str = str(s.get("intake_auth") or "none")
+        self.intake_auth: str = intake_auth
         self._intake_keys: tuple[str | None, str | None] = (
             s.get("intake_api_key"),
             s.get("intake_api_key_next"),
@@ -1070,6 +1257,11 @@ class HttpSource(SourceConnector):
         self._intake_subjects: dict[str, dict[str, str]] = _subjects_by_issuer(
             s.get("intake_client_subjects")
         )
+        if self.intake_auth == "mtls_subject" and self._ssl is not None:
+            # The subject is checked once, at accept. A TLS 1.2 renegotiation could present a
+            # different certificate after that check, so this listener refuses one, as the MLLP
+            # allowlist does (BACKLOG #6627 item 3). TLS 1.3 has no renegotiation.
+            self._ssl.options |= ssl.OP_NO_RENEGOTIATION
         self.intake_auth_health: str = str(s.get("intake_auth_health") or "require")
         #: The reverse proxies whose ``X-Forwarded-For`` the failed-attempt budget may key on, under
         #: ``api_key`` and ``bearer`` only (BACKLOG #5525). Empty, the default, keys on the socket
@@ -1143,13 +1335,22 @@ class HttpSource(SourceConnector):
                 self._log_name,
                 ranges,
             )
+        if self.max_inflight_body_bytes is None:
+            # As for max_body_bytes below (BACKLOG #2749): allowed, documented, never silent.
+            logger.warning(
+                "HTTP source %s: max_inflight_body_bytes is off, so the request bodies held at once "
+                "are bounded only by max_connections and max_body_bytes; set a positive value to "
+                "bound them",
+                self._log_name,
+            )
         if self.max_body_bytes is None:
             # Turning the body cap off is documented, so it is allowed, but never silent (BACKLOG
             # #2749, as FileSource does for its caps). Logged after every check in this constructor,
             # so a source it refuses has not logged it. The line names the setting, never its value.
             logger.warning(
                 "HTTP source %s: max_body_bytes is off, so a request body of any declared size is "
-                "read whole; set a positive value to bound it",
+                "read whole, up to max_inflight_body_bytes where that is on; set a positive value "
+                "to bound it",
                 self._log_name,
             )
 
@@ -1477,6 +1678,49 @@ class HttpSource(SourceConnector):
         except Exception as exc:  # swallow + log; a capture bug can't drop an HTTP client
             logger.warning("HTTP connection-event emit failed: %s", safe_exc(exc))
 
+    def _budget_refusal(self) -> HttpRequestError:
+        """The ``503`` for a body the in-flight budget has no room for (BACKLOG #6978). Not told to
+        the admission refusal observers: the alert they feed names the allowlist and the connection
+        caps as its cause, which this refusal is not."""
+        return HttpRequestError(
+            503,
+            "max_inflight_body_bytes",
+            kind="at_capacity",
+            headers={"Retry-After": str(BODY_BUDGET_RETRY_AFTER_SECONDS)},
+        )
+
+    def _check_body_room(self, length: int) -> None:
+        """Refuse a body the in-flight budget has no room for, before a byte of it is read.
+
+        Run after authentication and the ``max_body_bytes`` check. It reserves nothing: the bytes
+        held are those bodies already received, so a peer that only declares a body holds no room.
+        A body larger than the whole budget could never fit, so it is ``413``, naming this
+        setting; one that does not fit what bodies now hold is ``503`` with ``Retry-After``,
+        since the budget frees as those bodies reach the engine."""
+        budget = self.max_inflight_body_bytes
+        if budget is None:
+            return
+        if length > budget:
+            raise HttpRequestError(
+                413, "body exceeds max_inflight_body_bytes", kind="frame_oversize"
+            )
+        if self._inflight_body_bytes + length > budget:
+            raise self._budget_refusal()
+
+    def _charge_body(self, writer: asyncio.StreamWriter, size: int) -> None:
+        """Charge ``size`` received body bytes to ``writer``'s share, or refuse the request where
+        they would take the listener over its budget. Synchronous between the check and the add, so
+        two requests on the loop cannot both take the last room."""
+        budget = self.max_inflight_body_bytes
+        if budget is not None and self._inflight_body_bytes + size > budget:
+            raise self._budget_refusal()
+        self._inflight_body_bytes += size
+        self._body_shares[writer] = self._body_shares.get(writer, 0) + size
+
+    def _give_body_share(self, writer: asyncio.StreamWriter) -> None:
+        """Give back whatever share ``writer``'s request holds; a no-op when it holds none."""
+        self._inflight_body_bytes -= self._body_shares.pop(writer, 0)
+
     # ---- intake authentication (ADR 0154 D6) ---------------------------------------------------
     #
     # Every refusal below is PRE-INGRESS: it happens before the pipeline handler runs, so nothing is
@@ -1484,15 +1728,20 @@ class HttpSource(SourceConnector):
     # only true because the budget is consulted read-only and charged on failure; a limiter that
     # charged per attempt would refuse authenticated traffic here, and THAT would be silent loss.
 
-    def _rate_limit_refusal(self, peers: tuple[str, ...]) -> HttpRequestError | None:
+    def _rate_limit_refusal(
+        self, peers: tuple[str, ...], *, global_arm: bool = True
+    ) -> HttpRequestError | None:
         """The ``429`` if any of ``peers`` has spent its failed-attempt budget, else ``None``.
 
         Consulted **read-only** and **before** any credential comparison: the point of the budget is
         to bound guessing, and a successful authentication must never consume it. ``peers`` holds
-        one key, or two for an ambiguous forwarded hop (BACKLOG #5525).
+        one key, or two for an ambiguous forwarded hop (BACKLOG #5525). ``global_arm=False`` reads
+        each address's own arm only, for the ``mtls_subject`` read ahead of the certificate.
         """
         limiter = self.intake_rate_limiter
-        if limiter is None or all(limiter.check(peer) for peer in peers):
+        if limiter is None or all(
+            limiter.check(peer) if global_arm else limiter.check_peer(peer) for peer in peers
+        ):
             return None
         return HttpRequestError(
             429,
@@ -1544,38 +1793,70 @@ class HttpSource(SourceConnector):
         if self.intake_auth != "mtls_subject":
             return None
         peer = (_peer_budget_key(peer_host),)
-        limited = self._rate_limit_refusal(peer)
+        # The address's own arm only, read-only, before the certificate. The global arm is read
+        # once the certificate has been refused, so refusals from other addresses can never refuse
+        # a listed partner (BACKLOG #6627 item 3), as the MLLP allowlist reads them.
+        limited = self._rate_limit_refusal(peer, global_arm=False)
         if limited is not None:
             return limited
         ssl_object = writer.get_extra_info("ssl_object")
-        peercert = ssl_object.getpeercert() if ssl_object is not None else None
-        if not peercert:
+        unreadable = False
+        try:
+            peercert = ssl_object.getpeercert() if ssl_object is not None else None
+        except (ssl.SSLError, UnicodeError):
+            # A verified certificate ssl cannot render (a long Registered ID OID raises SSLError, a
+            # SAN with bytes that do not decode raises UnicodeDecodeError, which is caught here
+            # before the ValueError below): denied through the charged, audited 403, never left
+            # to escape into the per-connection handler, which neither charges nor audits, nor
+            # read as "no certificate" (BACKLOG #6627 item 2). DEBUG
+            # and no traceback: the audit row and the event already record the refusal, a peer can
+            # repeat it on every connection, and the text can carry a name from the certificate.
+            logger.debug(
+                "HTTP source %s: could not read a verified client certificate; denying",
+                self._log_name,
+            )
+            peercert, unreadable = None, True
+        except ValueError:
+            # ssl's "handshake not done": nothing verified, so no certificate was presented.
+            peercert = None
+        # No certificate is listed on any refusal below, so the global arm applies from here.
+        if not peercert and not unreadable:
             # No verified chain presented at all — an AUTHENTICATION failure.
+            limited = self._rate_limit_refusal(peer)
+            if limited is not None:
+                return limited
             return self._charged(
                 peer,
                 HttpRequestError(401, "intake authentication required", kind="intake_auth_failed"),
             )
-        # Lazy, as _client_issuer_index's: pki pulls in cryptography.
-        from messagefoundry.pki import peer_othernames_intact
+        if peercert:
+            # Lazy, as _client_issuer_index's: pki pulls in cryptography.
+            from messagefoundry.pki import peer_othernames_intact
 
-        verified = {
-            **peercert,
-            VERIFIED_ISSUER_KEY: self._verified_issuer(ssl_object),
-            OTHERNAMES_INTACT_KEY: peer_othernames_intact(ssl_object),
-        }
-        if client_cert_principal_under_issuer(verified, self._intake_subjects) is None:
-            # A chain a trusted CA signed, carrying a subject nobody allow-listed under THAT CA — an
-            # AUTHORIZATION failure, and deliberately distinct from the 401 above (deny-by-default).
-            return self._charged(
-                peer,
-                HttpRequestError(
-                    403,
-                    "client certificate subject is not permitted",
-                    kind="auth_subject_denied",
-                ),
-            )
-        self._note_intake_success(peer)
-        return None
+            verified = {
+                **peercert,
+                VERIFIED_ISSUER_KEY: self._verified_issuer(ssl_object),
+                OTHERNAMES_INTACT_KEY: peer_othernames_intact(ssl_object),
+            }
+            if client_cert_principal_under_issuer(verified, self._intake_subjects) is not None:
+                # Not noted as authenticated, as the MLLP allowlist does not note its listed
+                # senders: a listed certificate never reads the global arm, so the note would only
+                # exempt an unlisted certificate from the same address from it (BACKLOG #6627 item 3).
+                return None
+        # A chain a trusted CA signed, carrying a subject nobody allow-listed under THAT CA, or one
+        # that could not be read — an AUTHORIZATION failure, and deliberately distinct from the 401
+        # above (deny-by-default). The global arm is read only now (BACKLOG #6627 item 3).
+        limited = self._rate_limit_refusal(peer)
+        if limited is not None:
+            return limited
+        return self._charged(
+            peer,
+            HttpRequestError(
+                403,
+                "client certificate subject is not permitted",
+                kind="auth_subject_denied",
+            ),
+        )
 
     def _verified_issuer(self, ssl_object: Any) -> str:
         """The subject of the loaded CA that directly signed the peer's leaf, or ``""``.
@@ -1900,6 +2181,8 @@ class HttpSource(SourceConnector):
                     self._admission.release(peer_host, epoch)
                 self._clients.discard(writer)
                 self._answering.discard(writer)
+                # A request that ended before its body reached the engine gives its share back here.
+                self._give_body_share(writer)
                 writer.close()
                 try:  # noqa: SIM105
                     # Bound the close (see stop()): an unbounded Proactor writer.wait_closed() would
@@ -1933,7 +2216,38 @@ class HttpSource(SourceConnector):
             """
             head = await _read_head(reader, max_header_bytes=self.max_header_bytes)
             self._authorize_head(head, peer_host)
-            head.body = await _read_body(reader, head, max_body_bytes=self.max_body_bytes)
+
+            async def _ready(length: int) -> None:
+                # BACKLOG #6978: refuse a body the listener's in-flight budget has no room for
+                # before a byte is read. Before the interim answer, so a client told to retry is
+                # never also invited to send.
+                self._check_body_room(length)
+                if not head.expects_continue:
+                    return
+                # BACKLOG #6476: the interim answer is sent only here, after header-mode auth above
+                # and the max_body_bytes check in _read_body, so a refused client is never invited
+                # to send its body. Not once stop() has begun or the writer is closing: the body
+                # read then fails or finds a buffered body as it would without the expectation, so
+                # the #5715 handling below still sees it. This first write, a status line and the
+                # baseline headers, stays far below the transport's write-buffer high-water mark,
+                # so drain does not wait on it and this adds no stall a peer could hold. A drain
+                # timeout here would reach the receive_timeout arm below, as idle_timeout and a
+                # 408, not peer_reset.
+                if self._admission.stopping or writer.is_closing():
+                    return
+                await self._respond(writer, _CONTINUE, budget=_CLIENT_SHUTDOWN_GRACE)
+
+            head.body = await _read_body(
+                reader,
+                head,
+                max_body_bytes=self.max_body_bytes,
+                before_read=_ready,
+                charge=(
+                    None
+                    if self.max_inflight_body_bytes is None
+                    else lambda size: self._charge_body(writer, size)
+                ),
+            )
             return head
 
         # ASVS 2.4.1 / 15.2.2. The wait happens BEFORE any request byte is read, so the excess is
@@ -1957,13 +2271,22 @@ class HttpSource(SourceConnector):
             return False  # stopping while paused: nothing was read, so there is nothing to answer
 
         try:
-            # The whole head -> auth -> body sequence stays inside ONE receive_timeout budget; the
-            # refusal RESPONSE is written below, outside it, so a 401 write cannot be cut off by the
-            # slow-loris clock.
-            if self.receive_timeout:
-                request = await asyncio.wait_for(_read_authenticated(), self.receive_timeout)
-            else:
-                request = await _read_authenticated()
+            try:
+                # The whole head -> auth -> body sequence stays inside ONE receive_timeout budget;
+                # the refusal RESPONSE is written below, outside it, so a 401 write cannot be cut
+                # off by the slow-loris clock.
+                if self.receive_timeout:
+                    request = await asyncio.wait_for(_read_authenticated(), self.receive_timeout)
+                else:
+                    request = await _read_authenticated()
+            except BaseException as exc:
+                # BACKLOG #6978: however the read ends early, no body reached the engine, so its
+                # share is given back here, before any event, audit or answer write, the arms below
+                # and `_on_client`'s included. The frames that read it are cleared first, so nothing
+                # the exception reaches still holds bytes the budget no longer counts.
+                _release_frames(exc)
+                self._give_body_share(writer)
+                raise
         except TimeoutError:
             # Slow-loris: the request didn't fully arrive within receive_timeout. Pre-ingress refuse.
             await self._emit_event("idle_timeout", peer_host=peer_host)
@@ -2023,9 +2346,26 @@ class HttpSource(SourceConnector):
         # (it becomes the message's ERROR/dead-letter + AlertSink). count-and-log holds: the body is
         # persisted before the response is written — as a RECEIVED ingress row, or as an ERROR row when
         # the handler refuses it.
+        fault: tuple[str, bool] | None = None
         try:
-            receipt = await self._handler(request.body)
+            try:
+                receipt = await self._handler(request.body)
+            except BaseException as exc:
+                # BACKLOG #6978: the handler's frames may still hold the body, a cancellation's
+                # included, through the writes that follow; clear them before the share is given.
+                _release_frames(exc)
+                raise
+            finally:
+                # BACKLOG #6978: the body is the engine's now, committed or refused, so its share
+                # of the in-flight budget is free, and this turn stops holding the bytes. A
+                # reply_from turn may wait reply_timeout more, and holds nothing while it does.
+                request.body = b""
+                self._give_body_share(writer)
         except Exception as exc:
+            # Only what the answer needs is kept, and the writes below run after this block has
+            # let go of the exception (BACKLOG #6978).
+            fault = (safe_exc(exc), isinstance(exc, OSError))
+        if fault is not None:
             # BACKLOG #5680, the HTTP twin of the MLLP listener's #1619 arm: a fault inside the
             # inbound handler, such as a failed ingress commit, is an engine-side failure. Left to
             # `_on_client`, an OSError (TimeoutError included) read as `peer_reset` with no log line
@@ -2035,9 +2375,9 @@ class HttpSource(SourceConnector):
             # allows. Charged to the pacer like any body read, so a sender that re-sends at once is
             # still paced. Returns True: the failure emitted its own kind, so the outer `closed` is
             # suppressed.
+            reason, temporary = fault
             if self._pacer is not None:
                 self._pacer.charge(1, now=time.monotonic())
-            reason = safe_exc(exc)
             logger.error(
                 "HTTP source %s: a request failed in the inbound handler: %s (peer=%s)",
                 self._log_name,
@@ -2045,7 +2385,7 @@ class HttpSource(SourceConnector):
                 peer_host or "unknown",
             )
             await self._emit_event("handler_error", peer_host=peer_host, reason=reason)
-            if isinstance(exc, OSError):
+            if temporary:
                 status, headers = _refusal_status(RefusalKind.TEMPORARY)
                 answer = build_response(
                     status, '{"error":"temporarily unavailable"}', extra_headers=headers
@@ -2192,15 +2532,20 @@ class HttpSource(SourceConnector):
         liked, with no clock on it (``receive_timeout`` bounds the *read*, not the write). The refuse
         path already bounds its drain the same way in ``_write_safely``; only the success path did not.
 
-        A timeout raises, and is handled by ``_on_client``'s existing ``OSError`` arm (``TimeoutError``
-        subclasses ``OSError``), which emits ``peer_reset`` and drops the connection. Deliberately not a
-        new ``connection_event`` kind: the vocabulary is asserted in CI against ``docs/PHI.md`` §7 and
-        ``CONNECTION_EVENT_KINDS`` as an exact set, so minting one is a three-file change, and
-        "the peer stopped reading" is what ``peer_reset`` already means to an operator.
+        A timeout on a final answer raises, and is handled by ``_on_client``'s existing ``OSError``
+        arm (``TimeoutError`` subclasses ``OSError``), which emits ``peer_reset`` and drops the
+        connection. Deliberately not a new ``connection_event`` kind: the vocabulary is asserted in CI
+        against ``docs/PHI.md`` §7 and ``CONNECTION_EVENT_KINDS`` as an exact set, so minting one is a
+        three-file change, and "the peer stopped reading" is what ``peer_reset`` already means to an
+        operator. The interim ``100 Continue`` is the exception (BACKLOG #6476): it is written inside
+        ``_serve_one``'s ``receive_timeout`` read, so a timeout on it reaches that read's
+        ``TimeoutError`` arm instead, which emits ``idle_timeout`` and answers ``408``.
 
         The message is unaffected either way — it was recorded before this write (ACK-on-receipt),
         so a lost answer costs the sender a retry, never a message. For a ``202`` that record is the
-        committed ingress row; for the answer to a refused body it is the ``ERROR`` row.
+        committed ingress row; for the answer to a refused body it is the ``ERROR`` row. Before the
+        interim ``100 Continue`` nothing is recorded, since the body is not yet read, so a lost ``100``
+        likewise costs the sender a retry and never a message.
         """
         writer.write(data)
         await asyncio.wait_for(writer.drain(), self._drain_budget() if budget is None else budget)

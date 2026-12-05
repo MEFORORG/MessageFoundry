@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import re
@@ -37,6 +38,7 @@ from messagefoundry.parsing.binary import chunk_b64, is_doc_ref, parse_doc_ref
 from messagefoundry.parsing.message import Message
 from messagefoundry.parsing.peek import Peek
 from messagefoundry.pipeline import wiring_runner
+from messagefoundry.pipeline.cluster import SIDE_STEP_CLAMPS
 from messagefoundry.pipeline.wiring_runner import RegistryRunner, _ItemOutcome
 from messagefoundry.store import FailOutcome, MessageStatus, OutboxStatus, Stage
 from messagefoundry.store.cell_tag import message_cell_aad
@@ -2056,7 +2058,7 @@ async def test_mark_done_writes_reply_dropped_with_the_delivery(store, verbosity
     rides the DONE flip beside ``delivered``. Controls: a vanished row writes nothing and returns
     False, and a plain ``mark_done`` writes no ``reply_dropped``. Events are read through
     ``events_for``, which decrypts ``detail``. Parametrized over the event verbosity as the
-    SQLite test is (BACKLOG #4917): ``delivered`` is thinned below ``all`` and ``reply_dropped``
+    SQLite test is (BACKLOG #3462): ``delivered`` is thinned below ``all`` and ``reply_dropped``
     is not. Set on the fixture's store, since each backend reads it at write time."""
     store._message_events = verbosity
     delivered = [("delivered", "OB1", None)] if verbosity == "all" else []
@@ -3119,14 +3121,15 @@ async def _nodes_table_exists(store) -> bool:
 async def _node_row(store, node_id: str):
     async with store._pool.acquire() as conn:
         return await conn.fetchrow(
-            "SELECT host, pid, started_at, last_seen, status FROM nodes WHERE node_id=$1", node_id
+            "SELECT host, pid, started_at, last_seen, status, is_leader FROM nodes WHERE node_id=$1",
+            node_id,
         )
 
 
 async def _drop_nodes(store) -> None:
     # Clear BOTH lazily-created coordinator tables for a clean slate. `leader_lease` is NOT in the
     # per-test TRUNCATE (_TABLES) — it is created on demand by a coordinator's start() — so without
-    # dropping it here a prior test's lease row (default TTL 30s, >> the 2s election window) survives
+    # dropping it here a prior test's lease row (default TTL 30s, > _CLUSTER_WAIT_SECONDS) survives
     # into the next leader-election test and blocks acquisition, surfacing as "neither node is leader".
     # The next start() recreates both via _ensure_nodes_table, which runs under auto only (#305);
     # the CI leg sets MEFOR_STORE_SCHEMA_MANAGEMENT=auto.
@@ -3135,17 +3138,71 @@ async def _drop_nodes(store) -> None:
         await conn.execute("DROP TABLE IF EXISTS leader_lease")
 
 
-async def _wait_leader(coord, *, want: bool, timeout: float = 2.0) -> None:
+# The cluster tests' coordinator timings, and the wait budget derived from them. A small renew
+# clamp keeps the product's own worst case short: the clamp bounds every maintenance statement
+# (_call_tick), and the beat lane cancels a beat past SIDE_STEP_CLAMPS clamps. The flag a win sets
+# lands at worst after the beat in flight at the win and then the owed beat, each inside that
+# bound, plus one tick. The election waits share the budget: a claim runs under the same clamp.
+_HEARTBEAT_SECONDS = 0.05
+_RENEW_TIMEOUT_SECONDS = 1.0
+_FOLD_WORST_CASE_SECONDS = 2 * SIDE_STEP_CLAMPS * _RENEW_TIMEOUT_SECONDS + _HEARTBEAT_SECONDS
+_CLUSTER_WAIT_SECONDS = 2 * _FOLD_WORST_CASE_SECONDS
+
+
+def _coordinator(store, node_id: str, **kwargs: Any):
+    """A DbCoordinator on the cluster tests' timings, so the wait budget above holds for it."""
+    from messagefoundry.pipeline.cluster import DbCoordinator
+
+    return DbCoordinator(
+        store._pool,
+        node_id,
+        heartbeat_seconds=_HEARTBEAT_SECONDS,
+        lease_renew_timeout_seconds=_RENEW_TIMEOUT_SECONDS,
+        **kwargs,
+    )
+
+
+async def _until(
+    pred,
+    *,
+    what: str,
+    timeout: float = _CLUSTER_WAIT_SECONDS,
+    interval: float = 0.02,
+    final_read: float = 1.0,
+) -> None:
+    """Poll the async predicate ``pred`` every ``interval`` until it returns true, and fail naming
+    ``what`` once ``timeout`` passes. The cluster tests wait on the coordinator's maintenance ticks,
+    which a slow runner overruns, so the budget is a ceiling on a real signal and never a sleep to
+    outlast. Once the budget is spent the predicate gets one last read, bounded at ``final_read``,
+    so a condition that came true during the last sleep still counts. A read the bound cancels
+    fails naming ``what`` and chains the cancellation; the predicate's own TimeoutError is raised
+    as is. A read whose unwind waits in an unbounded pool release can still overrun the bound."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        last = loop.time() >= deadline
+        bound = asyncio.timeout_at(loop.time() + final_read if last else deadline)
+        try:
+            async with bound:
+                if await pred():
+                    return
+        except TimeoutError as exc:
+            if not bound.expired():
+                raise  # the predicate's own timeout, not the budget's
+            raise AssertionError(f"{what} did not hold within {timeout}s") from exc
+        if last:
+            raise AssertionError(f"{what} did not hold within {timeout}s")
+        await asyncio.sleep(min(interval, max(0.0, deadline - loop.time())))
+
+
+async def _wait_leader(coord, *, want: bool, timeout: float = _CLUSTER_WAIT_SECONDS) -> None:
     """Poll the cheap cached is_leader() gate until it reaches ``want`` (election is acquired on the
     coordinator's maintenance tick, so it is eventually-consistent, not instant after start())."""
-    import asyncio
 
-    deadline = asyncio.get_event_loop().time() + timeout
-    while asyncio.get_event_loop().time() < deadline:
-        if coord.is_leader() is want:
-            return
-        await asyncio.sleep(0.02)
-    assert coord.is_leader() is want, f"is_leader did not become {want} within {timeout}s"
+    async def reached() -> bool:
+        return coord.is_leader() is want
+
+    await _until(reached, timeout=timeout, what=f"{coord.node_id} is_leader becoming {want}")
 
 
 async def test_db_coordinator_registers_heartbeats_and_deregisters(store) -> None:
@@ -3154,7 +3211,7 @@ async def test_db_coordinator_registers_heartbeats_and_deregisters(store) -> Non
     from messagefoundry.pipeline.cluster import DbCoordinator
 
     await _drop_nodes(store)
-    coord = DbCoordinator(store._pool, "node-X", heartbeat_seconds=0.05)
+    coord = _coordinator(store, "node-X")
     try:
         await coord.start()
         assert await _nodes_table_exists(store)
@@ -3223,23 +3280,18 @@ async def test_db_coordinator_single_leader_and_failover(store) -> None:
     """Two coordinators on the same DB (distinct node-ids): exactly ONE becomes leader. When the
     leader stops (releasing its session-level advisory lock), the surviving follower acquires
     leadership on its next maintenance tick."""
-    from messagefoundry.pipeline.cluster import DbCoordinator
-
     await _drop_nodes(store)
-    a = DbCoordinator(store._pool, "node-A", heartbeat_seconds=0.05)
-    b = DbCoordinator(store._pool, "node-B", heartbeat_seconds=0.05)
+    a = _coordinator(store, "node-A")
+    b = _coordinator(store, "node-B")
     try:
         await a.start()
         await b.start()
-        # Give both a few ticks to contend; exactly one holds the lock (the winner is non-deterministic).
-        import asyncio
 
-        deadline = asyncio.get_event_loop().time() + 2.0
-        while asyncio.get_event_loop().time() < deadline:
-            if a.is_leader() ^ b.is_leader():  # exactly one leader
-                break
-            await asyncio.sleep(0.02)
-        assert a.is_leader() ^ b.is_leader(), "exactly one of the two nodes must be leader"
+        # Give both a few ticks to contend; exactly one holds the lock (the winner is non-deterministic).
+        async def one_leader() -> bool:
+            return a.is_leader() ^ b.is_leader()
+
+        await _until(one_leader, what="exactly one of the two nodes leading")
 
         leader, follower = (a, b) if a.is_leader() else (b, a)
         assert follower.is_leader() is False
@@ -3263,26 +3315,26 @@ async def test_db_coordinator_cluster_members_lists_both_and_derives_leader(stor
     """Track B Step 7: two coordinators on one DB → cluster_members() lists BOTH nodes, exactly one has
     is_leader=true (the advisory-lock holder, whose leadership the heartbeat folds into nodes.is_leader),
     and the derived leader matches. Mirrors the Step-4 two-node election harness + nodes-table cleanup."""
-    import asyncio
-
-    from messagefoundry.pipeline.cluster import DbCoordinator
+    from messagefoundry.pipeline.cluster import ClusterMember
 
     await _drop_nodes(store)
-    a = DbCoordinator(store._pool, "node-A", heartbeat_seconds=0.05)
-    b = DbCoordinator(store._pool, "node-B", heartbeat_seconds=0.05)
+    a = _coordinator(store, "node-A")
+    b = _coordinator(store, "node-B")
     try:
         await a.start()
         await b.start()
-        # Give both a few ticks to contend AND to fold their leadership into the heartbeat flag (the
-        # heartbeat runs before the election tick, so the flag lands the beat AFTER leadership is won).
-        deadline = asyncio.get_event_loop().time() + 2.0
-        while asyncio.get_event_loop().time() < deadline:
-            members = await a.cluster_members()
-            if len(members) == 2 and sum(1 for m in members if m.is_leader) == 1:
-                break
-            await asyncio.sleep(0.05)
+        members: list[ClusterMember] = []
 
-        members = await a.cluster_members()
+        # Give both a few ticks to contend AND to fold their leadership into the heartbeat flag. The
+        # beat runs in its own lane beside the lease step, so the flag lands a beat AFTER the win, and
+        # later still when a beat that started before the win overruns its tick.
+        # The asserts below read the snapshot the wait confirmed, not a second read.
+        async def listed_and_folded() -> bool:
+            nonlocal members
+            members = await a.cluster_members()
+            return len(members) == 2 and sum(1 for m in members if m.is_leader) == 1
+
+        await _until(listed_and_folded, what="both nodes listed, one derived leader", interval=0.05)
         # BOTH nodes are listed (stable order by node_id), and the derived leader is the lock holder.
         assert [m.node_id for m in members] == ["node-A", "node-B"]
         leaders = [m.node_id for m in members if m.is_leader]
@@ -3339,47 +3391,70 @@ async def test_db_coordinator_cluster_members_freshness_filters_stale_leader(sto
 
 
 async def test_db_coordinator_cluster_members_failover_overlap_single_live_leader(store) -> None:
-    """Track B Step 7: the failover window. A just-crashed ex-leader's row is STILL fresh (recent but
-    frozen last_seen) and still carries is_leader=true, while a newly-promoted node has already folded
-    is_leader=true into its own (advancing) heartbeat. Both rows are fresh-and-flagged, so a
-    freshness-filter-only derivation would report TWO leaders — and could name the dead node if it sorts
-    first. cluster_members() must instead report EXACTLY ONE leader, the live (freshest) one."""
-    import asyncio
+    """Track B Step 7: the failover window. Two just-crashed ex-leaders' rows are STILL fresh (recent
+    but frozen last_seen) and still carry is_leader=true, while a newly-promoted node has already
+    folded is_leader=true into its own (advancing) heartbeat. All three rows are fresh-and-flagged,
+    so a freshness-filter-only derivation would report THREE leaders, and a pick by row order could
+    name a dead node. cluster_members() must instead report EXACTLY ONE leader, the live (freshest)
+    one. The test waits for the live node's flag to land first, so it does not cover the window
+    before that, in which the derivation can name a dead node; the lease is authoritative there."""
     import time as _time
 
-    from messagefoundry.pipeline.cluster import DbCoordinator
-
     await _drop_nodes(store)
-    # Generous node_timeout so the injected ex-leader's slightly-old last_seen still counts as fresh
+    # Generous node_timeout so the injected ex-leaders' slightly-old last_seen still counts as fresh
     # (this is the overlap window, not the stale-discard case the previous test covers).
-    coord = DbCoordinator(
-        store._pool, "node-new", heartbeat_seconds=0.05, node_timeout_seconds=30.0
-    )
+    coord = _coordinator(store, "node-new", node_timeout_seconds=30.0)
     try:
         await coord.start()
-        await _wait_leader(coord, want=True)  # the live node wins the lock and folds the flag in
-        # Inject a crashed ex-leader whose flag is still set and whose last_seen is recent enough to be
-        # "fresh" but a little BEHIND the live node's still-advancing heartbeat. 'node-crashed' sorts
-        # before 'node-new', so a naive ORDER BY pick would wrongly name the dead node.
+        # The live node wins the lease. Its nodes.is_leader mirror, which the derivation reads, lags.
+        await _wait_leader(coord, want=True)
+        # Inject two crashed ex-leaders whose flag is still set and whose last_seen is recent enough
+        # to be "fresh" but BEHIND the live node's advancing heartbeat. One sorts before 'node-new'
+        # and one after, so at least a first-flagged or a last-flagged pick in node_id order fails.
+        stamp = _time.time()
         async with store._pool.acquire() as conn:
-            await conn.execute(
-                "INSERT INTO nodes (node_id, host, pid, started_at, last_seen, status, is_leader) "
-                "VALUES ($1,$2,$3,$4,$5,$6,TRUE)",
-                "node-crashed",
-                "h",
-                999,
-                _time.time(),
-                _time.time() - 5.0,  # recent → still within the 30s freshness window
-                "active",
-            )
-        # Give the live node a couple of beats so its last_seen is unambiguously newer than the frozen
-        # ex-leader's, then derive membership.
-        await asyncio.sleep(0.2)
+            for node_id, age in (("node-crashed", 5.0), ("node-zombie", 4.0)):
+                await conn.execute(
+                    "INSERT INTO nodes (node_id, host, pid, started_at, last_seen, status, is_leader) "
+                    "VALUES ($1,$2,$3,$4,$5,$6,TRUE)",
+                    node_id,
+                    "h",
+                    999,
+                    stamp,
+                    stamp - age,  # recent, so still within the 30s freshness window
+                    "active",
+                )
+        # Sampled once the INSERTs have committed, so a later last_seen is from a later beat.
+        injected_at = _time.time()
+
+        # The overlap needs the live node's OWN row fresh-and-flagged too, from a beat issued after
+        # the injection, so its heartbeat is shown advancing. The heartbeat folds the flag in one beat
+        # after the win, and later still when a beat that started before the win overruns its tick.
+        # A fixed sleep here raced that fold on a slow runner, and the derivation then saw only the
+        # crashed rows flagged. Wait on the row itself.
+        async def folded_since_injection() -> bool:
+            assert coord.is_leader() is True, "node-new lost the lease while the flag folded in"
+            live = await _node_row(store, "node-new")
+            return live is not None and live["is_leader"] and live["last_seen"] > injected_at
+
+        await _until(
+            folded_since_injection,
+            what="node-new folding is_leader=true into a beat issued after the injection",
+            interval=0.05,
+        )
         members = {m.node_id: m for m in await coord.cluster_members()}
-        assert set(members) == {"node-new", "node-crashed"}
+        # A demotion after the wait would change the pick; name it rather than blame the derivation.
+        assert coord.is_leader() is True, "node-new lost the lease before the membership read"
+        assert set(members) == {"node-new", "node-crashed", "node-zombie"}
+        # Every row is still fresh and still carries the raw flag, so this is the overlap and not the
+        # stale-discard case. ClusterMember.is_leader is the derived pick, so read the raw flags.
+        assert all(m.fresh for m in members.values())
+        for node_id in members:
+            raw = await _node_row(store, node_id)
+            assert raw is not None and raw["is_leader"] is True, f"{node_id} lost its raw flag"
         leaders = [n for n, m in members.items() if m.is_leader]
         assert leaders == ["node-new"], (
-            "exactly one derived leader, the live (freshest) node — not the still-fresh crashed ex-leader"
+            "exactly one derived leader, the live (freshest) node, not a still-fresh crashed ex-leader"
         )
     finally:
         await coord.stop()
@@ -3390,7 +3465,6 @@ async def test_leader_maintenance_sweep_reclaims_expired_lease(store) -> None:
     """The engine's leader sweep path end-to-end against the real store: an inflight row with an
     EXPIRED lease is returned to 'pending' by LeaderMaintenanceRunner.sweep_once() when the
     coordinator is the leader (reusing reclaim_expired_leases semantics)."""
-    from messagefoundry.pipeline.cluster import DbCoordinator
     from messagefoundry.pipeline.leader_tasks import LeaderMaintenanceRunner
 
     await _drop_nodes(store)
@@ -3401,7 +3475,7 @@ async def test_leader_maintenance_sweep_reclaims_expired_lease(store) -> None:
     item = (await store.claim_ready(now=100.0))[0]
     assert (await store.outbox_for(mid))[0]["status"] == OutboxStatus.INFLIGHT.value
 
-    coord = DbCoordinator(store._pool, "node-sweep", heartbeat_seconds=0.05)
+    coord = _coordinator(store, "node-sweep")
     try:
         await coord.start()
         await _wait_leader(coord, want=True)
@@ -3703,6 +3777,117 @@ async def test_replay_resend_not_deduped_pg(store) -> None:
     assert again is not None and again.id == item.id  # claimed normally, NOT deduped
     await store.mark_done(again.id, now=600.0)
     assert len(await _pg_ledger(store)) == 1
+
+
+class _RequeueInterleave:
+    """Runs ``action`` once, committed on its own pooled connections, just before the first
+    ``UPDATE queue SET status`` statement the store sends on the next connection it borrows: the
+    point where a replay's earlier reads have run and its re-pend has not (BACKLOG #5737).
+
+    Only that one borrow is wrapped, so ``action``'s own store calls borrow normally. ``fired``
+    holds the statement it ran before, the control that the window was reached at all."""
+
+    def __init__(self, store: Any, monkeypatch: pytest.MonkeyPatch, action: Any) -> None:
+        self.fired: list[str] = []
+        self._action = action
+        self._armed = True
+        real = store._timed_acquire
+
+        @contextlib.asynccontextmanager
+        async def acquire(*, record: bool = True) -> AsyncIterator[Any]:
+            wrap, self._armed = self._armed, False
+            async with real(record=record) as conn:
+                yield _Spied(conn, self) if wrap else conn
+
+        monkeypatch.setattr(store, "_timed_acquire", acquire)
+
+    async def before(self, sql: str) -> None:
+        if not self.fired and "UPDATE queue SET status" in sql:
+            self.fired.append(sql)
+            await self._action()
+
+
+class _Spied:
+    """A borrowed connection whose statements pass through :meth:`_RequeueInterleave.before`."""
+
+    def __init__(self, conn: Any, spy: _RequeueInterleave) -> None:
+        self._conn = conn
+        self._spy = spy
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    async def execute(self, sql: str, *args: Any, **kw: Any) -> Any:
+        await self._spy.before(sql)
+        return await self._conn.execute(sql, *args, **kw)
+
+    async def fetch(self, sql: str, *args: Any, **kw: Any) -> Any:
+        await self._spy.before(sql)
+        return await self._conn.fetch(sql, *args, **kw)
+
+    async def fetchrow(self, sql: str, *args: Any, **kw: Any) -> Any:
+        await self._spy.before(sql)
+        return await self._conn.fetchrow(sql, *args, **kw)
+
+    async def fetchval(self, sql: str, *args: Any, **kw: Any) -> Any:
+        await self._spy.before(sql)
+        return await self._conn.fetchval(sql, *args, **kw)
+
+
+async def test_replay_resend_drops_the_key_of_a_row_completed_mid_replay_pg(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5737: a re-send re-pends the message's DONE rows and drops their idempotency keys.
+    Here one row is still in flight when the replay starts (so the replay takes the re-send branch)
+    and its delivery completes, writing its key, just before the re-pend. Under READ COMMITTED the
+    re-pend sees that row DONE and re-pends it, so its key must go too, or the next claim
+    skip-completes it: the replay and its audit row would count a re-send that never goes out."""
+    mid = await store.enqueue_message(
+        channel_id="IB", raw=RAW, deliveries=[("OB1", "p1"), ("OB2", "p2")], now=100.0
+    )
+    done = await store.claim_next_fifo("OB1", now=200.0)
+    assert done is not None
+    await store.mark_done(done.id, now=210.0)
+    late = await store.claim_next_fifo("OB2", now=220.0)
+    assert late is not None  # INFLIGHT: neither DEAD nor PENDING, so the replay re-sends
+
+    async def deliver_late() -> None:
+        await store.mark_done(late.id, now=230.0)
+
+    spy = _RequeueInterleave(store, monkeypatch, deliver_late)
+    assert await store.replay(mid, now=300.0, audit=no_operator_audit) == 2
+    assert spy.fired, "the completion never ran inside the replay's window"
+    assert {o["status"] for o in await store.outbox_for(mid)} == {OutboxStatus.PENDING.value}
+    assert await _pg_ledger(store) == []  # both re-pended rows lost their keys
+    again = await store.claim_next_fifo("OB2", now=400.0)
+    assert again is not None and again.id == late.id  # re-sent, not skip-completed
+
+
+async def test_replay_dead_reverts_a_message_whose_row_died_mid_replay_pg(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5737: ``replay_dead`` reverts each message whose dead row it re-pends from ERROR to
+    ROUTED. Here a second message's row dies just before the re-pend. Under READ COMMITTED the
+    re-pend sees it DEAD and re-pends it, so its message must be reverted too, or it stays ERROR
+    with a pending row."""
+    first = await _dead(store, "IB", "OB1", now=100.0)
+    second = await store.enqueue_message(
+        channel_id="IB", raw=RAW, deliveries=[("OB2", "p")], now=100.0
+    )
+    late = (await store.claim_ready(now=110.0, destination_name="OB2"))[0]
+    seen: list[str] = []
+
+    async def kill_late() -> None:
+        await store.mark_failed(late.id, "boom", RetryPolicy(max_attempts=1), now=150.0)
+        seen.append((await store.get_message(second))["status"])
+
+    spy = _RequeueInterleave(store, monkeypatch, kill_late)
+    assert await store.replay_dead(now=200.0, audit=no_operator_audit) == 2
+    assert spy.fired, "the dead-lettering never ran inside the replay's window"
+    assert seen == [MessageStatus.ERROR.value]  # CONTROL: the late row's message did go ERROR
+    for mid in (first, second):
+        assert {o["status"] for o in await store.outbox_for(mid)} == {OutboxStatus.PENDING.value}
+        assert (await store.get_message(mid))["status"] == MessageStatus.ROUTED.value, mid
 
 
 # --- pass-through (PT) re-ingress parity (mirrors tests/test_passthrough.py, ADR 0013) ---
@@ -6439,6 +6624,54 @@ async def test_finalizer_isolation_outranks_a_role_default(store) -> None:
             assert seen and set(seen) == {"read committed"}, seen
             [row] = await s._pool.fetch("SELECT status FROM messages WHERE id=$1", mid)
             assert row["status"] == MessageStatus.PROCESSED.value
+        finally:
+            await s.close()
+    finally:
+        async with store._pool.acquire() as conn:
+            await _set_role_isolation_default(conn, prior if prior in _ISOLATION_LEVELS else None)
+
+
+async def test_audit_append_isolation_outranks_a_role_default(store) -> None:
+    """BACKLOG #5737 item 1: an audit append reads the chain head after its advisory lock, and only
+    under READ COMMITTED does that read see the previous holder's row. With the role's default in
+    this database set to REPEATABLE READ, every ``record_audit`` append here still runs READ
+    COMMITTED; the spy's reading is the evidence. The two appends run under ``gather`` and land on
+    consecutive ``seq``, but nothing forces them to overlap, so that half proves no race either
+    way. CONTROL: on the same handle a transaction that names no isolation runs REPEATABLE READ, so
+    the role default is in force.
+
+    The role's prior setting is restored in a ``finally``, as the finalizer's test does; a hard
+    kill, such as pytest-timeout's thread method ending the process, skips that restore."""
+    from messagefoundry.config.settings import load_settings
+    from messagefoundry.store.postgres import PostgresStore
+
+    async with store._pool.acquire() as conn:
+        prior = await _role_isolation_default(conn)
+        await _set_role_isolation_default(conn, "repeatable read")
+    try:
+        s = await PostgresStore.open(load_settings(environ=os.environ).store)
+        try:
+            async with s._pool.acquire() as conn, conn.transaction():
+                assert await conn.fetchval("SHOW transaction_isolation") == "repeatable read"
+
+            seen: list[str] = []
+            append = s._append_audit_row
+
+            async def spy(conn: Any, action: str, **kw: Any) -> Any:
+                seen.append(await conn.fetchval("SHOW transaction_isolation"))
+                return await append(conn, action, **kw)
+
+            s._append_audit_row = spy  # type: ignore[method-assign]
+            before = await s._pool.fetchval("SELECT COALESCE(MAX(seq), 0) FROM audit_log")
+            await asyncio.gather(
+                s.record_audit("probe.one", actor="tester", detail="synthetic"),
+                s.record_audit("probe.two", actor="tester", detail="synthetic"),
+            )
+            assert seen and set(seen) == {"read committed"}, seen
+            rows = await s._pool.fetch(
+                "SELECT seq FROM audit_log WHERE seq > $1 ORDER BY seq", before
+            )
+            assert [r["seq"] for r in rows] == [before + 1, before + 2]
         finally:
             await s.close()
     finally:

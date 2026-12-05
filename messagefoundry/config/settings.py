@@ -53,7 +53,7 @@ from dataclasses import dataclass
 from datetime import date
 from enum import Enum
 from pathlib import Path
-from typing import Any, Final, Literal, Self
+from typing import Any, Final, Literal, Self, cast
 from urllib.parse import SplitResult, urlsplit
 
 from pydantic import (
@@ -144,7 +144,7 @@ from messagefoundry.remotedebug import (
 from messagefoundry.service_status import is_safe_service_name
 from messagefoundry.serviceenv import ServiceEnvPosture, service_env_loosenings
 from messagefoundry.startupcode import StartupPosture, startup_loosenings
-from messagefoundry.urlscreen import HTTP_DEFAULT_PORTS
+from messagefoundry.urlscreen import HTTP_DEFAULT_PORTS, UNCACHED_URLSPLIT, setting_must_be
 
 __all__ = [
     "StoreBackend",
@@ -372,9 +372,10 @@ def refuse_a_non_canonical_issuer(issuer: str, setting: str) -> None:
 def _refuse_a_missing_crl_file(value: str | None, setting: str) -> str | None:
     """Refuse a CRL path that names no file, at load, naming ``setting`` (BACKLOG #1997).
 
-    ``harden_crl_check`` would catch it when the hop's context is built, but its refusals hard-code
-    the prefix ``[tls] crl file`` for every call site, so a bad path on any other CRL knob would be
-    reported against the wrong config section. A path, not a secret.
+    ``harden_crl_check`` would catch it only when the hop's context is built; this refuses it at
+    load, led by the setting the operator wrote, so a bad path on any CRL knob is reported against
+    its own config section. The refusal does not quote the value: one that is not a file has not
+    been shown to be a path, and could be a pasted secret (BACKLOG #5111).
 
     A blank value is refused too, as ``refuse_a_blank_anchor_pin`` refuses a blank pin. ``None`` is
     the only spelling of "no CRL": some consumers test ``is not None`` and would hand ``""`` to
@@ -382,7 +383,8 @@ def _refuse_a_missing_crl_file(value: str | None, setting: str) -> str | None:
     if value is not None and not value.strip():
         raise ValueError(f"{setting} is set but empty. Remove it for no CRL, or name a CRL file")
     if value is not None and not Path(value).is_file():
-        raise ValueError(f"{setting} path does not exist or is not a file: {value!r}")
+        # The value is not quoted: it has not been shown to be a path (BACKLOG #5111).
+        raise ValueError(setting_must_be(setting, "the path of an existing file"))
     return value
 
 
@@ -1300,10 +1302,12 @@ class StoreSettings(_Section):
     @classmethod
     def _ssl_root_cert_exists(cls, value: str | None) -> str | None:
         """Fail loud at load if the pinned cert path is missing, rather than surfacing a confusing
-        error only at connect (#45). A path, not a secret — cheap to stat here. Empty/unset = no-op."""
+        error only at connect (#45). Cheap to stat here. Empty/unset = no-op. The refusal does not
+        quote the value: one that is not a file has not been shown to be a path (BACKLOG #5111)."""
         if value and not Path(value).is_file():
+            # The value is not quoted: it has not been shown to be a path (BACKLOG #5111).
             raise ValueError(
-                f"[store].ssl_root_cert path does not exist or is not a file: {value!r}"
+                setting_must_be("[store].ssl_root_cert", "the path of an existing file")
             )
         return value
 
@@ -1855,8 +1859,14 @@ class ApiSettings(_Section):
     # Passphrase for an encrypted private key. Secret — supply via MEFOR_API_TLS_KEY_PASSWORD, never
     # the file.
     tls_key_password: str | None = None
-    # Minimum negotiated TLS version floor (NIST SP 800-52r2: 1.2+). "1.2" or "1.3".
-    tls_min_version: str = "1.2"
+    # Minimum negotiated TLS version floor: "1.3" (the default) or "1.2". BACKLOG #8725: at least
+    # the apiclient, tray, harness and VS Code extension reach the API through OpenSSL or Node,
+    # each of which speaks 1.3; a client on the Windows TLS stack may not, Internet Explorer 11
+    # included. "1.2" stays for a client that cannot, or a site bound to NIST SP
+    # 800-52r2, which asks a server to support 1.2. One such client is a re-encrypting proxy on the
+    # Windows TLS stack (SChannel) of Windows Server 2019 or Windows 10. security_loosenings() names
+    # "1.2". The floor governs only the hop this listener terminates.
+    tls_min_version: str = "1.3"
     # Optional OpenSSL cipher string (default = the approved AEAD suites, BACKLOG #300).
     tls_ciphers: str | None = None
     # Optional CA bundle to verify CLIENT certs (in-process mTLS; opt-in, requires tls_cert_file).
@@ -2058,7 +2068,21 @@ class ApiSettings(_Section):
         the same-origin comparison is an exact match against the browser's ``Origin`` header."""
         if not v:
             return None
-        parts = urlsplit(v)
+        # urlsplit's own message can quote the netloc, userinfo included (BACKLOG #5109), so the
+        # refusal is raised after the handler ends: `from None` would still leave that error on
+        # __context__ (#1796), as _split_origin and urlscreen._split_or_refuse also note. Split
+        # uncached, so a value that may hold a password is not a key in urllib's cache (#5287).
+        parts: SplitResult | None
+        try:
+            parts = UNCACHED_URLSPLIT(v)
+        except ValueError:
+            parts = None
+        if parts is None:
+            raise ValueError(
+                "[security].web_console_public_address is not a URL that parses; it must be a "
+                "bare origin like 'https://ops.example.com'. A password written into it, an "
+                "unbalanced '[' or a full-width character can cause this"
+            )
         if (
             parts.scheme not in ("http", "https")
             or not parts.netloc
@@ -2253,8 +2277,10 @@ class ApiSettings(_Section):
             except ValueError:
                 pass  # a DNS name — HSTS is notable, nothing to refuse
             else:
+                # The value is not quoted: the normalized origin keeps any userinfo, password
+                # included (BACKLOG #5109; keeping it is #4840's).
                 raise ValueError(
-                    f"[security].web_console_public_address {self.public_origin!r} is an IP literal "
+                    "[security].web_console_public_address names a host that is an IP literal "
                     "while a TLS posture is declared. RFC 6797 §8.1.1 forbids a browser from noting "
                     "an IP-literal host as "
                     "an HSTS host, so the Strict-Transport-Security header would be silently "
@@ -3512,7 +3538,7 @@ class RetentionSettings(_Section):
     def _valid_clock_time(cls, value: str) -> str:
         value = value.strip()
         if value and cls._parse_clock(value) is None:
-            raise ValueError(f"vacuum_at must be empty or 'HH:MM' (24h), got {value!r}")
+            raise ValueError(setting_must_be("[retention].vacuum_at", "empty or 'HH:MM' (24h)"))
         return value
 
     @staticmethod
@@ -3620,6 +3646,8 @@ _OIDC_ISSUER_MAX = 256
 def _normalise_claim_value_list(v: object) -> object:
     """An OIDC list setting, stripped with blanks dropped (BACKLOG #2325). Every OIDC list reads its
     env string through it; only the lists compared with a token claim read a TOML list through it.
+    ``oidc_allowed_username_domains`` splits its env string itself, keeping the blanks, and runs
+    its coerced list through this, so it can refuse a blanks-only value (BACKLOG #5131).
 
     An env string is comma-split first. A list or tuple keeps its order. A non-string item is left
     as it is, for the field's own type check to refuse, and anything else passes through."""
@@ -4066,7 +4094,8 @@ class AuthSettings(_Section):
     # refused. This no longer decides which on-prem account a login reaches: since ADR 0184 the bound
     # (issuer, sub) pair selects it, and the claim is only a hint in the not-bound refusal. It was that
     # control before, because `preferred_username` is neither unique nor stable (OIDC Core §5.7) and is
-    # self-editable on many IdPs. Empty = fall back to [auth].ad_domain; if neither is set while
+    # self-editable on many IdPs. Unset or [] = fall back to [auth].ad_domain (a blanks-only value is
+    # refused while the list is read, BACKLOG #5131); if neither is set while
     # strip_domain is on, oidc_enabled is refused at load rather than stripping unchecked. List the alternate UPN suffixes
     # of a multi-domain forest here. An ASCII suffix matches without regard to case; one holding a
     # non-ASCII character matches only as written (upn_suffix_key in domainshape.py).
@@ -4378,7 +4407,6 @@ class AuthSettings(_Section):
         "oidc_allowed_endpoints",
         "oidc_scopes",
         "oidc_signing_algorithms",
-        "oidc_allowed_username_domains",
         mode="before",
     )
     @classmethod
@@ -4388,6 +4416,39 @@ class AuthSettings(_Section):
         # The string form only: these lists keep a TOML list as written (BACKLOG #2325 scoped the
         # list-form cleanup to the claim-value lists below).
         return _normalise_claim_value_list(v) if isinstance(v, str) else v
+
+    @field_validator("oidc_allowed_username_domains", mode="before")
+    @classmethod
+    def _split_username_domains(cls, v: object) -> object:
+        # The env string is comma-split with its blanks kept, so the check below can tell a blank
+        # value from an empty one.
+        return v.split(",") if isinstance(v, str) else v
+
+    @field_validator("oidc_allowed_username_domains")
+    @classmethod
+    def _username_domains_name_a_suffix(cls, v: list[str], info: ValidationInfo) -> list[str]:
+        # Compared with a token claim, so every form is stripped with blanks dropped, as the
+        # claim-value lists are (BACKLOG #2325). Run after the type check, so any iterable pydantic
+        # accepts arrives here as a list. BACKLOG #5131: a value that names something but holds
+        # only blanks used to disable the [auth].ad_domain fallback as a TOML list, and to fall
+        # back to it as the env string, so a blank variable over a real TOML list moved the check
+        # to a suffix the value never named. It now refuses in every form while the list is read:
+        # OIDC on and the suffix stripped (the claim check reads it only then). Otherwise it loads
+        # as empty, as the sibling lists do. Only an unset setting or an explicit empty list falls
+        # back. The value is not quoted. Both switches are declared above this field, so info.data
+        # holds them; tests/test_auth_oidc.py pins that order, since a reorder would fail open.
+        out = cast(list[str], _normalise_claim_value_list(v))
+        read = info.data.get("oidc_enabled", False) and info.data.get(
+            "oidc_username_strip_domain", True
+        )
+        if v and not out and read:
+            raise ValueError(
+                "[auth].oidc_allowed_username_domains holds only blank entries, so it names no UPN "
+                "suffix. Where MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS is set, it replaces the "
+                "TOML list. List at least one suffix; to fall back to [auth].ad_domain, leave the "
+                "setting unset or empty in the file and unset in the environment"
+            )
+        return out
 
     @field_validator(
         "oidc_mfa_amr_values",
@@ -4930,9 +4991,12 @@ class AuthSettings(_Section):
             if parts.username is not None or parts.password is not None:
                 raise ValueError(f"[auth].{name} must not carry a user name or password")
             if parts.hostname not in allowed:
+                # Neither the host nor the allow-list is quoted (BACKLOG #5109): the host is read
+                # from the value, so the reason above for not quoting the URL holds for it, and an
+                # allow-list entry is not checked to be a host, so a pasted URL there can hold one.
                 raise ValueError(
-                    f"[auth].{name} host {parts.hostname!r} is not in oidc_allowed_endpoints "
-                    f"{sorted(allowed)}"
+                    f"[auth].{name} host is not in oidc_allowed_endpoints (the URL's host is "
+                    "read in lower case and compared with each entry exactly)"
                 )
 
         # A gate that can never fire is worse than none: require at least one MFA family populated.
@@ -5032,9 +5096,9 @@ class AuthSettings(_Section):
         # name the engine resolves, and a UPN suffix may be non-ASCII or hold an underscore,
         # both of which the shared rule refuses. upn_suffix_key is the form the claim is compared
         # in, so a change to one side of this compare cannot stop or start a match on its own.
-        # A TOML list of only blanks still takes this arm: it gives () and keeps ad_domain out, so
-        # with OIDC enabled and stripping on the load refusal above fires even when ad_domain is
-        # set. The env string form lost its blanks at the split, so it falls back instead.
+        # A list of only blanks is refused at its field while the list is read, and loads as empty
+        # otherwise (BACKLOG #5131), so a non-empty list here names a suffix. The blank filter
+        # stays for a model built past that.
         if self.oidc_allowed_username_domains:
             return tuple(
                 upn_suffix_key(d.strip()) for d in self.oidc_allowed_username_domains if d.strip()
@@ -6798,11 +6862,18 @@ def _vip_address_problems(address: str | None, mask: str | None) -> list[str]:
         ip = ipaddress.IPv4Address(address)
     except ValueError:
         return [f"address must be an IPv4 address (IPv6 is deferred), got {address!r}"]
-    if ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
-        return [
-            f"address {address!r} cannot float between nodes: it is unspecified, loopback, "
-            "link-local, multicast or reserved"
-        ]
+    # `is_unspecified` is 0.0.0.0 alone, so the whole 0.0.0.0/8 block is tested by its first octet.
+    # RFC 1122 forbids an address there as a destination, even where an OS can be set to bind one,
+    # so a VIP there is not one clients should be sent to (BACKLOG #5132).
+    for refused, reason in (
+        (ip.packed[0] == 0, "in 0.0.0.0/8"),
+        (ip.is_loopback, "loopback"),
+        (ip.is_link_local, "link-local"),
+        (ip.is_multicast, "multicast"),
+        (ip.is_reserved, "reserved"),
+    ):
+        if refused:
+            return [f"address {address!r} cannot float between nodes: it is {reason}"]
     if mask is not None:
         net = ipaddress.IPv4Network(f"{address}/{mask}", strict=False)
         # A /31 or /32 has no network or broadcast address; every address in it is a host.
@@ -7811,14 +7882,66 @@ _URL_SCHEME = re.compile(r"[a-z][a-z0-9+.-]+://")
 
 def _looks_like_url(value: str) -> bool:
     """Whether ``value``, stripped and lower-cased, starts with ``<scheme>://``, where the scheme is
-    a letter and then at least one more letter, digit, ``+``, ``.`` or ``-``. These settings take a
-    LOCAL or UNC path. A fixed list of seven cloud schemes let ``sftp://`` or ``s3a://`` load as a
-    bogus local path (vault BACKLOG #2600). A value with any other shape once stripped is not
-    detected, and can load as a path.
+    an ASCII letter and then at least one more ASCII letter, digit, ``+``, ``.`` or ``-``. These
+    settings take a LOCAL or UNC path. A fixed list of seven cloud schemes let ``sftp://`` or
+    ``s3a://`` load as a bogus local path (vault BACKLOG #2600). This detects that one shape only;
+    the settings refuse through :func:`_is_local_or_unc_path`, which calls it and also refuses at
+    least some URL shapes it misses (BACKLOG #5110). A one-letter scheme (``s://bucket/key``) passes
+    both and loads as a path, since it reads as a drive letter.
 
     It hands back no text, because a refusal quotes no part of the value: see
     :func:`settings_error_detail`."""
     return _URL_SCHEME.match(value.strip().lower()) is not None
+
+
+#: The Win32 prefixes a local path may carry before its drive letter, extended-length ``\\?\`` and
+#: the device namespace ``\\.\``, each compared with its first four characters' slashes made
+#: backslashes, so every slash spelling matches.
+_WIN32_PATH_PREFIXES = ("\\\\?\\", "\\\\.\\")
+
+#: Characters Win32 refuses in a path: ``< > " | ? *`` and the C0 controls, NUL included. A query
+#: (``?sig=``) is the one these settings met; a NUL would load and then fail the runner's mkdir
+#: with a ValueError its handler does not catch.
+_WIN32_INVALID_PATH_CHARS = frozenset('<>"|?*') | frozenset(map(chr, range(0x20)))
+
+#: A drive letter, two or more slashes, then a segment holding ``@``: a one-letter scheme with
+#: userinfo.
+_ONE_LETTER_SCHEME_USERINFO = re.compile(r"[a-z]:[\\/]{2,}[^\\/]*@", re.IGNORECASE)
+
+#: The refused shape, as each path refusal states it; one text, so a refusal reads the same
+#: whatever the value.
+_PATH_SHAPE_RULE = (
+    "a ':' only right after a leading drive letter, none of < > \" | ? * or a control character, "
+    "and no '@' right after a drive letter's '//'"
+)
+
+
+def _is_local_or_unc_path(value: str) -> bool:
+    """Whether ``value``, stripped, has a local or UNC path's shape (vault BACKLOG #5110): not a
+    ``<scheme>://`` URL (:func:`_looks_like_url`); a ``:`` only as a drive letter's, right after
+    one ASCII letter at the start, after any Win32 prefix in :data:`_WIN32_PATH_PREFIXES`; none of
+    :data:`_WIN32_INVALID_PATH_CHARS`; and no ``@`` in the segment after a drive letter's ``//``.
+    The scheme test is redundant with the colon rule; it is kept as the detector the docs name.
+
+    The positive half catches at least what the scheme test misses: a one-letter scheme with
+    userinfo (``x://u:pw@h``, ``x://token@h``), a scheme holding a ``:`` (``KEY:pw://h``), a
+    scheme-only value (``s3:bucket?sig=...``), a scheme starting with a digit (``1s://...``) and a
+    query after a drive (``C:/x?sig=...``). It also refuses a POSIX path holding a ``:`` or one of
+    those characters, which these settings, read on Windows, do not need. An empty value passes;
+    whether a blank or padded one is refused is each field's own rule."""
+    if _looks_like_url(value):
+        return False
+    path = value.strip()
+    if path[:4].replace("/", "\\") in _WIN32_PATH_PREFIXES:
+        path = path[4:]
+    if any(char in _WIN32_INVALID_PATH_CHARS for char in path):
+        return False
+    if _ONE_LETTER_SCHEME_USERINFO.match(path):
+        return False
+    colon = path.find(":")
+    if colon == -1:
+        return True
+    return colon == 1 and path[0].isascii() and path[0].isalpha() and ":" not in path[2:]
 
 
 class BackupSettings(_Section):
@@ -7838,7 +7961,8 @@ class BackupSettings(_Section):
     # Opt-in master switch; a deployment with no [backup] is unaffected (no-op default).
     enabled: bool = False
     # Operator-set LOCAL or UNC destination path, e.g. "D:/mefor-backups" or r"\\nas\mefor\backups".
-    # REQUIRED (non-empty) when enabled. A <scheme>:// URL (s3://, https://, sftp://, ...) is REJECTED.
+    # REQUIRED (non-empty) when enabled. _is_local_or_unc_path decides which values are refused; a
+    # one-letter scheme such as s://x passes it and loads as a path.
     destination: str = ""
     # Daily local "HH:MM" at which the scheduled backup runs (reusing the RetentionSettings clock parser).
     # "" = on-demand only (the `messagefoundry backup` CLI), no scheduled pass.
@@ -7881,7 +8005,7 @@ class BackupSettings(_Section):
         # accept exactly the same "HH:MM" grammar (empty = on-demand only).
         value = value.strip()
         if value and RetentionSettings._parse_clock(value) is None:
-            raise ValueError(f"[backup].schedule_at must be empty or 'HH:MM' (24h), got {value!r}")
+            raise ValueError(setting_must_be("[backup].schedule_at", "empty or 'HH:MM' (24h)"))
         return value
 
     @field_validator("retention_keep")
@@ -7896,7 +8020,7 @@ class BackupSettings(_Section):
     def _known_snapshot_method(cls, value: str) -> str:
         if value not in _SNAPSHOT_METHODS:
             raise ValueError(
-                f"[backup].snapshot_method must be one of {sorted(_SNAPSHOT_METHODS)}, got {value!r}"
+                setting_must_be("[backup].snapshot_method", f"one of {sorted(_SNAPSHOT_METHODS)}")
             )
         return value
 
@@ -7904,13 +8028,24 @@ class BackupSettings(_Section):
     @classmethod
     def _no_cloud_destination(cls, value: str) -> str:
         # No cloud target / no new egress surface (ADR 0049, owner-locked). Reject a URL destination
-        # at config load rather than silently treating it as a (bogus) local path at 02:00.
-        if _looks_like_url(value):
+        # at config load rather than silently treating it as a (bogus) local path at 02:00. The
+        # check is positive, so a URL shape the scheme test misses is refused too (BACKLOG #5110).
+        if not _is_local_or_unc_path(value):
             raise ValueError(
-                "[backup].destination must be a LOCAL or UNC path, not a URL; "
-                "MessageFoundry DR backups have no cloud target (ADR 0049 — no new egress)"
+                "[backup].destination must be a LOCAL or UNC path, not a URL, with "
+                f"{_PATH_SHAPE_RULE}; MessageFoundry DR backups have no cloud target (ADR 0049 — "
+                "no new egress)"
             )
         return value
+
+    @property
+    def destination_for_log(self) -> str:
+        """``destination`` as a log line may show it: the path, or a placeholder where it is not a
+        local or UNC path, which a load refuses but a model built past validation could hold
+        (BACKLOG #5110). A URL there could carry a credential."""
+        if _is_local_or_unc_path(self.destination):
+            return self.destination
+        return "<not shown: not a local or UNC path>"
 
     @model_validator(mode="after")
     def _require_destination_when_enabled(self) -> BackupSettings:
@@ -8061,10 +8196,12 @@ class DrSettings(_Section):
     @field_validator("seed_archive", "seed_dir")
     @classmethod
     def _no_cloud_seed(cls, value: str, info: ValidationInfo) -> str:
-        if _looks_like_url(value):
+        # Positive, so a URL shape the scheme test misses is refused too (BACKLOG #5110).
+        if not _is_local_or_unc_path(value):
             raise ValueError(
-                f"[dr].{info.field_name} must be a LOCAL or UNC path, not a URL; "
-                "the DR cold seed has no cloud source (ADR 0048 — no new egress)"
+                f"[dr].{info.field_name} must be a LOCAL or UNC path, not a URL, with "
+                f"{_PATH_SHAPE_RULE}; the DR cold seed has no cloud source (ADR 0048 — no new "
+                "egress)"
             )
         return value
 
@@ -8077,8 +8214,8 @@ class DrSettings(_Section):
         # for THIS platform, the one that will resolve it: a rooted path with no drive is relative
         # on Windows.
         if value and not os.path.isabs(value):
-            # The value is not quoted: a URL that _looks_like_url missed could carry a
-            # credential (vault BACKLOG #2600).
+            # The value is not quoted: it could still carry a credential, since a value that
+            # passes _is_local_or_unc_path is only path-shaped (vault BACKLOG #2600, #5110).
             raise ValueError("[dr].seed_dir must be an absolute path, or omitted")
         return value
 
@@ -8087,10 +8224,12 @@ class DrSettings(_Section):
     def _no_cloud_restore_token(cls, value: str) -> str:
         # The restore-token is a DBA-placed local artifact on the DR box (BACKLOG #223, ADR 0102); like
         # seed_archive it is LOCAL/UNC only — a URL would imply new egress, which DR forbids.
-        if _looks_like_url(value):
+        # Positive, so a URL shape the scheme test misses is refused too (BACKLOG #5110).
+        if not _is_local_or_unc_path(value):
             raise ValueError(
-                "[dr].restore_token must be a LOCAL or UNC path, not a URL; "
-                "the DR restore-token is a local artifact on the DR box (ADR 0102 — no new egress)"
+                "[dr].restore_token must be a LOCAL or UNC path, not a URL, with "
+                f"{_PATH_SHAPE_RULE}; the DR restore-token is a local artifact on the DR box (ADR "
+                "0102 — no new egress)"
             )
         return value
 
@@ -8266,8 +8405,8 @@ class SecuritySettings(_Section):
     # ── Vault token privileges (ASVS 13.2.2, ADR 0216) ───────────────
     # The audited opt-out from the refusal the gravest Vault grants earn under enforcement = enforce:
     # the startup preflight (messagefoundry/vault_preflight.py) found a Vault token the engine uses
-    # holding the root policy, a grant on an administrative path, or a Transit key's config, rotate,
-    # export or backup, and the operator accepts that in writing. It lifts that one refusal and
+    # holding a grant in the refusing class (privilege_check.VAULT_REFUSING_CLASS), and the
+    # operator accepts that in writing. It lifts that one refusal and
     # nothing else: every other Vault over-grant only warns, and so does a probe stopped by a network
     # failure, a timeout or a 403; a probe that failed otherwise refuses under enforce whatever this
     # says (privilege_probes.excused_failure). Default FALSE.
@@ -11234,6 +11373,7 @@ def security_loosenings(
     wording where the entries together cover every peer of a family (#1131),
     ``[api].plaintext_upstream_hop_acknowledged`` (#1179), ``[api].expose_docs`` (vault BACKLOG
     #2385, which also put the ``[api]`` bools under a floor of their own in the same test file),
+    ``[api].tls_min_version`` below its shipped ``"1.3"`` where the engine serves TLS (#8725),
     ``[backup].allow_unencrypted`` (vault BACKLOG #2302),
     ``[store].vault_revocation_attested`` and ``[secrets].vault_revocation_attested`` (vault BACKLOG
     #2983), ``[alerts].email_tls_revocation_attested`` and
@@ -11781,6 +11921,23 @@ def security_loosenings(
                 "message data)",
             )
         )
+    # BACKLOG #8725: the API's TLS floor below its shipped 1.3. Conditional on the engine serving TLS
+    # on that bind at all: behind a declared terminator with no operator certificate the hop is
+    # plaintext, the floor governs nothing, and the acknowledgement below names that hop instead.
+    if (
+        api.tls_min_version != ApiSettings.model_fields["tls_min_version"].default
+        and not api.serves_plaintext_upstream_hop
+    ):
+        out.append(
+            (
+                "tls_min_version",
+                f"the API listener accepts TLS {api.tls_min_version} handshakes as well as TLS "
+                "1.3. A TLS 1.2 handshake sends the server certificate unencrypted, and the client "
+                "certificate too where [api].tls_client_ca_file asks for one, and on 1.2 it "
+                "is the engine's suite list, not the protocol, that rules out a key exchange "
+                "without forward secrecy. Keep it only for a client that cannot speak TLS 1.3",
+            )
+        )
     # BACKLOG #1179, owner ruling 2026-09-27 (#2006 question (a)): a silent weakening keeps ASVS
     # 12.3.3 at partial, so the acknowledgement is named here as well as warned at serve. Conditional
     # on the hop actually being plaintext, by the predicate serve uses: with an operator tls_cert_file
@@ -11929,8 +12086,9 @@ def security_loosenings(
         out.append(
             (
                 "allow_over_granted_vault_token",
-                "a Vault token holding the root policy or a grant on an administrative path is "
-                "permitted to start an enforcing instance (ADR 0216) — the refusal the startup "
+                "a Vault token holding a grant in the refusing class (the root policy, or a grant "
+                "on an administrative path or on a Transit key's control, export, backup or "
+                "restore path, or one that creates, rewrites or deletes a Transit key) is permitted to start an enforcing instance (ADR 0216) — the refusal the startup "
                 "Vault privilege preflight would otherwise raise is acknowledged away",
             )
         )
@@ -12240,13 +12398,12 @@ def settings_error_detail(exc: Exception) -> str:
 
     THE MESSAGE IS NOT HIDDEN, AND THIS FUNCTION RETURNS IT. A validator that quotes the value it
     refused still shows it, here and in ``str(exc)``: at least the ``[api].trusted_proxies`` entry
-    refusals do, several path and enum refusals, and the ``[auth]`` ``oidc_allowed_endpoints``
-    refusal, which quotes the host and the allow-list. A URL can carry a credential, so a validator
+    refusals do, and several path and enum refusals. A URL can carry a credential, so a validator
     message must name the setting and never quote a secret value. Callers print the returned text
     to at least stderr, a service log and ``security show``'s JSON. At least the ``[backup]`` and
     ``[dr]`` URL refusals quote no part of the URL for that reason, the text in front of ``://``
     included, because that text is the value's own and not a known word (vault BACKLOG #2850,
-    :func:`_looks_like_url`).
+    :func:`_is_local_or_unc_path`).
 
     NOT COVERED: A MESSAGE NO VALIDATOR WROTE. At least the ``AuthSettings`` OIDC endpoint loop lets
     the ``ValueError`` from ``urlsplit`` pass, and that message quotes the URL's netloc, its

@@ -7,11 +7,71 @@ All notable changes to MessageFoundry are documented here. The format follows
 ## [Unreleased]
 
 ### Security
+- **`audit-verify` reports an altered genesis record as a broken chain under the host key
+  provider.** Under `key_provider = "host"`, when the store id pin refuses the audit chain's first
+  row itself (at least: not a genesis record, refused by the walk, missing while the log holds rows,
+  failing its MAC under a key the host blob holds, or naming this store's id under a key the blob
+  does not hold), `audit-verify` now prints a `FAIL` line and exits 1, where it exited 2. A pin
+  refusal over which store id a record names, where no MAC under a held key fails, stays exit 2. The
+  [`audit-verify` exit table in SECURITY.md](docs/SECURITY.md) says which is which.
+  (`BACKLOG #3411`)
+- **An SFTP connection refuses a weak server host key.** The connector proposes only the approved
+  host-key algorithms, and refuses an RSA host key under 2048 bits, or a key type it does not
+  list. On the paramiko it was measured against (5.1.0) the refusal comes before login; where it
+  can come only after login, its text says whether a password was sent and needs rotating; a
+  key-only login sends none. The
+  [SFTP notes in CONNECTIONS.md](docs/CONNECTIONS.md#remote-file--sftp--ftp) give the order of
+  checks, the effect on a lane and the remedy. (`BACKLOG #4648`)
 - **A strict X12 error keeps no segment id for a segment pyx12 found no map node for.** A sender
   value standing where a segment id goes, equal to an id some bundled map defines (for example
   `LIN` or `PAT` in a 270), was kept in `X12SegmentError.segment_id` and `message`, as the 0.5.3
   notes said. It is now `None`, shown as `?`, and `line` still locates it. Sender text the walk
   accepts as a segment at that point is still kept. (`BACKLOG #5370`)
+- **`[cluster.vip].address` refuses every address in `0.0.0.0/8`.** Only `0.0.0.0` was refused,
+  so an address such as `0.1.2.3`, which is not valid as a destination, loaded as the floating
+  address. A config that 0.5.3 loads with such an address now fails to load. (`BACKLOG #5132`)
+- **`[auth].oidc_allowed_username_domains` holding only blanks refuses at load, in both forms,
+  while `oidc_enabled` and `oidc_username_strip_domain` are on.** A blank
+  `MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS` over a real TOML list loaded as empty and moved the
+  UPN suffix check to `[auth].ad_domain`. To fall back to `ad_domain`, leave the setting unset or
+  empty in the file and unset in the environment. (`BACKLOG #5131`)
+- **Three settings refusals no longer quote the value they refuse.** A
+  `[security].web_console_public_address` that does not parse as a URL, or names an IP-literal host
+  while a TLS posture is declared, is refused without the address, which can keep a password. An
+  `[auth]` OIDC endpoint whose host is not in `oidc_allowed_endpoints` is refused without the host
+  or the allow-list. (`BACKLOG #5109`)
+- **`serve` refuses an alert email relay that `[alerts].smtp_allowed_hosts` omits when the alert
+  email transport dials it, not only the security notifier.** With
+  `[auth].notify_security_events` off and the alert email transport configured (`email_smtp_host`,
+  `email_from` and `email_to`), a relay off a non-empty list passed the start's relay check, which
+  then covered only the security notifier (`BACKLOG #5088`). With no waiver, that is with
+  `[alerts].security_notifications_required` left `true`, and under
+  `[security].enforcement = enforce`, the security-notification channel check then refused the
+  start with exit 2 anyway. Under `enforcement = warn`, or with the waiver
+  (`security_notifications_required = false`), the start went on and failed with a traceback when
+  the alert notifier refused to build. The exception was an SMTP CA refusal: it dropped the email
+  transport before that build, and the start was refused naming the CA. It now exits 2 before the
+  API listens, naming the settings and the primary remedy, and pointing to the `smtp_allowed_hosts` row of
+  the `[alerts]` table in `docs/CONFIGURATION.md` for the full steps. (`BACKLOG #6600`)
+- **A channel-scoped caller's malformed flag request is refused 403, and audited, before it is
+  validated.** `POST /connections/{name}/flag` answered such a caller's direction that names
+  neither side or is missing, and a name that fails the connection-name rule, with a 422 and no
+  `auth.channel_denied` row. It now answers each with the 403 and an `auth.channel_denied` row, as
+  for a target outside the caller's scope; for a bad name the row names no channel and carries
+  `"malformed_name": true`. **This turns those 422s into 403s for such a caller.** A body sent as
+  JSON that does not parse is still a 422 with no row, as is any other fault in a request whose
+  name and direction pass. A body sent as any other type is refused too, with a row that carries
+  no `flag_direction_not_inbound` marker, since its direction was not read. An all-channels caller
+  still gets the 422.
+  (`BACKLOG #6638`)
+- **A channel-scoped reader sees no alert rule id or connection labels.** `GET /security/posture`
+  labels a credential-reminder-silencing alert rule by its position alone for such a reader, as
+  `GET /alerts/rules` shows it no id. `GET /connections/{name}/metadata` returns that reader no
+  `metadata` labels, with the new `metadata_withheld` true. Both are operator free text, which may
+  name a connection outside the reader's scope. That route also gives such a reader an inbound's
+  `settings.reply_from`, which names an outbound, as null, with the new `reply_from_withheld`
+  true. `AlertRuleInfo` gained `id_withheld`, so a null id
+  no longer means both "unlabelled" and "withheld". (`BACKLOG #6638`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 

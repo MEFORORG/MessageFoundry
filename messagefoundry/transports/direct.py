@@ -529,11 +529,14 @@ def _address_binding_problem(
     naming its mailbox and its domain gave it no other subscriber's mailbox. The refusal names the address's position among the checked addresses, never an
     address or a SAN value. One ``recipients`` entry can hold several comma-joined addresses, so
     that position counts addresses, not entries."""
-    names = _extension(cert, x509.SubjectAlternativeName, setting) or (
-        x509.SubjectAlternativeName([])
-    )
-    mailboxes = {_split_address(v) for v in names.get_values_for_type(x509.RFC822Name)}
-    dns_names = {v.lower() for v in names.get_values_for_type(x509.DNSName)}
+    # A cert with no subjectAltName names nothing. Never stand in an empty SubjectAlternativeName:
+    # cryptography 51 refuses to construct one, which replaced this refusal with its own text.
+    names = _extension(cert, x509.SubjectAlternativeName, setting)
+    mailboxes: set[tuple[str, str]] = set()
+    dns_names: set[str] = set()
+    if names is not None:
+        mailboxes = {_split_address(v) for v in names.get_values_for_type(x509.RFC822Name)}
+        dns_names = {v.lower() for v in names.get_values_for_type(x509.DNSName)}
     domains = set() if mailboxes else dns_names
     for position, address in enumerate(recipients, start=1):
         local, domain = _split_address(address)
@@ -1039,6 +1042,29 @@ class DirectDestination(DestinationConnector):
         await asyncio.to_thread(self._send, payload)
         return None
 
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The refusals :meth:`send` makes before it dials (vault BACKLOG #2829): a certificate
+        outside its validity window, a lane-stopping configuration fault, and a body its
+        ``encoding`` cannot carry. The S/MIME build is not run: no key signs or encrypts for a
+        message that is not sent, and a build that fails is the last-resort arm :meth:`_send`
+        says construction already proved."""
+        self._refuse_outside_validity()
+        encode_wire_body(payload, self.encoding, transport=f"Direct {self.host}:{self.port}")
+
+    def _refuse_outside_validity(self) -> None:
+        """Refuse, as a permanent configuration fault, a send while a certificate is outside its
+        validity window (BACKLOG #5631); :meth:`_send` says why it is that fault."""
+        window = _validity_refusal(
+            self._recipient_cert, self._recipient_anchors, self._signing_cert
+        )
+        if window is not None:
+            raise NegativeAckError(
+                f"Direct {self.host}:{self.port} refused: {window.text}",
+                code=window.code,
+                permanent=True,
+                config_fault=True,
+            )
+
     def _build_smime(self, payload: str) -> EmailMessage:
         """Build the outbound S/MIME message: SIGN the body with the sender key+cert, then ENCRYPT the
         signed blob to the recipient cert. Returns a fully-formed ``EmailMessage`` ready to submit."""
@@ -1141,16 +1167,7 @@ class DirectDestination(DestinationConnector):
         # the delivery worker stops the lane, keeps the queue, and logs one ERROR line and alert
         # carrying that code, so this arm adds no log line of its own. Under dead_letter the row's
         # last_error holds the text below.
-        window = _validity_refusal(
-            self._recipient_cert, self._recipient_anchors, self._signing_cert
-        )
-        if window is not None:
-            raise NegativeAckError(
-                f"Direct {self.host}:{self.port} refused: {window.text}",
-                code=window.code,
-                permanent=True,
-                config_fault=True,
-            )
+        self._refuse_outside_validity()
         msg: EmailMessage | None = None
         failure = ""
         try:

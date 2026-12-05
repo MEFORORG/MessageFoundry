@@ -1266,10 +1266,51 @@ def test_a_ctrl_c_under_asyncio_runs_own_handler_still_ends_in_an_exit_code() ->
     assert proc.terminated.is_set()
 
 
+async def _run_until_a_timeout_once_the_child_waits(
+    sup: Supervisor, specs: list[ShardSpec], proc: _Proc, *, install_signal_handlers: bool
+) -> int:
+    """``_run_supervisor`` under the caller's own timeout, which expires once the supervisor is
+    waiting on ``proc``, so the timeout always lands while a child is up and the drain has one to
+    stop. ``asyncio.wait_for`` is this same ``asyncio.timeout`` scope, so the cancellation is the
+    one a ``wait_for`` deadline makes. A fixed 0.5 s deadline instead raced the supervisor's
+    start: on a loaded runner it could expire before the first spawn, so no child was ever started
+    or stopped.
+
+    The scope's initial 10 s deadline is a backstop only, never the expiry a passing run takes. If
+    it fires first, as when the supervisor does not wait on ``proc`` within it, this raises an
+    AssertionError saying so rather than the TimeoutError the tests expect, well inside their 30 s
+    ``pytest-timeout``, which would end the whole worker process instead."""
+    expired_on_the_child = False
+    try:
+        async with asyncio.timeout(10) as deadline:
+
+            async def expire_once_the_child_waits() -> None:
+                nonlocal expired_on_the_child
+                await proc.waiting.wait()
+                if not deadline.expired():  # the backstop may have got there first
+                    expired_on_the_child = True
+                    deadline.reschedule(asyncio.get_running_loop().time())
+
+            expiry = asyncio.create_task(expire_once_the_child_waits())
+            try:
+                return await _run_supervisor(
+                    sup, specs, install_signal_handlers=install_signal_handlers
+                )
+            finally:
+                expiry.cancel()
+    except TimeoutError as timeout:
+        if not expired_on_the_child:
+            raise AssertionError(
+                "the 10 s backstop expired before the supervisor waited on the child"
+            ) from timeout
+        raise
+
+
 @pytest.mark.timeout(30)
 def test_a_timeout_under_asyncio_runs_own_handler_is_still_raised() -> None:
     # asyncio.run's SIGINT handler is installed, but has taken no Ctrl-C, so the main task's
-    # wait_for timeout is the caller's cancellation and comes back as TimeoutError, not exit 0.
+    # timeout (the asyncio.timeout scope wait_for uses) is the caller's cancellation and comes back
+    # as TimeoutError, not exit 0.
     previous = _save_signals()
     proc = _Proc(exit_on_terminate=True)
     specs = [_spec("default")]
@@ -1279,8 +1320,8 @@ def test_a_timeout_under_asyncio_runs_own_handler_is_still_raised() -> None:
             return proc
 
         sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
-        return await asyncio.wait_for(
-            _run_supervisor(sup, specs, install_signal_handlers=False), 0.5
+        return await _run_until_a_timeout_once_the_child_waits(
+            sup, specs, proc, install_signal_handlers=False
         )
 
     signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -1295,7 +1336,8 @@ def test_a_timeout_under_asyncio_runs_own_handler_is_still_raised() -> None:
 @pytest.mark.timeout(30)
 def test_an_outside_cancel_off_the_main_thread_is_still_raised() -> None:
     # Off the main thread no handler can be installed, asyncio.run's included, so a cancellation
-    # there is never a Ctrl-C: a wait_for timeout still comes back as TimeoutError, not exit 0.
+    # there is never a Ctrl-C: the caller's timeout (the asyncio.timeout scope wait_for uses)
+    # still comes back as TimeoutError, not exit 0.
     import threading
 
     proc = _Proc(exit_on_terminate=True)
@@ -1307,8 +1349,8 @@ def test_an_outside_cancel_off_the_main_thread_is_still_raised() -> None:
             return proc
 
         sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
-        return await asyncio.wait_for(
-            _run_supervisor(sup, specs, install_signal_handlers=True), 0.5
+        return await _run_until_a_timeout_once_the_child_waits(
+            sup, specs, proc, install_signal_handlers=True
         )
 
     def worker() -> None:
@@ -1320,9 +1362,11 @@ def test_an_outside_cancel_off_the_main_thread_is_still_raised() -> None:
     thread = threading.Thread(target=worker)
     thread.start()
     thread.join(20)
-    assert proc.terminated.is_set()
+    assert not thread.is_alive()
+    # The outcome first, so an unexpected exception from the thread is what a failure shows.
     [result] = outcome
-    assert isinstance(result, TimeoutError)
+    assert isinstance(result, TimeoutError), repr(result)
+    assert proc.terminated.is_set()
 
 
 @pytest.mark.timeout(30)

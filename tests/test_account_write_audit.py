@@ -328,6 +328,15 @@ def _append_fails(
     return raised
 
 
+def _revoke_fails(monkeypatch: pytest.MonkeyPatch, service: Any) -> None:
+    """Make the sign-in's post-commit revoke raise a store refusal."""
+
+    async def revoke_fails(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("synthetic: the revoke was refused")
+
+    monkeypatch.setattr(service, "_revoke_after_commit", revoke_fails)
+
+
 async def test_a_defect_in_the_sign_in_role_row_still_lands_the_roles_and_ends_the_sessions(
     store: MessageStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -412,11 +421,7 @@ async def test_a_sign_in_writes_its_role_row_before_a_revoke_that_raises(
     service, _first, _grants, _audit_pages = await _signed_in(store)
     await service.set_ad_group_map([("cn=mf-ops,dc=x", "viewer")], actor="admin")
     _refuse(monkeypatch, store, "auth.ad_roles_resynced")
-
-    async def revoke_fails(*_args: object, **_kwargs: object) -> None:
-        raise sqlite3.OperationalError("synthetic: the revoke was refused")
-
-    monkeypatch.setattr(service, "_revoke_after_commit", revoke_fails)
+    _revoke_fails(monkeypatch, service)
     service._security_notifier.sent.clear()
     with pytest.raises(sqlite3.OperationalError, match="revoke"):
         await service._complete_ad_login(_PRINCIPAL, None, mfa_verified=True)
@@ -426,6 +431,30 @@ async def test_a_sign_in_writes_its_role_row_before_a_revoke_that_raises(
     assert (await _details(store, "auth.ad_roles_resynced"))[0] == {
         "from": ["operator"],
         "to": ["viewer"],
+    }
+
+
+async def test_a_sign_in_whose_revoke_raises_still_pages_its_administrator_grant(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #2221. The role sync gave Administrator and landed with its row; the revoke after it
+    raises, so the route gets no outcome to page from. The service raises
+    ``administrator_granted`` itself, with ``via`` ``directory_sign_in``, before the sign-in
+    fails, and the user is told; no row was lost, so ``audit_write_failed`` does not page."""
+    service, first, grants, audit_pages = await _signed_in(store, "viewer")
+    await _move_map(service, store, first, ADMIN)
+    service._security_notifier.sent.clear()
+    _revoke_fails(monkeypatch, service)
+    with pytest.raises(sqlite3.OperationalError, match="revoke"):
+        await service._complete_ad_login(_PRINCIPAL, None, mfa_verified=True)
+    assert grants == [("jdoe", "directory_sign_in")]
+    assert [e.username for e in service._security_notifier.sent] == ["jdoe"]
+    assert audit_pages == []
+    user = await store.get_user_by_username("jdoe")
+    assert user is not None and await store.get_user_role_ids(user.id) == [ADMIN]
+    assert (await _details(store, "auth.ad_roles_resynced"))[0] == {
+        "from": ["viewer"],
+        "to": [ADMIN],
     }
 
 

@@ -191,15 +191,16 @@
     ESTABLISHED OVER THE AST RATHER THAN BY GREP, because a grep for ^\s*exit misses four keywords
     and any wrapper that reads the exit variable. Parsing the file and classifying every Exit,
     Return, Throw, Break and Continue statement by whether an ancestor is a FunctionDefinitionAst
-    gives 89. Outside a function: 5 Exit, 1 Throw, 20 Continue, 2 Return. Inside one: 47 Return,
-    13 Continue, 1 Break.
+    gives 86 (re-counted 2026-12-04). Outside a function: 5 Exit, 3 Throw, 21 Continue, 2 Return.
+    Inside one: 38 Return, 16 Continue, 1 Break.
 
     THE 2 RETURNS OUTSIDE A FUNCTION ARE NOT SCRIPT-LEVEL EITHER, and the line is worth spending
     because a reader re-running the predicate above will meet them. They are the `return $true` /
     `return $false` of the `$matchesName` scriptblock literal, and they return from that
     scriptblock. Counting a ScriptBlockExpressionAst as a nesting level too moves exactly those two
     rows and nothing else, which is the whole of what the two predicates disagree about. This
-    paragraph published the broader reading, 49 Return nested, while naming the narrower predicate.
+    paragraph published the broader reading, 49 Return nested, while naming the narrower predicate;
+    the broader reading gives 40 Return nested on the 2026-12-04 count.
 
     WHAT THE ARGUMENT RESTS ON SURVIVES BOTH READINGS: 0 Exit sits inside a function under either,
     so no `exit` here is scoped to anything narrower than the process, and the two that end an
@@ -291,7 +292,11 @@ param(
     # Restrict to these worktrees (slug `<repo>-<name>` or bare `<name>`), and confirm them past the
     # recent-activity veto. Never overrides the liveness fence, the DEAD or STALE record hold, a nested
     # worktree, or a worktree lock.
-    [string[]]$Name,
+    # Positions 0 to 5 are explicit, and match the implicit ones origin/main had (Name, RepoRoot,
+    # ConfigRoot, IdleHours, StartSkewMinutes, MainRef). Once any parameter names a Position, a parameter
+    # without one is named-only, so -ReceiptPath takes no position and a seventh positional argument is
+    # refused at binding, as before.
+    [Parameter(Position = 0)][string[]]$Name,
     # Don't ask gh about merged PRs (offline, or no gh).
     [switch]$SkipGh,
     # Emit JSON: the same decision objects the table renders, plus the fence receipt and the counts.
@@ -304,10 +309,10 @@ param(
     [switch]$ReapVenvs,
     # Repo to operate on. Defaults to this script's own checkout; tests point it at a fixture so the
     # real logic is what gets exercised.
-    [string]$RepoRoot,
+    [Parameter(Position = 1)][string]$RepoRoot,
     # Config roots for the liveness fence. Defaults to every <userprofile>\.claude* registry. Setting it
     # explicitly REPLACES the real registry, so the run is reported as reduced-assurance.
-    [string[]]$ConfigRoot,
+    [Parameter(Position = 2)][string[]]$ConfigRoot,
     # A worktree whose git metadata or working tree was written more recently than this is treated as
     # occupied.
     #
@@ -326,14 +331,22 @@ param(
     # and so does anything under the 12h floor, because only the literal 0 used to be declared:
     # `-IdleHours 0.5`, typed for "half an hour",
     # released every worktree on this repo and printed no warning at all.
-    [double]$IdleHours = 72,
+    [Parameter(Position = 3)][double]$IdleHours = 72,
     # Liveness fence tolerance, passed through to the shared fence. Unbounded by default, as in
     # remove.ps1 (vault BACKLOG #2985, item 9 and added item 4): the registry's own default of 15 reads a
     # record as STALE, which vetoes nothing, when its live process started more than 15 minutes before
     # the session registered. Only a process started after the record then reads as a reused pid.
-    [int]$StartSkewMinutes = [int]::MaxValue,
+    [Parameter(Position = 4)][int]$StartSkewMinutes = [int]::MaxValue,
     # The ref a branch must be merged into.
-    [string]$MainRef = 'origin/main'
+    [Parameter(Position = 5)][string]$MainRef = 'origin/main',
+    # ALSO write that same JSON receipt to this file, whatever -Json says, so a caller can read the
+    # REPORT-ONLY rows of THIS run instead of running a second full scan for them. run-daily-prune.ps1
+    # -RemoveFinishedClaudeWorktrees passes it; its header says why that keeps the step's decisions.
+    # Written at the end of the run, after the apply loop, and on the three preamble refusals; an
+    # unhandled error before the receipt is written leaves none, which the caller reads as no list.
+    # Named-only on purpose: it carries no Position, and the explicit positions above make every
+    # parameter without one named-only, so no positional call can bind a stray argument here.
+    [string]$ReceiptPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -371,6 +384,46 @@ function Write-Note([string]$Text, [string]$Colour = 'DarkGray') {
     if (-not $Json) { Write-Host $Text -ForegroundColor $Colour }
 }
 
+# CONSOLE PROGRESS, on STDERR in every mode, each line starting `[progress] `. On a repository with
+# ~1,700 worktrees a run took about 13 minutes and printed nothing between its fetch line and its table
+# (2026-12-04). Stderr keeps -Json's stdout one parseable receipt; run-daily-prune.ps1 echoes these lines
+# to its console and keeps them out of its log (its header says how that log changed). A line at each phase start
+# and end, a running count every $PROGRESS_EVERY trees, and one line per tree the apply loop handles.
+$PROGRESS_EVERY = 50
+$progressClock = [System.Diagnostics.Stopwatch]::StartNew()
+# A progress write NEVER throws: under ErrorActionPreference Stop a failed stderr write (a closed or
+# broken pipe) would otherwise end the run part way, losing a removal's record, the orphan ledger or the
+# receipt, or changing the exit code. So every failure here is swallowed, deliberately and whatever it
+# is: progress is display only, and nothing the run decides or records depends on it.
+function Write-ProgressLine([string]$Text) {
+    try {
+        $s = $script:progressClock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture)
+        [Console]::Error.WriteLine("[progress] prune-merged: $Text (+$s s)")
+    }
+    catch { $null = $_ }
+}
+
+# Writes $Receipt as JSON to -ReceiptPath when one was given: to a temp file of this run's own in the
+# same folder, then renamed onto the path, so the path holds either a whole receipt or what was there
+# before. A write that fails is said on stderr and removes only that temp file, never anything at the
+# caller's path; it changes no decision or exit code here.
+function Write-ReceiptFile([object]$Receipt) {
+    if (-not $ReceiptPath) { return }
+    $tmp = $null
+    try {
+        $target = [System.IO.Path]::GetFullPath($ReceiptPath, (Get-Location -PSProvider FileSystem).ProviderPath)
+        $tmp = Join-Path ([System.IO.Path]::GetDirectoryName($target)) ".$([System.IO.Path]::GetFileName($target)).$([guid]::NewGuid().ToString('N')).tmp"
+        ($Receipt | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $tmp -Encoding utf8 -ErrorAction Stop
+        [System.IO.File]::Move($tmp, $target, $true)
+        $tmp = $null
+    }
+    catch [System.IO.IOException], [System.UnauthorizedAccessException], [System.Management.Automation.RuntimeException], [System.ArgumentException], [System.NotSupportedException] {
+        # Never throws, for the reason Write-ProgressLine gives.
+        try { [Console]::Error.WriteLine("prune-merged: could not write the receipt to ${ReceiptPath}: $($_.Exception.Message)") } catch { $null = $_ }
+        if ($tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 # --- Resolve and validate where we are ----------------------------------------------------------
 if (-not $RepoRoot) { $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path }
 elseif (-not (Test-Path -LiteralPath $RepoRoot)) { throw "RepoRoot does not exist: $RepoRoot" }
@@ -379,16 +432,22 @@ else { $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path }
 # A negative -IdleHours puts the cut-off in the FUTURE, so `$activity -gt $idleCut` can never fire and
 # signal 2 is silently dead. Refuse rather than run with a disarmed veto that still looks armed.
 if ($IdleHours -lt 0) {
+    Write-ReceiptFile @{ error = 'IdleHours must be >= 0'; idleHours = $IdleHours; exitCode = $EXIT_REFUSED }
     if ($Json) { @{ error = 'IdleHours must be >= 0'; idleHours = $IdleHours; exitCode = $EXIT_REFUSED } | ConvertTo-Json -Depth 4 | Write-Output }
     else { Write-Host "REFUSED: -IdleHours $IdleHours is negative, which would disarm the activity veto while appearing to set it." -ForegroundColor Red }
+    Write-ProgressLine "done, exit $EXIT_REFUSED (REFUSED: -IdleHours is negative)"
     exit $EXIT_REFUSED
 }
 
+Write-ProgressLine "started (mode $(if ($Apply) { 'APPLY' } else { 'DRYRUN' }), repo $RepoRoot); reading the worktree list and the session registry"
 $occ = Get-WorktreeOccupancy -Repo $RepoRoot -ConfigRoot $ConfigRoot -StartSkewMinutes $StartSkewMinutes
+Write-ProgressLine "read $(@($occ.Worktrees).Count) registered worktree(s); fence available: $([bool]$occ.Available)"
 
 if (-not $occ.RepoFound) {
+    Write-ReceiptFile @{ error = 'not a git repository'; repoRoot = $RepoRoot; exitCode = $EXIT_REFUSED }
     if ($Json) { @{ error = 'not a git repository'; repoRoot = $RepoRoot; exitCode = $EXIT_REFUSED } | ConvertTo-Json -Depth 4 | Write-Output }
     else { Write-Host "REFUSED: $RepoRoot is not inside a git repository." -ForegroundColor Red }
+    Write-ProgressLine "done, exit $EXIT_REFUSED (REFUSED: not a git repository)"
     exit $EXIT_REFUSED
 }
 
@@ -396,6 +455,7 @@ if (-not $occ.RepoFound) {
 # siblings from inside a worktree and printed a green "nothing to consider", which reads exactly like
 # "everything is tidy".
 if ((ConvertTo-Norm $RepoRoot) -ne (ConvertTo-Norm $occ.PrimaryPath)) {
+    Write-ReceiptFile @{ error = 'not the primary checkout'; repoRoot = $RepoRoot; primary = $occ.PrimaryPath; exitCode = $EXIT_REFUSED }
     if ($Json) {
         @{ error = 'not the primary checkout'; repoRoot = $RepoRoot; primary = $occ.PrimaryPath; exitCode = $EXIT_REFUSED } |
             ConvertTo-Json -Depth 4 | Write-Output
@@ -407,6 +467,7 @@ if ((ConvertTo-Norm $RepoRoot) -ne (ConvertTo-Norm $occ.PrimaryPath)) {
         Write-Host "  Sibling worktrees are named after the PRIMARY, so from here the candidate set is" -ForegroundColor Red
         Write-Host "  empty for the wrong reason. Re-run it from the primary." -ForegroundColor Red
     }
+    Write-ProgressLine "done, exit $EXIT_REFUSED (REFUSED: not the primary checkout)"
     exit $EXIT_REFUSED
 }
 
@@ -436,6 +497,7 @@ if ($SkipFetch) { $fetchDetail = 'skipped (-SkipFetch): merge decisions use what
 elseif (-not ($Apply -or $Fetch)) { $fetchDetail = 'skipped (dry run): pass -Fetch to refresh origin/* first' }
 else {
     Write-Note "Fetching origin (--prune)..."
+    Write-ProgressLine 'fetch: started (git fetch origin --prune)'
     # --no-auto-maintenance (BACKLOG #7614): a plain fetch ends with `maintenance run --auto`, which
     # runs `git worktree prune` (git 2.55 measured: on any repo with an expired prunable registration)
     # and expires registrations this pass is about to reason about -- detached by default, so possibly
@@ -448,6 +510,7 @@ else {
         # to render in the same dark grey as "-SkipGh", below the notice an operator actually reads.
         $reducedAssurance += $fetchDetail
     }
+    Write-ProgressLine "fetch: done, $fetchDetail"
 }
 
 # --- Merge signal --------------------------------------------------------------------------------
@@ -674,19 +737,9 @@ if ($Name) {
 # --- One decision pass; two renderers ------------------------------------------------------------
 $idleCut = (Get-Date).AddHours(-1 * $IdleHours)
 
-# Occupancy signal 2, read for every pass that asks it: the newer of the private git metadata
-# (Get-WorktreeActivity) and the working tree (Get-WorkingTreeActivity, the read
-# finished-worktree-removal.ps1 holds to the same window), with which reading it was. The working
-# tree is what sees a test, lint or mypy run that touched no git metadata (BACKLOG #5603). When is
-# $null, and What names the reading, when either cannot be read: an unreadable tree is never idle.
-function Get-TreeActivity([string]$Path) {
-    $git = Get-WorktreeActivity -Path $Path
-    if ($null -eq $git) { return [pscustomobject]@{ When = $null; What = 'git metadata unreadable' } }
-    $tree = Get-WorkingTreeActivity -Path $Path
-    if ($null -eq $tree) { return [pscustomobject]@{ When = $null; What = 'working tree unreadable, or a cache too big to date' } }
-    if ($tree -gt $git) { return [pscustomobject]@{ When = $tree; What = 'the working tree was written' } }
-    return [pscustomobject]@{ When = $git; What = 'git metadata was touched' }
-}
+# Occupancy signal 2, read for every pass that asks it, is Get-TreeActivity in worktree-gates.ps1:
+# the newer of the git metadata and the working tree, the reading finished-worktree-removal.ps1
+# holds to the same window, with which reading it was.
 
 # Test-WorktreeClean, the ONE cleanliness routine (decision pass, report-only pass, and the re-check
 # immediately before removal), lives in worktree-gates.ps1 so the nightly .claude/worktrees removal
@@ -841,11 +894,14 @@ $confirmedLeaves = @()
 if ($Name) { $confirmedLeaves = @($siblings | ForEach-Object { Split-Path $_.Path -Leaf }) }
 
 $decisions = @()
+Write-ProgressLine "decision pass: started, $($siblings.Count) sibling candidate(s)"
 foreach ($s in $siblings) {
+    if ($decisions.Count -gt 0 -and $decisions.Count % $PROGRESS_EVERY -eq 0) { Write-ProgressLine "decision pass: checked $($decisions.Count) of $($siblings.Count)" }
     $leaf = Split-Path $s.Path -Leaf
     $decisions += Get-Decision -Wt $s -Confirmed ($confirmedLeaves -contains $leaf)
 }
 $prunable = @($decisions | Where-Object { $_.Decision -eq 'PRUNE' })
+Write-ProgressLine "decision pass: done, checked $($decisions.Count) of $($siblings.Count), $($prunable.Count) prunable"
 
 # --- REPORT-ONLY: the population this script must never remove (BACKLOG #1294) --------------------
 # Everything REGISTERED that is not a prunable sibling: the Claude-managed trees under
@@ -872,7 +928,22 @@ $prunable = @($decisions | Where-Object { $_.Decision -eq 'PRUNE' })
 $reportOnly = @()
 $reportHeld = 0
 $siblingPaths = @($siblings | ForEach-Object { ($_.Path -replace '\\', '/').TrimEnd('/') })
+
+# "Does this tree contain another registered worktree?", answered from ONE pass over the list
+# (occupancy.ps1 New-NestedWorktreeIndex, which says why it gives Get-NestedWorktrees's answer) rather
+# than a scan of the whole list per tree, which measured 40 s per pass on ~1,580 worktrees. $null when a
+# path is not printable ASCII; each tree is then asked of Get-NestedWorktrees, as before. The step that
+# acts on this list calls Get-NestedWorktrees itself before each removal (finished-worktree-removal.ps1).
+$nestedAncestors = New-NestedWorktreeIndex -Occupancy $occ
+
+$roTotal = @($occ.Worktrees).Count
+$roChecked = 0
+Write-ProgressLine "report-only pass: started, $roTotal registered worktree(s)"
 foreach ($w in $occ.Worktrees) {
+    if ($roChecked -gt 0 -and $roChecked % $PROGRESS_EVERY -eq 0) {
+        Write-ProgressLine "report-only pass: checked $roChecked of $roTotal ($($reportOnly.Count) look finished, $reportHeld withheld)"
+    }
+    $roChecked++
     $fwd = ($w.Path -replace '\\', '/').TrimEnd('/')
     if ($fwd -ieq $RepoRootFwd.TrimEnd('/')) { continue }         # the primary checkout, never
     if ($siblingPaths -contains $fwd) { continue }                # already in the decision table
@@ -884,7 +955,9 @@ foreach ($w in $occ.Worktrees) {
     if (-not $occ.Available) { $reportHeld++; continue }
     if (@(Get-WorktreeOccupants -Occupancy $occ -Path $w.Path -IncludeNested).Count -gt 0) { $reportHeld++; continue }
     # A tree containing another registered worktree is structural, not finished.
-    if (@(Get-NestedWorktrees -Occupancy $occ -Path $w.Path).Count -gt 0) { $reportHeld++; continue }
+    $hasNested = if ($null -ne $nestedAncestors) { $nestedAncestors.Contains((ConvertTo-Norm $w.Path)) }
+    else { @(Get-NestedWorktrees -Occupancy $occ -Path $w.Path).Count -gt 0 }
+    if ($hasNested) { $reportHeld++; continue }
     # Signal 2: the same idle proxy the decision pass uses. Unknown activity withholds the row. Read
     # before the cleanliness reads, whose whole-tree walk is the slow one; either only withholds.
     $act = (Get-TreeActivity -Path $w.Path).When
@@ -936,6 +1009,7 @@ foreach ($w in $occ.Worktrees) {
         Landed = $landed
     }
 }
+Write-ProgressLine "report-only pass: done, checked $roChecked of $roTotal ($($reportOnly.Count) look finished before the claim check, $reportHeld withheld)"
 
 # --- REPORT-ONLY: reapable virtualenvs (-ReapVenvs) ----------------------------------------------
 # THIS SECTION DELETES NOTHING AND CONTAINS NO CALL THAT COULD. It computes a verdict per `.venv` and
@@ -1095,8 +1169,10 @@ if ($ReapVenvs) {
     $rows = @()
     $examined = 0
     if ($cannotRun.Count -eq 0) {
+        Write-ProgressLine "venv pass: started, $(@($occ.Worktrees).Count) registered worktree(s)"
         foreach ($w in $occ.Worktrees) {
             if ((ConvertTo-Norm $w.Path) -eq (ConvertTo-Norm $RepoRoot)) { continue }   # the primary, never
+            if ($examined -gt 0 -and $examined % $PROGRESS_EVERY -eq 0) { Write-ProgressLine "venv pass: examined $examined, $($rows.Count) venv(s) found" }
             $examined++
             $venv = Join-Path $w.Path $VENV_DIR_NAME
             if (-not (Test-Path -LiteralPath $venv -PathType Container)) { continue }   # C1: not a candidate
@@ -1238,6 +1314,7 @@ if ($ReapVenvs) {
                 Merged       = $merged
             }
         }
+        Write-ProgressLine "venv pass: done, examined $examined, $($rows.Count) venv(s) found"
     }
 
     $reapRows = @($rows | Where-Object { $_.Verdict -eq 'REAPABLE' })
@@ -1631,7 +1708,24 @@ if ($Apply -and $prunable.Count -gt 0) {
     # that says 2 means nothing was removed would need retracting with it.
     $occ2 = Get-WorktreeOccupancy -Repo $RepoRoot -ConfigRoot $ConfigRoot -StartSkewMinutes $StartSkewMinutes
     Write-Note ""
+    Write-ProgressLine "apply: started, $($prunable.Count) prunable sibling(s)"
+    # One progress line per tree, written for each tree as the next one starts and for the last after
+    # the loop, because the loop leaves each tree by one of many `continue`s.
+    $applyDone = 0
+    $applyPrev = $null
+    # Never throws, for the reason Write-ProgressLine gives; the formatting is inside the guard too.
+    $writeApplyLine = {
+        param($D)
+        try {
+            $detail = if ($D.OutcomeDetail) { ": $($D.OutcomeDetail)" } else { '' }
+            Write-ProgressLine "apply: $($D.Outcome) $($D.Leaf) [$($D.Branch)] ($applyDone of $($prunable.Count))$detail"
+        }
+        catch { $null = $_ }
+    }
     foreach ($d in $prunable) {
+        if ($null -ne $applyPrev) { & $writeApplyLine $applyPrev }
+        $applyPrev = $d
+        $applyDone++
         if (-not $Json) { Write-Host "Removing $($d.Leaf) [$($d.Branch)]..." -ForegroundColor Cyan }
 
         # Re-check the things that can change under us in seconds.
@@ -1860,6 +1954,8 @@ if ($Apply -and $prunable.Count -gt 0) {
             }
         }
     }
+    if ($null -ne $applyPrev) { & $writeApplyLine $applyPrev }
+    Write-ProgressLine "apply: done, removed $removed, failed $failed, of $($prunable.Count)"
 }
 elseif ($Apply) {
     Write-Note "" ; Write-Note "Nothing to prune." 'Green'
@@ -1949,8 +2045,18 @@ if ($Apply -and $ledgerPath) {
 }
 
 # --- Report --------------------------------------------------------------------------------------
-if ($Json) {
-    [pscustomobject]@{
+# The receipt is built when it is printed (-Json) or written (-ReceiptPath): one object, so the file a
+# caller reads and the JSON -Json prints are the same receipt.
+#
+# Guarded for the -ReceiptPath-only case: the removals, the ledger and $exit are all settled by now, so
+# a receipt that cannot be built must not turn the run's code (an -Apply run's 3, say) into a crash's
+# 1. It writes one note on stderr and no receipt, which the caller reads as no list, and the run goes
+# on to its report and `exit $exit`. Under -Json the receipt IS the output, so a failure there still
+# ends the run as it did before.
+if ($Json -or $ReceiptPath) {
+    $receipt = $null
+    try {
+    $receipt = [pscustomobject]@{
         repoRoot = $RepoRoot
         apply    = [bool]$Apply
         fence    = [pscustomobject]@{
@@ -2045,8 +2151,19 @@ if ($Json) {
             unreadable = @($claimsUnreadable.Values)
         }
         exitCode = $exit
-    } | ConvertTo-Json -Depth 6 | Write-Output
-    exit $exit
+    }
+    Write-ReceiptFile $receipt
+    }
+    catch {
+        if ($Json) { throw }
+        $receipt = $null
+        try { [Console]::Error.WriteLine("prune-merged: the receipt could not be built, so none was written to ${ReceiptPath}: $($_.Exception.Message)") } catch { $null = $_ }
+    }
+    if ($Json) {
+        $receipt | ConvertTo-Json -Depth 6 | Write-Output
+        Write-ProgressLine "done, exit $exit"
+        exit $exit
+    }
 }
 
 # --- REPORT-ONLY rows: discovery for the population this script must never remove ----------------
@@ -2265,4 +2382,5 @@ if ($endUnknownCount -gt 0) {
 if ($null -ne $venvReap -and -not $venvReap.ran) {
     Write-Host "  ${refusalWord}: -ReapVenvs was asked for and could not answer, so the empty venv list means nothing." -ForegroundColor Red
 }
+Write-ProgressLine "done, exit $exit"
 exit $exit

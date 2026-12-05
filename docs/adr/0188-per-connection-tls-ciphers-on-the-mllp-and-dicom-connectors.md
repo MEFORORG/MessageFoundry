@@ -110,7 +110,8 @@ sentence above cannot quietly become half-false.
   SYSTEM SHALL negotiate exactly the suites that string resolves to.
   → `tests/test_connection_tls_ciphers.py::test_opt_in_applies_the_operator_suite_list`
 - **AC-2** — Same for the MLLP outbound, the DICOM SCP inbound, and the DICOM SCU outbound (all four
-  seams).
+  seams). **Amended 2026-12-01 (BACKLOG #6102):** at least five seams now, the remote-file FTPS
+  context added; the test runs on each.
   → `tests/test_connection_tls_ciphers.py::test_opt_in_applies_the_operator_suite_list`
 - **AC-3** — IF `tls_ciphers` names a suite the shared policy refuses (NULL, anonymous,
   non-forward-secret, under-strength, or simply not on the approved list), THEN THE SYSTEM SHALL raise
@@ -173,7 +174,9 @@ the database hops). Several of them assert through a library's own context (`bui
 traps — `ldap3` in particular **swallows** an invalid `ciphers=` string, which `assert_ldap3_tls_suites`
 already refuses to go near. (Since the 2026-09-30 amendment below, the engine builds the LDAPS
 context itself and passes no `ciphers=` at all.) Retiring the six CBC-SHA2 suites from the inherited default: still gated on
-the peer census.
+the peer census. **Amended 2026-12-01 (BACKLOG #6102):** FTPS is no longer out of scope. The
+remote-file FTPS context builds its own `SSLContext` and honours a hand-built `tls_ciphers`; the
+amendment of that date below says how. At least the other hops this paragraph names stay out.
 
 ## To resolve on acceptance
 
@@ -275,7 +278,7 @@ The separation above stands: `harden_cipher_suites` asserts and never narrows, a
 call-site guard still sees it by name at every seam. It also asserts on library-built contexts that
 the engine cannot narrow, which is why it must not apply the list itself. Key-exchange groups are not
 touched: Python 3.14 cannot set them, so every hop still inherits OpenSSL's group list, which accepts
-`ffdhe2048` (see `harden_kex_groups`). Counterparty key floors and the OpenSSL security level are out of scope.
+`ffdhe2048` (see [PHI.md](../PHI.md) section 4). Counterparty key floors and the OpenSSL security level are out of scope.
 
 ---
 
@@ -486,3 +489,40 @@ reading is inferred, not measured.
   AES-128. One documents a proxy requirement. The ruling chose none of them.
 - **It records no override.** As with R4, the gap is named, and no exception accepts it.
 - **It changes no proxy configuration.** The reference fence stays as it is.
+
+## Amendment (2026-12-01): the FTPS context honours a hand-built `tls_ciphers` (BACKLOG #6102)
+
+The *Out of scope* paragraph above names FTPS. The remote-file FTPS context
+(`transports/remotefile.py`, `_ftps_ssl_context`) builds its own `SSLContext`, as the MLLP and DICOM
+seams do, so the library-context traps that paragraph gives do not apply to it. A hand-built spec's
+`tls_ciphers` was read by nothing there: the context narrowed to the approved default whatever the
+setting said.
+
+### What changed
+
+- The FTPS context calls `apply_connection_tls_ciphers`, with `harden_cipher_suites` on the next
+  line, so a set value is checked by `validate_tls_ciphers` and applied, and unset narrows to the
+  approved default as before. A refused string fails the build and names the connection.
+- `tests/test_connection_tls_ciphers.py` runs its seam tests on the FTPS context too.
+- Where the text above says four seams, or the 2026-09-23 table lists FTPS among the hops that
+  narrow directly, read at least five seams, FTPS through `apply_connection_tls_ciphers`.
+- The assertion runs after `set_ciphers`, and also after the client certificate load and
+  `harden_verify_flags`. Those two do not change what it reads, the suites and the security level,
+  and `relax_verify_expiry` changes the verify flags after it. The context builder logs its loosening WARNINGs only after
+  every refusal of its own, so a context build it refuses logs none.
+  `tests/test_remotefile_ftps_context.py` pins both orders. It records the client certificate
+  load, `harden_verify_flags`, `harden_kex_groups`, `apply_connection_tls_ciphers`,
+  `harden_cipher_suites` and `relax_verify_expiry`, with `tls_allow_expired` set, and requires
+  them in that order, with the two verify-flag steps on the verify path only. It also requires that no loosening WARNING is logged
+  before a refusal from the certificate load, the suite validator or the suite assertion. That is
+  the context build only: a
+  remote-file connector constructor can still refuse after the context is built, and so after its
+  WARNINGs.
+
+### What it does not change
+
+- **`Ftp()` takes no `tls_ciphers` parameter**, and `connections.toml` has no such key. A config
+  module reaches it only by building or changing the spec's settings in Python, as with
+  `tls_check_hostname`.
+- The other hops the *Out of scope* paragraph names stay out of scope. A `tls_ciphers` on a
+  plain-FTP or SFTP spec is still not read, and nothing refuses it.

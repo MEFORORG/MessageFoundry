@@ -22,6 +22,7 @@ Pure stdlib + the ``_pools`` seam — byte-identical with ``tee/anon/surrogates.
 from __future__ import annotations
 
 import functools
+import itertools
 import os
 import random
 import re
@@ -101,7 +102,8 @@ def _load_site_prefixes() -> tuple[str, ...]:
 
 
 #: Field-anchored site-code detector (``fullmatch`` on a whole component, so a coincidental site-code
-#: run inside a longer timestamp/order number is left alone, unlike the publish gate's broad catch-all).
+#: run inside a longer timestamp/order number is left alone where the part holds no escape
+#: character, unlike the publish gate's broad catch-all; see :func:`_reads_as_site_code`).
 #: Built from the externalized prefixes; ``_NEVER`` when none are configured. Recomputed by
 #: :func:`reload_site_prefixes`; read as a stable public contract by the leak-check bridge.
 _SITE_PREFIXES: tuple[str, ...] = ()
@@ -278,9 +280,10 @@ def _components(rep: str, seps: Seps) -> list[str]:
 class SurrogateSeparatorRefused(AnonError):
     """A rule's surrogate would hold a character that splits or ends a field, so writing it would
     add a field, a line or a component, or start an escape sequence, and move what follows past
-    its rule (BACKLOG #5540), or a C0 control character the message does not declare as its
-    field separator, an MSH-2 separator or its escape character (:func:`_no_control`, BACKLOG
-    #5533 item 14). What a surrogate writes itself is judged here, the same on both adapters
+    its rule (BACKLOG #5540), or a C0 control character, written as one that is not an MSH-2
+    separator the message declares, or decoded from an escape sequence
+    (:func:`_holds_control`, :func:`_no_control`, BACKLOG #5533 item 14, #5540). What a surrogate
+    writes itself is judged here, the same on both adapters
     (:func:`_written`). The whole written field is checked by each adapter as it writes it: the
     tee raises this class, while the engine adapter's ``Message.set`` refusal comes out as a plain
     :class:`AnonError` with no address. Of the C0 bytes, those whole-field checks refuse NUL and a
@@ -690,22 +693,72 @@ def surrogate_field_recorded(
 
 
 def _no_control(value: str, seps: Seps) -> None:
-    """Refuse (:class:`_HeldDelimiter`) a whole field a rule wrote that holds a C0 control
-    character, 0x00 to 0x1F, TAB included, unless the message declares that character as its
-    field separator, an MSH-2 separator or its escape character (:func:`_reserved`, BACKLOG #5533
-    item 14). A declared escape character is exempt too, so a sender that declares a C0 byte as
-    its escape character gets that byte past this check in text a surrogate copies. Unlike
-    :func:`_written`, this judges the written value itself, so sender text a surrogate copies,
-    such as an identifier's punctuation or a kept CX.4, is checked with the rest. Both adapters
-    reach it through :func:`surrogate_field_recorded`, so where they read the same value they
-    refuse the same undeclared bytes with the same cause. A declared C0 character is passed on
-    to each adapter's own whole-field guard, which refuses it only when it is NUL or the field
-    separator, so a declared TAB, US, RS or C0 escape character is emitted by both. Not checked,
-    at least: DEL (0x7F), a C1 control, an escape sequence such as ``\\X09\\``, and a field no rule
-    writes, such as one a keep leaves or an OBX-5 value the free-text rule preserves."""
-    reserved = _reserved(seps)
-    if any(char < " " and char not in reserved for char in value):
+    """Refuse (:class:`_HeldDelimiter`) a whole field a rule wrote that :func:`_holds_control`
+    finds a C0 control character in (BACKLOG #5533 item 14, #5540). Unlike :func:`_written`, this
+    judges the written value itself, so sender text a surrogate copies, such as an identifier's
+    punctuation or a kept CX.4, is checked with the rest. Both adapters reach it through
+    :func:`surrogate_field_recorded`, so where they read the same value they refuse the same
+    bytes with the same cause. A C0 separator the message declares is passed on to each adapter's
+    own whole-field guard, which refuses it only when it is NUL or the field separator, so a
+    declared TAB, US or RS separator is emitted by both. Not checked, at least: DEL (0x7F), a C1
+    control, and a field no rule writes, such as one a keep leaves. An OBX-5 value the free-text
+    rule would keep is redacted instead when it holds one (:func:`preserve_obx5_value`)."""
+    if _holds_control(value, seps):
         raise _HeldDelimiter("a C0 control character")
+
+
+def _holds_control(value: str, seps: Seps) -> bool:
+    """True if ``value`` holds a C0 control character, 0x00 to 0x1F, TAB included, as written,
+    unless it is an MSH-2 separator the message declares, which is the field's structure, or if
+    an escape sequence in it decodes to one (:func:`_escape_writes_control`). A C0 escape
+    character is not exempt: it is never needed outside an escape sequence, and the sequences it
+    opens carry no structure a rule must write (BACKLOG #5540). The field separator is not exempt
+    either: no field holds it, and each adapter refuses one a rule would write."""
+    allowed = seps.component + seps.repetition + seps.subcomponent
+    if any(char < " " and char not in allowed for char in value):
+        return True
+    return _escape_writes_control(value, seps)
+
+
+#: The dotted formatting commands the engine's parser decodes to a line break, CR, rather than to
+#: spaces (``_builtin_hl7._RICH_TEXT_MAP``, which the tee cannot import).
+_BREAK_FORMAT_COMMANDS = frozenset({".br", ".sp", ".ce"})
+
+
+def _escape_writes_control(value: str, seps: Seps) -> bool:
+    """True if an escape sequence in ``value`` decodes to a C0 control character for a receiver:
+    a hex escape such as ``\\X07\\``, a delimiter escape such as ``\\S\\`` whose delimiter is a C0
+    byte, or a line-break command such as ``\\.br\\``, which the engine's parser writes as CR.
+    Each sequence is paired as the engine's reader pairs it, in both readings :func:`unescape`
+    names, a subcomponent at a time and a component at a time, so one that spans a subcomponent
+    separator, such as ``\\X07&\\``, is judged as the engine's component read decodes it
+    (BACKLOG #5540). One that spans a component or repetition separator is not judged: the
+    engine's reader never pairs across those, though a reader that decodes a whole field would.
+    A decoded byte is data, so a declared separator it decodes to is not exempt."""
+    escape = seps.escape
+    if not escape or escape not in value:
+        return False
+    letters = _escape_letters(seps, seps.field)
+    # A component with no subcomponent separator reads the same both ways, so it is walked once.
+    spanning = (
+        comp
+        for rep in value.split(seps.repetition)
+        for comp in _components(rep, seps)
+        if seps.subcomponent in comp
+    )
+    for part in itertools.chain(_subcomponents(value, seps), spanning):
+        at = 0
+        while (start := part.find(escape, at)) != -1:
+            end = part.find(escape, start + 1)
+            if end == -1:
+                break
+            body = part[start + 1 : end]
+            at = end + 1
+            if body[:3] in _BREAK_FORMAT_COMMANDS and _spacing_command(body):
+                return True
+            if any(char < " " for char in _decode_escape(body, letters)):
+                return True
+    return False
 
 
 def _reads_as_site_code(part: str, seps: Seps, field_sep: str) -> bool:
@@ -713,9 +766,9 @@ def _reads_as_site_code(part: str, seps: Seps, field_sep: str) -> bool:
     consumer can take (BACKLOG #5632): as written, trimmed, with its invisible characters dropped
     (:func:`dropped`), split at each invisible character, or any of :func:`decoded_readings`.
     Each reading must be a site code whole, by ``fullmatch``. A part with no escape character is
-    not split on whitespace, so a site-code run inside a longer value, such as ``Call 971234
-    today``, reads as no site code. A part that holds one is also read split on
-    whitespace and on escaped delimiters, so ``Call 971234 today\\.br\\`` reads as a site code,
+    not split on whitespace or punctuation, so a site-code run inside a longer value, such as
+    ``Call 971234 today``, reads as no site code. A part that holds one is also read split as
+    :func:`decoded_readings` splits it, so ``Call 971234 today\\.br\\`` reads as a site code,
     and :func:`scrub_site_codes` then replaces the whole part. A part that holds one is also read
     as written, split at the escape character, each piece trimmed and read whole, and each
     escape body further split at every character that is not a digit: a raw viewer, or a
@@ -783,9 +836,9 @@ def scrub_site_codes(value: str, keyer: Keyer, seps: Seps) -> str:
     """Field-anchored site-code safety pass (ADR 0030 §5): replace any **whole component or
     subcomponent** that is a site code with a fabricated non-site code of the same width, leaving a
     coincidental site-code run inside a longer value with no escape character (timestamps, order
-    numbers) untouched. In a part that holds an escape character, a site-code run that whitespace
-    or an escaped delimiter sets apart counts, and the whole part, free text included, becomes
-    digits (:func:`_reads_as_site_code`). Applied
+    numbers) untouched. In a part that holds an escape character, a site-code run that at least
+    whitespace or punctuation sets apart counts (:data:`_SPLIT_CLASS`), and the whole part, free
+    text included, becomes digits (:func:`_reads_as_site_code`). Applied
     to every field as a net under the rule map, since a site code can lurk in an unexpected field.
     A no-op when no site-code prefix is configured (a token-less build; the rule map remains the
     primary control).
@@ -828,7 +881,8 @@ def scrub_site_codes(value: str, keyer: Keyer, seps: Seps) -> str:
 
     def _component(comp: str) -> str:
         # The whole-component reading is decided on the component as received: replacing a
-        # subcomponent first can remove the escape that makes the component split on whitespace,
+        # subcomponent first can remove the escape that makes the component split on whitespace
+        # and punctuation,
         # which would leave a code in a sibling subcomponent, as in ``Call 971234&97\X31\234``.
         if seps.subcomponent in comp and _reads_as_site_code(comp, seps, field_sep):
             return _fake(comp)
@@ -972,6 +1026,20 @@ def _decode_escape(body: str, letters: dict[str, str]) -> str:
     return " " if _spacing_command(body) else ""
 
 
+def _escape_letters(seps: Seps, field_sep: str) -> dict[str, str]:
+    """The single-letter escapes: F field, S component, T subcomponent, R repetition, E the escape
+    character itself, and H and N, highlighting on and off, which the engine writes as ``_``."""
+    return {
+        "F": field_sep,
+        "S": seps.component,
+        "T": seps.subcomponent,
+        "R": seps.repetition,
+        "E": seps.escape,
+        "H": "_",
+        "N": "_",
+    }
+
+
 def unescape(value: str, seps: Seps, field_sep: str) -> str:
     """``value`` with every HL7 escape sequence decoded, by the message's own escape character and
     separators (BACKLOG #5532), as :func:`_decode_escape` reads each one. The tee cannot import the
@@ -984,17 +1052,7 @@ def unescape(value: str, seps: Seps, field_sep: str) -> str:
     escape = seps.escape
     if not escape or escape not in value:
         return value
-    # The single-letter escapes: F field, S component, T subcomponent, R repetition, E the escape
-    # character itself, and H and N, highlighting on and off, which the engine writes as ``_``.
-    letters = {
-        "F": field_sep,
-        "S": seps.component,
-        "T": seps.subcomponent,
-        "R": seps.repetition,
-        "E": escape,
-        "H": "_",
-        "N": "_",
-    }
+    letters = _escape_letters(seps, field_sep)
     out: list[str] = []
     at = 0
     while (start := value.find(escape, at)) != -1:
@@ -1021,13 +1079,16 @@ def decoded_readings(
     as written themselves.
 
     With ``resplit`` each reading is also split again on the message's delimiters, its field
-    separator, its escape character, whitespace and every invisible character, and each piece is
-    a reading too: a consumer that unescapes the part sees an escaped delimiter as a real one,
-    stops at a control character such as ``\\X00\\``, and :func:`unescape` writes a break
-    command such as ``\\.br\\`` as a space where the engine writes a line break. The site-code
-    check takes it, since a site code is digits only, so a word split out of free text is no
-    false hit. The MRN-typed check does not: a split-out word ``MR`` or ``Mr`` in ordinary text,
-    such as ``PET\\T\\MR`` or ``MR BRAIN W\\T\\WO``, would refuse the message."""
+    separator, its escape character and every character of :data:`_SPLIT_CLASS`, whitespace and
+    punctuation among them, and each piece is a reading too: a consumer that unescapes the part sees an escaped delimiter as a real
+    one, stops at a control character such as ``\\X00\\``, and :func:`unescape` writes a break
+    command such as ``\\.br\\`` as a space where the engine writes a line break. A reader sees a
+    code set apart by punctuation as by a space, so ``Call 971234, today\\.br\\`` splits out
+    ``971234`` (BACKLOG #5654). The site-code check takes it, since a site code is digits only, so
+    a word split out of free text is no hit; a number that punctuation sets apart, such as the
+    tail of ``ORD-971234``, can be, and the scrub then replaces the whole part. The MRN-typed
+    check does not take it: a split-out word ``MR`` or ``Mr`` in ordinary text, such as
+    ``PET\\T\\MR`` or ``MR BRAIN W\\T\\WO``, would refuse the message."""
     escape = seps.escape
     if not escape or escape not in part:
         return []
@@ -1039,9 +1100,13 @@ def decoded_readings(
     ):
         candidates = [decoded, dropped(decoded, keep)]
         if resplit:
-            # An invisible character becomes a space first, so the one class splits on it too.
+            # Split twice: with each invisible character made a space, so the class splits on it,
+            # and with each one dropped, so a code an invisible character interleaves, such as
+            # ``97\XAD\1234, today``, is whole in one piece. ``breaks`` stays beside the class
+            # for a declared delimiter that is itself a letter or a digit (BACKLOG #5540).
             spaced = "".join(" " if _is_invisible(c) else c for c in decoded)
-            candidates += re.split(f"[{breaks}{_TRIM_CLASS}]", spaced)
+            for text in (spaced, dropped(decoded, keep)):
+                candidates += re.split(f"[{breaks}{_SPLIT_CLASS}]", text)
         forms.extend(trim(form) for form in candidates)
     return list(dict.fromkeys(forms))
 
@@ -1075,9 +1140,12 @@ _DEFAULT_IGNORABLE_RANGES: tuple[tuple[int, int], ...] = (
     (0x1D173, 0x1D17A),
     (0xE0000, 0xE0FFF),
 )
-#: The split class besides the delimiters: whitespace, which :func:`decoded_readings` maps every
-#: invisible character to before it splits.
-_TRIM_CLASS = "\\s"
+#: The split class besides the delimiters: every character that is not a word character by
+#: Python's Unicode rule (``str.isalnum``), and the underscore. That takes whitespace, which
+#: :func:`decoded_readings` maps every invisible character to, ASCII and most other punctuation,
+#: symbols and combining marks; it does not take a modifier letter such as U+02BC or a numeric
+#: such as a superscript two, which ``isalnum`` counts (BACKLOG #5654).
+_SPLIT_CLASS = "\\W_"
 
 
 def _is_invisible(char: str) -> bool:
@@ -1234,7 +1302,9 @@ def message_has_site_code(text: str, rules: tuple[FieldRule, ...] = ()) -> bool:
     :func:`_reads_as_site_code` takes — the field-anchored leak-check that matches the scrub (ADR
     0030 §5). Using ``fullmatch`` per component (not a broad
     substring search) means a value that merely *contains* a site-code run — a timestamp, a fabricated
-    date, a long order number — is not falsely flagged, while a genuine scrub *miss* still is. Falls
+    date, a long order number — is not flagged, while a genuine scrub *miss* still is. In a part
+    that holds an escape character a run that punctuation sets apart does count, such as the tail
+    of ``ORD-971234``, and so does a decimal's integer part (:func:`_reads_as_site_code`). Falls
     back to a broad search only for unstructured (no-MSH) text. Always False when no site-code prefix
     is configured.
 
@@ -1273,7 +1343,8 @@ def scrub_message_site_codes(text: str, keyer: Keyer, rules: tuple[FieldRule, ..
     a site code on any reading :func:`scrub_site_codes` names, anywhere in the message — the net under the rule map for a site code lurking in an
     unexpected field. MSH-1 (field separator) and MSH-2 (encoding characters) are left untouched so
     the header stays parseable. The broad, unanchored catch-all stays in the publish leak-gate as
-    defense-in-depth; here we never over-redact a coincidental site-code run inside a longer value.
+    defense-in-depth; here we never over-redact a coincidental site-code run inside a longer value
+    in a part with no escape character.
 
     ``rules`` are the rules the adapter just applied. A field they filled with the ``DATE`` kind is
     left as it is; :func:`_date_output_test` says why, and what that lets through.
@@ -1373,8 +1444,8 @@ _NUMERIC_OBX_GRAMMAR: dict[str, tuple[re.Pattern[str], ...]] = {
 }
 
 
-def _obx5_parts(value: str, seps: Seps) -> Iterator[str]:
-    """Every subcomponent of every component of every repetition of an OBX-5 value, split on the
+def _subcomponents(value: str, seps: Seps) -> Iterator[str]:
+    """Every subcomponent of every component of every repetition of a field value, split on the
     message's own separators (never a hardcoded ``|^~\\&``). Lazy, so a caller's ``all()`` stops at
     the first part that fails — a narrative or base64 value is rejected without decomposing it."""
     return (
@@ -1441,6 +1512,11 @@ def preserve_obx5_value(value_type: str | None, value: str | None, seps: Seps) -
     A grammar cannot tell a number from an identifier written as a number: an undashed nine or ten
     digit run is a valid ``NM`` and is kept. ``docs/PHI.md`` section 9 names that gap.
 
+    A value holding a C0 control character, as written or as an escape sequence decodes it
+    (:func:`_holds_control`), is not kept whatever its type: a grammar's ``strip`` and the
+    bare-token split would pass a TAB or a US, and a coded value passes a BEL or ``\\X07\\``, so
+    the byte would reach the output where no rule-written field's refusal sees it (BACKLOG #5540).
+
     A date type (``DT``, ``TS``) is never preserved. :func:`obx5_kind` says what it gets instead.
     """
     declared = (value_type or "").strip().upper()
@@ -1452,12 +1528,15 @@ def preserve_obx5_value(value_type: str | None, value: str | None, seps: Seps) -
     if any(mark.isspace() for mark in (seps.component, seps.repetition, seps.subcomponent)):
         return False
     if (grammar := _NUMERIC_OBX_GRAMMAR.get(declared)) is not None:
-        return _fits_numeric_grammar(grammar, text, seps)
-    if declared in _CODED_OBX_TYPES:
-        return all(_is_bare_token(part) for part in _obx5_parts(text, seps))
-    if declared in _CODED_ELEMENT_OBX_TYPES:
-        return _coded_element_is_bare(text, seps)
-    return False
+        fits = _fits_numeric_grammar(grammar, text, seps)
+    elif declared in _CODED_OBX_TYPES:
+        fits = all(_is_bare_token(part) for part in _subcomponents(text, seps))
+    elif declared in _CODED_ELEMENT_OBX_TYPES:
+        fits = _coded_element_is_bare(text, seps)
+    else:
+        return False
+    # Judged last, so a narrative or base64 value that no type keeps is never scanned for it.
+    return fits and not _holds_control(text, seps)
 
 
 def obx5_kind(value_type: str | None) -> SurrogateKind:

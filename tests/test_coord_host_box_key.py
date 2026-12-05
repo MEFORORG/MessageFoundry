@@ -377,6 +377,74 @@ def test_a_seat_record_with_no_worktree_and_an_unreadable_host_is_refused(
     _refused(_send(repo, shared, seat_id, "to a pathless seat"), shared, seat_id, "no worktree")
 
 
+@pytest.mark.parametrize("shadow", ["blank-worktree", "no-worktree", "scalar-file"])
+def test_a_newer_record_naming_no_worktree_does_not_shadow_one_that_does(
+    repo: Path, shared: Path, shadow: str
+) -> None:
+    """#8251 item 46. Other sessions' records land in a box (at least -SessionId, a CLI run and the
+    shared nosid.json), so the newest FILE need not be one that keys it. Read by the newest file, a
+    newer record with no worktree, or a file holding no record, refused a send an older record could
+    address; the shadowing BACKLOG #5598 fixed in retire-handoffs."""
+    seat_id = _key(repo)
+    older = _plant_seat(shared / "seats", seat_id, str(repo), _this_host())
+    _shadow(older, shadow)
+
+    proc = _send(repo, shared, seat_id, "past the shadow")
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)[0]["Key"] == _key(repo)
+
+
+def _shadow(older: Path, shadow: str) -> None:
+    """Plant a newer file beside ``older`` in its box that names no worktree, in one of three shapes."""
+    newer = older.parent / "nosid.json"
+    if shadow == "scalar-file":
+        newer.write_text("5", encoding="utf-8")
+    else:
+        rec = json.loads(older.read_text(encoding="utf-8"))
+        rec["sessionKey"] = "nosid"
+        if shadow == "blank-worktree":
+            rec["worktree"] = ""
+        else:
+            del rec["worktree"]
+        newer.write_text(json.dumps(rec), encoding="utf-8")
+    now = time.time()
+    os.utime(older, (now - 3600, now - 3600))
+    os.utime(newer, (now, now))
+
+
+@pytest.mark.parametrize("shadow", ["blank-worktree", "no-worktree", "scalar-file"])
+def test_under_a_legacy_id_the_newest_record_still_decides(
+    repo: Path, shared: Path, shadow: str
+) -> None:
+    """#8251 item 46's exception. A legacy box is shared by every PC at the path, so an older record
+    there may be another PC's; keying the mail by it could queue it where this seat never drains.
+    The newest readable record decides there, and one naming no worktree still refuses."""
+    seat_id = _key(repo, legacy=True)
+    older = _plant_seat(shared / "seats", seat_id, str(repo), OTHER)
+    _shadow(older, shadow)
+    _refused(_send(repo, shared, seat_id, "to a shared box"), shared, seat_id, "no worktree")
+
+
+def test_an_older_record_that_keys_another_box_does_not_decide(repo: Path, shared: Path) -> None:
+    """A newer file is skipped only for a record whose worktree and host key this very box. One that
+    keys elsewhere, here another PC's record under this PC's id, falls back to the newest file."""
+    seat_id = _key(repo)
+    older = _plant_seat(shared / "seats", seat_id, str(repo), OTHER)
+    _shadow(older, "blank-worktree")
+    _refused(_send(repo, shared, seat_id, "to a mismatched box"), shared, seat_id, "no worktree")
+
+
+def test_a_worktree_that_is_not_text_names_none(repo: Path, shared: Path) -> None:
+    """A worktree is named only as non-blank text, by one predicate. Cast, `5` read as the path '5'
+    rather than as a record naming no worktree."""
+    seat_id = _key(repo, legacy=True)
+    path = _plant_seat(shared / "seats", seat_id, "", _this_host())
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    rec["worktree"] = 5
+    path.write_text(json.dumps(rec), encoding="utf-8")
+    _refused(_send(repo, shared, seat_id, "to a numeric worktree"), shared, seat_id, "no worktree")
+
+
 # ------------------------------------------------------------------------------------ seats
 
 

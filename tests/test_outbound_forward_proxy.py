@@ -25,6 +25,7 @@ import threading
 import urllib.error
 import urllib.request
 import urllib.response
+from typing import Any
 
 import pytest
 
@@ -117,8 +118,20 @@ def _build(
         )
 
 
+def _handlers(opener: urllib.request.OpenerDirector) -> list[Any]:
+    # `handlers` is a real instance attribute that typeshed does not declare.
+    handlers: list[Any] = vars(opener)["handlers"]
+    return handlers
+
+
+def _proxies(handler: urllib.request.ProxyHandler) -> dict[str, str]:
+    # Likewise `proxies` on ProxyHandler.
+    proxies: dict[str, str] = vars(handler)["proxies"]
+    return proxies
+
+
 def _proxy_handler(opener: urllib.request.OpenerDirector) -> urllib.request.ProxyHandler | None:
-    for h in opener.handlers:
+    for h in _handlers(opener):
         if isinstance(h, urllib.request.ProxyHandler):
             return h
     return None
@@ -135,10 +148,10 @@ def test_explicit_proxy_builds_per_connection_opener(ctype: ConnectorType) -> No
     opener = dest._opener  # type: ignore[attr-defined]
     assert opener is not _shared_no_redirect_opener()
     ph = _proxy_handler(opener)
-    assert ph is not None and ph.proxies == {"http": PROXY, "https": PROXY}
+    assert ph is not None and _proxies(ph) == {"http": PROXY, "https": PROXY}
     # The shared opener's own default ProxyHandler was left untouched.
     shared_ph = _proxy_handler(_shared_no_redirect_opener())
-    assert shared_ph is None or shared_ph.proxies == {}
+    assert shared_ph is None or _proxies(shared_ph) == {}
 
 
 def test_use_default_web_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -149,7 +162,7 @@ def test_use_default_web_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     opener = dest._opener  # type: ignore[attr-defined]
     assert opener is not _shared_no_redirect_opener()
     ph = _proxy_handler(opener)
-    assert ph is not None and ph.proxies == {"http": "http://sys:3128"}
+    assert ph is not None and _proxies(ph) == {"http": "http://sys:3128"}
 
 
 @pytest.mark.parametrize("ctype", list(_FACTORY))
@@ -256,7 +269,7 @@ def _sha256_digest_is_valid(header: str, *, method: str, password: str) -> bool:
     if not header.startswith("Digest "):
         return False
     f = urllib.request.parse_keqv_list(
-        filter(None, urllib.request.parse_http_list(header[len("Digest ") :]))
+        [p for p in urllib.request.parse_http_list(header[len("Digest ") :]) if p]
     )
     if f.get("algorithm") != "SHA-256" or f.get("qop") != "auth":
         return False
@@ -426,7 +439,7 @@ def test_a_407_on_a_request_that_bypassed_the_proxy_gets_no_credential(
     """
     with _DigestProxy("SHA-256") as origin:
         opener = _digest_proxy_opener(monkeypatch, LOOPBACK_PROXY)
-        assert any(isinstance(h, urllib.request.ProxyDigestAuthHandler) for h in opener.handlers)
+        assert any(isinstance(h, urllib.request.ProxyDigestAuthHandler) for h in _handlers(opener))
         with pytest.raises(urllib.error.HTTPError) as ei:
             opener.open(urllib.request.Request(f"{origin.url}/x"), timeout=10)
         ei.value.close()
@@ -629,9 +642,9 @@ def _assert_kept_uncredentialed(opener: urllib.request.OpenerDirector) -> None:
     """The connection's proxy handler stays, so a host the list stops naming still reaches this
     proxy. It admits no caller-set header, and no Digest handler answers for it."""
     ph = _proxy_handler(opener)
-    assert ph is not None and ph.proxies == _PROXIED
+    assert ph is not None and _proxies(ph) == _PROXIED
     assert getattr(ph, "caller_header_admitted") is False  # noqa: B009
-    assert not any(isinstance(h, urllib.request.ProxyDigestAuthHandler) for h in opener.handlers)
+    assert not any(isinstance(h, urllib.request.ProxyDigestAuthHandler) for h in _handlers(opener))
 
 
 @pytest.mark.parametrize("ctype", list(_FACTORY))
@@ -791,7 +804,7 @@ def test_token_endpoint_is_proxied() -> None:
         proxy=cfg,
     )
     ph = _proxy_handler(provider._opener)
-    assert ph is not None and ph.proxies == {"http": PROXY, "https": PROXY}
+    assert ph is not None and _proxies(ph) == {"http": PROXY, "https": PROXY}
     assert provider._proxy_auth.get("Proxy-Authorization", "").startswith("Basic ")
 
 
@@ -814,7 +827,7 @@ def test_smart_token_endpoint_is_proxied() -> None:
         proxy=cfg,
     )
     ph = _proxy_handler(provider._opener)
-    assert ph is not None and ph.proxies == {"http": PROXY, "https": PROXY}
+    assert ph is not None and _proxies(ph) == {"http": PROXY, "https": PROXY}
     assert provider._proxy_auth.get("Proxy-Authorization", "").startswith("Basic ")
 
 
@@ -822,12 +835,12 @@ def test_egress_default_proxy() -> None:
     """AC-9: [egress].proxy_url is inherited by a connection that sets no proxy; a per-connection value
     wins verbatim."""
     egress = EgressSettings(proxy_url=PROXY, proxy_no_proxy=["intranet.local"])
-    inherited = {"url": HTTPS_DEST}
+    inherited: dict[str, Any] = {"url": HTTPS_DEST}
     _apply_egress_proxy_default(inherited, egress)
     assert inherited["proxy_url"] == PROXY
     assert inherited["proxy_no_proxy"] == ["intranet.local"]
     # A per-connection proxy overrides the site default.
-    own = {"url": HTTPS_DEST, "proxy_url": "http://own:8080"}
+    own: dict[str, Any] = {"url": HTTPS_DEST, "proxy_url": "http://own:8080"}
     _apply_egress_proxy_default(own, egress)
     assert own["proxy_url"] == "http://own:8080"
     # No egress default → byte-identical (nothing injected).
@@ -875,4 +888,4 @@ def test_fhir_lookup_executor_proxied() -> None:
     opener = ex._opener["epic"]
     assert opener is not _shared_no_redirect_opener()
     ph = _proxy_handler(opener)
-    assert ph is not None and ph.proxies == {"http": PROXY, "https": PROXY}
+    assert ph is not None and _proxies(ph) == {"http": PROXY, "https": PROXY}

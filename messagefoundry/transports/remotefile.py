@@ -83,6 +83,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from operator import itemgetter
 from pathlib import PurePath
+from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, TypeVar
 
 from messagefoundry.config.models import (
@@ -102,16 +103,17 @@ from messagefoundry.config.settings import (
 from messagefoundry.config.tls_policy import (
     RevocationHopGuard,
     TrustAnchorPolicy,
+    apply_connection_tls_ciphers,
     build_verifying_client_context,
     harden_cipher_suites,
     harden_kex_groups,
     harden_verify_flags,
     hop_name_prefix,
-    narrow_to_approved_suites,
     relax_verify_expiry,
     resolve_trust_anchor,
     warn_hostname_check_off,
 )
+from messagefoundry.config.wiring import _is_text_codec
 from messagefoundry.connection_names import inbound_record_name
 from messagefoundry.controlchars import has_control_char
 from messagefoundry.keywrap import load_connection_cert_chain, ssh_key_encrypted
@@ -401,9 +403,11 @@ class _RemoteError(Exception):
     Only auth-refusal sites set it; it is threaded onto the :class:`NegativeAckError` so the delivery
     worker can STOP-and-retain rather than dead-letter the backlog.
 
-    ``config_fault`` (BACKLOG #2083) marks a permanent refusal of the connection's configuration
-    while the FTP session opens: see :func:`_ftp_connect_refusal`. It is threaded the same way, and
-    the worker stops the lane on it too, because every queued row would meet the same refusal.
+    ``config_fault`` (BACKLOG #2083) marks a permanent refusal of the connection's configuration.
+    At least these set it: a refusal while the FTP session opens (see :func:`_ftp_connect_refusal`),
+    and the SFTP server host-key floor with its backstop (:func:`_refuse_weak_host_key`, BACKLOG
+    #4648). It is threaded the same way, and the worker stops the lane on it too, because every
+    queued row would meet the same refusal.
 
     The connector maps a transient error to :class:`DeliveryError` (retry) and a permanent one to
     :class:`NegativeAckError` (dead-letter, or a STOP on either marker), so the client layer stays
@@ -832,6 +836,13 @@ def _ftps_ssl_context(
     does not take that key, so ``connections.toml`` cannot set it either, but a hand-built
     ``ConnectionSpec`` can, and this context honours it, so the warning lives here.
 
+    ``tls_ciphers`` is the same kind of key: ``Ftp()`` does not take it, and a hand-built spec's
+    value is applied through :func:`apply_connection_tls_ciphers`, as on MLLP and DICOM. A string
+    the shared validator refuses raises :class:`ValueError` naming the connection. Unset, the
+    context narrows to the approved AEAD default. The suite assertion runs after the client
+    certificate load and the verify flags, and every refusal here is raised before any loosening
+    WARNING is logged (BACKLOG #6102).
+
     A ``username`` or ``password`` with either check off is refused (vault BACKLOG #2636). The rule
     is stated once, in docs/SECURITY-LOOSENING.md, *No escape sends a credential to an unverified
     peer*."""
@@ -890,19 +901,7 @@ def _ftps_ssl_context(
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     if verify:
         ctx.check_hostname = check_hostname
-        if not check_hostname:  # ASVS 12.3.2: a recorded loosening, never a silent one
-            warn_hostname_check_off(
-                connector="remote-file (FTPS) connection",
-                name=name,
-                host=str(settings.get("host", "")),
-            )
     else:
-        logger.warning(
-            "REMOTEFILE ftps TLS certificate verification is DISABLED (tls_verify=false, permitted "
-            "by %s at [security].enforcement = warn) — MITM-able; for a trusted-network dev/test "
-            "bind only.",
-            INSECURE_TLS_ESCAPE_ENV,
-        )
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     cert = settings.get("tls_cert_file")
@@ -913,20 +912,43 @@ def _ftps_ssl_context(
         load_connection_cert_chain(
             ctx, cert, settings.get("tls_key_file"), settings.get("tls_key_password")
         )
-    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
-    narrow_to_approved_suites(ctx)  # approved AEAD default (BACKLOG #300)
-    harden_cipher_suites(
-        ctx, connector="remote-file (FTPS) connection"
-    )  # assert forward secrecy (ASVS 12.1.2)
     if verify:  # nothing to strict-validate on the CERT_NONE path (ASVS 12.1.4)
         harden_verify_flags(ctx)
+    # The label for the suite refusals below, naming the connection (BACKLOG #6102). The refusals
+    # above carry their own wording.
+    label = f"{hop_name_prefix(name)}remote-file (FTPS) connection"
+    harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
+    # The connection's own tls_ciphers, else the approved AEAD default (BACKLOG #300), as the MLLP
+    # and DICOM builders do (BACKLOG #6102). Then the assertion, after set_ciphers, as
+    # tls_policy.apply_connection_tls_ciphers requires. It also runs after the client certificate
+    # load and harden_verify_flags, though it reads only the suites and the security level, which
+    # neither touches; relax_verify_expiry below changes the verify flags after it.
+    apply_connection_tls_ciphers(ctx, settings, connector=label)
+    harden_cipher_suites(ctx, connector=label)  # assert forward secrecy (ASVS 12.1.2)
+    # Every refusal this function raises is above this line, so a loosening WARNING below is never
+    # logged for a build that is then refused (BACKLOG #6102).
+    if verify:
+        if not check_hostname:  # ASVS 12.3.2: a recorded loosening, never a silent one
+            warn_hostname_check_off(
+                connector="remote-file (FTPS) connection",
+                name=name,
+                host=str(settings.get("host", "")),
+            )
         # #129 (ADR 0094): opt-in granular expiry-only relaxation — accept an expired server cert while
         # STILL validating the chain's signatures and key usage, and the hostname unless
         # tls_check_hostname=false. At least the intermediates' and the trust anchor's validity periods,
         # and a CRL's own window, go unchecked too (vault BACKLOG #5089). Verify path only; default off
-        # = byte-identical.
+        # = byte-identical. It logs a WARNING too, so it sits below the assertion; it changes the
+        # verify flags only, never the suites the assertion checked.
         if allow_expired:
             relax_verify_expiry(ctx, host=str(settings.get("host", "")))
+    else:
+        logger.warning(
+            "REMOTEFILE ftps TLS certificate verification is DISABLED (tls_verify=false, permitted "
+            "by %s at [security].enforcement = warn) — MITM-able; for a trusted-network dev/test "
+            "bind only.",
+            INSECURE_TLS_ESCAPE_ENV,
+        )
     return ctx
 
 
@@ -1572,10 +1594,12 @@ def _not_approved(paramiko: Any, attribute: str, approved: frozenset[str]) -> li
     Reads the library's own preferred list rather than a hardcoded one, so the subtraction stays
     correct across paramiko versions. If that attribute ever disappears the result is an EMPTY deny
     list, which would silently restore the weak proposals -- so the negotiation tests in
-    ``tests/test_remotefile_transport.py`` assert the derived deny list is NON-EMPTY, for each arm,
-    rather than trusting this to have found something.
+    ``tests/test_remotefile_transport.py`` assert the derived deny list is NON-EMPTY for the MAC and
+    cipher arms, rather than trusting this to have found something. The host-key arm's list is empty
+    against paramiko 5.1.0, which offers only approved names, so ``tests/test_sftp_host_key_floor.py``
+    checks it against a list with names to deny instead (BACKLOG #4648).
 
-    One body serves both arms (MAC and cipher) deliberately: a second copy would drift, and the copy
+    One body serves every arm (MAC, cipher, host key) deliberately: a second copy would drift, and the copy
     that drifted would be the one asserting safety.
     """
     offered = getattr(paramiko.Transport, attribute, None)
@@ -1821,7 +1845,8 @@ def _sftp_slow_peer(
 
     paramiko also waits at most ``Transport.handshake_timeout``, 15 s, for the server's first
     key-exchange message. ``SSHClient.connect`` has no keyword for it; only a custom
-    ``transport_factory`` could change it, and this connector passes none. Past it the thread
+    ``transport_factory`` could change it. This connector passes one since BACKLOG #4648, for the
+    host-key floor, and it leaves ``handshake_timeout`` at paramiko's default. Past it the thread
     raises a bare ``EOFError``, which is transient as a dropped connection.
     """
     if isinstance(exc, paramiko.AuthenticationException):
@@ -1848,6 +1873,133 @@ def _sftp_slow_peer(
 #: Smallest RSA modulus the SFTP connector authenticates with (BACKLOG #1352). 2048, matching owner
 #: rulings R2 and R6 for keys that face a counterparty; not the 3072 the JWS signer uses.
 _SFTP_MIN_RSA_BITS = 2048
+
+#: Server host-key algorithms this connector will ACCEPT (BACKLOG #4648). Same shape as
+#: :data:`_APPROVED_SFTP_MACS`: an allow-list, subtracted by :func:`_disabled_sftp_host_keys` from
+#: whatever the installed paramiko offers, so a name a future release adds stays out until it is
+#: approved here. Measured against paramiko 5.1.0, whose ``_preferred_keys`` offers exactly these
+#: six, the derived deny list is empty today. It is passed on every connect all the same, so a
+#: release that offers ``ssh-rsa`` (an RSA signature over SHA-1) or ``ssh-dss`` again has it refused
+#: rather than proposed. paramiko also proposes the ``-cert-v01@openssh.com`` form of each name
+#: that survives this list, which the list cannot name. The size of the key the server then
+#: presents, in either form, is checked apart, against :data:`_SFTP_HOST_KEY_MIN_BITS`, because an
+#: algorithm name does not bound a key's size; a type that table does not name is refused.
+_APPROVED_SFTP_HOST_KEYS = frozenset(
+    {
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "rsa-sha2-512",
+        "rsa-sha2-256",
+    }
+)
+
+#: The smallest server host key accepted, in bits, by the key type paramiko reports for it
+#: (BACKLOG #4648). An RSA host key is reported as ``ssh-rsa`` whichever ``rsa-sha2-*`` signature
+#: it made, and is held to the floor the connector's own RSA key meets. An ECDSA key's size is its
+#: curve's, and Ed25519 has one size, so those entries only state what the allow-list admits. A key
+#: type with no entry here is refused: nothing can pass the floor by being unknown to it.
+_SFTP_HOST_KEY_MIN_BITS: Mapping[str, int] = MappingProxyType(
+    {
+        "ssh-rsa": _SFTP_MIN_RSA_BITS,
+        "ssh-ed25519": 256,
+        "ecdsa-sha2-nistp256": 256,
+        "ecdsa-sha2-nistp384": 384,
+        "ecdsa-sha2-nistp521": 521,
+    }
+)
+
+
+def _disabled_sftp_host_keys(paramiko: Any) -> list[str]:
+    """Every host-key algorithm the installed paramiko would offer that is NOT in
+    :data:`_APPROVED_SFTP_HOST_KEYS`."""
+    return _not_approved(paramiko, "_preferred_keys", _APPROVED_SFTP_HOST_KEYS)
+
+
+#: Marks an attribute that is absent, where ``None`` would be a value (see
+#: :meth:`_SftpClient._known_keys`).
+_NO_ATTRIBUTE = object()
+
+
+def _sftp_refused_after_login(*, password: bool, private_key: bool) -> str:
+    """What an SFTP refusal raised after login says about what the login sent, so the operator
+    rotates a password that reached the server, and is not told to rotate a secret that never left
+    (BACKLOG #4648). One copy, for both refusals that can say it.
+
+    ``SSHClient.connect`` is called with ``allow_agent=False`` and ``look_for_keys=False``, so it
+    offers only the configured key and the configured password. paramiko tries the key first and
+    sends the password only when the key login fails or the server asks for a second factor, so
+    with both configured whether it was sent is not known here. A key login sends the public key
+    and a signature over this session's identifier, never the private key."""
+    if not password:
+        key = (
+            "; the key login sent the server only the public key and a signature bound to this "
+            "session, never the private key"
+            if private_key
+            else ""
+        )
+        return f"refused only after login; no password is configured, so none was sent{key}"
+    if private_key:
+        return (
+            "refused only after login, so the password MAY have been sent to this server: paramiko "
+            "offers it when the key login fails or the server asks for a second factor; rotate it"
+        )
+    return "refused only after login, so the password WAS sent to this server; rotate it"
+
+
+def _refuse_weak_host_key(
+    key: Any,
+    *,
+    connection: str,
+    after_login: bool = False,
+    known: bool = True,
+    sent: str | None = None,
+) -> None:
+    """Raise a permanent :class:`_RemoteError` if the server's host ``key`` is under
+    :data:`_SFTP_HOST_KEY_MIN_BITS` for its type, or of a type that table does not name
+    (BACKLOG #4648). The text names the cause and the fix, and no host or path. ``after_login``
+    is the backstop's case in :meth:`_SftpClient._dial`: the login has happened by then, and
+    ``sent`` is :func:`_sftp_refused_after_login`'s text for what it sent, so the operator knows
+    whether a password needs rotating; with none given, the text says a password may have been
+    sent. ``known`` is False for a key no
+    known_hosts holds (the escape's case), where there is no line to delete, so the text names
+    only the server's key."""
+    kind = str(key.get_name())
+    bits = int(key.get_bits())
+    floor = _SFTP_HOST_KEY_MIN_BITS.get(kind)
+    if floor is not None and bits >= floor:
+        return
+    shown = f"RSA-{bits}" if kind == "ssh-rsa" else f"{kind} ({bits}-bit)"
+    why = (
+        f"below the {floor}-bit floor for a server host key"
+        if floor is not None
+        else "a type the connector does not accept"
+    )
+    when = (
+        (sent or _sftp_refused_after_login(password=True, private_key=True))
+        if after_login
+        else "refused after the key exchange and before login, so no credential was sent"
+    )
+    stronger = (
+        f"an Ed25519 or ECDSA host key, or an RSA host key of at least {_SFTP_MIN_RSA_BITS} bits"
+    )
+    fix = (
+        "Where the known_hosts file this connection names, or the system known_hosts, holds a "
+        "weak line for this server, delete or replace that line: paramiko asks the server for the "
+        "key type of the first line it finds for the host, even where a stronger line follows. Or "
+        f"have the server present a stronger key: {stronger}."
+        if known
+        else f"No known_hosts holds this key. Have the server present a stronger key: {stronger}."
+    )
+    raise _RemoteError(
+        f"{hop_name_prefix(connection)}SFTP server presented an {shown} host key, {why}; {when} "
+        f"(BACKLOG #4648). {fix}",
+        permanent=True,
+        # Every queued row would meet the same server key, so the lane stops on it rather than
+        # dead-lettering the backlog one row at a time (BACKLOG #2083).
+        config_fault=True,
+    )
 
 
 def _refuse_sftp_key_wrap(private_key: object, key_password: object) -> None:
@@ -1936,12 +2088,39 @@ class _PinEscapeHostKey:
         self._pin(hostname, key)
 
 
+class _FloorBeforeAccept:
+    """Wraps a missing-host-key policy that ACCEPTS an unknown key, so the key meets the host-key
+    floor before the inner policy accepts or pins it (BACKLOG #4648).
+
+    paramiko calls a policy only for a server whose name no loaded known_hosts holds, after the key
+    exchange and before authentication. The transport factory cannot tell, when its key exchange
+    returns, whether the policy would accept such a key, so it leaves that key to this wrapper (see
+    :meth:`_SftpClient._floored_transport`). A weak key is refused here and never reaches ``inner``,
+    so the escape never pins it. Each key this wrapper passes is recorded in ``floored``, so the
+    backstop in :meth:`_SftpClient._dial` does not run again for it.
+
+    Only an accepting policy is wrapped. A refusing one (``RejectPolicy``, :class:`_RefuseUnknownHostKey`)
+    is left alone, so its unknown-host refusal is the one an operator sees; should one ever return
+    instead, the backstop judges the key after login."""
+
+    def __init__(self, inner: Any, *, connection: str, floored: list[bool]) -> None:
+        self._inner = inner
+        self._connection = connection
+        self._floored = floored
+
+    def missing_host_key(self, client: object, hostname: str, key: object) -> None:
+        _refuse_weak_host_key(key, connection=self._connection, known=False)
+        self._floored.append(True)
+        self._inner.missing_host_key(client, hostname, key)
+
+
 class _SftpClient(_RemoteClient):
     """SFTP client over paramiko. Host-key verification is ON by default (system known_hosts + an
     optional ``known_hosts`` file, paramiko ``RejectPolicy``); an unknown key is refused unless the
     dev escape ``MEFOR_ALLOW_INSECURE_TLS`` is set on an instance at
-    ``[security].enforcement = warn`` and the posture is known, in which case ``AutoAddPolicy`` is
-    used and a warning is logged. A login that sends a ``password`` never takes the escape (vault
+    ``[security].enforcement = warn`` and the posture is known, in which case an unknown key is
+    accepted, unless it is under the host-key floor (:class:`_FloorBeforeAccept`), and a warning is
+    logged. A login that sends a ``password`` never takes the escape (vault
     BACKLOG #3230): its unknown host key is refused by :class:`_RefuseUnknownHostKey`, whatever the
     posture.
 
@@ -2064,7 +2243,10 @@ class _SftpClient(_RemoteClient):
         return client
 
     def _dial(self, paramiko: Any, client: Any) -> None:
-        """Load host keys, pick the host-key policy, and ``connect`` ``client``. Unclassified: every
+        """Load host keys, pick the host-key policy, and ``connect`` ``client``. Unclassified, except
+        the host-key floor's refusals (BACKLOG #4648), which are raised here, or inside ``connect``
+        by the transport factory and :class:`_FloorBeforeAccept`, as a classified
+        :class:`_RemoteError` that :meth:`_connect` passes through unchanged. Every other
         exception is :meth:`_connect`'s to map."""
         client.load_system_host_keys()
         host_keys = client.get_host_keys()
@@ -2083,6 +2265,9 @@ class _SftpClient(_RemoteClient):
         client.set_missing_host_key_policy(
             paramiko.AutoAddPolicy() if self._accept_unknown else paramiko.RejectPolicy()
         )
+        # Each host-key floor check that passed appends here: the factory's, for a key known_hosts
+        # holds, and _FloorBeforeAccept's, for one the escape accepts. None means the backstop runs.
+        floored: list[bool] = []
         if self._password:
             # __init__ never sets _accept_unknown for a password login, so the policy above is
             # RejectPolicy. This one refuses the same keys, with text that names the connection
@@ -2093,7 +2278,16 @@ class _SftpClient(_RemoteClient):
             # Replaces the AutoAddPolicy above, which saves an accepted key into any save target.
             # This one pins it in memory only (vault BACKLOG #3533 item 8). Never for a password
             # login, whatever the flags say, so the refusal above stays the policy in effect.
-            client.set_missing_host_key_policy(_PinEscapeHostKey(self._pin_escape_key))
+            # Wrapped so an unknown key meets the host-key floor before it is accepted or pinned
+            # (BACKLOG #4648). The refusing policies above are not wrapped, so their unknown-host
+            # refusal comes first.
+            client.set_missing_host_key_policy(
+                _FloorBeforeAccept(
+                    _PinEscapeHostKey(self._pin_escape_key),
+                    connection=self._name,
+                    floored=floored,
+                )
+            )
         pkey = self._load_key(paramiko)
         # Constrain the MAC proposal to the approved set (BACKLOG #1171), and the cipher proposal to
         # its own approved set. Both are passed on every connect, not behind a setting: a control an
@@ -2106,12 +2300,19 @@ class _SftpClient(_RemoteClient):
         # one. This shipped as ``{"mac": ...}`` and was therefore INERT from the day it landed: a
         # real handshake against a server pinned to 3des-cbc and hmac-md5 COMPLETED through it.
         # Do not "tidy" these to the singular names that read more naturally beside the helpers.
+        # "keys" is the server host-key allow-list (BACKLOG #4648); the factory below, or the
+        # escape's policy for a key known_hosts does not hold, checks the size of the key the
+        # server then presents, before any credential is sent.
         disabled = {
             "macs": _disabled_sftp_macs(paramiko),
             "ciphers": _disabled_sftp_ciphers(paramiko),
+            "keys": _disabled_sftp_host_keys(paramiko),
         }
         client.connect(
             disabled_algorithms=disabled,
+            transport_factory=self._floored_transport(
+                paramiko, floored, lambda: self._known_keys(client)
+            ),
             hostname=self._host,
             port=self._port,
             username=str(self._user) if self._user else None,
@@ -2128,6 +2329,107 @@ class _SftpClient(_RemoteClient):
             allow_agent=False,
             look_for_keys=False,
         )
+        if not floored:
+            # A backstop, so the floor cannot fail open: a paramiko that started the key exchange
+            # some other way never ran the check in the factory's start_client, and a refusing
+            # policy that returned instead of raising never reached a check. The login has
+            # happened by now, so the refusal says what the login sent: a password where one is
+            # configured, and never the private key. A client with no transport to read is
+            # refused too, rather than passed unchecked.
+            sent = _sftp_refused_after_login(
+                password=bool(self._password), private_key=pkey is not None
+            )
+            transport = client.get_transport()
+            if transport is None:
+                raise _RemoteError(
+                    f"{hop_name_prefix(self._name)}SFTP connected with no transport whose host key "
+                    f"could be checked against the floor (BACKLOG #4648); {sent}",
+                    permanent=True,
+                    # Every queued row would meet the same session, so the lane stops on it, as on
+                    # the floor's own refusal (BACKLOG #2083).
+                    config_fault=True,
+                )
+            _refuse_weak_host_key(
+                transport.get_remote_server_key(),
+                connection=self._name,
+                after_login=True,
+                sent=sent,
+            )
+
+    def _known_keys(self, client: Any) -> Any:
+        """The host keys known for this server, read the way ``SSHClient.connect`` reads them:
+        the system file first, then the client's own (the ``known_hosts`` file and the escape's
+        pin). ``None`` when neither names the server. ``_system_host_keys`` is paramiko's private
+        attribute, read only to mirror ``connect``'s own lookup. A paramiko without it is refused
+        here, as a configuration fault before login, rather than leaving the system file unread
+        and the floor to the after-login backstop."""
+        name = self._host if self._port == 22 else f"[{self._host}]:{self._port}"
+        # A sentinel, not a try block, so the refusal is raised outside any handler (BACKLOG #5026).
+        system: Any = getattr(client, "_system_host_keys", _NO_ATTRIBUTE)
+        if system is _NO_ATTRIBUTE:
+            # Classified, so the lane stops as on any configuration fault, and still before login.
+            raise _RemoteError(
+                f"{hop_name_prefix(self._name)}SFTP cannot check the server host key against the "
+                "floor: this paramiko has no SSHClient._system_host_keys to read the system "
+                "known_hosts from (BACKLOG #4648); refused before login. Install a paramiko this "
+                "connector supports.",
+                permanent=True,
+                config_fault=True,
+            )
+        for keys in (system, client.get_host_keys()):
+            found = keys.get(name) if keys is not None else None
+            if found is not None:
+                return found
+        return None
+
+    def _floored_transport(
+        self, paramiko: Any, floored: list[bool], known_keys: Callable[[], Any]
+    ) -> Callable[..., Any]:
+        """A ``transport_factory`` for ``SSHClient.connect`` whose transport refuses a weak server
+        host key (BACKLOG #4648).
+
+        ``connect`` runs the key exchange in ``start_client``, then checks the host key against
+        known_hosts or the missing-key policy, then authenticates. Neither check sees the key's
+        size, and a key known_hosts names passes no policy at all. So the floor is checked here,
+        when ``start_client`` returns, for a key known_hosts holds: after the server has proved it
+        holds the key, and before any credential is sent.
+
+        A key known_hosts does not hold for the server is not judged here, because this transport
+        cannot know whether the missing-key policy would accept it. Under a refusing policy the
+        unknown-host refusal must come first, or an impersonator's weak key would read as a
+        configuration fault that sends the operator to edit known_hosts. Under the escape,
+        :class:`_FloorBeforeAccept` judges it before the policy pins it. The refusal propagates out of ``connect`` unmapped, and
+        :meth:`_connect` closes the client, which closes this transport. A check that ran appends
+        to ``floored``, so :meth:`_dial` can run its backstop when none did.
+
+        With an ``event``, ``start_client`` returns before the key exchange has run, so there is
+        no key to read yet; that call is left to the backstop. ``connect`` passes none.
+
+        Nor is a key that differs from the one ``known_hosts`` names for the server: ``connect``
+        refuses it next, before login, as a mismatch, which is what it may be, an impersonation.
+        Judging its size first would report it as a weak key and send the operator to edit
+        ``known_hosts``."""
+        connection = self._name
+
+        def factory(sock: Any, **kwargs: Any) -> Any:
+            transport = paramiko.Transport(sock, **kwargs)
+            start_client = transport.start_client
+
+            def start_client_with_floor(event: Any = None, timeout: Any = None) -> None:
+                start_client(event=event, timeout=timeout)
+                if event is None:
+                    key = transport.get_remote_server_key()
+                    known = known_keys()
+                    # Only a key known_hosts holds. An unknown key is the missing-key policy's,
+                    # and a mismatch is connect's to refuse next, before login.
+                    if known is not None and known.get(key.get_name()) == key:
+                        _refuse_weak_host_key(key, connection=connection)
+                        floored.append(True)
+
+            transport.start_client = start_client_with_floor
+            return transport
+
+        return factory
 
     def _pin_escape_key(self, hostname: str, key: Any) -> None:
         """Keep the first key the escape accepts. Two first logins racing in worker threads may
@@ -2503,8 +2805,8 @@ def _validate_common(
     # #200 (ADR 0092): an ANONYMOUS plain-ftp hop carries no credential but still ships the PHI body over
     # cleartext. Refuse a production-PHI hop off-loopback at the ENFORCED construction gate (the
     # credentialed case above is the orthogonal credential-on-the-wire guard, and has already
-    # raised, so only an anonymous ftp hop gets here with protocol ftp). No-op for ftps/sftp, and
-    # byte-identical off the enforced gate (posture unstamped).
+    # raised, so only an anonymous ftp hop gets here with protocol ftp). No-op for ftps/sftp. Off the
+    # enforced gate (posture unstamped) the hop is judged as enforcing (BACKLOG #4527).
     guard = _anon_ftp_guard(
         s,
         cleartext_accepted=cleartext_accepted,
@@ -2516,6 +2818,49 @@ def _validate_common(
     return protocol
 
 
+def _usable_encoding(
+    s: Mapping[str, Any], *, direction: Literal["inbound", "outbound"], connection: str | None
+) -> str:
+    """The codec name the ``encoding`` setting declares, refused if it is unusable (BACKLOG #6400).
+
+    The backstop for a spec built past config load (``Registry.encoding_problems``). Unchecked, the
+    outbound raised on every send and the inbound recorded each file as an ERROR row and consumed
+    it. The rule: a value is refused when its real type is neither ``str``, a ``str`` subclass nor
+    ``None``, or when its plain string value names no usable text codec, the probe load runs.
+    ``None`` and empty read as ``utf-8`` here, in either direction, as they did before (vault
+    BACKLOG #3044), where load refuses both on an outbound and an empty name on an inbound, so this
+    rule and load's are not the same rule.
+
+    The real type is read, never ``isinstance``, so an object that only claims ``str`` through
+    ``__class__`` is refused like any non-``str``. Falsy non-``str`` values are refused too, as
+    load refuses them: their ``str()`` names a codec only by accident (``1252`` reads as
+    ``cp1252``).
+
+    What this returns is what each side reads. The outbound encodes with the plain string value,
+    so a ``(str, Enum)`` member builds and encodes with its value. The inbound keeps
+    :func:`declared_encoding`'s reading, the ``str()``, which the ingress decode also reads and
+    which for such a member is its class-qualified member name (``'Charset.UTF8'``). Whether that
+    name is used depends on the content type, which the runner injects after the build, so
+    :meth:`RemoteFileSource.validate_startup` refuses it on a text type and a binary type starts.
+    The value is withheld, as the load-time refusal withholds it. Called before anything that can
+    log a hop crossing, so a build refused here has logged none."""
+    declared = s.get("encoding")
+    label = f"{hop_name_prefix(connection)}REMOTEFILE {direction} connection's 'encoding'"
+    kind = type(declared)
+    if declared is not None and not issubclass(kind, str):
+        raise ValueError(
+            f"{label} has type {kind.__name__}, not a codec name string; write the name "
+            "quoted, such as 'utf-8', 'latin-1' or 'cp1252'"
+        )
+    plain = declared_encoding(None if declared is None else str.__str__(declared))
+    if not _is_text_codec(plain):
+        raise ValueError(
+            f"{label} names no usable text codec (value withheld); use a plain codec "
+            "name string such as 'utf-8', 'latin-1' or 'cp1252'"
+        )
+    return plain if direction == "outbound" else declared_encoding(declared)
+
+
 class RemoteFileDestination(DestinationConnector):
     """Upload each payload to ``remote_dir``/``filename`` over SFTP/FTP/FTPS (temp-then-rename)."""
 
@@ -2524,6 +2869,8 @@ class RemoteFileDestination(DestinationConnector):
         # Read strictly, and before the hop guard below can log a crossing for a build this refuses
         # (vault BACKLOG #3234): bool("false") is True.
         overwrite = flag_from_settings(s, "overwrite")
+        # Before the hop guard below; _usable_encoding says why (BACKLOG #6400, #3044).
+        self._encoding: str = _usable_encoding(s, direction="outbound", connection=config.name)
         _validate_common(
             s,
             cleartext_accepted=config.cleartext_accepted,
@@ -2553,10 +2900,6 @@ class RemoteFileDestination(DestinationConnector):
         # the fallback, so it is refused here.
         _check_template_fits(self._filename_template, "", FILENAME_MAX_BYTES)
         self._overwrite = overwrite
-        # An explicit None is "not declared": utf-8, as the source's batch split reads it. Left
-        # None, .encode(None) raised a TypeError that reached the internal-error arm (vault
-        # BACKLOG #3044).
-        self._encoding: str = s.get("encoding") or "utf-8"
         # Opt-in at-start directory validation (#114, ADR 0031 amendment). Default off = the historical
         # run-time deferral (ensure_dir creates the upload dir on the first send). When on, remote_dir
         # must be listable at start AND _upload never creates it.
@@ -2583,6 +2926,11 @@ class RemoteFileDestination(DestinationConnector):
             await asyncio.to_thread(self._upload, payload)
         except _RemoteError as exc:
             raise exc.as_delivery_error() from exc
+
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The payload refusal :meth:`send` makes before it connects: a body its ``encoding``
+        cannot carry (vault BACKLOG #2829). The label is :meth:`_upload`'s."""
+        encode_wire_body(payload, self._encoding, transport="REMOTEFILE upload")
 
     async def validate_startup(self) -> None:
         """Opt-in at-start directory validation (#114) — the outbound mirror of
@@ -2836,6 +3184,14 @@ class RemoteFileSource(SourceConnector):
         # The connection's record name (inbound:<name>), or "" for an unnamed source. BACKLOG #1130
         # also names it in the other-listing-form WARNING (see _log_other_form).
         self._connection = "" if config.name is None else inbound_record_name(config.name)
+        # The declared charset, by the rule ingress_guards.ingress_encoding reads (BACKLOG #2431):
+        # the batch split decodes with it to find the MSH boundaries (ADR 0206 rule 5). Read before
+        # the hop guard below; _usable_encoding says why (BACKLOG #6400).
+        self._encoding: str = _usable_encoding(
+            s, direction="inbound", connection=self._connection or None
+        )
+        # Named in validate_startup's refusal of a str subclass whose str() names no codec.
+        self._encoding_type = type(s.get("encoding")).__name__
         _validate_common(s, connection=self._connection or None)
         # Vault BACKLOG #2370: the poller verifies its FTPS server under [tls], as the outbound does,
         # and its warnings and refusals spell it inbound:<name>, as _validate_common above does.
@@ -2845,10 +3201,6 @@ class RemoteFileSource(SourceConnector):
         self._host = str(s["host"])
         self._remote_dir = str(s["remote_dir"])
         self._pattern: str = s.get("pattern", "*.hl7")
-        # The declared charset, by the rule ingress_guards.ingress_encoding reads (BACKLOG #2431):
-        # the batch split decodes with it to find the MSH boundaries (ADR 0206 rule 5). A name the
-        # codec registry lacks makes the split hand the file over whole.
-        self._encoding: str = declared_encoding(s.get("encoding"))
         self._poll_seconds: float = poll_interval(s, default=5.0, transport="REMOTEFILE source")
         self._after_read: str = s.get("after_read", "move")  # "move" | "delete" | "leave" (#142)
         if self._after_read not in ("move", "delete", "leave"):
@@ -3000,11 +3352,27 @@ class RemoteFileSource(SourceConnector):
             raise exc.as_delivery_error() from exc
 
     async def validate_startup(self) -> None:
-        """Opt-in at-start directory validation (#114). No-op unless ``validate_directory`` is set; then
+        """At-start checks: the encoding check below, always, then the opt-in directory validation
+        (#114). The directory check is a no-op unless ``validate_directory`` is set; then
         the remote poll dir must be reachable and listable now — a listing failure (no-such-dir,
         connect/auth) raises :class:`SourceStartupError` so the runner isolates the connection as
         ADR-0031 ``failed`` rather than logging-and-retrying every poll. Listing is the read-only probe
-        the source does anyway; it never creates the directory."""
+        the source does anyway; it never creates the directory.
+
+        Not opt-in, and first: an ``encoding`` the ingress decode cannot use is refused here on a
+        text content type (BACKLOG #6400). The constructor admits a ``str`` subclass whose plain
+        value names a codec, such as a ``(str, Enum)`` member, but the decode reads its ``str()``,
+        the class-qualified member name, so every file would fail. The content type is injected
+        after the build, and a binary one is never text-decoded, so only here can the two be told
+        apart; ``None`` reads as ``hl7v2``, as the poll reads it. The value is withheld."""
+        text = self.content_type is None or not self.content_type.is_binary
+        if text and not _is_text_codec(self._encoding):
+            where = hop_name_prefix(self._connection or None)
+            raise SourceStartupError(
+                f"{where}REMOTEFILE inbound connection's 'encoding' names no usable text codec "
+                f"(a {self._encoding_type}, read by its str()) (value withheld); use a plain codec "
+                "name string such as 'utf-8', 'latin-1' or 'cp1252'"
+            )
         if not self._validate_directory:
             return
         try:

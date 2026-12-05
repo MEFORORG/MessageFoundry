@@ -850,6 +850,7 @@ def test_run_verify_self_smoke_threads_resolved_setting(monkeypatch: pytest.Monk
         inbound: str | None = None,
         snapshot_on_send: bool = True,
         graph: object = None,
+        simulate_all_egress: bool = False,
     ) -> CheckResult:
         seen.append(snapshot_on_send)
         return CheckResult("smoke.self", "spy", Status.PASS, "spy")
@@ -874,6 +875,62 @@ def test_run_verify_self_smoke_threads_resolved_setting(monkeypatch: pytest.Monk
     monkeypatch.setattr(runner_mod, "_load_settings", lambda _c: (None, "boom"))
     run_verify(sections=["smoke"], smoke_mode="self")
     assert seen[-1] is True
+
+
+def test_smoke_self_threads_simulate_all_egress(monkeypatch: pytest.MonkeyPatch) -> None:
+    # vault BACKLOG #2824: smoke_self passes [shadow].simulate_all_egress into dry_run, whose frame
+    # check reads it as live does.
+    import messagefoundry.pipeline.dryrun as dryrun_mod
+    from messagefoundry.pipeline.dryrun import DryRunResult
+
+    real = dryrun_mod.dry_run
+    seen: list[object] = []
+
+    def _spy(*args: object, **kwargs: object) -> DryRunResult:
+        seen.append(kwargs.get("simulate_all_egress"))
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(dryrun_mod, "dry_run", _spy)
+    r = smoke.smoke_self("samples/config", inbound="IB_ACME_ADT", simulate_all_egress=True)
+    assert r.status is Status.PASS, r.detail
+    assert seen == [True]
+
+
+def test_run_verify_self_smoke_threads_resolved_simulate_all_egress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # run_verify feeds smoke_self the RESOLVED [shadow].simulate_all_egress, and the ShadowSettings
+    # default (False) when no service settings load (vault BACKLOG #2824).
+    from messagefoundry.config.settings import ServiceSettings, ShadowSettings
+    from messagefoundry.verify import runner as runner_mod
+
+    seen: list[bool] = []
+
+    def _spy_smoke_self(
+        config_dir: str,
+        *,
+        inbound: str | None = None,
+        snapshot_on_send: bool = True,
+        graph: object = None,
+        simulate_all_egress: bool = False,
+    ) -> CheckResult:
+        seen.append(simulate_all_egress)
+        return CheckResult("smoke.self", "spy", Status.PASS, "spy")
+
+    monkeypatch.setattr(runner_mod, "smoke_self", _spy_smoke_self)
+    monkeypatch.setattr(
+        runner_mod,
+        "_load_settings",
+        lambda _c: (ServiceSettings(shadow=ShadowSettings(simulate_all_egress=True)), None),
+    )
+    run_verify(sections=["smoke"], smoke_mode="self")
+    assert seen[-1] is True
+    monkeypatch.setattr(runner_mod, "_load_settings", lambda _c: (ServiceSettings(), None))
+    run_verify(sections=["smoke"], smoke_mode="self")
+    assert seen[-1] is False
+    monkeypatch.setattr(runner_mod, "_load_settings", lambda _c: (None, "boom"))
+    run_verify(sections=["smoke"], smoke_mode="self")
+    assert seen[-1] is False
 
 
 # ---- live smoke (ACK parsing + a fake MLLP server) --------------------------------------------

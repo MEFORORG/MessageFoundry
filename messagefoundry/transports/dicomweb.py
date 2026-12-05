@@ -116,6 +116,7 @@ from messagefoundry.transports.rest import (
     refuse_verify_off,
     url_scheme,
 )
+from messagefoundry.urlscreen import setting_must_be
 
 __all__ = ["DicomWebDestination", "dicomweb_credential_problem"]
 
@@ -743,7 +744,8 @@ class DicomWebDestination(DestinationConnector):
         scheme = url_scheme(url, "DICOMweb destination 'url'")
         if scheme not in ("http", "https"):
             raise ValueError(
-                f"DICOMweb destination 'url' must be http or https, got scheme {scheme!r}"
+                f"{hop_name_prefix(config.name)}"
+                + setting_must_be("DICOMweb destination 'url'", "http or https")
             )
         refuse_url_credentials(url, "DICOMweb destination 'url'")
         _refuse_base_url_query_or_fragment(url, config.name)
@@ -953,6 +955,11 @@ class DicomWebDestination(DestinationConnector):
         if _reply_is_empty(body):
             return DeliveryResponse(body="", outcome="no_reply", detail=f"HTTP {status}")
         return DeliveryResponse(body=body, outcome="accepted", detail=f"HTTP {status}")
+
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The payload refusal :meth:`send` makes before it posts: a body that is not a carried
+        DICOM object (vault BACKLOG #2829)."""
+        recover_dicom_object_bytes(payload, label="DICOMweb STOW-RS")
 
     async def test_connection(self) -> None:
         await asyncio.to_thread(self._probe)

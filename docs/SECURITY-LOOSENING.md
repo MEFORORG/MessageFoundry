@@ -201,7 +201,7 @@ Earlier versions of this guide called this an open owner question. The 2026-10-2
 | | `max_session_hours` | `12` (a value above `12` is named. A value below `1` or above `8760` hours is refused at load) |
 | Alert transport | `allow_unverified_alert_smtp_tls` | `false` |
 | Store principal | `allow_over_granted_store_principal` | `false` (ADR 0199: accept an over-granted store login under `enforce`, audited) |
-| Vault token | `allow_over_granted_vault_token` | `false` (ADR 0216: accept a Vault token holding the root policy or an administrative grant under `enforce`, audited) |
+| Vault token | `allow_over_granted_vault_token` | `false` (ADR 0216: accept a Vault token holding a refusing-class grant under `enforce`, audited) |
 | Interpreter | `allow_remote_debugging` | `false` (vault BACKLOG #2700: lifts the start refusal under `enforce` while the interpreter's remote debugging is on; reported) |
 | Backend credentials | `require_nonstatic_credentials` | `false` (*not* a loosening — it TIGHTENS, refusing backend hops on a static credential or none. Opt-in by owner decision, because several hops have no compliant kind in the product) |
 | | `static_credential_accepted` | `{}` (each opt-out is a loosening while `require_nonstatic_credentials` is on, and is reported as `static_credential_accepted`; with the refusal off an opt-out does nothing and is not reported) |
@@ -252,6 +252,7 @@ Earlier versions of this guide called this an open owner question. The 2026-10-2
 | | `[alerts].security_signals`, its five detector counts and `security_window_seconds` | `true`, each count's default, `300` (`false` turns the security-signal layer off and is named as `alerts.security_signals`; with the layer on, a count at `0` turns that one detector off, a count above its default needs a larger burst, a shorter window lets a burst spread past it raise nothing, and each is named as `alerts.<setting>`, the window only while any count is above `0`) |
 | | `[api].plaintext_upstream_hop_acknowledged` | `false` (*conditional* — a loosening only while `[api].tls_terminated_upstream` is set with no `[api].tls_cert_file`, the one topology where the engine serves the proxy-to-engine hop in plaintext) |
 | | `[api].expose_docs` | `false` (`true` serves at least `/docs`, `/redoc` and `/openapi.json` with no sign-in) |
+| | `[api].tls_min_version` | `"1.3"` (*conditional* — `"1.2"` is named only where the engine serves TLS on its API bind, not behind a declared terminator with no `[api].tls_cert_file`) |
 | | `[backup].allow_unencrypted` | `false` (`true` lets a keyless instance write a cleartext backup archive; named as `backup.allow_unencrypted`) |
 | | `[store].vault_revocation_attested`, `[secrets].vault_revocation_attested` | `false` / `false` (`true`, with its mandatory reason, lifts the revocation refusal on that section's Vault hops; named as `store.vault_revocation_attested` and `secrets.vault_revocation_attested`) |
 | | `[alerts].email_tls_revocation_attested`, `[alerts].webhook_tls_revocation_attested` | `false` / `false` (`true`, with its mandatory reason, lifts the revocation refusal on the `[alerts]` SMTP relay when it carries a login, or on the https webhook (BACKLOG #2193); named as `alerts.email_tls_revocation_attested` and `alerts.webhook_tls_revocation_attested`) |
@@ -285,7 +286,8 @@ keys, the three named `[auth].phi_read_rate_limit_*` keys, the three named
 `[secret_rotation].enforce_store_key_expiry`, `[secret_rotation].warn_days`,
 `[cert_monitor].warn_days`, both `check_interval_seconds`, `[[alerts.rules]]`, `[alerts].security_signals`, its counts and
 `security_window_seconds`, `[api].trusted_proxies`,
-`[api].plaintext_upstream_hop_acknowledged`, `[api].expose_docs`, `[backup].allow_unencrypted`,
+`[api].plaintext_upstream_hop_acknowledged`, `[api].expose_docs`, `[api].tls_min_version`,
+`[backup].allow_unencrypted`,
 `[store].vault_revocation_attested`, `[secrets].vault_revocation_attested`,
 `[alerts].email_tls_revocation_attested`, `[alerts].webhook_tls_revocation_attested` and
 `[ai].endpoint_revocation_attested` sit in their own sections for cohesion, and the per-connection rows are per-**connection** facts, not service
@@ -1522,6 +1524,27 @@ count is above `0` (vault BACKLOG #2613).
   and may stay. To drop the terminator instead, remove `tls_terminated_upstream`, the acknowledgement
   and `trusted_proxies` together, or the load refuses.
 
+### `[api].tls_min_version = "1.2"` — the API also accepts TLS 1.2
+> **Conditional** (BACKLOG #8725). It is reported **only** where the engine serves TLS on its API
+> bind. Behind `[api].tls_terminated_upstream` with no `[api].tls_cert_file` the engine serves
+> plaintext, the floor governs no hop, and the acknowledgement above names that hop instead.
+- **What you lose:** the shipped floor is TLS 1.3. At `1.2` the API listener accepts TLS 1.2
+  handshakes as well. A TLS 1.2 handshake sends the server certificate unencrypted, and the client
+  certificate too where `[api].tls_client_ca_file` asks for one, and on TLS 1.2 forward secrecy
+  rests on the engine's suite list, not the protocol ([PHI.md section 4](PHI.md#4-data-in-transit)).
+  NSA advisory PP-26-4956 (December 2026, version 1.0) asks that TLS 1.2 be kept
+  only where TLS 1.3 is not possible.
+- **When acceptable:** for a client of the API that cannot speak TLS 1.3, or a site bound to NIST
+  SP 800-52r2, which asks a server to support TLS 1.2. At least a client on
+  the Windows TLS stack (SChannel) of Windows Server 2019 or Windows 10 cannot, such as a
+  re-encrypting proxy there ([SECURITY.md, The proxy-to-engine TLS
+  floor](SECURITY.md#the-proxy-to-engine-tls-floor)). A health probe does not need it:
+  [SERVICE.md, Verify it's running](SERVICE.md#verify-its-running) gives one that speaks 1.3.
+- **Compensating controls:** the approved suite list still applies on TLS 1.2, and `[api].tls_ciphers`
+  can narrow it but never widen it. Move the client to a host whose TLS stack offers 1.3.
+- **Visibility:** the start's loosening WARNING names it, and `GET /security/posture` lists it.
+- **Reversible:** yes. Delete the line, or set it to `"1.3"`, and restart.
+
 ### `[api].expose_docs = true` — the API schema is served with no sign-in
 > **Not conditional** (vault BACKLOG #2385). The documentation routes exist only while the switch is
 > on, and none of them asks for sign-in, on a loopback bind or off it.
@@ -1802,9 +1825,7 @@ count is above `0` (vault BACKLOG #2613).
   not in that exception: it crosses its cleartext leg under this declaration, as the
   [credential rule](#no-escape-sends-a-credential-to-an-unverified-peer) says.
 - **When acceptable:** a peer that genuinely cannot do TLS — vendor firmware that predates it, or a
-  transport with no TLS support at all. For `Tcp()` and `X12()` the declaration is **permanent and
-  structural**: those connectors have no `tls` parameter, so there is nothing to migrate to
-  (BACKLOG #311). For MLLP / HTTP / DICOM / SMTP / FTP it should be **transitional** — it names work to
+  transport with no TLS support at all. For MLLP / HTTP / DICOM / SMTP / FTP / TCP / X12 it should be **transitional** — it names work to
   be done, and it should disappear when the peer gains TLS.
 - **Do not use it to describe a hop that *is* secure.** If a proxy terminates TLS in front of the hop, or
   the segment is genuinely isolated, that is a different claim entirely — `tls_hop_attested`, which ALLOWs
@@ -2292,10 +2313,12 @@ count is above `0` (vault BACKLOG #2613).
 > **A switch.** `[security].allow_over_granted_vault_token`, default `false`.
 > [ADR 0216](../docs/adr/0216-the-gravest-vault-token-grants-refuse-start-under-enforce-with-an-audited-opt-out.md), ASVS 13.2.2.
 - **What you lose:** the refusal under `enforce` that a Vault token the engine uses earns when the
-  startup probe finds it holding the root policy, any grant on an administrative path (a policy
-  write, including one of its own policies, an identity group, a mount, an auth method or
-  `auth/token/create`), or a Transit key's `config`, `rotate`, `export` or `backup`. Any grant there
-  but `deny` counts, a read included. A write there lets the token widen its own reach, or take the
+  startup probe finds it holding a grant in the refusing class, which
+  [SECURITY.md](SECURITY.md#each-backend-hops-least-privilege-the-engine-probes-the-store-vault-and-ldap) lists: at least the root policy, any
+  grant on an administrative path, a Transit key's control, export, backup or restore path, a
+  grant that creates, rewrites or deletes a Transit key, or any grant but `read` or `list` on a
+  path that uses another hop's key. On an administrative, control, export,
+  backup or restore path any grant but `deny` counts, a read included. A write there lets the token widen its own reach, or take the
   store key out of Vault, and any code path that reaches the token inherits that.
 - **When acceptable:** on a lab box run with a Vault dev-server root token. Not as a steady state.
 - **It is never silent:** a WARNING line starting `AUDIT:` at every start it lets through,
@@ -2833,6 +2856,7 @@ chapter was not part of the verification above.
 | `[api].trusted_proxies` (forwarded header trusted from a multi-address range, up to every peer) | V13 Configuration · V16 Security Logging and Error Handling | **AU-3** Content of Audit Records · **SC-7** Boundary Protection | §164.312(b) Audit Controls |
 | `[api].plaintext_upstream_hop_acknowledged` (plaintext proxy-to-engine hop, site-secured) | V12 Secure Communication (12.3.3) | **SC-8** Transmission Confidentiality and Integrity · **SC-7** Boundary Protection | §164.312(e)(1) Transmission Security |
 | `[api].expose_docs` (API schema and interactive docs served with no sign-in) | V13 Configuration | **CM-7** Least Functionality | §164.312(a)(1) Access Control |
+| `[api].tls_min_version = "1.2"` (API listener accepts TLS 1.2 beside 1.3) | V12 Secure Communication (12.1.1) | **SC-8(1)** Cryptographic Protection · **SC-13** Cryptographic Protection | §164.312(e)(1) Transmission Security |
 | `cleartext_accepted` (per-connection declared cleartext hop) | V12 Secure Communication | **SC-8** Transmission Confidentiality and Integrity · **SC-8(1)** Cryptographic Protection | §164.312(e)(1) Transmission Security · §164.312(e)(2)(ii) Encryption |
 | `tls_allow_expired` (per-connection expiry-only relaxation) | V12 Secure Communication | **SC-8(1)** Cryptographic Protection · **SC-12** Cryptographic Key Establishment and Management | §164.312(e)(1) Transmission Security · §164.312(e)(2)(ii) Encryption |
 | `url_query_credential` (per-connection credential in an endpoint URL's query) | V14 Data Protection (14.2.1) | **SC-8** Transmission Confidentiality and Integrity · **IA-5(7)** No Embedded Unencrypted Static Authenticators | §164.312(d) Person or Entity Authentication · §164.312(e)(1) Transmission Security |

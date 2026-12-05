@@ -372,8 +372,10 @@ def _http_listener(p: _Pki) -> ssl.SSLContext:
 
 #: Server-side hops: each builder returns the context the listener would serve with.
 SERVER_HOPS: dict[str, Callable[[_Pki], ssl.SSLContext]] = {
+    # A 1.2 floor set explicitly: these peers are TLS 1.2 clients, and the API's default floor is 1.3
+    # (BACKLOG #8725).
     "API / UI listener": lambda p: build_api_ssl_context(
-        ApiSettings(tls_cert_file=p.cert, tls_key_file=p.key)
+        ApiSettings(tls_cert_file=p.cert, tls_key_file=p.key, tls_min_version="1.2")
     ),
     "MLLP listener": lambda p: _built(mllp._mllp_ssl_context(_listener_settings(p), server=True)),
     "DICOM listener": lambda p: _built(dicom._server_ssl_context(_listener_settings(p))),
@@ -1071,7 +1073,8 @@ def test_every_module_that_asserts_a_suite_list_also_narrows_one() -> None:
     ``harden_cipher_suites`` asserts and never narrows, by design, so a NEW context builder could
     assert on the interpreter's list, CBC-SHA2 included, and pass every other test. Each assertion
     must be matched by a narrowing: ``narrow_to_approved_suites`` directly, or
-    ``apply_connection_tls_ciphers`` (MLLP / DICOM), which narrows when no operator string is set.
+    ``apply_connection_tls_ciphers`` (at least MLLP / DICOM / FTPS), which narrows when no operator
+    string is set.
     ``tls_policy.py`` is excluded, as in that guard: it defines the functions, and its own ldap3 and
     hvac assertions narrow and then hold the context to the approved list themselves (owner ruling
     2026-09-27), which ``tests/test_tls_cipher_assertion_sites.py`` covers.

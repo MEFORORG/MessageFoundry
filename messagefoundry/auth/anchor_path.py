@@ -12,12 +12,18 @@ anchor, from the volume root down, with each link spliced in and each link objec
 
 On a directory it counts only the rights that remove or rename an entry. Adding files is not one of
 them. That distinction is what lets ``C:\\`` and ``C:\\ProgramData`` pass as Windows ships them,
-while a directory granting delete-child to an untrusted principal refuses.
+while a directory granting delete-child to an untrusted principal refuses. On POSIX at least one
+case refuses on a write bit that may let another account add a name: the missing-entry rule
+:func:`posix_path_verdict` states, which is the one statement of that rule (vault BACKLOG #6063).
 
 The verdict is tri-state, like the file arm's:
 
 * ``True`` -- every object in the chain was read, and only trusted principals can replace anything.
-* ``False`` -- some object lets an untrusted principal remove, rename or rewrite part of the chain.
+* ``False`` -- some object lets an untrusted principal remove, rename or rewrite part of the chain,
+  or the walk found a condition it refuses without confirming that: at least, on POSIX, the
+  missing-entry rule, and a file the path continues past that is not a regular file or carries a
+  group or other write bit. Such a finding is marked ``unconfirmed`` (:class:`ChainFinding`). An
+  owner finding on a file the path continues past stays confirmed.
 * ``None`` -- nothing was found insecure, but something could not be read or described.
 
 A definite ``False`` anywhere beats ``None``: the walk evaluates every object it reached, even
@@ -37,8 +43,9 @@ import os
 import posixpath
 import stat
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, cast
 
 # The DACL walk is shared with config/wiring.py's and restricted_file.py's readers, so it sits in
@@ -77,7 +84,12 @@ class ChainFinding:
     ``mount`` marks a POSIX finding that a mount's type is outside :data:`POSIX_TRUSTED_FS`, or
     could not be read, so the fix text can say that no location below it passes. A type that could
     not be read names the first object the walk reached, ``/`` on a host with no mount table, where
-    no path's type can be read. ``fstype`` is the mount's type, empty where it could not be read."""
+    no path's type can be read. ``fstype`` is the mount's type, empty where it could not be read.
+    ``unconfirmed`` marks a definite finding the check refuses without confirming that anyone can
+    replace the anchor through it (vault BACKLOG #6063): the missing-entry rule
+    :func:`posix_path_verdict` states, and the type and write-bit findings on a file the path
+    continues past, which the open does not reach as the anchor. The owner finding on such a file
+    is not marked. A message shows a marked finding apart from the replaceable ones."""
 
     path: str
     kind: str
@@ -88,6 +100,7 @@ class ChainFinding:
     writable: bool = False
     mount: bool = False
     fstype: str = ""
+    unconfirmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -97,8 +110,10 @@ class PathVerdict:
     ``engine`` names the account the check trusted as the engine's own, for the message: the
     verdict depends on it, so a check run by another account can answer differently.
 
-    ``regular_file`` is the physical path of the regular file the POSIX walk reached, with links
-    and ``..`` resolved as the kernel resolves them, or ``None`` where it reached none."""
+    ``regular_file`` is the physical path of the regular file the POSIX path names, with links
+    and ``..`` resolved as the kernel resolves them, or ``None`` where it names none. That
+    includes a path that continues past a regular file, a trailing ``/`` or ``/.`` included: the
+    walk reached that file, but the open does not, so this is ``None`` there."""
 
     ok: bool | None
     findings: tuple[ChainFinding, ...] = ()
@@ -1081,8 +1096,50 @@ class PosixStat:
 #: chain while the server lets others replace the file, so they answer indeterminate. So does
 #: ``overlay`` (vault BACKLOG #8390 item 31): this check reads only a mount's type, not the lower
 #: layers an overlay's mount options list, and a lower layer on NFS or CIFS keeps that server's
-#: owners and modes. docker/README.md says what that means for a container whose root is overlay.
+#: owners and modes. It stays out of this set: the one case where an overlay finding is dropped,
+#: an overlay ``/`` above an anchor on a trusted mount of its own, is the overlay-root rule
+#: :func:`posix_path_verdict` states (BACKLOG #8509). docker/README.md says what that means for a
+#: container whose root is overlay.
 POSIX_TRUSTED_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "tmpfs"})
+
+#: The ``statfs`` magic (``linux/magic.h``) of each type in :data:`POSIX_TRUSTED_FS`. The
+#: overlay-root rule requires the anchor's own ``fstatfs`` read to be one of these. ext2, ext3
+#: and ext4 share one magic. A test pins the keys to :data:`POSIX_TRUSTED_FS`.
+POSIX_TRUSTED_FS_MAGIC: Mapping[str, int] = MappingProxyType(
+    {
+        "ext2": 0xEF53,
+        "ext3": 0xEF53,
+        "ext4": 0xEF53,
+        "xfs": 0x58465342,
+        "btrfs": 0x9123683E,
+        "tmpfs": 0x01021994,
+    }
+)
+
+#: The one mount type the overlay-root rule judges, named whole: ``fuse.fuse-overlayfs`` and every
+#: other type stay outside it.
+OVERLAY_TYPE = "overlay"
+
+#: A row of ``/proc/self/mountinfo``: ``(mount id, mount point, type)``.
+MountRow = tuple[int, str, str]
+
+
+@dataclass(frozen=True)
+class AnchorMountRead:
+    """What the host reader read about the mount holding the anchor, after the walk, for the
+    overlay-root rule :func:`posix_path_verdict` states. Every field is read on the host, so the
+    rule itself stays pure.
+
+    ``row`` is the table row the prefix match (:func:`mount_row_of`) chose for the anchor's
+    physical path in the table read before the walk, or ``None``. ``mount_id`` is the ``mnt_id``
+    that ``/proc/self/fdinfo`` gives for the opened anchor, and ``magic`` its ``fstatfs`` magic,
+    each ``None`` where it could not be read. ``settled`` says the table read after the walk equals
+    the one read before it."""
+
+    row: MountRow | None
+    mount_id: int | None
+    magic: int | None
+    settled: bool
 
 
 def _posix_owner_finding(
@@ -1101,7 +1158,8 @@ def _posix_owner_finding(
 def _posix_folder_write_finding(obj: str, st: PosixStat) -> ChainFinding | None:
     """The chain rule's write finding for one folder: no group or other write bit, unless it is
     sticky. In a sticky folder only an entry's owner can replace it, so the rule then judges the
-    entry below by its own owner instead (:func:`posix_path_verdict`)."""
+    entry below by its own owner instead, and a missing entry below by the missing-entry rule
+    :func:`posix_path_verdict` states."""
     if st.mode & 0o022 and not st.mode & stat.S_ISVTX:
         return ChainFinding(obj, DIRECTORY, True, "group or others can write to it", writable=True)
     return None
@@ -1111,8 +1169,9 @@ def posix_folder_findings(path: str, st: PosixStat, *, euid: int) -> list[ChainF
     """The chain rule's findings for ``path`` judged as one folder in a chain, from its own
     ``lstat`` result ``st``: it must be a directory, not a link, owned by root or the engine (only
     root when the engine runs as root), and carry no group or other write bit unless it is sticky.
-    The rule's other parts are left to the caller: the file system type check, and the owner of the
-    entry below a sticky folder, which the caller vets as an object in its own right. An empty list
+    The rule's other parts are left to the caller, at least the file system type check, the owner
+    of the entry below a sticky folder, which the caller vets as an object in its own right, and
+    the missing-entry rule :func:`posix_path_verdict` states (vault BACKLOG #6063). An empty list
     means the folder passes. :func:`posix_path_verdict` applies the same owner and write tests."""
     if not stat.S_ISDIR(st.mode):
         return [ChainFinding(path, DIRECTORY, True, "it is not a directory")]
@@ -1124,6 +1183,29 @@ def posix_folder_findings(path: str, st: PosixStat, *, euid: int) -> list[ChainF
     return [finding for finding in found if finding is not None]
 
 
+#: The reason a POSIX finding gives where a path continues past a file. Every such reason starts
+#: with it, so a message can find each one (vault BACKLOG #6063).
+PAST_A_FILE = "the path continues past a file"
+#: The reason where only ``.`` names follow the file, which a trailing ``/`` or ``/.`` gives, in
+#: the path or in a link target on it. The walk cannot tell which of those it was.
+TRAILING_AFTER_A_FILE = f"{PAST_A_FILE}: a '/' or '/.' follows it"
+#: The reason of the missing-entry rule's finding (:func:`posix_path_verdict`). It says what the
+#: check saw, and that it did not confirm anyone can add the name.
+MISSING_ENTRY = (
+    "it does not exist, and the folder that would hold it is sticky and carries a group or other "
+    "write bit, so another account may be able to create it there; the check did not confirm that "
+    "any can"
+)
+
+
+def _posix_names(text: str) -> list[str]:
+    """The names in a POSIX path or link target, with a trailing ``/`` read as a trailing ``.``:
+    the kernel opens no file through ``file/``, as through ``file/.``, so the walk must not drop
+    it (vault BACKLOG #6063)."""
+    names = [c for c in text.split("/") if c]
+    return [*names, "."] if names and text.endswith("/") else names
+
+
 def posix_path_verdict(
     path: str,
     *,
@@ -1132,16 +1214,64 @@ def posix_path_verdict(
     lstat_fn: Callable[[str], PosixStat],
     readlink_fn: Callable[[str], str],
     fstype_fn: Callable[[str], tuple[str, str] | None],
+    anchor_mount_fn: Callable[[str], AnchorMountRead] | None = None,
 ) -> PathVerdict:
     """Evaluate the POSIX chain. Pure: every input that touches the host is injected.
 
     ``fstype_fn`` answers ``(mount point, type)`` for a link-free path, or ``None`` when the type
-    cannot be read.
+    cannot be read. ``anchor_mount_fn`` reads the host facts the overlay-root rule below needs for
+    the anchor's physical path. It is called only once that rule's walk conditions hold, and left
+    out, the rule never drops a finding.
+
+    **The overlay-root rule** (BACKLOG #8509). This is its one statement; other text links here.
+    A mount finding for type ``overlay`` is dropped only when all of these hold, and otherwise it
+    stands:
+
+    a. its type is exactly ``overlay`` (:data:`OVERLAY_TYPE`) and its mount point is ``/``;
+    b. the walk ended on a regular file with nothing after it;
+    c. the mount that holds that file is a different mount, and its type is in
+       :data:`POSIX_TRUSTED_FS`;
+    d. every object the walk visited on the overlay, links included, is a directory;
+    e. the host reader's kernel reads agree with the table: the ``mnt_id`` read for the opened
+       anchor is the id of the table row the prefix match chose, that row is the mount ``c``
+       names, and the ``fstatfs`` magic equals the magic :data:`POSIX_TRUSTED_FS_MAGIC` gives for
+       that row's own type. A row type with no magic there, any disagreement, or a value that
+       could not be read, keeps the finding;
+    f. the mount table read after the walk equals the one read before it.
+
+    Overlay at any other mount point, overlay as the anchor's own mount, every other type that is
+    not in :data:`POSIX_TRUSTED_FS` (at least NFS, CIFS, 9p, virtiofs and every ``fuse.*``,
+    ``fuse.fuse-overlayfs`` included) and an unread table stay indeterminate at every level,
+    between ``/`` and the anchor's mount included. The owner, write-bit, sticky, link and
+    missing-entry findings on overlay folders are made as on any other folder. **Residual:** the
+    rule trusts whoever supplies the root file system, usually the same party that supplies the
+    engine's own code, which nothing here checks; a remote or FUSE lower layer under ``/`` is not judged; and the kernel behaviour the
+    rule rests on, that the folders above another mount and the mount itself cannot carry the
+    anchor's bytes, is derived, not measured.
 
     Each object must be owned by root or by the engine; when the engine runs as root, only root.
     A directory must carry no group or other write bit, unless it is sticky and the entry below it
     in the chain is owned by a trusted uid. The anchor must be a regular file with no group or other
     write bit. A link's own mode means nothing, and its owner counts only through the sticky rule.
+
+    **The missing-entry rule** (vault BACKLOG #6063). This is its one statement; other text links
+    here. A named entry is a definite finding when all of these hold: the folder that would hold it
+    is sticky and carries a group or other write bit, this walk's own ``lstat`` of that entry
+    raised ``FileNotFoundError`` (``ENOENT``), and a name other than ``.`` follows it in the path,
+    or none does. Where only ``.`` names follow it (``name/`` or ``name/.``), nothing created there
+    opens as a file, so it stays indeterminate: the ``.`` exception. Every other read that fails,
+    at least a failed re-read of the parent after ``..``, and an entry missing from a folder the
+    rule does not name, stays indeterminate. The rule covers only what this walk's read saw: an
+    entry removed after the walk read it is not refused by it. The finding is ``unconfirmed``: the
+    write bit stands in for the right to add a name, which also needs search, and at least a mode
+    such as ``1722`` or a read-only mount can leave no account able to add one. Its unread finding
+    follows it too, for a caller that keeps only that.
+
+    A path that continues past a file is indeterminate (:data:`PAST_A_FILE`), a trailing ``/`` or
+    ``/.`` included (:data:`TRAILING_AFTER_A_FILE`), and the file's own findings are still made.
+    Those made after the file, that it is not a regular file or has a write bit, are
+    ``unconfirmed``, since the open does not reach that file as the anchor. The owner finding, made
+    when the file is visited, stays confirmed.
 
     ``..`` is the parent of the directory already reached, which holds no link, as the kernel does.
     POSIX ACLs need no extra read: with an ACL present, the group bits show the ACL mask. ``cwd``
@@ -1152,6 +1282,13 @@ def posix_path_verdict(
         path = posixpath.join(cwd() if callable(cwd) else cwd, path)
     findings: list[ChainFinding] = []
     fs_seen: set[str] = set()
+    # Every object the walk read, with its kind by its own mode, for the overlay-root rule's (d).
+    visited: list[tuple[str, str]] = []
+
+    def read(obj: str) -> PosixStat:
+        st = lstat_fn(obj)
+        visited.append((obj, _posix_kind(st)))
+        return st
 
     def visit(obj: str, st: PosixStat, kind: str) -> None:
         owned = _posix_owner_finding(obj, st, kind, trusted)
@@ -1184,12 +1321,12 @@ def posix_path_verdict(
                 )
             )
 
-    todo = [c for c in path.split("/") if c]
+    todo = _posix_names(path)
     cur = "/"
     hops = 0
     regular: str | None = None
     try:
-        cur_st = lstat_fn(cur)
+        cur_st = read(cur)
     except OSError as exc:
         unread = ChainFinding("/", DIRECTORY, False, f"it could not be read: {exc}")
         return PathVerdict(None, (unread,), "posix", engine)
@@ -1201,7 +1338,7 @@ def posix_path_verdict(
         if name == "..":
             cur = posixpath.dirname(cur)
             try:
-                cur_st = lstat_fn(cur)
+                cur_st = read(cur)
             except OSError as exc:
                 findings.append(ChainFinding(cur, PATH, False, f"it could not be read: {exc}"))
                 break
@@ -1210,31 +1347,37 @@ def posix_path_verdict(
         child_st: PosixStat | None = None
         missing: OSError | None = None
         try:
-            child_st = lstat_fn(child)
+            child_st = read(child)
         except OSError as exc:
             missing = exc
         writable = _posix_folder_write_finding(cur, cur_st)
         if writable is not None:
             findings.append(writable)
-        elif (
-            cur_st.mode & 0o022
-            and child_st is not None
-            and child_st.uid not in trusted
-            and stat.S_ISLNK(child_st.mode)
-        ):
-            # In a sticky folder the entry's owner decides who can replace it, so the finding
-            # names the entry, never the shared folder: the fix belongs on the entry. A folder or
-            # file entry gets the same finding from its own owner test when it is visited.
-            findings.append(
-                ChainFinding(
-                    child,
-                    LINK,
-                    True,
-                    f"it is owned by uid {child_st.uid}, not root or the engine, and sits in "
-                    f"{cur!r}, which others can write to",
-                    owner=True,
+        elif cur_st.mode & 0o022:
+            # A sticky folder others can write. The entry's owner decides who can replace it, so
+            # each finding names the entry, never the shared folder: the fix belongs on the entry.
+            if isinstance(missing, FileNotFoundError) and (not todo or any(c != "." for c in todo)):
+                # The missing-entry rule this function's docstring states.
+                findings.append(
+                    ChainFinding(
+                        child, DIRECTORY if todo else FILE, True, MISSING_ENTRY, unconfirmed=True
+                    )
                 )
-            )
+            elif (
+                child_st is not None and child_st.uid not in trusted and stat.S_ISLNK(child_st.mode)
+            ):
+                # A folder or file entry gets the same finding from its own owner test when it is
+                # visited.
+                findings.append(
+                    ChainFinding(
+                        child,
+                        LINK,
+                        True,
+                        f"it is owned by uid {child_st.uid}, not root or the engine, and sits in "
+                        f"{cur!r}, which others can write to",
+                        owner=True,
+                    )
+                )
         if child_st is None:
             # Checked after the directory, so a writable directory is still reported.
             findings.append(ChainFinding(child, PATH, False, f"it could not be read: {missing}"))
@@ -1251,39 +1394,99 @@ def posix_path_verdict(
             try:
                 target = readlink_fn(child)
                 if target.startswith("/"):
-                    cur, cur_st = "/", lstat_fn("/")
+                    cur, cur_st = "/", read("/")
             except OSError as exc:
                 findings.append(
                     ChainFinding(child, LINK, False, f"the link could not be read: {exc}")
                 )
                 break
-            todo = [c for c in target.split("/") if c] + todo
+            todo = _posix_names(target) + todo
             continue
         if stat.S_ISDIR(child_st.mode):
             visit(child, child_st, DIRECTORY)
             cur, cur_st = child, child_st
             continue
         visit(child, child_st, FILE)
-        if any(c != "." for c in todo):
-            findings.append(ChainFinding(child, FILE, False, "the path continues past a file"))
-        elif not stat.S_ISREG(child_st.mode):
-            findings.append(ChainFinding(child, FILE, True, "it is not a regular file"))
+        # Independent tests, so an indeterminate finding never hides a definite one. Any name
+        # left, ``.`` included, continues past the file: the kernel opens no file through
+        # ``file/.``. A finding made here on such a path is unconfirmed (the docstring says why).
+        past = bool(todo)
+        if past:
+            trailing = all(c == "." for c in todo)
+            reason = TRAILING_AFTER_A_FILE if trailing else PAST_A_FILE
+            findings.append(ChainFinding(child, FILE, False, reason))
+        if not stat.S_ISREG(child_st.mode):
+            findings.append(
+                ChainFinding(child, FILE, True, "it is not a regular file", unconfirmed=past)
+            )
         else:
-            regular = child
             if child_st.mode & 0o022:
                 findings.append(
                     ChainFinding(
-                        child, FILE, True, "group or others can write to it", writable=True
+                        child,
+                        FILE,
+                        True,
+                        "group or others can write to it",
+                        writable=True,
+                        unconfirmed=past,
                     )
                 )
+            if not past:
+                regular = child
         break
     else:
         # The components ran out on a directory: the anchor is not a file.
         findings.append(
             ChainFinding(cur, DIRECTORY, True, "the path names a directory, not a file")
         )
+    if regular is not None and anchor_mount_fn is not None:
+        findings = [
+            f
+            for f in findings
+            if not _overlay_root_dropped(f, regular, visited, fstype_fn, anchor_mount_fn)
+        ]
     found = _dedupe(findings, fold_case=False)
     return PathVerdict(_combine(found), found, "posix", engine, regular)
+
+
+def _posix_kind(st: PosixStat) -> str:
+    """The chain kind of one object by its own ``lstat`` mode."""
+    if stat.S_ISDIR(st.mode):
+        return DIRECTORY
+    return LINK if stat.S_ISLNK(st.mode) else FILE
+
+
+def _overlay_root_dropped(
+    finding: ChainFinding,
+    regular: str,
+    visited: list[tuple[str, str]],
+    fstype_fn: Callable[[str], tuple[str, str] | None],
+    anchor_mount_fn: Callable[[str], AnchorMountRead],
+) -> bool:
+    """Whether the overlay-root rule :func:`posix_path_verdict` states drops ``finding``, for a
+    walk that ended on the regular file ``regular`` (condition b) and read ``visited``. The host
+    facts are read last, and only once conditions a to d hold."""
+    root = ("/", OVERLAY_TYPE)
+    if not (finding.mount and (finding.path, finding.fstype) == root):  # a
+        return False
+    held = fstype_fn(regular)
+    if held is None or held[0] == "/" or held[1] not in POSIX_TRUSTED_FS:  # c
+        return False
+    if any(kind != DIRECTORY and fstype_fn(obj) == root for obj, kind in visited):  # d
+        return False
+    try:
+        facts = anchor_mount_fn(regular)
+    except OSError:
+        return False
+    return (
+        facts.settled  # f
+        and facts.row is not None  # e, from here on
+        and (facts.row[1], facts.row[2]) == held
+        and facts.mount_id is not None
+        and facts.mount_id == facts.row[0]
+        and facts.magic is not None
+        and facts.magic == POSIX_TRUSTED_FS_MAGIC.get(facts.row[2])
+    )
 
 
 # =================================================================================================
@@ -1291,9 +1494,11 @@ def posix_path_verdict(
 # =================================================================================================
 
 
-def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
-    """``(mount point, type)`` per line of ``/proc/self/mountinfo``, octal escapes decoded."""
-    mounts: list[tuple[str, str]] = []
+def _parse_mountinfo_rows(text: str) -> list[MountRow]:
+    """``(mount id, mount point, type)`` per line of ``/proc/self/mountinfo``, octal escapes
+    decoded. A line whose id is not a number keeps its row with id -1, which no ``mnt_id`` the
+    kernel gives can match."""
+    rows: list[MountRow] = []
     for line in text.splitlines():
         head, sep, tail = line.partition(" - ")
         fields = head.split()
@@ -1303,34 +1508,101 @@ def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
         point = fields[4]
         for code in ("\\040", "\\011", "\\012", "\\134"):
             point = point.replace(code, chr(int(code[1:], 8)))
-        mounts.append((point, rest[0]))
-    return mounts
+        rows.append((int(fields[0]) if fields[0].isdigit() else -1, point, rest[0]))
+    return rows
+
+
+def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
+    """``(mount point, type)`` per line of ``/proc/self/mountinfo``, octal escapes decoded."""
+    return [(point, fstype) for _id, point, fstype in _parse_mountinfo_rows(text)]
+
+
+def _mount_index(path: str, points: Iterable[str]) -> int | None:
+    """The index of the mount point holding a link-free absolute path: the longest that prefixes
+    it. The last mount at a point wins, as the kernel stacks them. The one prefix rule
+    :func:`mount_of` and :func:`mount_row_of` share."""
+    best: int | None = None
+    best_len = -1
+    for index, point in enumerate(points):
+        inside = point == "/" or path == point or path.startswith(point.rstrip("/") + "/")
+        if inside and len(point) >= best_len:
+            best, best_len = index, len(point)
+    return best
 
 
 def mount_of(path: str, mounts: list[tuple[str, str]]) -> tuple[str, str] | None:
-    """The mount holding a link-free absolute path: the longest mount point that prefixes it. The
-    last mount at a point wins, as the kernel stacks them."""
-    best: tuple[str, str] | None = None
-    for point, fstype in mounts:
-        inside = point == "/" or path == point or path.startswith(point.rstrip("/") + "/")
-        if inside and (best is None or len(point) >= len(best[0])):
-            best = (point, fstype)
-    return best
+    """The mount holding a link-free absolute path, by :func:`_mount_index`'s prefix rule."""
+    index = _mount_index(path, (point for point, _fstype in mounts))
+    return None if index is None else mounts[index]
+
+
+def mount_row_of(path: str, rows: list[MountRow]) -> MountRow | None:
+    """The table row holding a link-free absolute path, by :func:`_mount_index`'s prefix rule."""
+    index = _mount_index(path, (point for _id, point, _fstype in rows))
+    return None if index is None else rows[index]
+
+
+def read_mount_rows() -> list[MountRow] | None:
+    """This process's mounts as ``(mount id, mount point, type)``, from ``/proc/self/mountinfo``,
+    or ``None`` where that table cannot be read: not Linux, or no ``/proc``."""
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
+            return _parse_mountinfo_rows(fh.read())
+    except OSError:
+        return None
 
 
 def read_mounts() -> list[tuple[str, str]] | None:
     """This process's mounts as ``(mount point, type)``, from ``/proc/self/mountinfo``, or ``None``
     where that table cannot be read: not Linux, or no ``/proc``."""
-    try:
-        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
-            return _parse_mountinfo(fh.read())
-    except OSError:
-        return None
+    rows = read_mount_rows()
+    return None if rows is None else [(point, fstype) for _id, point, fstype in rows]
+
+
+def _parse_fdinfo_mount_id(text: str) -> int | None:
+    """The ``mnt_id`` a ``/proc/self/fdinfo/<fd>`` text gives, or ``None`` where it gives none or
+    more than one."""
+    found = [
+        line.partition(":")[2].strip() for line in text.splitlines() if line.startswith("mnt_id:")
+    ]
+    return int(found[0]) if len(found) == 1 and found[0].isdigit() else None
+
+
+def _read_anchor_mount(path: str, before: list[MountRow] | None) -> AnchorMountRead:
+    """The host facts for the overlay-root rule (:class:`AnchorMountRead`), for the physical path
+    of the regular file the walk reached. Linux only; elsewhere every kernel value is unread, so
+    the rule keeps its finding. A value that cannot be read is ``None``, never an error."""
+    row = mount_row_of(path, before) if before else None
+    mount_id: int | None = None
+    magic: int | None = None
+    o_path = getattr(os, "O_PATH", None)
+    if sys.platform.startswith("linux") and o_path is not None:
+        # restricted_file imports this module, so its fstatfs reader is imported at call time.
+        from messagefoundry.restricted_file import linux_file_system_type
+
+        fd: int | None = None
+        try:
+            # O_PATH reads no data and needs no read right; fstat, fstatfs and fdinfo all read
+            # through it. O_NOFOLLOW: the walk resolved every link, so a link here now is a change.
+            fd = os.open(path, o_path | os.O_NOFOLLOW | os.O_CLOEXEC)
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace") as fh:
+                    mount_id = _parse_fdinfo_mount_id(fh.read())
+                magic = linux_file_system_type(fd)
+        except OSError:
+            mount_id = magic = None  # unread, so the rule keeps the finding
+        finally:
+            if fd is not None:
+                os.close(fd)
+    after = read_mount_rows()
+    return AnchorMountRead(row, mount_id, magic, before is not None and after == before)
 
 
 def _posix_host_verdict(path: str) -> PathVerdict:
-    # No table: every object answers indeterminate for its type.
-    mounts = read_mounts()
+    # No table: every object answers indeterminate for its type. Read before the walk; the
+    # overlay-root rule reads it again after (_read_anchor_mount).
+    rows = read_mount_rows()
+    mounts = None if rows is None else [(point, fstype) for _id, point, fstype in rows]
 
     def lstat_fn(p: str) -> PosixStat:
         st = os.lstat(p)
@@ -1347,6 +1619,7 @@ def _posix_host_verdict(path: str) -> PathVerdict:
         lstat_fn=lstat_fn,
         readlink_fn=os.readlink,
         fstype_fn=fstype_fn,
+        anchor_mount_fn=lambda p: _read_anchor_mount(p, rows),
     )
 
 

@@ -256,7 +256,7 @@ def _ack(code: str, msa3: str = "") -> bytes:
 
 
 def _mllp(capture: bool) -> MLLPDestination:
-    settings = MLLP(host="h", port=1, capture_response=capture).settings
+    settings = MLLP(host="127.0.0.1", port=1, capture_response=capture).settings
     d = build_destination(
         Destination(name="OB_M", type=ConnectorType.MLLP, settings=settings),
         egress=EgressSettings(deny_by_default=False),
@@ -328,7 +328,7 @@ def _ack_msa2(code: str, msa2: str) -> bytes:
 
 def _mllp_verify(verify: bool, *, capture: bool = False) -> MLLPDestination:
     settings = MLLP(
-        host="h", port=1, capture_response=capture, verify_ack_control_id=verify
+        host="127.0.0.1", port=1, capture_response=capture, verify_ack_control_id=verify
     ).settings
     d = build_destination(
         Destination(name="OB_M", type=ConnectorType.MLLP, settings=settings),
@@ -417,7 +417,8 @@ async def test_mllp_verify_send_skips_unparseable_own_payload(monkeypatch: Any) 
 def test_mllp_verify_factory_round_trip() -> None:
     # The MLLP() factory carries the flag into settings and the connector reads it.
     assert (
-        MLLP(host="h", port=1, verify_ack_control_id=True).settings["verify_ack_control_id"] is True
+        MLLP(host="127.0.0.1", port=1, verify_ack_control_id=True).settings["verify_ack_control_id"]
+        is True
     )
     assert _mllp_verify(True).verify_ack_control_id is True
     assert _mllp_verify(False).verify_ack_control_id is False  # default OFF
@@ -588,7 +589,7 @@ async def test_database_capture_unserializable_column_does_not_raise() -> None:
 
 
 def test_wiring_accepts_capturing_outbounds() -> None:
-    build_outbound_connection("OB_M", MLLP(host="h", port=1, capture_response=True))
+    build_outbound_connection("OB_M", MLLP(host="127.0.0.1", port=1, capture_response=True))
     build_outbound_connection("OB_R", Rest(url="https://x/y", capture_response=True))
     build_outbound_connection(
         "OB_D",
@@ -605,7 +606,7 @@ def test_wiring_accepts_capturing_outbounds() -> None:
         ConnectionSpec(ConnectorType.REMOTEFILE, {"remote_dir": "d", "capture_response": True}),
         ConnectionSpec(
             ConnectorType.TCP,
-            {"host": "h", "port": 1, "capture_response": True, "expect_reply": False},
+            {"host": "127.0.0.1", "port": 1, "capture_response": True, "expect_reply": False},
         ),
         ConnectionSpec(
             ConnectorType.DATABASE,
@@ -638,7 +639,7 @@ async def test_runner_start_isolates_capture_on_unsupporting_backend(
     monkeypatch.setattr(store, "supports_response_capture", False, raising=False)
     reg = Registry()
     reg.add_outbound(
-        build_outbound_connection("OB_Q", MLLP(host="h", port=1, capture_response=True))
+        build_outbound_connection("OB_Q", MLLP(host="127.0.0.1", port=1, capture_response=True))
     )
     runner = RegistryRunner(reg, store, egress=EgressSettings(deny_by_default=False))
     try:

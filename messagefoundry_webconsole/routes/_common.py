@@ -116,7 +116,10 @@ FILTER_RULES: Final[tuple[FilterRule, ...]] = (
 #: makes FastAPI answer a bare 422 and discard the submission; these answer 400 and re-render the
 #: form carrying what the operator typed. The /ui routes whose values the console itself mints --
 #: ``/ui/dead-letters``, the per-name controls, the purge pages -- are annotated instead, and so are
-#: absent here.
+#: absent here. At least two are left unannotated, so a channel-scoped caller's bad value reaches
+#: the audited scope refusal: the purge confirm page's ``dest`` and the flag route's ``name``, which
+#: that route checks against ``CONNECTION_RULE`` in its body (BACKLOG #6638). Neither is listed here,
+#: since neither re-renders a form, so the input-rule golden shows no rule for either.
 UI_BODY_FILTER_RULES: Final[dict[str, dict[str, FilterRule]]] = {
     # Keyed as ``pages.messages`` / ``pages.message_search`` / ``pages.events`` key their echo
     # keywords, so the dict a route checks IS the dict it renders back.

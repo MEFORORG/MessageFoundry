@@ -33,67 +33,262 @@ from messagefoundry.store import base as store_base
 from messagefoundry.store.base import StoreCipherConfigError
 from messagefoundry.store.keyprovider import KeyProviderError
 
-#: How long a blocked fake provider holds on before it gives up by itself, so a run of the old
-#: code ends instead of hanging the suite.
+#: How long a blocked fake provider stays blocked from its entry, by default, before it gives up
+#: by itself, so a run of the old code ends instead of hanging the suite. It is a cap, not the
+#: bound a passing hop is held to: that is _GIVE_UP_BOUND.
 _BLOCK = 2.0
+
+#: How long the whole give-up may take, from the call's start until its cancel has been awaited.
+#: The provider is still blocked for all of it, so a hop that holds the loop this long anywhere in
+#: that span, before the resolve starts, after the loop's first turn or on the cancel, fails.
+_GIVE_UP_BOUND = 1.0
+
+#: The provider cap for the two controls that must fail on a cause after the first read: wide
+#: enough that a runner stall cannot end the provider before the loop wakes on its entry.
+_CONTROL_CAP = 5.0
 
 
 class _SlowKeys:
-    """A key resolve that blocks until released, or until _BLOCK passes, and records its thread."""
+    """A key resolve that blocks until ``cap`` passes from its entry, or until it is released
+    after the loop has run its callback, and records its thread. Build it inside the running loop
+    that will run the hop.
 
-    def __init__(self, answer: object) -> None:
+    Before it marks its entry it schedules a callback on the loop. It waits for the loop to run
+    that callback before it reads ``release`` at all, so a release set earlier still holds it
+    until the loop turns or the cap runs out, and it records whether the cap ran out first, which
+    names the cause of a failure. On the loop's own thread it returns at once, since the loop
+    could not run anything while it waited. ``left`` is set before the answer is returned, so a
+    check reads it gone from the moment a resolve held on the loop could hand control back to
+    it."""
+
+    def __init__(self, answer: object, *, cap: float = _BLOCK) -> None:
         self.release = threading.Event()
         self.entered = threading.Event()
+        self.loop_ran = threading.Event()
+        # Set when the cap ran out before the loop ran the callback: the callback can still run
+        # later, once the loop is free, so ``loop_ran`` alone cannot say it ran in time.
+        self.missed_the_loop = threading.Event()
+        self.left = threading.Event()
         self.threads: list[threading.Thread] = []
         self._answer = answer
+        self._cap = cap
+        self._loop = asyncio.get_running_loop()
+        self._loop_thread = threading.current_thread()
 
     def __call__(self, *_a: object, **_kw: object) -> Any:
         self.threads.append(threading.current_thread())
-        self.entered.set()
-        self.release.wait(_BLOCK)
+        try:
+            if threading.current_thread() is self._loop_thread:
+                self.entered.set()
+            else:
+                deadline = time.monotonic() + self._cap
+                self._loop.call_soon_threadsafe(self.loop_ran.set)
+                self.entered.set()
+                if self.loop_ran.wait(max(0.0, deadline - time.monotonic())):
+                    self.release.wait(max(0.0, deadline - time.monotonic()))
+                else:
+                    self.missed_the_loop.set()
+        finally:
+            self.left.set()
         return self._answer
 
 
+def _fail_unless_blocked(slow: _SlowKeys, *, given_up: bool, start: float) -> None:
+    """Fail, naming the cause, unless ``slow`` is still inside its provider."""
+    # One read of each event, in this order, so a provider entering between two reads of
+    # ``entered`` is not taken for one that entered and left.
+    left = slow.left.is_set()
+    entered = slow.entered.is_set()
+    if entered and not left:
+        return
+    when = "once the caller had given up" if given_up else "as the loop woke on its entry"
+    if not entered:
+        pytest.fail(
+            "the key provider was not entered by the time the loop woke, "
+            f"{time.monotonic() - start:.2f}s after the call started"
+        )
+    if slow.threads[0] is threading.current_thread():
+        why = "the key resolved on the event loop's own thread"
+    elif slow.missed_the_loop.is_set():
+        why = (
+            "the loop did not run the provider's callback before the provider's cap ran out: "
+            "the hop held the loop while the provider was blocked, or the runner stalled it"
+        )
+    elif given_up:
+        why = "the provider answered before the give-up was done, released or at its cap"
+    else:
+        why = "the provider answered before the loop woke on its entry, released or at its cap"
+    pytest.fail(f"the key provider was no longer blocked {when}: {why}")
+
+
 async def _give_up_once_entered(
-    call: Any, entered: threading.Event
-) -> tuple[float, int, BaseException]:
-    """Run ``call`` beside a ticker and cancel it, as a caller's timeout would, once the resolve
-    has entered its provider: the seconds that took, the loop's ticks meanwhile, and the error the
-    cancel raised. Waiting for the entry, not a fixed timeout, keeps a thread that a slow runner
-    starts late from being cancelled before it runs."""
-    ticks = 0
+    call: Any, entered: threading.Event, slow: _SlowKeys | None = None
+) -> BaseException:
+    """Run ``call`` and cancel it, as a caller's timeout would, once the resolve has entered its
+    provider, and return the error the cancel raised. Waiting for the entry, not a fixed timeout,
+    keeps a thread that a slow runner starts late from being cancelled before it runs. A call
+    that ends before the entry is awaited, so what it raised is what the test reports.
 
-    async def ticker() -> None:
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.01)
-            ticks += 1
-
-    ticking = asyncio.create_task(ticker())
+    With ``slow``, which the caller releases only after this returns unless the hop releases it
+    itself, the provider must still be blocked as the loop wakes on the entry and again once the
+    give-up is done: the loop ran while the provider was blocked, and the caller gave up before
+    the provider answered. The whole give-up must also take under ``_GIVE_UP_BOUND`` from the call's
+    start, the bound this file held before vault BACKLOG #8639, so a hop that holds the loop that
+    long anywhere in it fails. These replaced a count of a ticker task's ticks, which read 0 on a
+    loaded runner when the cancel landed before the ticker's first tick, though the resolve was
+    off the loop (vault BACKLOG #8639)."""
     start = time.monotonic()
     task = asyncio.ensure_future(call)
     try:
-        while not entered.is_set() and time.monotonic() - start < _BLOCK:
+        while not entered.is_set() and not task.done() and time.monotonic() - start < _BLOCK:
             await asyncio.sleep(0.01)
+        if not entered.is_set() and task.done():
+            await task
+            pytest.fail("the call finished without entering the key provider")
+        if slow is not None:
+            _fail_unless_blocked(slow, given_up=False, start=start)
         task.cancel()
         with pytest.raises(asyncio.CancelledError) as caught:
             await task
-        return time.monotonic() - start, ticks, caught.value
-    finally:
-        ticking.cancel()
+        took = time.monotonic() - start
+        if slow is not None:
+            # Both checks, then one failure naming every cause that fired: one stall can fail
+            # both, and a check that ran first would hide the other's cause.
+            causes = []
+            if took > _GIVE_UP_BOUND:
+                causes.append(
+                    f"the give-up took {took:.3f}s from the call's start, "
+                    f"{took - _GIVE_UP_BOUND:.3f}s past the {_GIVE_UP_BOUND}s bound: the hop "
+                    "held the loop, the runner stalled it, or the give-up waited for the provider"
+                )
+            try:
+                _fail_unless_blocked(slow, given_up=True, start=start)
+            except pytest.fail.Exception as blocked:
+                causes.append(str(blocked))
+            if causes:
+                pytest.fail("; and ".join(causes))
+    except BaseException as failure:
+        # Reap the task, and keep what the call itself raised beside the failure, not instead.
+        task.cancel()
+        outcomes: list[object] = await asyncio.gather(task, return_exceptions=True)
+        outcome = outcomes[0]
+        if (
+            isinstance(outcome, BaseException)
+            and outcome is not failure
+            and not isinstance(outcome, asyncio.CancelledError)
+        ):
+            failure.add_note(f"the call itself raised {outcome!r}")
+        raise
+    return caught.value
 
 
 async def _gives_up_while_the_loop_runs(call: Any, slow: _SlowKeys) -> None:
-    """The caller gives up well before ``slow`` would, the loop ticks meanwhile, and ``slow`` ran
-    in a daemon thread of its own."""
+    """The caller gives up promptly, before ``slow`` answers, the loop runs while ``slow`` is
+    blocked, and ``slow`` ran in a daemon thread of its own."""
     try:
-        elapsed, ticks, _ = await _give_up_once_entered(call, slow.entered)
+        await _give_up_once_entered(call, slow.entered, slow)
     finally:
         slow.release.set()
-    assert elapsed < _BLOCK / 2, elapsed
-    assert ticks > 0
     assert slow.threads[0] is not threading.main_thread()
     assert slow.threads[0].daemon
+
+
+async def test_the_off_loop_check_fails_a_resolve_held_on_the_loop(tmp_path: Path) -> None:
+    """A negative control for the first read: the production hop with a key kept on the loop
+    (``host``) fails it rather than passing."""
+    slow = _SlowKeys([])
+    settings = StoreSettings(path=str(tmp_path / "msg.db"), key_provider="host")
+    try:
+        with pytest.raises(
+            pytest.fail.Exception, match="as the loop woke on its entry: the key resolved"
+        ):
+            await _give_up_once_entered(
+                dr_backup._resolve_off_loop(settings, slow), slow.entered, slow
+            )
+    finally:
+        slow.release.set()
+
+
+async def test_the_off_loop_check_fails_a_hop_that_holds_the_loop() -> None:
+    """A negative control for the first read: a resolve in a thread of its own, which the hop
+    then waits for synchronously, holding the loop, fails it rather than passing. A short cap
+    keeps the hold short."""
+    slow = _SlowKeys([], cap=0.3)
+
+    async def holds_the_loop() -> None:
+        thread = threading.Thread(target=slow, daemon=True)
+        thread.start()
+        thread.join(2 * _BLOCK)
+        await asyncio.sleep(0)
+
+    try:
+        with pytest.raises(
+            pytest.fail.Exception, match="as the loop woke on its entry: the loop did not run"
+        ):
+            await _give_up_once_entered(holds_the_loop(), slow.entered, slow)
+    finally:
+        slow.release.set()
+
+
+async def test_the_off_loop_check_fails_a_hop_that_holds_the_loop_on_the_cancel() -> None:
+    """A negative control for the bound: a resolve in a thread of its own, after which the loop
+    turns freely until the cancel, which the hop then holds a little past ``_GIVE_UP_BOUND`` but
+    inside the provider's cap, fails it rather than passing."""
+    # A wide cap, so a runner stall cannot end the provider first and fail the first read.
+    slow = _SlowKeys([], cap=_CONTROL_CAP)
+
+    async def holds_the_loop_on_the_cancel() -> None:
+        threading.Thread(target=slow, daemon=True).start()
+        try:
+            await asyncio.sleep(_BLOCK)
+        except asyncio.CancelledError:
+            time.sleep(_GIVE_UP_BOUND + 0.2)
+            raise
+
+    try:
+        with pytest.raises(pytest.fail.Exception, match="the give-up took .* past"):
+            await _give_up_once_entered(holds_the_loop_on_the_cancel(), slow.entered, slow)
+    finally:
+        slow.release.set()
+
+
+async def test_the_off_loop_check_fails_a_give_up_that_waits_for_the_provider(
+    tmp_path: Path,
+) -> None:
+    """A negative control for the second read: a hop off the loop whose give-up waits for the
+    provider to answer fails it rather than passing."""
+    # A wide cap, so a runner stall cannot end the provider first and fail the first read.
+    slow = _SlowKeys([], cap=_CONTROL_CAP)
+    settings = StoreSettings(path=str(tmp_path / "msg.db"), key_provider="vault")
+
+    async def waits_on_cancel() -> object:
+        try:
+            return await dr_backup._resolve_off_loop(settings, slow)
+        except asyncio.CancelledError:
+            slow.release.set()
+            while not slow.left.is_set():
+                await asyncio.sleep(0.01)
+            raise
+
+    try:
+        with pytest.raises(
+            pytest.fail.Exception, match="once the caller had given up: the provider"
+        ):
+            await _give_up_once_entered(waits_on_cancel(), slow.entered, slow)
+    finally:
+        slow.release.set()
+
+
+async def test_a_call_that_fails_before_the_entry_reports_its_own_error() -> None:
+    """What a hop raises before it reaches the provider is the test's failure, not a report that
+    the provider was never entered."""
+    slow = _SlowKeys([])
+
+    async def fails_first() -> None:
+        raise KeyProviderError("synthetic failure before the key provider")
+
+    with pytest.raises(KeyProviderError, match="synthetic failure before"):
+        await _give_up_once_entered(fails_first(), slow.entered, slow)
 
 
 async def test_restore_verify_resolves_a_slow_key_off_the_loop(
@@ -427,9 +622,7 @@ async def test_a_key_that_lands_after_the_timeout_is_not_kept(tmp_path: Path) ->
 
     settings = StoreSettings(path=str(tmp_path / "msg.db"), key_provider="vault")
     try:
-        _, _, error = await _give_up_once_entered(
-            dr_backup._resolve_off_loop(settings, resolve), entered
-        )
+        error = await _give_up_once_entered(dr_backup._resolve_off_loop(settings, resolve), entered)
     finally:
         release.set()
     threads[0].join(_BLOCK)

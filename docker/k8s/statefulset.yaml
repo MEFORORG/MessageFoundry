@@ -217,11 +217,13 @@ spec:
             # - { name: MEFOR_ALERTS_EMAIL_FROM, value: "REPLACE-mefor@example.org" }
             # - { name: MEFOR_ALERTS_EMAIL_TO, value: "REPLACE-mefor-ops@example.org" }
             # Off-box log forwarding: verified TLS to a collector that is not this host (ADR 0200),
-            # on the egress allowlist block_unlisted_outbound requires. Bake the CA and CRL into the
-            # config image under /config, root-owned like the config itself, because the engine
-            # refuses a CA another account could replace. Rebuild the image with a fresh CRL before
-            # the baked one's nextUpdate. Then read the overlay note in docker/README.md,
-            # "Residuals / gotchas".
+            # on the egress allowlist block_unlisted_outbound requires. Mount the CA and CRL from the
+            # mefor-pki Secret at /config/pki (the commented pki volume below, which hides any
+            # /config/pki the image holds), never baked into the image: a
+            # baked file sits on the container's overlay root, which the path check refuses at
+            # enforce for these by-path anchors, while a volume of its own can pass (BACKLOG
+            # #8509). Replace the CRL in the Secret before its nextUpdate. Read the overlay note in
+            # docker/README.md, "Residuals / gotchas".
             # - { name: MEFOR_LOGGING_FORWARD_HOST, value: "REPLACE-siem.example.org" }
             # - { name: MEFOR_LOGGING_FORWARD_PORT, value: "6514" }
             # - { name: MEFOR_LOGGING_FORWARD_PROTOCOL, value: "tls" }
@@ -245,12 +247,27 @@ spec:
             - { name: store, mountPath: /var/lib/mefor }   # PHI store (PVC); WAL writes -wal/-shm siblings here
             - { name: tls, mountPath: /etc/mefor/tls, readOnly: true }   # copy-tls's 0600 copies
             - { name: tmp, mountPath: /tmp }               # writable tmpfs for the read-only root fs
-          # Liveness only. /health is tokenless + always 200 and answers BEFORE the engine finishes
-          # starting — a pure liveness signal, not readiness. There is no unauthenticated readiness
-          # endpoint today, so no readinessProbe is wired (one would mark the pod Ready prematurely).
+            # - { name: pki, mountPath: /config/pki, readOnly: true }   # the forwarding CA and CRL
+          # /health is tokenless and always 200, but the API port opens only once serve's startup
+          # (store open, WAL recovery, engine.start) has finished: uvicorn runs the lifespan before it
+          # binds. So with liveness alone (three failures 30s apart), a start slower than roughly 70
+          # to 100s was killed and restarted, and a store that always takes that long never started.
+          # The startupProbe disables liveness until /health first answers, and kills the container
+          # itself only after 60 x 10s = 10 minutes (BACKLOG #7200); raise its failureThreshold for
+          # a store whose recovery takes longer. It also keeps the pod out of the Service's
+          # endpoints (not Ready) until then, which is the readiness gate a start needs.
+          #
+          # No readinessProbe beyond that. With one replica there is no other pod to send a partner
+          # to, so failing one later would only turn a connection the engine refuses or drops into
+          # one kube-proxy rejects; a partner retries either way. A tcpSocket probe on the MLLP port
+          # would do harm: this Service also carries the API, so a config with no listener on 2575
+          # would leave the API unreachable through it.
+          startupProbe:
+            httpGet: { path: /health, port: 8443, scheme: HTTPS }
+            periodSeconds: 10
+            failureThreshold: 60
           livenessProbe:
             httpGet: { path: /health, port: 8443, scheme: HTTPS }
-            initialDelaySeconds: 10
             periodSeconds: 30
       volumes:
         - name: tls                     # what the engine reads: copy-tls writes engine/, at 0600
@@ -264,6 +281,15 @@ spec:
               - { key: api.key, path: api.key }
         - name: tmp
           emptyDir: { medium: Memory }
+        # The forwarding CA and CRL, from a Secret you create (public material, so 0444). Not
+        # measured on a cluster.
+        # - name: pki
+        #   secret:
+        #     secretName: mefor-pki
+        #     defaultMode: 0444
+        #     items:
+        #       - { key: syslog-ca.pem, path: syslog-ca.pem }
+        #       - { key: syslog-crl.pem, path: syslog-crl.pem }
   volumeClaimTemplates:
     - metadata:
         name: store

@@ -61,8 +61,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     # Setup, install (a fallback install runs one requirement at a time), the TLS tests, and the
-    # suite step's 90-minute cap and the quarantine step's 20.
-    timeout-minutes: 150
+    # suite step's per-OS cap (that step's expression) and the quarantine step's 20.
+    timeout-minutes: 180
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONFAULTHANDLER: "1"
@@ -196,8 +196,9 @@ jobs:
         # At 50 minutes this step killed the windows-latest leg on run 40504909930. The cap, the
         # worker-restart flag, the timing_quarantine exclusion, the tee and stop-commands are the same
         # as in py314-latest-canary.yml's suite step, which says why and what each costs. The
-        # quarantined tests run in the next step, on 3.15, outside the verdict.
-        timeout-minutes: 90
+        # quarantined tests run in the next step, on 3.15, outside the verdict. py314-latest-canary.yml's
+        # suite step also records why the windows cap is higher, citing run 46802090200 of this workflow.
+        timeout-minutes: ${{ startsWith(matrix.os, 'windows') && 130 || 90 }}
         run: |
           set -o pipefail
           STATUS=0

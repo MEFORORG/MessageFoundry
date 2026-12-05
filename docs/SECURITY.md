@@ -107,7 +107,7 @@ flowchart TB
 | At rest in the message store | Not a hop | A store key seals the PHI columns with AES-256-GCM, and each sealed value is bound to its own table, column and row. By default `serve` refuses to start without a store key. [PHI.md section 2](PHI.md#2-where-phi-lives--data-at-rest-inventory) lists each at-rest location. |
 | Outbound Connection to receiving system | MLLP | TLS when the Connection sets `tls=true`. By default the engine refuses an outbound MLLP hop that would leave the host in cleartext. The destination must be on an egress allow-list. |
 | Handler to lookup source | A database connection for `db_lookup`, HTTPS for `fhir_lookup` | The server must be on `[egress].allowed_db` or `[egress].allowed_http`. By default the engine refuses a `fhir_lookup` over cleartext HTTP to another host. |
-| Browser or API client to the API | HTTPS, TLS 1.2 or later | The API binds 127.0.0.1 by default. The engine serves TLS with the operator's certificate, or with a self-signed pair it creates on first run. The console session cookie is HttpOnly, SameSite=Strict and Secure. An API client sends a bearer session token. |
+| Browser or API client to the API | HTTPS, TLS 1.3 by default; TLS 1.2 only where `[api].tls_min_version = "1.2"` | The API binds 127.0.0.1 by default. The engine serves TLS with the operator's certificate, or with a self-signed pair it creates on first run. The console session cookie is HttpOnly, SameSite=Strict and Secure. An API client sends a bearer session token. |
 | API to audit trail | Rows in the message store | Each row's hash covers the row before it, so an edited or reordered row fails verification. Sign-ins and permission refusals write rows, and opening a message writes a row that names the acting user. See [Audit](#audit-1). |
 | Engine log to log collector | Syslog over TLS | The engine verifies the collector's certificate. Records from the API, the Connections and the workers pass the same handlers. A filter on each handler redacts HL7-shaped text and scrubs credentials before a record is written or forwarded. |
 | Engine to mail relay | SMTP with STARTTLS | The engine verifies the server certificate by default. The default posture requires the relay for account-security notices. It also carries at least operator alert email. Neither holds message bodies. |
@@ -334,6 +334,20 @@ is plaintext or TLS, and `--allow-insecure-bind` covers none of them.
 - **The web console behind a declared terminator** needs `[security].web_console_public_address` in
   every enforcement mode: `serve` refuses to start without it. Behind a declared
   terminator the console is served only when `[security].serve_web_console = true` is set.
+
+### The proxy-to-engine TLS floor
+
+Where the engine serves the proxy-to-engine hop over TLS, `[api].tls_min_version` sets that hop's
+floor, and its default is `1.3` (BACKLOG #8725). `[api].proxy_tls_min_version` is a different
+setting: it declares the browser-facing floor of the proxy, which the engine does not terminate.
+A proxy that reaches the engine through a TLS stack without TLS 1.3 fails every handshake under
+the default. At least one such stack is the Windows TLS stack (SChannel) on Windows Server 2019 and
+Windows 10, which IIS with ARR uses there; Windows Server 2019 is a supported platform
+([SYSTEM-REQUIREMENTS.md](SYSTEM-REQUIREMENTS.md#operating-systems)). For such a proxy, either run
+it where its TLS stack offers 1.3, or set `[api].tls_min_version = "1.2"`, which `serve` reports as
+a [named loosening](SECURITY-LOOSENING.md#apitls_min_version--12--the-api-also-accepts-tls-12).
+A TLS 1.2 floor alone does not give forward secrecy; [PHI.md section 4](PHI.md#4-data-in-transit),
+*Key-exchange parameters*, says what does.
 
 ### API revocation gate
 
@@ -923,7 +937,7 @@ below that, at 1 s, because M is an average and some people are faster. The comm
   the `auth.login_success` or `auth.reauth` row when it is served, and its refusal row when it is
   refused (BACKLOG #3220, #3728). That includes a directory lock refusal: that row has its own
   action, `auth.directory_login_locked`, which the audit read routes show only to `users:manage`
-  ([Audit](#audit) names them), so the marker shows a reader without it no lock there (BACKLOG
+  ([Audit](#audit-1) names them), so the marker shows a reader without it no lock there (BACKLOG
   #3726). The other rows the attempt writes, such as a role resync or a session rotation, do not
   carry it. With the list set, a too-early step-up's code is redeemed before the refusal, because
   only the exchange yields the `amr`. The outcome rows of such a step-up carry
@@ -1019,7 +1033,8 @@ caller's address and the first 12 characters of the id, and nothing else: an unk
 another account's id get the same answer and the same row. The console takes the id as plain
 text, so an id that is not lower-case hex is recorded as `malformed` rather than copied. The
 write is soft: if the audit log refuses it, the answer still stands and the loss is logged at
-ERROR, so the row is the record of a miss only while the audit log accepts writes.
+ERROR, so the row is the record of a miss only while the audit log accepts writes. How a sign-out
+answers for a session owed a revoke is stated once, under BACKLOG #8289 below.
 
 **A session revoke that follows a committed change is retried, and a miss is audited (vault BACKLOG
 #3023).** At least a password change or reset, an MFA reset, a disable, a role, channel-scope or
@@ -1147,9 +1162,9 @@ backend hops that present a static credential or none (the *Delegated identity* 
 | Store, SQL Server | the `[store]` login: the service account under `auth = "integrated"`, else `[store].username` | `db_datareader` + `db_datawriter`, plus `db_ddladmin` only under `schema_management = "auto"`; under `key_provider = "host"`, the login that runs `provision-admin` needs more, at least what [DEPLOY-SERVER-DB.md §1.1](DEPLOY-SERVER-DB.md#11-integrated-gmsa-authentication--sql-server-worked-example-99) names; `UPDATE` and `DELETE` denied on `audit_log`; no server role | **Yes**, at every start and by `check-privileges`; an over-grant refuses start under `enforce` |
 | Store, PostgreSQL | `[store].username` | a `LOGIN` role with no attributes: `CONNECT`, `USAGE` on the store schema and row grants, only `INSERT` and `SELECT` on `audit_log`; it owns that schema only under `auto` | **Yes**, at every start and by `check-privileges`; an over-grant refuses start under `enforce` |
 | Store, SQLite | the service account | only that account may read and write the `.db` file and its `-wal`/`-shm` sidecars | No: reported **not applicable**; the filesystem ACL governs it |
-| Vault, store key provider | the token in `MEFOR_STORE_VAULT_TOKEN` | `read` on `transit/keys/<KEK>` and `update` on `transit/decrypt/<KEK>`; plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.store`); the root policy or an administrative grant refuses start under `enforce`, anything else warns |
-| Vault, Transit cipher | the token in `MEFOR_STORE_VAULT_TOKEN` | `read` on the data and audit keys under `transit/keys/`; `update` on `transit/encrypt/` and `transit/decrypt/` for the data key and `transit/hmac/` and `transit/verify/` for the audit key (the verify grant is for the row seals of ADR 0217); plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.store`); the root policy or an administrative grant refuses start under `enforce`, anything else warns |
-| Vault, connector secrets | the token in `MEFOR_SECRETS_VAULT_TOKEN` | `read` on the KV v2 data path of each `*_secret` reference, and nothing else; plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.secrets`); the root policy or an administrative grant refuses start under `enforce`, anything else warns |
+| Vault, store key provider | the token in `MEFOR_STORE_VAULT_TOKEN` | `read` on `transit/keys/<KEK>` and `update` on `transit/decrypt/<KEK>`; plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.store`); a refusing-class grant (listed below) refuses start under `enforce`, a warning-class one warns |
+| Vault, Transit cipher | the token in `MEFOR_STORE_VAULT_TOKEN` | `read` on the data and audit keys under `transit/keys/`; `update` on `transit/encrypt/` and `transit/decrypt/` for the data key and `transit/hmac/` and `transit/verify/` for the audit key (the verify grant is for the row seals of ADR 0217); plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.store`); a refusing-class grant (listed below) refuses start under `enforce`, a warning-class one warns |
+| Vault, connector secrets | the token in `MEFOR_SECRETS_VAULT_TOKEN` | `read` on the KV v2 data path of each `*_secret` reference, and nothing else; plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.secrets`); a refusing-class grant (listed below) refuses start under `enforce`, a warning-class one warns |
 | LDAP (AD) | `[auth].ad_bind_dn` | read and search on the user and group search bases; no write and no administrative group | **Partly**, by `check-privileges`: identity and administrative groups; delegated ACLs not read; never gates a start |
 | SMTP (alerts) | `[alerts].email_username`, or no AUTH account | send as `[alerts].email_from` only | No: printed, not probed |
 | IdP (OIDC) | `[auth].oidc_client_id` at `[auth].oidc_issuer` | a confidential client allowed the configured `oidc_scopes` only; no directory or admin API permission | No: printed, not probed |
@@ -1174,10 +1189,35 @@ The administrative paths it is asked about are at least these:
 - two policy writes under a placeholder name, `sys/policies/acl/` and the older `sys/policy/`;
 - the same two writes for each policy the token carries, which catches a policy that may rewrite
   itself;
-- two identity-group paths that can attach a policy, `identity/group` and `identity/group/name/`;
-- a secrets mount (`sys/mounts/`), an auth method (`sys/auth/`) and `auth/token/create`;
+- two identity-group paths that can attach a policy, `identity/group` and `identity/group/name/`,
+  and three identity-entity paths that can too, `identity/entity`, `identity/entity/name/` and
+  `identity/entity-alias`;
+- a secrets mount (`sys/mounts/`), an auth method (`sys/auth/`), `auth/token/create`, a token role
+  (`auth/token/roles/`) and a plugin registration (`sys/plugins/catalog/`);
+- an audit device (`sys/audit/`), `sys/seal`, raw storage (`sys/raw/`), and the root-token
+  generation and rekey endpoints (`sys/generate-root/attempt`, `sys/rekey/init`). Vault serves
+  those two without a token (`disable_unauthed_rekey_endpoints` closes only the rekey one to
+  unauthenticated callers), so a token clean there does not mean nobody can start one;
 - for each Transit key the engine uses, its `config` (which can make the key exportable), `rotate`,
-  `export` and `backup` paths.
+  `trim`, `import`, `import_version`, `export` (every version, and one version), BYOK export,
+  `backup`, and `restore` with and without the key's name;
+- when the connector-secret token talks to the same Vault address as the store (read as written,
+  so two spellings of one server read as two), every path the store hop calls, and its keys' paths
+  above. The store key's own path is judged by the Transit-key rule in the next paragraph. On any
+  other path the store hop calls, which uses the key (such as `update` on
+  `transit/decrypt/<KEK>`), every grant but `read` and `list` is in the refusing class, and those
+  two warn. A token shared by both hops is judged as the shared-token rule above says instead.
+  When either hop's reading names no token, whether the two share one is unknown. At least these
+  leave it unnamed: an unset token, a client that could not be built, and a probe that raised or
+  could not start its thread; most other probe failures keep it. Then a refusing-class grant on a
+  path the store hop calls, other than the key's own, only warns, and the hop says why and is
+  marked partial: shared, it would only warn. Under `enforce` the start is still refused when the
+  store hop's own failure is not one the excused list below names (a network failure, a timeout
+  or a 403).
+
+On a Transit key's own path a `create`, `update`, `patch`, `delete`, `sudo` or `root` grant creates,
+rewrites or deletes the key, and is in the refusing class. Any other grant there that the engine
+does not need, such as `list`, only warns.
 
 Grants on other paths the engine does not call are not read, so a clean token still needs its policy
 read by hand.
@@ -1253,9 +1293,13 @@ uses with the probe `check-privileges` runs. It builds its client with the provi
 constructor and reads the token from the same variable or secrets-directory file the provider reads,
 at that moment. The over-grants above fall in two classes:
 
-- **The refusing class:** the `root` policy, and any grant on an administrative path the probe asks
-  about, which includes a write of the token's own policies and a Transit key's `config`, `rotate`,
-  `export` and `backup`. Under the shipped `enforcement = enforce` such a token **refuses to start**.
+- **The refusing class:** the `root` policy, any grant on an administrative path the probe asks
+  about (the list above, which includes a write of the token's own policies and each Transit key's
+  control, export, backup and restore paths; on a path the store hop calls, only the grants that
+  list names), a grant that creates, rewrites or deletes a Transit key, and any grant but `read` or
+  `list` on a path that uses the store hop's key. That last grant only warns when either hop's
+  reading names no token, as the list above says. Under the shipped
+  `enforcement = enforce` such a token **refuses to start**.
   The audited opt-out is `[security].allow_over_granted_vault_token = true`: it logs an `AUDIT:`
   line, marks the `vault_privilege_preflight` audit row `over_grant_accepted`, and is named on
   `GET /security/posture`.
@@ -1270,6 +1314,21 @@ least a code defect such as a `TypeError` after an hvac change, an engine refusa
 token variable, another Vault error status, and an answer that names no capabilities for a path.
 Under `enforce` such a failure **refuses to start**, the audit row names it under `unexcused`, and
 the opt-out does not lift it.
+
+The probes run side by side, and `serve` waits for each one to finish; the preflight never turns a
+probe into a timeout by itself. A limit on the whole wait was considered and declined (ADR 0216,
+Amendment B). Only the Vault client's own per-request timeouts end a request, as they do for the
+store open, and they do not end everything: at least a reply that trickles in, or a hung read of
+the token file holds the start, before any listener binds, for as long as it lasts. A name lookup
+the resolver gives up on is a network failure, which only warns. If a start is cancelled while a probe runs, the start does not wait for it, but
+the probe's thread runs on and may go on calling Vault with the token until the probe ends. A
+token whose `auth/token/lookup-self` is denied (a 403, so only a warning) cannot name its own
+policies, so whether it can rewrite them is not asked; its hop says so. What the preflight read of
+each token is on `GET /security/posture`, under `vault_privilege`; a channel-scoped reader is shown each hop's state and counts, not its text. There, as in the audit
+row, the refusing reasons and the detail are cut to a length cap, and `refusing_count` keeps the
+true count, but nothing marks a reason or detail that was cut. A probe that cannot start its
+thread reads as not observed: it warns under `warn` and, being no network failure, timeout or 403,
+refuses under `enforce`.
 
 Under `enforcement = warn` nothing refuses. The probe's limits stay: it asks about exact paths only,
 so a wildcard grant such as `secret/data/*` would read clean, and a token made with `-no-default-policy` reads
@@ -1685,7 +1744,7 @@ tuple: they act only on the caller's own account.
 | `GET` | `/auth/me` | `require` | exempt from the `must_change_password` confinement |
 | `GET` | `/auth/check` | `require` | gate-only: answers 200 once the ladder admits the session, and reads nothing else (ADR 0215 section 2). **Not** exempt from the `must_change_password` confinement, the factor gate or the notification-address gate. Its bare `require()` gate does not ask the new-client-IP question and writes no grant row |
 | `GET` | `/me/step-up` | `require` | whether the session's step-up window is live and, with `?action=`, whether that action's step-up check would accept the caller's proof now (no factor-binding refusal, and a live grant for that action, or a live window where `[auth].require_action_step_up` is off), read **without spending it** (ADR 0215 section 2). Before it reads, it takes the two checks `require_step_up` and `require_step_up_action` take on a write before their proof, in the opposite order: the **new-client-IP** refusal first (403 + `X-Step-Up-Required: 1` + `X-Step-Up-Reason: new-address`), then the per-**actor** admin-write pacing those gates charge, charged on this GET too (429 + `Retry-After`). `require_paced` uses this order, and `require_phi_read` asks the new-address question before its own PHI-read pacing, a separate budget. `require_step_up` and `require_step_up_action` pace first, and `require_reauth_only_action` does not pace. Each answer writes an `auth.step_up_status_read` audit row naming the `action` asked and the two answers; its actor is the caller and it is an `auth.` row, so it is in the caller's own `GET /me/security-events` feed. The read spends one of the actor's admin writes, and an action that follows it inside `admin_write_min_interval_seconds` is refused 429. The new-address question is asked before the pacing is charged, so a read refused from another host spends none of the holder's budget. A hint for a page, never an authorization, and it can be wrong both ways. The action's own gate can refuse where this reads `true`, at least when the window or proof lapses in between. And a `proof_in_route` route that rejoins an open hold, or a group-wide save that ends none of the caller's sessions, admits on a live window alone where this reads `false`. It does not check the `action` against the ids gates name: `POST /me/reauth` mints a proof for any `purpose`, and this reads such a proof as live. `action` is capped at 64 characters (422) and is not echoed back |
-| `POST` | `/me/password` | `require` | Per-**actor** credential-ceremony limiter. Refused (400) for an AD identity. Exempt from the `must_change_password` confinement. MFA-exempt only for an account with **no** factor: a pending session on an account that has one gets 403 + `X-MFA-Required` (BACKLOG #1954). A local account `[security].require_mfa` covers gets 403 `enrol an authenticator app first` when it holds no factor with a way past (ADR 0197 Amendment A). That is asked before its current password is read. An account deleted, or whose record fails its integrity seal, while the current password is checked gets at least the wrong-password 403 `current password is incorrect`, audited `auth.password_change_failed` with `reason=bad_password`, or 401 `session ended; sign in again`, audited `reason=session_gone`, where a deletion has already removed the session when the check reads it. Once the current password is checked, the change answers at least these refusals (BACKLOG #5902). An unusable bundled breach corpus gets 503 `password screening is unavailable; ask an administrator to repair it`. An account the change finds gone, when it reads the record before the write or re-reads it after a write that matched no row, gets 401 `session ended; sign in again`, with no `auth.password_changed` row. One deleted after that re-read can get the 409 below instead. A record that fails its integrity seal, or that Vault transit cannot verify, gets 423 and sets nothing. A Vault transit Outage on that record gets 503 and sets nothing. A write that lost to a concurrent change of the account sets nothing. It gets the enrolment 403 where a covered account no longer holds a factor with a way past, and 409 otherwise. Once the write commits, a deletion, or a store refusal of its `auth.password_changed` row, still reports the change. A session revoke that fails past its retries still fails the request, although the change has already committed, so the new password is in effect |
+| `POST` | `/me/password` | `require` | Per-**actor** credential-ceremony limiter. Refused (400) for an AD identity. Exempt from the `must_change_password` confinement. MFA-exempt only for an account with **no** factor: a pending session on an account that has one gets 403 + `X-MFA-Required` (BACKLOG #1954). A local account `[security].require_mfa` covers gets 403 `enrol an authenticator app first` when it holds no factor with a way past (ADR 0197 Amendment A). That is asked before its current password is read. The session gate reads the account first, and a refusal of the record there is the gate's answer, not this route's. Past the gate, a record Vault transit cannot verify when the enrolment check or the current-password check reads it, or a record that fails its integrity seal when the current-password check first reads it, gets 423 and sets nothing. A refusal at a read before the password is verified checks no password; one at the check's read comes after the verify; where that password was wrong it has been charged to the session's re-proof budget, and that attempt writes no `auth.password_change_failed` row and is not counted on the account. A refused record goes to the seal-failure report, whose audit row and alert are limited per account per report interval. Where the current-password check's first read refuses the record, one `auth.password_change_failed` row with `reason=seal_refused` is also written per attempt. A Vault transit Outage at those reads gets 503 with `Retry-After`, paged (BACKLOG #8262). An account deleted, or whose record starts to fail its seal, after that first read gets one of at least these answers: the wrong-password 403 `current password is incorrect`, audited `auth.password_change_failed` with `reason=account_unavailable`, or `reason=bad_password` where the password was checked and found wrong first, or 401 `session ended; sign in again`, audited `reason=session_gone`, where a deletion has already removed the session when the check reads it. Once the current password is checked, the change answers at least these refusals (BACKLOG #5902). An unusable bundled breach corpus gets 503 `password screening is unavailable; ask an administrator to repair it`. An account the change finds gone, when it reads the record before the write or re-reads it after a write that matched no row, gets 401 `session ended; sign in again`, with no `auth.password_changed` row. One deleted after that re-read can get the 409 below instead. A record that fails its integrity seal, or that Vault transit cannot verify, gets 423 and sets nothing. A Vault transit Outage on that record gets 503 and sets nothing. A write that lost to a concurrent change of the account sets nothing. It gets the enrolment 403 where a covered account no longer holds a factor with a way past, and 409 otherwise. Once the write commits, a deletion, or a store refusal of its `auth.password_changed` row, still reports the change. A session revoke that fails past its retries still fails the request, although the change has already committed, so the new password is in effect. That request writes no `auth.password_changed` row and sends no password-changed notice; its `auth.sessions_revoke_failed` row, with `change` `password_changed`, records the change where the store takes that row |
 | `POST` | `/me/notify-email` | `require_paced` | fills a **missing** notification address only (409 when one is set, 400 when blank); the way out of the address confinement, and **not** MFA-exempt, so a session owing its factor gets 403 + `X-MFA-Required` (BACKLOG #1139). Paced, and refused from a host the session has not verified from, like its console twin `POST /ui/account/notify-address` (vault BACKLOG #3052) |
 | `POST` | `/me/reauth` | `require` | per-**actor** credential-ceremony limiter; mints the action-bound grant when `purpose=` is given; refuses an `oidc` session with 403 naming `/ui/reauth`, before any verify and charging nothing to the lockout (that session steps up at the IdP) |
 | `POST` | `/auth/mfa-verify` | `require` | draws the **sign-in** window (per-IP + global); feeds the per-account lockout; exempt from the confinement, so a must-change account that has a factor can prove it before it rotates (BACKLOG #1954) |
@@ -1879,7 +1938,7 @@ exempt like any other, and the save re-seals the row as it always has.
 | `GET` | `/security/posture` | `monitoring:read` | `require` |
 | `GET` | `/channels` | `monitoring:read` | `require` |
 | `GET` | `/connections` | `monitoring:read` | `require_monitoring_read` — `error` gated on `messages:view_summary` and masked; the `reveal=<connection name>` act also needs `messages:view_summary` (BACKLOG #2443) |
-| `GET` | `/connections/{name}/metadata` | `monitoring:read` | `require` — per-channel for inbound; a shared outbound is barred to scoped users; credentials scrubbed unconditionally; `error` gated on `messages:view_summary` and masked; the `reveal=true` act also needs `messages:view_summary` (BACKLOG #2443) |
+| `GET` | `/connections/{name}/metadata` | `monitoring:read` | `require` — per-channel for inbound; a shared outbound is barred to scoped users; a channel-scoped reader gets no `metadata` labels, which are operator free text that may name another connection, and `metadata_withheld: true`, so a null `metadata` there means "not shown"; nor an inbound's `settings.reply_from`, which names an outbound such a reader may not reach, so it is null with `reply_from_withheld: true` (BACKLOG #6638); credentials scrubbed unconditionally; `error` gated on `messages:view_summary` and masked; the `reveal=true` act also needs `messages:view_summary` (BACKLOG #2443) |
 | `GET` | `/events` | `monitoring:read` | `require` — data rule: *Single-route data rules* below (BACKLOG #1151) |
 | `GET` | `/connections/{name}/events` | `monitoring:read` | `require` |
 | `GET` | `/stats` | `monitoring:read` | `require_monitoring_read` |
@@ -2488,7 +2547,9 @@ the same permission set on the same method reds CI until it is listed here.
 > `auth.gate_refused` and `auth.mfa_denied`). An admitted caller's grant row is written under the
 > shipped default of `[security].audit_all_authorization_decisions`; with that switch off it is
 > written on the POST routes, whose permissions are in the sensitive set, and not on the GET routes.
-> The console checks the rule before it calls in. `record_channel_denied`
+> The console checks the rule before it calls in, except on its flag route, which hands a
+> channel-scoped caller's raw name to `refuse_connection_flag` first so the refusal is audited
+> (BACKLOG #6638); there the bound below is the only one. `record_channel_denied`
 > in `messagefoundry/api/message_scope.py`, which writes every `auth.channel_denied` row the API and
 > the console seam record (`audit_channel_denied` and `refuse_a_channel_scoped_reader` call it), checks the name it is given against the rule too, and records a name
 > that fails it as no channel, so `audit_log.channel_id` never holds a caller-chosen string of
@@ -2532,8 +2593,10 @@ the same permission set on the same method reds CI until it is listed here.
 > A row naming an in-scope inbound has at least one more cause, on any deployment: a
 > flag request refused for its direction. Such a row's detail carries
 > `"flag_direction_not_inbound": true`, so a row without that marker was not refused for its
-> direction (BACKLOG #3378). `POST /connections/{name}/flag` writes it for a direction of
-> `outbound`, and the web console's flag route for any direction other than `inbound`.
+> direction (BACKLOG #3378). Both flag routes write it for any direction they read other than
+> `inbound`, a request that names none or a malformed one included. The JSON route reads a
+> direction only from a body sent as JSON, so a scoped caller's body of any other type is refused
+> with a row that carries no marker, since it may have asked for `inbound` (BACKLOG #6638).
 > With an engine bound but not started there is no graph and no name exists. Every route still
 > checks the scope first, so a name outside it gets the 403. A name inside it gets 503 from the
 > first three routes and 404 from the control routes, with no denial row. With no engine bound at
@@ -2546,11 +2609,20 @@ the same permission set on the same method reds CI until it is listed here.
 > whole config, so unlike the routes above, an in-scope inbound that a sibling engine shard holds is
 > not refused by this one: the scope check does not refuse it, and `Engine.set_connection_flag` writes the flag
 > and its `connection_flag_set` row to the shared store. What that method refuses is in its
-> docstring. The JSON
-> route validates the body before any of this, so a direction other than `inbound` or `outbound`
-> gets a 422 there with no denial row, scoped caller or not. The web console's twin reads the
-> direction itself: for such a direction it gives a scoped caller the 403 and a denial row, and an
-> all-channels caller 404 with no row (BACKLOG #3378).
+> docstring. Both flag routes, the JSON route and the web console's twin, run this refusal on
+> the request's raw name and direction before they validate either (BACKLOG #3378, #6638). So a
+> scoped caller whose direction names neither side or is missing, or whose name fails the
+> connection-name rule, gets the 403 and a denial row marked `"flag_direction_not_inbound": true`
+> for the direction, the row naming no channel for a bad name. Only the name and the direction
+> are read first: a scoped caller's request on its own inbound with any other fault, such as a
+> `flagged` that is not a boolean or an unknown key, is still a 422 with no row. So is a body
+> sent as JSON that does not parse, for every caller, since the framework refuses it before the
+> JSON route's refusal runs. Sent as JSON means the framework's own test: a Content-Type whose type
+> is `application` and whose subtype is `json` or ends `+json`. A body of any other type, such as
+> `application/x/y+json`, is not parsed, so it names no direction to a scoped caller and is
+> refused, with a row that carries no direction marker. An all-channels caller gets the 422 for a
+> malformed name or body, and on the console 404 for a direction that names neither side, with no
+> row.
 > `GET /alerts/rules` shows a scoped caller
 > only the rules that name no connection outside its scope: `connection` is `*` or a name in its
 > scope, and `control_target` is unset or in it. Each name a rule carries must also be an inbound
@@ -2573,7 +2645,8 @@ the same permission set on the same method reds CI until it is listed here.
 > purpose. The batch Manager decided this on 2026-11-22. It read the owner's ruling as covering
 > rules and flagging, not instances. What the ack, resolve, suspend and resume routes admit is in their bullet under
 > *Single-route data rules*, below. Each rule it shows has a null `id`
-> (BACKLOG #3378). The id is the operator's free-text label, so whoever writes `[alerts]` can put any
+> and `id_withheld: true`, labelled or not, so a null `id` there means "not shown" (BACKLOG #3378,
+> #6638). The id is the operator's free-text label, so whoever writes `[alerts]` can put any
 > connection name in it, and nothing here reliably tells a label that names one from one that
 > does not. An
 > all-channels caller reads every id. A withheld id writes no audit row, since the rule itself is
@@ -2735,9 +2808,10 @@ the same permission set on the same method reds CI until it is listed here.
 >   own scope that the graph holds. That covers the loosenings, the static-credential hops and
 >   their opt-outs, and the audit row. `loosenings_scope` and `static_credential_hops_scope` then
 >   say the reading is narrowed, with or without a loaded graph. The audit row carries
->   `loosenings_scope` too, and the console's status page shows it. The rest is shown whole. Some
->   of it is operator free text, such as an alert rule's id or an attestation reason, which may
->   name a connection.
+>   `loosenings_scope` too, and the console's status page shows it. An alert rule is labelled by
+>   its position alone, with no `id`, as `GET /alerts/rules` shows such a reader no `id` (BACKLOG
+>   #6638). The rest is shown whole. Some of it is operator free text, such as an attestation
+>   reason, which may name a connection.
 > - `GET /users` sends each account's `channel_scope` and `channel_scope_source` only to a
 >   `users:manage` holder, the tier `GET /users/{user_id}/channel-scope` reads on. Everyone else
 >   gets null for both and `channel_scope_withheld: true`, so a null there means "not shown". The
@@ -3115,15 +3189,29 @@ failure. On an outbound it holds for a failure raised as a `TrustAnchorError`, a
 store-stopped CA check is; any other outbound start failure records its line and alerts each time. A
 refused-CA lane whose line a store fault replaced is no longer kept failed across a reload, so the
 next reload reads its CA again. An outbound checks its CA at a start only when it has no connector.
-An operator start of such a lane that was paused would leave it paused with its rows pending,
-because a resumed lane with no connector charges each row it claims an attempt, and a finite
-`max_attempts` would dead-letter it with nothing known against the CA.
+An operator start of such a lane that was paused would leave it paused with its rows pending.
 
-**That hold covers the operator control route only, and it ends at the lane's next start**, which
-at least an operator, a schedule or a rule can make. While a lane is held it sits in the paused
-set, which suppresses its buildup and stall pages. A lane that was not paused, such as one that failed at boot
-on the same fault, is not held: it would keep claiming with no connector, unless a restart paused
-it.
+**A lane the store stopped from building would charge no row an attempt, whichever door resumed it
+(vault BACKLOG #5147).** The rule is at the claim: while the lane has no connector and its line is a
+store fault, each row it claims goes back with its attempts and its place in the lane kept, due
+again after a delay that starts at 1 second and doubles each time it passes, to 60 seconds. Rows
+taken back before it passes share that deadline, and once a start builds the connector they may
+wait out the rest of it, up to 60 seconds, before they are sent. That delay is the engine's,
+not the lane's retry policy, and nothing is charged against it. It covers at least a lane that
+failed at boot on the fault and was never paused, a schedule's window open, an alert rule's restart,
+the calendar's resume and an operator start. A lane whose CA was checked and refused is not covered,
+nor is a lane a reload dropped from the graph, which no start can build; the rows of both are still
+charged as any connector-less lane's are. A start that builds the connector ends it.
+
+**The pause the operator route leaves a lane in ends at the lane's next start**, which at least an
+operator, a schedule or a rule can make. The route's start makes no pause of its own: it leaves a
+lane that was already paused, by `auto_start = false` or an earlier stop, as it was. Its restart's
+stop half pauses the lane before the check. While that hold lasts, the lane still pages its buildup
+and stall, as a lane held after a failed DR build does (vault BACKLOG #5148). An operator stop
+after it makes the pause the stop's, and the lane is then silent as any paused lane is; the route's
+restart, while the store still stops the check, holds the lane again and it keeps paging. A #122
+halt or a schedule's window close does not silence it either. A lane the DR run-profile parks is
+silent, as that park is by design.
 
 A connection test the store stopped would report `success: false` with one fixed line, and the row
 the route writes to `audit_log.detail` would carry that line and the same `reason`. The
@@ -3376,7 +3464,9 @@ least these paths. The alert is keyed `approval:<id>` and carries the row's acti
 resolution's lost `approval.approver_provenance` row is keyed `approval:<id>:resolve` instead, so it
 cannot fold into a lost release flag on the same request (vault BACKLOG #3438). A lost
 `approval.standing_shown` row is keyed `approval:listing`, because it belongs to a listing rather
-than to one request.
+than to one request. A lost `approval.seal_check_unavailable` row is keyed
+`approval:<id>:seal-check`, so it cannot fold into a lost request or outcome row on the same
+request.
 
 - a refusal's row, or an outcome row written alone after its status. The log line carries the
   row's detail;
@@ -3391,7 +3481,24 @@ than to one request.
 - an outcome whose status write found the row moved, where the read-back does not find this
   write's row at its status and decision time, as below. The log line carries the row's detail;
   on an interrupted or failed outcome its `recorded` or `compensated` field reads `false` where
-  another caller moved the row, and `unknown` where the read-back cannot tell.
+  another caller moved the row, and `unknown` where the read-back cannot tell;
+- the best-effort `approval.seal_check_unavailable` row, below. The log line carries the row's
+  detail.
+
+**Under `vault_transit`, a request whose seal Vault transit cannot check may get a best-effort,
+throttled `approval.seal_check_unavailable` row under the actor `system` (vault BACKLOG #8202 item
+146).** The gate pages `authority-seal-transit` and tries the row, naming the request whose seal
+went unchecked, not who was refused, from where, or for which act. A route that meets it answers
+**503** with `Retry-After`; the gate's own read-back after a failed write, and the restart
+reconcile, meet the same check, try the row and answer nobody. The row is not tried when the check
+met an error that chains an `OSError` (at least a connection error, a timeout, a TLS handshake or
+certificate-verification failure, a missing CA file, or a reply head the HTTP client could not
+parse) or a gateway or server
+timeout reply (HTTP 408 or 504), so the refusal does not hold the store's writer lock for an audit MAC; that row is logged and paged as
+lost. Where it is tried, the 503 does not wait on it.
+Where it is tried it may still fail to write;
+[ADR 0217](adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md),
+*Open audit gaps*, states how, and what stays open.
 
 For some failed writes the gate logs at ERROR and pages nothing. At least this one: a restart
 cannot move a leftover `executing` row to `interrupted`.
@@ -3714,6 +3821,9 @@ with no page.
     `audit_write_failed` pages keyed `directory-sign-in:auth.ad_roles_resynced`, and the sign-in
     fails. An error there that is not a store refusal, such as a defect, also fails the sign-in,
     even when its row then lands on its own, and so does an error from writing the roles again.
+    That last case pages the same `audit_write_failed` key whatever the error was, a seal fault or
+    an unknown role included, although no row was refused on its own: the page means the roles may
+    have been written with no row, not only that a row was refused.
     In each of these cases the engine first tries to revoke the account's other sessions and sends
     the notice. The sign-in route raises `administrator_granted`, keyed `user:<username>`, with
     `granted_by` set to `<directory>` and `via` naming the route: `directory_sign_in_negotiate`
@@ -3970,6 +4080,32 @@ nothing. It is audited as `auth.mfa_failed` with `reason=directory_unconfirmed` 
 outcome. `POST /auth/mfa-verify` answers **403** saying the directory could not confirm the account,
 and `/ui/mfa` and `/ui/reauth` say the same. A local account is never looked up.
 
+**After a confirmed lookup, the code leg reads the session, the account and its lock once more,
+inside the account's queue and before any code is checked (BACKLOG #3780 item 2).** That one read
+takes the place of a re-read right after the lookup, so a revocation, a disable or a lock that
+landed during the lookup or the wait is still refused before the code is checked. For a directory
+account the lock is asked first and its locked row written. A lock that landed with a TOTP disable
+or a key move is then refused as locked; with a temporary credential that lapsed and TOTP on, the
+lapse is asked next and ends the session, so the attempt is refused as a lost session with both
+rows. **A key move that no lock or lapse answered first is refused as a lost session, and the
+session is ended (vault BACKLOG #8242 items 1 and 4).** When the account's lookup keys, at least
+its name, its OIDC binding and its directory object id, moved between the directory check's role
+test reading the row and the in-queue read, or the directory object id the lookup asked by moved
+before the role test's read, the attempt checks no code, charges nothing to the lockout, is audited
+as `auth.mfa_failed` with `reason=session_lost`, and ends the session. A key move together with a
+lock answers locked and leaves the session live, as any lock refusal does. A live session whose
+account the in-queue read finds no record for, on either account kind and at least when a key move
+races that read's seal check, is ended the same way. `POST /auth/mfa-verify` answers **401**
+`session ended; sign in again`. The keys are not compared after the in-queue read, so a key move
+during the code check is not refused by this rule. A rename that lands during the lookup itself,
+before the role test reads the row, moves no key the directory was asked by and is not refused.
+**A change put back before the in-queue read can go unrefused.** The read judges the row as it
+finds it, so at least a lock or a disable cleared again, and an account record that failed its seal
+and was repaired, are not refused when they are put back before that read. A rename, rebind or
+re-key put back is not refused when the role test read the row on the same side of the change as
+the in-queue read: both before it, or both after it was put back. One the role test read
+mid-change is refused, as above.
+
 **The passkey leg asks the same question before it marks the factor (BACKLOG #2239).** A passkey
 marks the factor met. So without the check, an account disabled in the
 directory would clear the MFA gate with its passkey until the reconciliation pass revoked it.
@@ -4147,6 +4283,64 @@ revoke outcomes are recorded where, the federated step-up's gap, and the Lander'
 that accepts this sign-out during a Vault transit Outage, are stated once, in the 2026-11-19
 amendment to the Outage row of
 [ADR 0217](adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md).
+
+**A stamped session whose revoke does not land resolves nothing in the engine process that asked
+(BACKLOG #8289).** The revokes covered are at least these. First, the stamped ones
+`AuthService._revoke_stamped_shielded` asks the store for: a stamp window's revoke of the hash a
+ceremony stamped, the revoke by the rotation or its lapse check on an Unverifiable answer, and
+`AuthService._revoke_rotated_shielded`'s revoke of a rotated session that is never handed back,
+after `verify_mfa`'s refused success write (BACKLOG #5782) or a raise or cancel between the
+rotation and its return in `AuthService._elevated_hash` or in `confirm_mfa_enrollment` (BACKLOG
+#8156). Second, the revoke after a lapse-check read, a load or a re-key in the rotation that the
+store or a Vault Transit Outage refused, when the ceremony's stamp window stamped that session's
+hash. Before each such revoke the engine records the hash in memory. The record
+stops refusing the token when that revoke, or the engine's own retry below, lands, or after one
+absolute session lifetime (`[auth].session_absolute_hours`), whichever comes first, so a refusal,
+any other exception and a cancel all leave it recorded. From then on that process resolves the
+token to no session without reading its row, and asks the store to revoke it again each time the
+token is presented, until that lands. This covers a re-auth whose stamp write committed and then
+raised while every later write was refused, and a clean stamp followed by a refused rotation step
+and a refused revoke; each otherwise left the old token live, stamped and unrotated.
+
+A rotation that re-keys a recorded hash carries the record to the new hash and hands back no
+token: it asks the store to revoke the new hash at once, and once more if that is refused, keeps
+the record on it unless one lands, and the ceremony answers that the session was lost. Its
+`auth.session_rotation_failed` row, of reason `revoke_owed`, says whether the revoke landed; it is
+written best effort, and a cancel that lands during the revoke propagates with no row. A re-auth
+then runs no BACKLOG #5900
+clear, and its `auth.reauth` row has `session_lost` true; that row's `ok` is the password verdict,
+so it is `true` there, and a reader counting granted elevations counts `ok` only where
+`session_lost` is false. A ceremony that writes success rows
+before its rotation has already written them, at least the passkey assertion's
+`auth.webauthn_verified` row and its login-success record.
+
+Other revokes are not covered, at least: the revoke after a refused rotation step on a session
+whose ceremony had no stamp window, or whose window stamped no hash; a load or re-key in the
+rotation that raises anything else, or is cancelled, after the lapse check, where the stamp window
+has closed and the hash is not recorded; the re-auth's own revoke of a
+rotated session it will not hand back after its clear or its `auth.reauth` row raises (BACKLOG
+#5900); the revoke of a row that fails its seal; the post-commit revokes of vault BACKLOG
+#3023; a revoke of a recorded hash that the store accepts after a rotation's re-key of that hash
+has committed, which matches no row, since the row has moved to the new hash, but the store reports
+no row count, so it can drop the record; when that drop runs before the rotation carries the record,
+the rotation hands back the new token, live and stamped, as before BACKLOG #8289; and a session
+minted before `[auth].session_absolute_hours` was lowered and the engine restarted, whose stored
+expiry can outlast the record, so once the record lapses its row resolves again unless a store
+revoke has landed. The record is
+process-local: a restart forgets it, and another process serving the API never saw it, so until the
+store revoke lands the row stays live there until at least its own timers end it. The store is
+asked again only when the session's row is loaded by its hash to resolve it, at least when the
+token is presented, and never by the session-list sign-out below, so in the process that holds the
+record too the row stays live in the store until then. A token nobody presents, such as a rotated
+session never handed back, is not asked again, though the account can still end its row by signing
+it out from its list. A retry the store accepts, when it is the one that drops the
+record, writes an `auth.session_owed_revoke_landed` row naming the session's first 12 characters,
+with no actor; it is soft, and the store does not say whether the revoke matched a live row, so the
+row records that the store accepted it. The account's own session list still shows such a session
+as active. A sign-out of it from that list reads the row as it stands: when the sign-out ends the
+row it answers that the session was revoked, writes `auth.session_revoked` and drops the record,
+not the miss row and the "Nothing was revoked" notice; when it ends nothing it is a miss as for any
+other id, asks no retry, and the record stays.
 
 **A directory step-up or enrolment leg refuses a present account that lost a role in the directory
 (BACKLOG #2240).** At least the code and passkey legs above, the two enrolment legs, the IdP
@@ -4400,32 +4594,102 @@ An administrator clears a lost authenticator via `POST /users/{id}/reset-mfa` (w
 the user's sessions).
 A confirm turns TOTP on only while the row still holds the staged secret the confirm verified, and
 TOTP is still off (BACKLOG #2224, #3025): the enable is a compare-and-set on the stored
-`totp_secret` cell the code was checked against. If a reset clears the secret during the confirm,
-another confirm turns TOTP on first, or a second enrolment start re-stages a different secret inside
-the same window, the confirm turns nothing on and returns no recovery codes. The refused confirm
-asks the store to end the session it just rotated, and answers as a lost session: `401` on
-`POST /me/mfa/confirm`, and the sign-in page in the web console. It is audited `auth.mfa_enroll_refused`.
-The `reason` values it records include `account_gone`, `already_enabled`, `secret_cleared`,
-`secret_replaced` and `write_lost`. Each is read from the row after the refusal, so a `reason`
-points an operator at the likely cause rather than proving it. The row's `session_ended` is false
-when no revoke of the rotated session landed, as far as the confirm saw: a cancellation that lands
-after the store committed the revoke still reads false. The
-`auth.mfa_enroll_refused` row is written whatever the revoke raised, unless its own write fails,
-which is logged at ERROR (vault BACKLOG #3113). `AuthService.confirm_mfa_enrollment` tries a refused
-revoke once more (BACKLOG #3025). It retries a raise in `audit_write_errors()`
+`totp_secret` cell the code was checked against. The compare is on the stored ciphertext, so at
+least a store-key rotation that re-encrypts the column inside the window refuses too, and that
+refusal reads as `secret_replaced` below although no second enrolment started. If a reset clears
+the secret during the confirm, another confirm turns TOTP on first, or a second enrolment start
+re-stages a different secret inside the same window, the confirm turns nothing on and returns no
+recovery codes.
+
+**A refused confirm.** It asks the store to end the session it just rotated, and is audited
+`auth.mfa_enroll_refused`. It answers as a lost session, `401` on `POST /me/mfa/confirm` and the
+sign-in page in the web console, unless an exception from the revoke or from the row's own write
+propagates instead, as below. The `reason` values the row records include `account_gone`,
+`already_enabled`, `secret_cleared`, `secret_replaced` and `write_lost`. Each is read from the row
+after the refusal, so a `reason` points an operator at the likely cause rather than proving it. The
+row's `session_ended` is false when no revoke of the rotated session landed, as far as the confirm
+saw: a cancellation that lands after the store committed the revoke still reads false.
+`AuthService.confirm_mfa_enrollment` tries a refused revoke once more (BACKLOG #3025), and writes
+the row after both attempts, whatever either raised. It retries a raise in `audit_write_errors()`
 (`messagefoundry/store/base.py`) that is not in `AUDIT_WRITE_DEFECTS`
-(`messagefoundry/audit_write.py`), and nothing else. The confirm stamps the session MFA-verified
-before it rotates it, so the rotated session is stamped MFA-verified from the moment it exists. It
-can stay live until its own timers end it in at least these cases: the revoke does not land, because
-the first attempt is refused and the retry does not land either, or because the first attempt meets
-a cancellation or a raise the helper does not answer False, so no second attempt runs; `enable_totp`
-itself raises, so no revoke runs; the `auth.session_rotated` audit write raises, after the rotation
-and before `enable_totp`; a cancellation lands during the session-cap run that follows the rotation,
-also before `enable_totp`; or the `auth.mfa_enrolled` audit write raises, after `enable_totp` turned
-TOTP on. While the session lives, it counts as a full session under `[auth].max_sessions_per_user`.
-Its token is not handed back in any case. The compare is on the stored ciphertext, so at least a
-store-key rotation that re-encrypts the column inside the window refuses too. That refusal reads as
-`secret_replaced` although no second enrolment started.
+(`messagefoundry/audit_write.py`), and nothing else; such a raise on either attempt is logged at
+ERROR. Any other exception from an attempt, at least one in `AUDIT_WRITE_DEFECTS`, and a
+cancellation, propagate once the row is written, with no second attempt after the first. The row's
+own write is soft in the same way (vault BACKLOG #3113): a raise in `audit_write_errors()` that is
+not in `AUDIT_WRITE_DEFECTS` is logged at ERROR, the row's write failed or could not be confirmed,
+and the answer stands. Any other exception, at least one in `AUDIT_WRITE_DEFECTS`, and a
+cancellation, at least the request deadline's, propagate with no ERROR line from the confirm, and
+the row may or may not have been saved: a write cut off partway, or one whose result is not known,
+may still have landed. A propagating exception
+replaces the `401`. At least a `RowSealError` is answered `409` by its own handler; an exception
+no handler takes reaches the API's catch-all, which answers a generic `500` and logs its class;
+and a cancellation ends the request without the confirm's answer.
+
+**A confirm that raises after its rotation** (BACKLOG #8156). The confirm stamps the session
+MFA-verified before it rotates it, so the rotated session is stamped from the moment it exists, and
+nobody holds its token until the confirm returns it. From the rotation's return to the confirm's,
+an exception from the `auth.session_rotated` row or from `enable_totp`, and a cancellation there,
+in the session-cap run (whose own exceptions are logged, never raised) or after a successful
+enable, asks the store to end the rotated session and then propagates. The revoke is shielded from
+a further cancellation, and tried once more if the first attempt did not land, unless a
+cancellation lands during that first attempt. Then `auth.session_rotation_failed` is written with
+`reason` `raised_after_rotation`, `revokes_landed` and `after_rotation`. No exception from that
+write reaches the caller: a store refusal is logged at ERROR by the write itself, and any other
+exception, a defect included, is logged at ERROR by class, as a write that failed or could not be
+confirmed, and does not replace the error or the cancellation that is propagating. When a
+cancellation lands during the revoke, the row is never attempted. When one lands during the row's
+own write, or that write's result is not known, the row may or may not have been saved. That raise
+writes no `auth.mfa_enroll_refused` row. Its
+other signals can include the WARNING `auth: a stamped session's ceremony did not complete`, which
+names the cause's class and says whether the revoke was refused too, and is logged only when the
+revoke ran within the store errors it takes; an ERROR `auth: a stamped session's revoke failed`
+where the revoke itself raised outside those errors, as aiosqlite's closed connection does; and
+the exception itself, which reaches the API's catch-all, logged by class name, only when no other
+handler takes it first. A bare `ValueError` there, at least aiosqlite's refusal of a closed
+connection, propagates as `_AfterRotationFault`, a `RuntimeError` subclass, so the route answers a
+generic `500` rather than a `400` that echoes the driver's text. That conversion applies only to a
+`ValueError` that reaches the cleanup. After a successful enable a `ValueError` does not: from the
+`auth.mfa_enrolled` row or the enrolment code's rows it is a store refusal of that step, logged,
+and from any other step it is caught and logged by the step or the outer guard; either way the
+confirm still returns its codes. Every other ceremony that rotates through
+`AuthService._elevated` or `_elevated_hash`, the OIDC step-up included, gets the same treatment for
+its `auth.session_rotated` row, and the factor ceremonies, which alone run the session cap, for
+the cap run too. Their own steps after the rotation returns are not covered: at least the passkey
+enrolment's `auth.webauthn_enrolled` row is not. A `ValueError` before the rotation
+returns, at the stamp or inside the rotation, still reaches the route as a `ValueError`. A
+cancellation inside the rotation, after the store committed the re-key, is not covered: that
+session stays live. The refused enable above is not covered by this either: its own revoke is the
+one the previous paragraph describes, and is not shielded.
+
+**When the rotated session stays live.** At least when both revokes of a refused confirm do not
+land, or its first meets a cancellation or a raise the helper does not answer False; when both
+revokes after a raise are refused, or a cancellation lands during a refused first one; and in the
+rotation case just named. It is never handed back, and counts as a full session under
+`[auth].max_sessions_per_user` until something ends it. This list is not complete; at least these
+can: its own timers, a later session-cap run that ranks it out, the account's owner signing out
+other sessions (`DELETE /me/sessions`), an administrator's `DELETE /users/{user_id}/sessions`,
+which ends the account's sessions without resetting its MFA, and an administrator's
+`POST /users/{id}/reset-mfa`, which also revokes them.
+
+**When TOTP is on with recovery codes nobody saw.** Once the confirm has learned from
+`enable_totp` that TOTP is on, it attempts the `MFA_ENABLED` notice first, best effort, so a
+fault in a later step does not stop that attempt. Each later step is separate, and an exception
+from one does not cost the codes: a store refusal of the `auth.mfa_enrolled` row or the enrolment
+code's rows is logged at ERROR, and any other exception a step lets escape is logged at ERROR
+naming the step and the error's class. The codes and the token are returned. One step depends on
+another: when the `auth.mfa_enrolled` write failed or could not be confirmed, the sign-in address
+mark does not run, so no address is marked known; on Postgres or SQL Server the row may have been
+saved all the same. The other steps still run. TOTP is still left on with
+codes nobody saw in at least these cases. A cancellation after the enable: the notice and the
+`auth.mfa_enrolled` row are not attempted if the cancellation comes before them, and may or may
+not have been sent or saved if it stops them partway. And a raise or a
+cancellation that reaches the confirm after the store committed the enable, which at least the
+Postgres and SQL Server stores can do: the confirm never learns that TOTP is on, so neither the
+notice nor the `auth.mfa_enrolled` row is attempted. A missing notice or row is therefore no
+evidence that TOTP is off. The user then
+signs in with the authenticator just proved. `GET /me/mfa` says whether TOTP is on; with no
+recovery codes, a lost authenticator needs an administrator's `POST /users/{id}/reset-mfa`.
+
 `write_lost` means the row still held the verified secret with TOTP off, so the enable lost to
 some other concurrent write. After a `write_lost` or a store-key rotation the staged secret still
 stands. The user signs in again, because the refused confirm hands no token back and asks the
@@ -5156,12 +5420,43 @@ empty string, are refused by the store itself, which logs a WARNING and writes t
 key reads is refused too, as a cell the store's keys cannot open: a 423, with no store row or
 alert. The route tries to write its refusal row, and it is written only where the audit chain
 accepts it, for example on a store that was always keyless. On a store a key wrote and that is
-reopened with no key, the keyed audit chain refuses that row, so the only records are the
-route's rate-limited ERROR lines: the refusal and that it could not audit it. The store rate-limits its WARNING, alert and
-`integrity.preset_tag_failed` row for a repeated refusal, and the route rate-limits some of its
-refusal logs, including the failed-write ERROR. These limits are best effort and held in memory per
-engine process, and the AlertSink's per-subject re-alert cooldown applies on top, so the operator
-may see fewer notifications than refusals.
+reopened with no key, the keyed audit chain refuses that row, so the engine's only records of the
+cause are the route's rate-limited ERROR lines: the refusal and that it could not audit it. The
+API server's access log, where it is kept, also records the 423, without the cause. The store
+rate-limits its WARNING, alert and `integrity.preset_tag_failed` row for a repeated refusal, and
+the route rate-limits some of its refusal logs, including the failed-write ERROR. These limits are
+best effort and held in memory per engine process, and the AlertSink's per-subject re-alert
+cooldown applies on top, so the operator may see fewer notifications than refusals.
+
+Once every preset has opened, `GET /search/layered` scans the messages, and a cipher error the
+store raises there is a refusal, not a 500 (BACKLOG #5523). On a keyed store the scan leaves out,
+rather than raising, at least a message with a cell that fails its tag, is unmarked or is not text,
+one corrupt under an in-process key the store holds, and one refused only for a key or key version
+the store does not hold. So a 200 does not mean every scanned message opened. With
+`[store].allow_unmarked_ciphertext` set, an unmarked cell is scanned instead, with no audit row or
+alert. Without that setting,
+an unmarked cell is audited as `integrity.message_tag_failed` and raises the cipher's own alert. A
+failed tag and a non-text cell are audited so either way, as on any scan, and also raise the
+`integrity_drift` alert. A keyless store does not refuse a sealed message cell; it scans the
+ciphertext as text.
+
+A cipher error on which the key service gave no verdict answers 503 with `Retry-After`, logged at
+WARNING. Its causes include at least a `CipherUnavailableError`, a key-service outage, and a plain
+cipher error raised from an `OSError`, such as a TLS failure, or from an `hvac` error other than
+Vault's 400, such as a 403. Not every one clears on a retry: a refused certificate or a revoked
+policy stays until the key service is fixed. Any other cipher error
+answers 423, logged at ERROR; its causes include at least a Vault Transit 400 that is neither the
+value's tag nor a key version the store does not hold, which a value written outside the store can
+raise. Both log lines give the error's class and its cause's class only, never the error's text,
+and each is rate-limited to about one an hour per pair of those classes. The refusal itself writes
+no integrity row and raises no alert. The route tries to write its `preset.layered_search` refusal
+row for each, best effort as above, with `scan` where a preset id would be and the channel the
+presets named. Neither log line names the message. To find the cause, check the key service first,
+then run `messagefoundry cipher-audit` with the service's own key settings: it reads back,
+read-only, at least the sealed values its login can see in the store's cipher-covered tables, the
+messages table's among them, and reports the first failing row of each table column, never a
+value. That row may be one the scan leaves out. A key-service failure, or a 413 for an oversize
+cell, stops it without naming the row.
 
 **Roles and visibility.** `messages:view_raw` is **not** a superset of `messages:view_summary` —
 `Identity.has()` is a flat membership check. The built-in roles happen to grant them nested
@@ -5343,13 +5638,13 @@ slack.
 | Client-address monoculture | the set of distinct observed client addresses | allow-list in use **and** no trusted proxy declared **and** ≥ 50 observations **and** all resolved to the same loopback address | **LOG** — one-shot WARNING + `client_address_monoculture` on `GET /security/posture` | n/a | (derived; no knob) |
 | Login attempt rate, per client IP **and** globally | `api.security.client_ip`, which returns the ASGI `scope["client"][0]` the *Client source network* row evaluates; an attempt with no address is counted under the literal `"unknown"` | > 10 attempts per IP (`login_rate_limit_per_ip`), or > 60 across all clients (`login_rate_limit_global`), in a rolling 60 s window (`login_rate_limit_window_seconds`); a refused attempt is not itself counted. How a paid passkey sign-in `POST /ui/login` is counted is stated once, under [WebAuthn passkeys](#webauthn-passkeys-wp-14b-adr-0068), *The combined passkey sign-in* | **THROTTLE** — 429 `too many attempts` with **no** `Retry-After` on the three JSON routes; 429 + a `Retry-After` of the whole sign-in window on `POST /ui/login` and on `POST /ui/login/passkey`, the passkey sign-in's begin leg; a **303** redirect to `/ui/login?e=rate_limited` (no 429, no `Retry-After`) on `GET /ui/sso`, `POST /ui/oidc/start` and `GET /ui/oidc/callback` (a sign-in return; a step-up return draws the ceremony budget, BACKLOG #3374), and on `GET /ui/oidc/start` only when its interstitial is skipped (see the [Route → limiter map](#route--limiter-map)). WARNING-logged, deliberately **not** audited | on, 10 / 60 / 60 s | `[auth].login_rate_limit_enabled` |
 | Credential-ceremony rate, per **actor** | `identity.user_id` (**not** an IP); on an IdP step-up's return, which has no session, the user id its staged flow names | > `login_rate_limit_per_ip` (10) ceremonies per actor per 60 s, on each of the actor's keys (the *Credential ceremonies* row of [Business-logic limits](#business-logic-limits-asvs-213) names them); **no** global dimension (`glob=0`, deliberately) | **THROTTLE** 429, logged | on with the row above | *gated by the same* `[auth].login_rate_limit_enabled` |
-| Consecutive credential failures on one account | the account's two failure counters (ADR 0197): the **sign-in** counter and the **second-step** counter | ≥ 5 consecutive failures on one counter locks for 15 minutes, with one exception: while the credential in force is engine-generated (set by an administrator's account creation, `POST /users`, and by both resets), sign-in failures are counted and audited but arm no sign-in lock (`lockout_arms`, ADR 0197 Amendment A); a lapsed window restarts the counter; the second-step lock on a local account, and the sign-in lock on a local account holding a discoverable passkey under the configured relying party (BACKLOG #3937), and the sign-in lock on a local account with a TOTP enrolled, unless the engine KNOWS this release refuses that enrolment (at least a marker it refuses, a key under 160 bits, BACKLOG #5340, or no secret; a TOTP it cannot judge still escalates, and a known-refused one escalates too in the races listed under [WebAuthn passkeys](#webauthn-passkeys-wp-14b-adr-0068), BACKLOG #3422), double per cycle up to 24 hours | **DENY** before any verify on the password and second-factor legs, plus an audit row whose name is leg-specific — on the password path the uniform `auth.login_failed` (`bad_credentials`) row every refused sign-in that reaches the engine writes and then `auth.login_locked`, which only `users:manage` reads ([Audit](#audit)), `auth.mfa_failed` / `auth.webauthn_failed` with `reason=locked` on at least the TOTP/recovery and assertion legs, and on a directory account's two enrolment legs (the sign-in password path still runs a dummy argon2 verify to keep timing flat). The second-step lock refuses every one of those legs. The sign-in lock has **two** exceptions: it does **not** refuse a combined sign-in, either the password and a TOTP code in one request on a local account with TOTP enrolled, or the password and a passkey assertion in one request on a local account holding a discoverable passkey under the request's relying party ([WebAuthn passkeys](#webauthn-passkeys-wp-14b-adr-0068), ADR 0197 Amendment A wave 2); and it refuses **no** second-factor leg. The Kerberos and OIDC sign-ins also refuse a row under either lock, but only **after** the ticket or token has verified, audited `auth.directory_login_locked` with `reason=locked` (`_directory_login_refusal`, BACKLOG #1638, its own action since #3726); neither leg feeds the counter. The password legs of the post-session re-proofs, `POST /me/reauth` and `POST /me/password` and their console twins `POST /ui/reauth` and `POST /ui/account/password`, **feed** the sign-in counter but are **not** refused by either lock; the IdP step-up of an `oidc` session checks no engine credential and feeds neither counter; each **session** may fail `lockout_threshold` re-proofs (5 by default), and the failure that reaches it revokes that session, audited as `auth.reauth` with `session_revoked=true` or `auth.password_change_failed` with `reason=session_revoked`. A password or code the console refuses at the JSON models' length bounds, at least at `POST /ui/reauth`, `POST /ui/mfa` and the TOTP enrolment confirm `POST /ui/account/mfa/verify`, reaches the service on no leg, so it is not audited and feeds neither counter nor the session's re-proof count, as the JSON route's 422 feeds none (BACKLOG #5398, #5399). Each of those routes measures its code with surrounding space stripped, by length only, and sends that stripped code, so a correct code padded with space still reaches the service | 5 / 15 min | `[auth].lockout_threshold`, `lockout_minutes`, `lockout_max_minutes` |
+| Consecutive credential failures on one account | the account's two failure counters (ADR 0197): the **sign-in** counter and the **second-step** counter | ≥ 5 consecutive failures on one counter locks for 15 minutes, with one exception: while the credential in force is engine-generated (set by an administrator's account creation, `POST /users`, and by both resets), sign-in failures are counted and audited but arm no sign-in lock (`lockout_arms`, ADR 0197 Amendment A); a lapsed window restarts the counter; the second-step lock on a local account, and the sign-in lock on a local account holding a discoverable passkey under the configured relying party (BACKLOG #3937), and the sign-in lock on a local account with a TOTP enrolled, unless the engine KNOWS this release refuses that enrolment (at least a marker it refuses, a key under 160 bits, BACKLOG #5340, or no secret; a TOTP it cannot judge still escalates, and a known-refused one escalates too in the races listed under [WebAuthn passkeys](#webauthn-passkeys-wp-14b-adr-0068), BACKLOG #3422), double per cycle up to 24 hours | **DENY** before any verify on the password and second-factor legs, plus an audit row whose name is leg-specific — on the password path the uniform `auth.login_failed` (`bad_credentials`) row every refused sign-in that reaches the engine writes and then `auth.login_locked`, which only `users:manage` reads ([Audit](#audit-1)), `auth.mfa_failed` / `auth.webauthn_failed` with `reason=locked` on at least the TOTP/recovery and assertion legs, and on a directory account's two enrolment legs (the sign-in password path still runs a dummy argon2 verify to keep timing flat). The second-step lock refuses every one of those legs. The sign-in lock has **two** exceptions: it does **not** refuse a combined sign-in, either the password and a TOTP code in one request on a local account with TOTP enrolled, or the password and a passkey assertion in one request on a local account holding a discoverable passkey under the request's relying party ([WebAuthn passkeys](#webauthn-passkeys-wp-14b-adr-0068), ADR 0197 Amendment A wave 2); and it refuses **no** second-factor leg. The Kerberos and OIDC sign-ins also refuse a row under either lock, but only **after** the ticket or token has verified, audited `auth.directory_login_locked` with `reason=locked` (`_directory_login_refusal`, BACKLOG #1638, its own action since #3726); neither leg feeds the counter. The password legs of the post-session re-proofs, `POST /me/reauth` and `POST /me/password` and their console twins `POST /ui/reauth` and `POST /ui/account/password`, **feed** the sign-in counter but are **not** refused by either lock; the IdP step-up of an `oidc` session checks no engine credential and feeds neither counter; each **session** may fail `lockout_threshold` re-proofs (5 by default), and the failure that reaches it revokes that session, audited as `auth.reauth` with `session_revoked=true` or `auth.password_change_failed` with `reason=session_revoked`. A password or code the console refuses at the JSON models' length bounds, at least at `POST /ui/reauth`, `POST /ui/mfa` and the TOTP enrolment confirm `POST /ui/account/mfa/verify`, reaches the service on no leg, so it is not audited and feeds neither counter nor the session's re-proof count, as the JSON route's 422 feeds none (BACKLOG #5398, #5399). Each of those routes measures its code with surrounding space stripped, by length only, and sends that stripped code, so a correct code padded with space still reaches the service | 5 / 15 min | `[auth].lockout_threshold`, `lockout_minutes`, `lockout_max_minutes` |
 | New client IP during a session | this request's address vs `session.client` | knob on **and** a session exists, is unrevoked, has an anchor, and the two are not the same host (as [Administrative-interface defense-in-depth](#administrative-interface-defense-in-depth-wp-l3-13-asvs-842) defines it) | **CHALLENGE** — force a fresh step-up on a step-up route, a PHI read (`require_phi_read`, a monitoring `reveal`, the console's `phi=True` pages) or a paced write (`require_paced`, the console's writes), since vault BACKLOG #2620 for the last two; the base gate (`require`) and `require_monitoring_read` never ask, so the JSON monitoring polls are not refused. A first sighting also writes `auth.new_address_reverify_required` + an out-of-band notice, debounced and capped per session as that section states; repeats WARNING-log only. **Never** an RBAC deny | **on**; `false` is a named loosening | `[auth].admin_new_ip_step_up` |
 | First-seen sign-in address — sign-in owes no second factor (local leg) | the sign-in's client address vs the account's known-address record (the `known_login_addresses` table, vault BACKLOG #2145): one row per host from which the account finished a sign-in, passed a step-up, or confirmed a factor enrolment, keyed on the account id and deleted with the account. An administrator's password reset or MFA reset, or a `provision-admin` takeover, deletes every address in it (vault BACKLOG #2946, #3849). In the same transaction it writes one marker row stamped at the epoch. No lookback read returns that row, it still counts as a row of any age, and no prune deletes it. Revoking every session clears nothing. These events write a row: a local sign-in that owed no factor, from a known address or with no baseline yet; a directory sign-in that owes nothing more, whatever the verdict except a failed read, so a first-seen address and an account's first sign-in both write (no directory session is seeded, so there is no challenge to skip); a combined sign-in; a second factor proved (a TOTP or recovery code at the MFA gate, or a passkey assertion), whether it finishes a sign-in or is a step-up on a session that has already met its factor; a factor enrolment confirmed, TOTP or passkey, first or later, from a known address or by an account with no baseline yet (not from a first-seen address, because a holder of the password alone may enrol an authenticator, ADR 0197 Amendment A; this only delays such a holder until a code from that authenticator is proved, and the enrolment sends its own notice); and a step-up, by password or at the IdP, by an account that owes no second factor. That test is asked of the account, not of this session. Under `require_mfa` every directory account owes a factor, so no directory step-up by password or at the IdP writes, even one that re-proved the MFA claim. At the sign-in itself a failed record read writes nothing, on either leg. A combined sign-in is the exception, because it proved its second factor from that address. A factor proved afterwards still writes. Nothing is written for a request with no client address. A host compares as one key: an IPv4-mapped form is its IPv4 address, and every loopback form is one host. Only a row seen within the lookback (`_LOGIN_ADDRESS_LOOKBACK_SECONDS` in `auth/service.py`, 90 days) counts as a match, and each write prunes the account's older rows. The no-baseline test reads rows of any age, so an account whose only row came from an enrolment and has aged out is still judged, not failed open. Read through the record's primary key at session mint on the local, Kerberos and OIDC legs, after the first credential verified | no known address seen within the lookback is the same host **and** the account has a baseline: it has finished a sign-in before, or holds a row of any age. With neither, no client address, or a failed read, the signal fails open and writes `auth.login_address_unevaluated` with `reason` `no_baseline`, `unknown_address` or `read_failed` | **CHALLENGE** — `auth.login_new_ip` + an out-of-band `login_new_ip` notice (at most one per account and address per 15 minutes; the audit row is written every time), and the session is minted **without** step-up freshness (`seed_reauth=False`), except a combined sign-in (password and a TOTP code or a passkey assertion in one request, under the conditions of [Step-up re-verification](#step-up-re-verification-on-sensitive-operations-wp-l3-16-asvs-753); ADR 0197 and its Amendment A), which proved the second factor in the same request and is seeded as `verify_mfa` seeds it. **Never** refuses the login. The challenged sign-in does not make its address known, so a second sign-in from it is challenged again; a step-up from that address passes the challenge and records it (vault BACKLOG #2145) | on | (no knob) |
 | First-seen sign-in address — sign-in owes a second factor, or any directory sign-in | as the row above | as the row above | **LOG** — the same audit row and notice. A directory sign-in that owes nothing more also records the address, so the next one from it is not reported again; nothing else changes. **Under the shipped `require_mfa` a Kerberos sign-in always owes a factor**, and so does an OIDC one while `oidc_require_mfa_claim` is off. Such a sign-in records nothing; the factor leg that finishes it records the address instead: a TOTP or recovery code, a passkey, or a factor enrolment, under the conditions in the row above. So on this leg, as on the local one, every sign-in is unjudged (`no_baseline`) until one finishes, and a sign-in abandoned at the factor prompt records nothing. Under the same default no directory step-up records an address (see the row above). Such a session is born without step-up freshness anyway. [Step-up re-verification](#step-up-re-verification-on-sensitive-operations-wp-l3-16-asvs-753) says what stamps a window, and what an action-bound route still asks inside one. CORRECTED 2026-11-26 (vault BACKLOG #2964 item 28): this named a user-verified passkey with no condition; the list is replaced by the pointer. A Kerberos or password session steps up with the account password; an `oidc` session steps up at the IdP. Under the shipped `require_mfa` scope (`every_local_account`) this is the path every password-only local sign-in takes. A combined sign-in (password and a TOTP code or a passkey assertion in one request) owes nothing more, so it takes the row above instead and is seeded from any address. **Never** refuses the login (BACKLOG #288) | on | (no knob) |
 | Credential recency | age of `session.reauth_at` | `now − reauth_at > step_up_max_age_seconds`, or `reauth_at is None` | **DENY** 403 + `X-Step-Up-Required: 1` (console: 303 → `/ui/reauth`; an `oidc` session's JSON refusal names the IdP leg, see [Step-up re-verification](#step-up-re-verification-on-sensitive-operations-wp-l3-16-asvs-753)) | 300 s | `[auth].step_up_max_age_seconds` |
 | Action-bound step-up grant | a single-use grant minted only by a successful step-up, on the **monotonic** clock: `reauth(purpose=…)` for the password or re-bind leg (`POST /me/reauth`, `POST /ui/reauth`), and `complete_oidc_step_up` for an `oidc` session's IdP leg, for the action the operator started from. Never by a sign-in or by `verify_mfa` | no unconsumed grant for this route's action | **DENY** 403 + `X-Step-Up-Required` + `X-Step-Up-Action: <action>`; opting out falls back to the session window, on factor binds and session terminates too ([CONFIGURATION.md](CONFIGURATION.md#auth--authentication--rbac)); what survives the opt-out there is the pending-session refusal in the row below. CORRECTED 2026-11-26 (vault BACKLOG #8391): this read "except on a factor bind or a session terminate" | on | `[auth].require_action_step_up` |
-| Binding a NEW second factor, ending sessions, or changing the password | the session's MFA state × the account's existing factors | the action binds a factor (`mfa_enroll`, `mfa_confirm`, `webauthn_enroll`), ends sessions (`session_terminate`, BACKLOG #1951) or changes the password (`POST /me/password` and `/ui/account/password`, BACKLOG #1954) **and** the session has not satisfied its second factor **and**, except for the session-ending actions, the account already holds one of either kind. The session-ending actions (`session_terminate`, `save_ends_own_sessions`, `revoke_all_sessions`) are refused to every pending session, including one with no factor under `[security].require_mfa` (BACKLOG #1149) | **DENY** — the existing factor must be proven first (`POST /auth/mfa-verify`, `/ui/mfa`, or the code/passkey leg of `/ui/reauth`); the password routes answer 403 + `X-MFA-Required` (console: 303 → `/ui/mfa`, except a covered local account whose passkeys are not discoverable and which has no TOTP, which the console sends to the enrolment page). The factor-binding and password refusals do not reach an account with **no** factor, which has nothing to prove: it enrols its first factor from a password-only session, which is what the MFA gate's exemptions are for. Ending sessions is different (BACKLOG #1149, ASVS 7.5.2): `session_terminate`, `save_ends_own_sessions` and `revoke_all_sessions` are refused to a pending session on an account with no factor too, which under `[security].require_mfa` is MFA-pending. No step-up mints it those grants, the JSON terminate routes answer 403 + `X-MFA-Required` with a detail naming enrolment, and the console sends it to the enrolment page. The enrolment that binds its first factor satisfies the session, and the terminate then works. Two other rules still bind such an account. Under `[security].require_mfa` a covered local account's first factor must be TOTP or a discoverable passkey: a passkey whose client reports it is not discoverable is refused at the registration finish, and the password change is refused with `enrol an authenticator app first` until such a factor exists (`FactorEnrolmentRequired`, ADR 0197 Amendment A; console: a 303 to the enrolment page). And a must-change session cannot end its sessions at all, because the must-change confinement does not admit those routes. With the requirement off, such an account changes its password as before. The passkey registration **finish** asks the same rule again (`finish_webauthn_registration`, BACKLOG #3014), because its console route rides the action-less gate: a ceremony staged before the account gained a factor is refused with **400** `this account already has a second factor`, its ceremony ended, audited `auth.mfa_denied`. Both enrolment legs, this finish and the TOTP confirm (`confirm_mfa_enrollment`, whose first ask is its route's gate), ask it once more after the login-to-MFA floor and a directory account's directory lookup. A factor bound on another session during either is refused with a 400 `this account already has a second factor`, audited `auth.mfa_denied`. The TOTP confirm refuses this way only for a passkey, before it spends a step or mints a recovery code; a TOTP enabled meanwhile is left to its enable's compare-and-set, which ends the session (BACKLOG #2224). On the passkey finish the insert is conditional too: the store asks the same rule inside the insert's own transaction, so a factor bound on another session after that second ask is refused there, with the same 400 and the same `auth.mfa_denied` row, no passkey stored and the session not stamped (BACKLOG #3690 item 1). The server backends lock the account row for that check, as every factor write there does, and the session row after it. SQLite holds its one writer lock instead, which no other writer in the process passes; a write from another process that commits between the check and the insert fails the finish with an error, storing nothing, rather than the 400. The rule is the same one: a session already stamped MFA-verified, including one a sign-in that owed nothing minted stamped, is not refused. The TOTP confirm is still read-then-act: a factor bound after its second ask, for example while it hashes its recovery codes, is not caught (BACKLOG #3061) | on | **no knob** — `require_action_step_up` does not reach it, deliberately |
+| Binding a NEW second factor, ending sessions, or changing the password | the session's MFA state × the account's existing factors | the action binds a factor (`mfa_enroll`, `mfa_confirm`, `webauthn_enroll`), ends sessions (`session_terminate`, BACKLOG #1951) or changes the password (`POST /me/password` and `/ui/account/password`, BACKLOG #1954) **and** the session has not satisfied its second factor **and**, except for the session-ending actions, the account already holds one of either kind. The session-ending actions (`session_terminate`, `save_ends_own_sessions`, `revoke_all_sessions`) are refused to every pending session, including one with no factor under `[security].require_mfa` (BACKLOG #1149) | **DENY** — the existing factor must be proven first (`POST /auth/mfa-verify`, `/ui/mfa`, or the code/passkey leg of `/ui/reauth`); the password routes answer 403 + `X-MFA-Required` (console: 303 → `/ui/mfa`, except a covered local account whose passkeys are not discoverable and which has no TOTP, which the console sends to the enrolment page). The factor-binding and password refusals do not reach an account with **no** factor, which has nothing to prove: it enrols its first factor from a password-only session, which is what the MFA gate's exemptions are for. Ending sessions is different (BACKLOG #1149, ASVS 7.5.2): `session_terminate`, `save_ends_own_sessions` and `revoke_all_sessions` are refused to a pending session on an account with no factor too, which under `[security].require_mfa` is MFA-pending. No step-up mints it those grants, the JSON terminate routes answer 403 + `X-MFA-Required` with a detail naming enrolment, and the console sends it to the enrolment page. The enrolment that binds its first factor satisfies the session, and the terminate then works. Two other rules still bind such an account. Under `[security].require_mfa` a covered local account's first factor must be TOTP or a discoverable passkey: a passkey whose client reports it is not discoverable is refused at the registration finish, and the password change is refused with `enrol an authenticator app first` until such a factor exists (`FactorEnrolmentRequired`, ADR 0197 Amendment A; console: a 303 to the enrolment page). And a must-change session cannot end its sessions at all, because the must-change confinement does not admit those routes. With the requirement off, such an account changes its password as before. The passkey registration **finish** asks the same rule again (`finish_webauthn_registration`, BACKLOG #3014), because its console route rides the action-less gate: a ceremony staged before the account gained a factor is refused with **400** `this account already has a second factor`, its ceremony ended, audited `auth.mfa_denied`. Both enrolment legs, this finish and the TOTP confirm (`confirm_mfa_enrollment`, whose first ask is its route's gate), ask it once more after the login-to-MFA floor and a directory account's directory lookup. A factor bound on another session during either is refused with a 400 `this account already has a second factor`, audited `auth.mfa_denied`. The TOTP confirm refuses this way only for a passkey, before it spends a step or mints a recovery code; a TOTP enabled meanwhile is left to its enable's compare-and-set, after which the confirm asks the store to end the session and answers it as lost (BACKLOG #2224; when the session can stay live is under "Multi-factor authentication"). On the passkey finish the insert is conditional too: the store asks the same rule inside the insert's own transaction, so a factor bound on another session after that second ask is refused there, with the same 400 and the same `auth.mfa_denied` row, no passkey stored and the session not stamped (BACKLOG #3690 item 1). The server backends lock the account row for that check, as every factor write there does, and the session row after it. SQLite holds its one writer lock instead, which no other writer in the process passes; a write from another process that commits between the check and the insert fails the finish with an error, storing nothing, rather than the 400. The rule is the same one: a session already stamped MFA-verified, including one a sign-in that owed nothing minted stamped, is not refused. The TOTP confirm is still read-then-act: a factor bound after its second ask, for example while it hashes its recovery codes, is not caught (BACKLOG #3061) | on | **no knob** — `require_action_step_up` does not reach it, deliberately |
 | MFA state | `session.mfa_verified_at` × factor enrollment × account roles | the rule is **provider-blind** (BACKLOG #1144 — an AD account used to be exempt here, on a delegation the directory never asserted): enrolled → always required, whatever the scope says; un-enrolled → required when the knob is on **and** the scope covers the account — **`every_local_account` by default**, i.e. every account despite the value's narrower name, or the Administrator role only under `administrators`. A directory session that was minted without an engine-verified factor stays MFA-pending while the knob is on, whatever the scope (`AuthService._unverified_session_owes_factor`, the one provider-keyed step) | **DENY** 403 + `X-MFA-Required: 1` on **every** authorized route — an **access gate**, not only a step-up gate; the console twin is a 303 to `/ui/mfa`, with the account and factor-enrolment routes exempt so an un-enrolled user is not stranded. An earlier revision of this row said Administrator-only and step-up-boundary-only; both were wrong | on; scope `every_local_account` | `[security].require_mfa`, `[security].require_mfa_scope` (the `[auth]` spellings are rejected at load) |
 | Identity provider — local credential rotation | `identity.auth_provider` | the provider is AD (the credential is the directory's, not the engine's) | **DENY** `POST /me/password` with **400**. Whether the step-up goes to the IdP depends on how the **session** was minted (see [Step-up re-verification](#step-up-re-verification-on-sensitive-operations-wp-l3-16-asvs-753)): an `oidc` session steps up at the IdP and is never asked for a password. Otherwise this attribute picks the leg: for an AD identity, a **live directory re-bind** instead of a local hash compare. Both legs refuse a disabled AD account, because the directory lookup each one runs finds no enabled entry. So a disabled AD account cannot refresh its window **by a step-up**. Nor can it with an engine TOTP or recovery code once the directory reports it disabled: `verify_mfa` asks the directory first, by the row's directory id, and refuses an account the directory does not confirm (BACKLOG #2023) or a row with no directory id (BACKLOG #2027). Its passkey cannot clear the MFA gate either, because the passkey leg asks the same (BACKLOG #2239); see [Step-up re-verification](#step-up-re-verification-on-sensitive-operations-wp-l3-16-asvs-753). The provider does **not** exempt the identity from the engine MFA gate (see the MFA state row): a directory session minted without an engine-verified factor (every Kerberos session, and an OIDC one while `oidc_require_mfa_claim` is off) is refused while `[security].require_mfa` is on, whatever the scope, and with it off is refused only once the account has enrolled a factor. The gate does not fire once the session is MFA-verified: at mint, for an OIDC sign-in whose signed `amr`/`acr` passed the claim gate, or later, once the holder proves the engine factor | n/a | `[auth].ad_enabled` |
 | Authentication ambience | how the session was minted | every directory sign-in -- Kerberos by `GET /ui/sso` or `POST /auth/negotiate`, and the OIDC callback -- mints with `seed_reauth=False`, decided inside `_complete_ad_login` rather than by the caller (BACKLOG #1144 step 5) | **CHALLENGE** — the session is born **without** step-up freshness, so a sensitive action forces an explicit credential step-up while the session holds no live window. [Step-up re-verification](#step-up-re-verification-on-sensitive-operations-wp-l3-16-asvs-753) says what stamps a window, and what an action-bound route still asks inside one. CORRECTED 2026-11-26 (vault BACKLOG #2964 item 28): this cell listed the proofs at the MFA gate that let a Kerberos session skip the step-up, naming a user-verified passkey with no condition; the list is replaced by the pointer. An OIDC session's step-up is always the IdP leg (BACKLOG #2142, ADR 0142 Amendment F, a seat decision under owner delegation 2026-10-08, not an owner ruling). This is one of the three signals in this table whose action is a challenge rather than a hard decision. CORRECTED 2026-11-26 (vault BACKLOG #2964 (review of items 19, 26, 28)): this called it the *second* such signal; the table and the honest limits below count three | n/a | (by design) |
@@ -5429,8 +5724,8 @@ listen source. The refusal action differs materially per listener, so each has i
 | **DICOM C-STORE SCP** | peer socket address at accept; `event.assoc.requestor.address` in the C-STORE backstop | not in `source_ip_allowlist` | **DENY** — the connection is closed at accept, before any TLS handshake or association; WARNING log naming the peer IP, at most one line per address per 60 s and at most 20 addresses per 60 s in all; **no connection event**. The backstop answers DIMSE status **`0x0124` (Not Authorized)** **before any durable commit** and logs each refusal with the calling AE; [DICOM.md](DICOM.md) section 3 says why a sender should not see it |
 | **MLLP / HTTP / DICOM** — peer client certificate | the TLS peer certificate presented at handshake | `tls = true` **and** `tls_ca_file` set → `ssl.CERT_REQUIRED` plus strict RFC 5280 verify flags; no client certificate, or one not issued by that CA | **DENY** — the TLS handshake fails. On MLLP and HTTP, on every loop, the allow-list and both connection caps run BEFORE the handshake (BACKLOG #1606, #2479), and on HTTP so does the per-address handshake budget `max_handshakes_per_host`, which counts the socket until its handshake ends (vault BACKLOG #4888). MLLP has no handshake budget. The failed handshake opens no session, so the only connection event is a throttled `tls_handshake_failed`, which [PHI.md section 7, row 7](PHI.md#7-logging--phi-redaction) describes (vault BACKLOG #2613, #3302). The DICOM SCP accepts the connection first, checks its allow-list, and only then runs the handshake, so a peer outside the list is refused before any handshake; a failed handshake writes **no** connection event there either. The SCP counts it and logs a throttled WARNING naming the peer instead, as [PHI.md section 7, row 7](PHI.md#7-logging--phi-redaction) states (vault BACKLOG #3784). `tls_ca_file` unset → server-only TLS and no peer-certificate decision. TCP and X12 have no inbound TLS at this release |
 | **MLLP** — expected sender (`tls_client_subjects`, BACKLOG #4907) | the verified client certificate's qualified `SAN:<type>:` / `CN:` names, read after the handshake | `tls_client_subjects` is set and none of the certificate's names is listed under the loaded `tls_ca_file` CA whose key signed the leaf; matched exactly and case-sensitively, through the matcher the HTTP row below uses, so a second CA in `tls_ca_file` issuing a listed name is refused. With `tls_client_subjects` set, the issuer map's start checks in the HTTP intake row below apply to `tls_ca_file`, so the start is refused when the CA certificates the map reads are not the ones the TLS library loaded, which that row matches by identity, while certificates that are not CAs are compared only by count. That row's rules for a loaded certificate that is not a CA apply too. Unset by default, and then a verified certificate from any loaded CA is admitted as any sender | **DENY** — each message the connection's first read completes is recorded as an `ERROR` row, then answered `AR` with MSA-3 `sender not permitted` on an HL7 v2 inbound that acknowledges, and the connection closes; on any other inbound it closes with nothing written. If a row cannot be written no `AR` is sent: an HL7 inbound that replies sends the handler-fault `AE`, and any other inbound closes with nothing written and no row. The row's reason, the reply and the WARNING log line (throttled per address) carry no certificate field. Each refusal is audited `intake.auth_subject_denied` with an `auth_subject_denied` connection event, and charged to the HTTP listener's failed-attempt budget at the `Http()` defaults, with no setting of its own; an address that has spent its own budget is closed unread before its certificate is compared, and the global budget closes only a sender whose certificate the compare has refused, never a listed one; each close is audited `intake.auth_rate_limited`. TLS renegotiation is refused on this listener. [CONNECTIONS.md](CONNECTIONS.md#expected-senders-tls_client_subjects) states the design |
-| **HTTP** — intake authentication (`intake_auth`, ADR 0154 D6) | the credential a peer presents: the `intake_api_key_header` header (default `x-api-key`) under `api_key`, `Authorization: Bearer` under `bearer`, or the verified client certificate's `CN:` / `SAN:` names under `mtls_subject` | `intake_auth` is not `none` and the key or token is missing or wrong, or the certificate's names are not in `intake_client_subjects` under the loaded `tls_ca_file` CA whose key signed it (vault BACKLOG #2287; the refusals include at least these, and the list is not complete: a listed name is refused when the loaded CA that signed the leaf is not the one the name is listed under, and a leaf signed by an intermediate the client sends is refused unless that intermediate is itself loaded in `tls_ca_file` and the name is listed under it; no certificate is admitted under a DN that `tls_ca_file` holds under two different keys, each on a CA or on a self-signed certificate that is not a CA, as during a key rollover, and the listener warns about that at start. **The issuer map's start checks.** They run only where an identity map is configured, at least here under `intake_auth = "mtls_subject"`, on an MLLP inbound with `tls_client_subjects`, and on the API with `[api].tls_client_ca_file` and `[api].tls_client_cert_identities` both set. A certificate block that cannot be parsed refuses the start. The CA certificates the map reads are compared, by identity, with the set the TLS library loaded, and any mismatch refuses the start. Every other certificate the map reads must load as no CA in a scratch context holding only those, or the start is refused. Those are compared with what the TLS library loaded only by count, which must lie between the distinct ones read and every copy read, or the start is refused. A certificate that is not a CA names as issuer only a leaf identical to it, and only when it signs itself. One that does not sign itself is named for no leaf and makes no DN ambiguous; the start warns when any certificate the map reads that is not a CA has a loaded CA's subject, ASCII case and white space folded, since OpenSSL may take it as the issuer of a client that CA issued and then refuse that client. When that certificate has no key identifier, or the CA's own, the warning says every client of that CA may be refused. It says the same when `cryptography` cannot read the CA's extensions, and adds that the map then cannot tell whether the CA itself is the cause, as a CA strict verification refuses would be, and, for a certificate with a key identifier, which clients carry an authority key identifier that rules it out, and says to check the CA too. When the CA's own version and extensions show a fault for which strict verification refuses it as a CA, the warning names the CA and each fault found as the cause instead, whatever key identifier the namesake has, in one warning per CA. The faults it reads include at least a version-1 CA, with or without extensions, and a version-3 CA with no basic constraints, basic constraints that are not critical, no key usage, no subject key identifier, a critical subject or authority key identifier, or, when it is not self-signed, no authority key identifier or one carrying no key identifier, which strict verification requires once the CA's issuer is loaded; whether it is self-signed is read by name, by a model of OpenSSL's name comparison: ASCII case and ASCII white space folded, a one-byte text type such as a T61String read as Latin-1, and the string type ignored only for text types. Each of those was measured against OpenSSL 3.5.7 for at least one pair of names, at least including a T61String holding UTF-8 bytes against a UTF8String of the same letters, which OpenSSL reads as two names (error 2). It is a model, not OpenSSL's own comparison, so it may still differ from OpenSSL in ways not measured. It reads names only, and OpenSSL's own self-signed read does not stop there: at least a root whose names match but whose authority key identifier names another serial number reads as self-signed here, with no fault named, while strict verification refuses a version-3 and a version-1 client through it (measured on OpenSSL 3.5.7, `test_a_root_whose_authority_key_identifier_names_another_serial_is_measured` in `tests/test_inbound_http_intake_issuer.py`). For a CA whose issuer name `cryptography` cannot read, only those two authority key identifier faults go unread; when no other fault is found, the warning, in whichever wording the namesake's key identifier gives, adds that the issuer name cannot be read, so the map cannot tell whether the CA is self-signed, that strict verification refuses every client through it if it is not, with its issuer loaded or not (without it no chain is found, and with it the CA needs an authority key identifier carrying a key identifier, which it lacks), and to check the CA too (measured on OpenSSL 3.5.7, for a version-3 and a version-1 client; the cases measured are listed once, in `test_what_a_ca_whose_issuer_cannot_be_read_does_to_its_clients_is_measured` in `tests/test_inbound_http_intake_issuer.py`). Where an engine defect, such as an installed `cryptography` that no longer exposes a name's string types, stops the names being compared, it says the engine cannot compare them instead. With no basic constraints it names only that fault, since OpenSSL then refuses the CA as invalid before its other checks. The list is not complete, and the warning says "at least". At least the API, HTTP and MLLP contexts that build the map verify strictly, and strict verification refuses every client whose chain runs through such a CA, with or without the namesake (each fault measured on OpenSSL 3.5.7, for a version-3 and a version-1 client, with the CA alone or, for one that is not self-signed, beside its issuer; the warning says it was measured there). So the warning says to re-issue the CA with the same subject and key as a version-3 CA with at least critical basic constraints `CA:TRUE`, key usage `keyCertSign`, and `cRLSign` too where the hop checks a CRL that CA signs, a subject key identifier equal to the key identifier its client certificates' authority key identifiers carry and, unless it is self-signed, an authority key identifier carrying its issuer's subject key identifier, neither critical, and that a client certificate whose authority key identifier names the CA's issuer and serial number, or another key identifier, must then be re-issued too; or to remove the CA if it is not needed; and, while the CA stays loaded, to remove the namesake or re-issue it under another subject. A CA strict verification refuses for a reason the check does not read, such as a missing issuer, gets the namesake wording instead. Where none of those faults is found, one with a key identifier other than the CA's is ruled out for a client whose authority key identifier names the CA's key, but not for a client with no authority key identifier, and strict verification accepts such a client when it is version 1, which has no extensions: on OpenSSL 3.5.7 a listener refused one in at least one listing order. Its warning names those clients. A warning changes no allow, deny or refusal). **The default is `intake_auth = "none"`, which checks no credential: a default HTTP inbound admits any peer the rows above admit.** Under `api_key` / `bearer`, `GET`/`HEAD` probes are inside the check unless `intake_auth_health = "allow"`. Under `mtls_subject` the certificate is checked at accept, before the method is known, so no probe is exempt. A peer with no certificate from `tls_ca_file` never reaches this row: it fails the handshake in the peer-client-certificate row above | **DENY** — `401` for a missing or wrong key or token (read before any body byte), `400` for a credential header sent more than once, even with identical copies, and with `_` read as `-` in the header name, since the engine would keep the last copy while a front end may read the first (BACKLOG #2051; refused before any comparison, charged to the failed-attempt budget and audited `intake.auth_failed`), `403` for a verified certificate whose subject is not listed under the loaded CA that signed it; nothing is committed. Audited `intake.auth_failed` / `intake.auth_subject_denied`, plus a connection event |
-| **HTTP** — intake failed-attempt budget (ADR 0154 D6) | the peer address (an IPv6 peer by its `/64`, with the exceptions [CONNECTIONS.md](CONNECTIONS.md) names), or under `api_key` and `bearer` behind a proxy listed in `trusted_proxies` the client address that proxy forwards (BACKLOG #5525; [CONNECTIONS.md](CONNECTIONS.md) has the walk), and the listener's failed-attempt count across all peers | the peer has spent `intake_auth_rate_limit` failed attempts in the window, or all peers together have spent `intake_auth_rate_limit_global` (defaults and the `0`/`None` off switch in [CONNECTIONS.md](CONNECTIONS.md)). A peer that authenticated inside the window is exempt from the global budget, so a flood cannot lock out a working partner. Counted in-process, so each engine shard keeps its own count | **THROTTLE** — `429` + `Retry-After: 60` before any credential is compared; audited `intake.auth_rate_limited`. A successful authentication never spends budget |
+| **HTTP** — intake authentication (`intake_auth`, ADR 0154 D6) | the credential a peer presents: the `intake_api_key_header` header (default `x-api-key`) under `api_key`, `Authorization: Bearer` under `bearer`, or the verified client certificate's `CN:` / `SAN:` names under `mtls_subject` | `intake_auth` is not `none` and the key or token is missing or wrong, or the certificate's names are not in `intake_client_subjects` under the loaded `tls_ca_file` CA whose key signed it (vault BACKLOG #2287; the refusals include at least these, and the list is not complete: a listed name is refused when the loaded CA that signed the leaf is not the one the name is listed under, and a leaf signed by an intermediate the client sends is refused unless that intermediate is itself loaded in `tls_ca_file` and the name is listed under it; no certificate is admitted under a DN that `tls_ca_file` holds under two different keys, each on a CA or on a self-signed certificate that is not a CA, as during a key rollover, and the listener warns about that at start. **The issuer map's start checks.** They run only where an identity map is configured, at least here under `intake_auth = "mtls_subject"`, on an MLLP inbound with `tls_client_subjects`, and on the API with `[api].tls_client_ca_file` and `[api].tls_client_cert_identities` both set. A certificate block that cannot be parsed refuses the start. The CA certificates the map reads are compared, by identity, with the set the TLS library loaded, and any mismatch refuses the start. Every other certificate the map reads must load as no CA in a scratch context holding only those, or the start is refused. Those are compared with what the TLS library loaded only by count, which must lie between the distinct ones read and every copy read, or the start is refused. A certificate that is not a CA names as issuer only a leaf identical to it, and only when it signs itself. One that does not sign itself is named for no leaf and makes no DN ambiguous; the start warns when any certificate the map reads that is not a CA has a loaded CA's subject, ASCII case and white space folded, since OpenSSL may take it as the issuer of a client that CA issued and then refuse that client. When that certificate has no key identifier, or the CA's own, the warning says every client of that CA may be refused. It says the same when `cryptography` cannot read the CA's extensions, and adds that the map then cannot tell whether the CA itself is the cause, as a CA strict verification refuses would be, and, for a certificate with a key identifier, which clients carry an authority key identifier that rules it out, and says to check the CA too. When the CA's own version and extensions show a fault for which strict verification refuses it as a CA, the warning names the CA and each fault found as the cause instead, whatever key identifier the namesake has, in one warning per CA. The faults it reads include at least a version-1 CA, with or without extensions, and a version-3 CA with no basic constraints, basic constraints that are not critical, no key usage, no subject key identifier, a critical subject or authority key identifier, or, when it is not self-signed, no authority key identifier or one carrying no key identifier, which strict verification requires once the CA's issuer is loaded; whether it is self-signed is read by name, by a model of OpenSSL's name comparison: ASCII case and ASCII white space folded, a one-byte text type such as a T61String read as Latin-1, and the string type ignored only for text types. Each of those was measured against OpenSSL 3.5.7 for at least one pair of names, at least including a T61String holding UTF-8 bytes against a UTF8String of the same letters, which OpenSSL reads as two names (error 2). It is a model, not OpenSSL's own comparison, so it may still differ from OpenSSL in ways not measured. It reads names only, and OpenSSL's own self-signed read does not stop there: at least a root whose names match but whose authority key identifier names another serial number reads as self-signed here, with no fault named, while strict verification refuses a version-3 and a version-1 client through it (measured on OpenSSL 3.5.7, `test_a_root_whose_authority_key_identifier_names_another_serial_is_measured` in `tests/test_inbound_http_intake_issuer.py`). For a CA whose issuer name `cryptography` cannot read, only those two authority key identifier faults go unread; when no other fault is found, the warning, in whichever wording the namesake's key identifier gives, adds that the issuer name cannot be read, so the map cannot tell whether the CA is self-signed, that strict verification refuses every client through it if it is not, with its issuer loaded or not (without it no chain is found, and with it the CA needs an authority key identifier carrying a key identifier, which it lacks), and to check the CA too (measured on OpenSSL 3.5.7, for a version-3 and a version-1 client; the cases measured are listed once, in `test_what_a_ca_whose_issuer_cannot_be_read_does_to_its_clients_is_measured` in `tests/test_inbound_http_intake_issuer.py`). Where an engine defect, such as an installed `cryptography` that no longer exposes a name's string types, stops the names being compared, it says the engine cannot compare them instead. With no basic constraints it names only that fault, since OpenSSL then refuses the CA as invalid before its other checks. The list is not complete, and the warning says "at least". At least the API, HTTP and MLLP contexts that build the map verify strictly, and strict verification refuses every client whose chain runs through such a CA, with or without the namesake (each fault measured on OpenSSL 3.5.7, for a version-3 and a version-1 client, with the CA alone or, for one that is not self-signed, beside its issuer; the warning says it was measured there). So the warning says to re-issue the CA with the same subject and key as a version-3 CA with at least critical basic constraints `CA:TRUE`, key usage `keyCertSign`, and `cRLSign` too where the hop checks a CRL that CA signs, a subject key identifier equal to the key identifier its client certificates' authority key identifiers carry and, unless it is self-signed, an authority key identifier carrying its issuer's subject key identifier, neither critical, and that a client certificate whose authority key identifier names the CA's issuer and serial number, or another key identifier, must then be re-issued too; or to remove the CA if it is not needed; and, while the CA stays loaded, to remove the namesake or re-issue it under another subject. A CA strict verification refuses for a reason the check does not read, such as a missing issuer, gets the namesake wording instead. Where none of those faults is found, one with a key identifier other than the CA's is ruled out for a client whose authority key identifier names the CA's key, but not for a client with no authority key identifier, and strict verification accepts such a client when it is version 1, which has no extensions: on OpenSSL 3.5.7 a listener refused one in at least one listing order. Its warning names those clients. A warning changes no allow, deny or refusal). **The default is `intake_auth = "none"`, which checks no credential: a default HTTP inbound admits any peer the rows above admit.** Under `api_key` / `bearer`, `GET`/`HEAD` probes are inside the check unless `intake_auth_health = "allow"`. Under `mtls_subject` the certificate is checked at accept, before the method is known, so no probe is exempt. A peer with no certificate from `tls_ca_file` never reaches this row: it fails the handshake in the peer-client-certificate row above | **DENY** — `401` for a missing or wrong key or token (read before any body byte), `400` for a credential header sent more than once, even with identical copies, and with `_` read as `-` in the header name, since the engine would keep the last copy while a front end may read the first (BACKLOG #2051; refused before any comparison, charged to the failed-attempt budget and audited `intake.auth_failed`), `403` for a verified certificate whose subject is not listed under the loaded CA that signed it, or that the TLS library cannot render or decode, such as a SAN whose bytes are not valid text (BACKLOG #6627 item 2); nothing is committed. Audited `intake.auth_failed` / `intake.auth_subject_denied`, plus a connection event. Under `mtls_subject` TLS renegotiation is refused on the listener, so a TLS 1.2 client cannot present another certificate after the check at accept |
+| **HTTP** — intake failed-attempt budget (ADR 0154 D6) | the peer address (an IPv6 peer by its `/64`, with the exceptions [CONNECTIONS.md](CONNECTIONS.md) names), or under `api_key` and `bearer` behind a proxy listed in `trusted_proxies` the client address that proxy forwards (BACKLOG #5525; [CONNECTIONS.md](CONNECTIONS.md) has the walk), and the listener's failed-attempt count across all peers | the peer has spent `intake_auth_rate_limit` failed attempts in the window, or all peers together have spent `intake_auth_rate_limit_global` (defaults and the `0`/`None` off switch in [CONNECTIONS.md](CONNECTIONS.md)). Under `api_key` and `bearer`, a peer that authenticated inside the window is exempt from the global budget, so a flood cannot lock out a working partner, with one limit: the record of authenticated peers holds at most 10,000 entries, and while it is full of peers still inside their window the oldest is evicted to record a peer that authenticates, so the evicted peer can get a 429 while the global budget stays spent, because that budget is read before its credential; it is recorded again on its next successful authentication (BACKLOG #6774). Under `mtls_subject` the listener reads the peer's own budget before the certificate and the global budget only once the certificate is refused, as the MLLP row above does, so the global budget never refuses a listed certificate, and a listed partner is not recorded (BACKLOG #6627 item 3). Counted in-process, so each engine shard keeps its own count | **THROTTLE** — `429` + `Retry-After: 60`; audited `intake.auth_rate_limited`. Under `api_key` and `bearer` it comes before any credential is compared; under `mtls_subject` the peer's own budget comes before the certificate is read and the global budget after it is refused. A successful authentication never spends budget |
 | **HTTP** — peer-control start gate (ADR 0154 D7) | the listener's bind host × the presence of an **effective** peer control | non-loopback bind, `[security].enforcement = enforce` (the default), and **no** effective peer control: `intake_auth` is `none`, and `source_ip_allowlist` is unset or fails the allow-list rule, which judges each entry against a prefix floor, an IPv6 entry also by the IPv4 addresses it can carry, and the whole list against a cap that caps the IPv4 address count that `ALLOWLIST_RULE_TEXT` in netaddr.py defines, which is not every address the list admits, and which counts one host more than once when the list names it under more than one range it counts apart, at least both as IPv4 and under NAT64 or 6to4, so the cap refuses more than the hosts admitted alone would. Under that rule `0.0.0.0/0` does not count, as it is wider than the floor. The rule is stated once, as `ALLOWLIST_RULE_TEXT` in [netaddr.py](../messagefoundry/netaddr.py) (vault BACKLOG #2622, #5393). `tls` + `tls_ca_file` alone does not count either, because it binds no subject | **DENY at start** (`WiringError`); the connection degrades per ADR 0031 startup fault isolation. Loopback binds are exempt |
 | **HTTP** — peer-control start gate, not enforcing | as the row above | the same listener shape, with `[security].enforcement` at any level other than `enforce` | **LOG** — the listener starts and a WARNING names the missing control |
 | **DICOM** — calling AE | the requesting AE's Calling AE Title, at **association negotiation** | `calling_ae_allowlist` set and the title is not in it | **DENY** — the association is rejected by pynetdicom before any C-STORE callback runs (`ae.require_calling_aet`). `None` = any AE the peer-IP allow-list admits |
@@ -6441,7 +6736,10 @@ residuals, at least a holder of the active audit key and a writer who lowers the
 to a genuine revocation of the same account. On a keyless audit chain no repeat is quiet.
 Any other revocation that ends nothing and changes no role, such as a scope, role, undetermined or
 unkeyed one, is quiet too. Two reconcilers that both read the audit chain before either writes its
-row both report. Two that both read the old roles do not, because the role write is a
+row both report. That read, where it is made at all, is made just before the revoke of a disabled
+or absent revocation that changed no role, one more read per such account, and the window runs
+from it until that revocation's own row lands, later when the row is refused in the revoke's
+transaction and written on its own. Two reconcilers that both read the old roles do not, because the role write is a
 compare-and-set on the roles it read (vault BACKLOG #3085): only the first counts the change, and
 the second, ending no session, is quiet. The exception is a write that raises and is applied
 again: when the retry finds the roles moved, it reads them back, and finding them as it would
@@ -6507,8 +6805,12 @@ commits in the revoke's own transaction, and a role revocation's `auth.ad_roles_
 the role write's (BACKLOG #3018 step 4). If either is refused there, the write is applied again
 without its row and the row is written on its own. A row refused that second time is lost, and a
 pass that completes pages `audit_write_failed` keyed `directory-reconciler:<action>`, once per
-action. A pass that raises part-way raises no such page, and its refused rows have only their
-ERROR lines. An error in either write or its row that is not a store refusal still ends the pass,
+action. A pass that raises part-way, as it does when a write raises again without its row, raises
+no such page, and its refused rows have only their ERROR lines. At least one lost row is never
+counted for that page: the `auth.no_enabled_administrator` row, written only when a demotion leaves
+no enabled Administrator. It is tried after the `no_enabled_administrator` alert, even if that alert
+failed; its loss is logged at ERROR and never ends the pass. An error in the role write or the revoke, or
+in either's row, that is not a store refusal still ends the pass,
 and that account gets no `ad_session_revoked` alert; a role change's `no_enabled_administrator`
 and `administrator_granted` alerts are raised before it. The error is raised only after that
 account's revoke has been tried, again without its row if the row raised. The revoke without its
@@ -6667,7 +6969,7 @@ unreachable. So is at least an operating-system error saying the network or host
 down or reset. Another network-class error can still read as a probe fault and page.
 **The cost:** while a fault repeats, that account's sessions are never revoked by the
 reconciler, so they run to the absolute cap. That cap is the only bound; the alert makes the gap
-visible and limits nothing. A pass with a fault marks no alert clear. When it resolves is stated once, in
+visible and limits nothing. A pass with a fault marks no clear of the breaker, the hold or the referral. When it resolves is stated once, in
 [CONFIGURATION.md](CONFIGURATION.md#when-the-reconcilers-alerts-resolve-themselves). Step-up
 refuses the account with outcome `probe_fault`.
 
@@ -6682,12 +6984,24 @@ revocation. A pass with any such refusal logs one ERROR naming the code and no a
 probe is refused, faulted or fails, at least one refused and none referred, the pass aborts as
 `directory_misconfigured`: it judges no account it asked about and revokes nothing, but it pages.
 Like the fault's, that alert has no inverse; an operator resolves it, and a pass with such a
-refusal marks no alert clear. A service-account bind the directory refuses with one of those codes
-takes the same path, as a malformed `ad_bind_dn` does. **The cost:** while the
+refusal marks no clear of the breaker, the hold or the referral. A service-account bind the directory refuses with one of those codes
+takes the same path, as a malformed `ad_bind_dn` does. One it refuses with invalidCredentials, as
+a wrong or expired service password or a locked service account does, reads as an outage, so it
+counts toward the lasting outage's page and each account's unreached window. On top of either,
+every pass that meets a refused service bind raises `ad_reconcile_aborted` with reason
+`directory_misconfigured` under a source of its own, `directory-reconciler-service-bind`, so one
+fault can page twice, and a suspend of the other page does not mute it. That alert can resolve
+itself, because a service bind can recover without a restart, as when a lockout ends. When it
+resolves, and where it never does, is stated once, in
+[CONFIGURATION.md](CONFIGURATION.md#when-the-reconcilers-alerts-resolve-themselves).
+Each probe still sends its own service bind, so a refused password is sent again for every
+account a pass probes, and each try with a wrong password counts toward the service account's
+lockout. **The cost:** while the
 refusal lasts, the refused accounts' sessions are never revoked by the reconciler, so they run to
 the absolute cap. Other result codes that are not an answer, such as busy or unavailable, are an
 outage. A second-factor step-up and a passkey assertion, which probe the directory before they
-grant, refuse the account with outcome `misconfigured`. At least two other step-up legs refuse it
+grant, refuse the account with outcome `misconfigured` for one of those codes, and as for an
+outage for a service bind refused with invalidCredentials. At least two other step-up legs refuse it
 as `directory_unavailable`, the reason each gives for any directory error: the password step-up, a
 live re-bind, and the federated step-up's directory lookup.
 
@@ -7364,7 +7678,7 @@ list, which admits any certificate its CA ever signed.
 | **Kerberos / SPNEGO** | domain ticket **plus an engine second factor**. No `amr`-equivalent evidence reaches the engine, so the ticket proves nothing about directory-side factor strength and the session is issued **MFA-pending** (BACKLOG #1144). It used to be issued **MFA-satisfied** under a delegated-directory relaxation, which cleared every engine MFA gate on zero engine-readable evidence; that grant is retired. While `[security].require_mfa` is on, an un-satisfied directory session reaches only the MFA-pending-exempt routes, and its holder enrols a TOTP or a passkey on the same routes a local account uses. **The account's first engine factor binds only with a single-use issued enrolment code** ([ADR 0207](adr/0207-a-single-use-enrolment-code-for-a-directory-account-s-first-engine-factor.md), [Directory-account enrolment codes](#directory-account-enrolment-codes-adr-0207)), with `require_mfa` on or off, so the directory password alone binds nothing. Set `require_mfa = false` for the earlier single-factor posture | the **domain's** controls; engine-side, the sign-in window on the token-bearing leg (`[auth].login_rate_limit_enabled`, default on — **off leaves the ticket leg with no engine-side control at all**; the RFC 4559 challenge leg is deliberately unthrottled either way). An enrolled engine TOTP or recovery code still feeds the per-account lockout, and a locked account row refuses this sign-in (BACKLOG #1638) | experimental, off by default, **single-leg — no mutual authentication**, channel binding deliberately un-enforced. Both legs (`GET /ui/sso` and the JSON `POST /auth/negotiate`) mint with no step-up window, so a sensitive action forces a step-up while the session holds no live window. [Step-up re-verification](#step-up-re-verification-on-sensitive-operations-wp-l3-16-asvs-753) says what stamps a window, and what an action-bound route still asks inside one. CORRECTED 2026-11-26 (vault BACKLOG #2964 item 28): this cell listed the proofs at the MFA gate that let a Kerberos session skip the step-up, naming a user-verified passkey with no condition; the list is replaced by the pointer. The step-up is the **AD** row's directory re-bind, at `POST /me/reauth` or `POST /ui/reauth`. **Refuses an account that holds a federated binding** (vault BACKLOG #2609): that account signs in through the OIDC row, and [Federated sign-in](#federated-sign-in-oidc-browser-only--adr-0142) has the limits |
 | **OIDC federation** (browser only, hybrid AD-backed) | IdP-asserted, gated on a **signature-verified** `amr`/`acr` claim (`[auth].oidc_require_mfa_claim` defaults **on**) — an assertion, not a proof | no engine credential to guess on the federated leg, so that leg feeds no per-account lockout, though a lock another leg set on the account row refuses this sign-in (BACKLOG #1638); both legs (`POST /ui/oidc/start`, `GET /ui/oidc/callback`) charge the sign-in window, and so does `GET /ui/oidc/start` when its interstitial is skipped (see the [Route → limiter map](#route--limiter-map)) (`[auth].login_rate_limit_enabled`, default on — **off leaves the federated leg with no engine-side control at all**, though the bounded pending-flow cache still caps concurrent start legs), plus the IdP's own lockout. The **step-up leg** checks no engine credential either, so a refused IdP step-up feeds no lockout and no per-session re-proof cap, and neither account lock refuses it. Its start, `POST /ui/reauth/oidc`, and the IdP's return to `GET /ui/oidc/callback` both draw the per-actor ceremony limiter, the return under a key of its own for the user the staged flow names (BACKLOG #3374) | hybrid-only: a federated principal with no on-prem AD object is refused. Roles come from LDAP, never from a token claim. When `[auth].oidc_username_strip_domain` is on (default), the claim's UPN suffix must match `oidc_allowed_username_domains` (or `[auth].ad_domain`); with stripping **off** the claim is used verbatim and no suffix check applies. Either way the claim selects no account: the bound (issuer, sub) pair does (ADR 0184). The session's absolute lifetime is capped at the verified `id_token.exp` and at `auth_time + [auth].oidc_max_age_seconds`; minted with no step-up window. **Its step-up goes back to the IdP and never to a password** (BACKLOG #296, ADR 0142 Amendment B). `POST /ui/reauth/oidc` sends the browser to the IdP with `max_age=0` and `prompt=login`, and `complete_oidc_step_up` checks the answer before it elevates the session. Among its checks, the verified (issuer, sub) pair must still be the account's, and the new `auth_time` must be no earlier than the moment the flow was staged, less `oidc_clock_skew_seconds`, and later than the IdP `auth_time` the session holds (BACKLOG #2143). The full list, in order, is under [Federated sign-in](#federated-sign-in-oidc-browser-only--adr-0142). It then stamps `reauth_at`, rotates the session, and mints the action-bound grant when the action the operator started from takes one and the session is not refused it (a pending session on an account with a factor, for a factor-binding action; any pending session, factor or not, for a session terminate, a save that ends the caller's own sessions (BACKLOG #3401), or the every-account revoke, `DELETE /sessions` (BACKLOG #2614), BACKLOG #1149). Console only: `POST /me/reauth` refuses an `oidc` session, and the JSON plane has no federated step-up |
 | **mTLS service identity** (non-interactive, ADR 0083) | a **verified** client certificate mapped through a deny-by-default, name-space-qualified allow-list (`CN:` / `SAN:<type>:`) | **not applicable** — no guessable secret and no lockout; admission requires a chain verifying to the pinned client CA plus a listed qualified name | no session, no MFA, no step-up — which is why it is **PHI-fenced**: `require_service_cert` raises at **app construction** if asked to gate a PHI-view permission. One route only (`GET /service/identity`); every success is audited `service_cert_auth` |
-| **HTTP intake authentication** (non-interactive, ingest plane, ADR 0154 D6) | per inbound `Http()` connection, `intake_auth` picks one of `none`, `api_key`, `bearer` or `mtls_subject`. **The default is `none`: no credential is checked, so any peer the network rules admit may submit.** `api_key` and `bearer` compare a shared secret (`intake_api_key`, `env()` only, with an `intake_api_key_next` rotation slot) in constant time; `mtls_subject` maps a client certificate already verified against `tls_ca_file` through the qualified `intake_client_subjects` allow-list, keyed by the loaded CA whose key signed the certificate | **per-peer and global failed-attempt budgets** (defaults `intake_auth_rate_limit` 10/min, `intake_auth_rate_limit_global` 60/min, then `429`; see Table B); a successful attempt never spends budget, and a peer that authenticated inside the window is exempt from the global one. **No per-account lockout** — there is no account | authorises *submitting* only: no session, no MFA, no step-up, no read. Under `api_key` / `bearer` a missing or wrong credential gets `401` before any body byte is read, or `400` if it sends the credential header twice (Table B). Under `mtls_subject` a peer with no certificate from `tls_ca_file` fails the TLS handshake and is never seen by the engine, and a verified certificate whose subject is not listed under the loaded CA that signed it gets `403`. The refusals the engine sees are audited `intake.auth_failed` / `intake.auth_subject_denied` / `intake.auth_rate_limited`. Off loopback, a listener with no effective peer control is refused at start under `[security].enforcement = enforce` (Table B) |
+| **HTTP intake authentication** (non-interactive, ingest plane, ADR 0154 D6) | per inbound `Http()` connection, `intake_auth` picks one of `none`, `api_key`, `bearer` or `mtls_subject`. **The default is `none`: no credential is checked, so any peer the network rules admit may submit.** `api_key` and `bearer` compare a shared secret (`intake_api_key`, `env()` only, with an `intake_api_key_next` rotation slot) in constant time; `mtls_subject` maps a client certificate already verified against `tls_ca_file` through the qualified `intake_client_subjects` allow-list, keyed by the loaded CA whose key signed the certificate | **per-peer and global failed-attempt budgets** (defaults `intake_auth_rate_limit` 10/min, `intake_auth_rate_limit_global` 60/min, then `429`; see Table B); a successful attempt never spends budget. Under `api_key` / `bearer` a peer that authenticated inside the window is exempt from the global one, within the record's cap Table B states; under `mtls_subject` the global one is read only once a certificate is refused, so it never refuses a listed one, as on MLLP. **No per-account lockout** — there is no account | authorises *submitting* only: no session, no MFA, no step-up, no read. Under `api_key` / `bearer` a missing or wrong credential gets `401` before any body byte is read, or `400` if it sends the credential header twice (Table B). Under `mtls_subject` a peer with no certificate from `tls_ca_file` fails the TLS handshake and is never seen by the engine, a verified certificate whose subject is not listed under the loaded CA that signed it gets `403`, and the listener refuses TLS renegotiation. The refusals the engine sees are audited `intake.auth_failed` / `intake.auth_subject_denied` / `intake.auth_rate_limited`. Off loopback, a listener with no effective peer control is refused at start under `[security].enforcement = enforce` (Table B) |
 | **MLLP intake authentication** (non-interactive, ingest plane, BACKLOG #4907) | per inbound `MLLP()` connection, `tls_client_subjects` maps a client certificate already verified against `tls_ca_file` through a qualified (`CN:` / `SAN:<type>:`) allow-list, keyed by the loaded CA whose key signed the certificate, through the matcher `mtls_subject` uses. **The default is unset: no subject is checked, so any certificate `tls_ca_file` verifies is admitted as any sender.** It needs `tls` and `tls_ca_file` | **per-peer and global failed-attempt budgets** at the `Http()` defaults (10/min per address, 60/min in all), with no setting of its own to change or turn them off. The per-address budget is read before the certificate is compared, and an address that has spent it is closed unread; the global one is read only once the compare has refused, so a listed sender never spends budget and is never closed by the global one. **No per-account lockout** — there is no account | authorises *submitting* only: no session, no MFA, no step-up, no read. A peer with no certificate from `tls_ca_file` fails the TLS handshake before the `tls_client_subjects` allowlist is read, leaving only the throttled `tls_handshake_failed` connection event (Table B). A verified certificate whose names are not listed under the loaded CA that signed it has each message of its first read recorded as an `ERROR` row, then answered `AR` on an HL7 v2 inbound that acknowledges, and the connection closes. The refusals are audited `intake.auth_subject_denied` / `intake.auth_rate_limited`, and the listener refuses TLS renegotiation. [CONNECTIONS.md](CONNECTIONS.md#expected-senders-tls_client_subjects) states the design (Table B) |
 
 Comparative properties on the dimensions the table's four columns cannot carry:
@@ -7715,7 +8029,7 @@ changed is what a campaign costs, and whom:
   `lockout_threshold` times locks it only when the password was right. The rows that lock leaves
   are now read only with `users:manage`, and a sign-in refused by a live lock writes the same
   `auth.login_failed` row as a wrong credential. So a reader without `users:manage` sees one
-  identical row per refused attempt, whichever candidate it sent; see [Audit](#audit) for which rows
+  identical row per refused attempt, whichever candidate it sent; see [Audit](#audit-1) for which rows
   are hidden and from whom.
 - **A local account with a discoverable passkey** (ADR 0197 Amendment A, wave 2). The owner signs
   in with the password and a passkey assertion in one request, through a usernameless ceremony,
@@ -8241,6 +8555,21 @@ writes `alert_rules_withheld`. So do the console pages that read the rules throu
 with the viewer. Read the trail via `GET /audit` (`audit:read`). **Credentials, tokens, and PHI bodies
 are never logged** (only ids/counts land in `detail`).
 
+**Some local account writes commit their row in the write's own transaction (BACKLOG #2221).**
+`user.created` (with the account and its roles), `user.roles_changed`, `user.deleted` and
+`user.updated` (with a profile edit, or with a disable) commit with the write they record, so a
+store refusal of the row fails the request and leaves that write undone. A save that re-enables an
+account commits its `user.updated` row with the profile edit and the re-enable after it, in a
+transaction of its own, so the row can stand for a re-enable that then failed. A save that disables an account edits its profile first, in a
+transaction of its own with no row, so a failure before the disable commits, a refused
+`user.updated` row or a crash among them, can leave the profile edit in place with no row. The row
+does not prove the sessions ended: the revoke runs after it, and one given up on fails the request
+with the row in place. A disable refused because a racing removal left this the last enabled
+Administrator writes its row, with `disable_refused`, after the profile edit has committed. Not every local account write
+works this way: at least an administrator's password reset and MFA reset write `auth.password_reset`
+and `auth.mfa_reset` after the change has committed, so a refused row there leaves the change with
+no row.
+
 **A directory account's enrolment code writes five actions** (ADR 0207): `auth.enrolment_code_issued`
 under the issuing Administrator (`cli:<osuser>` from the host command),
 `auth.enrolment_code_revoked` under the Administrator who revoked the code, who need not be
@@ -8642,7 +8971,7 @@ onto keyless rows fails the verify, and is also reported as
 | Exit | Meaning |
 |---|---|
 | `0` | A clean walk, either with the key or, in a shell that holds no key, under settings that allow the store to run keyless. It covers at least one row, unless `--allow-empty` or an expected anchor of `0:` accepted an empty log (see exit `3`). |
-| `1` | The chain did not verify. It covers at least a broken chain, a mismatch with `--expected-anchor`, an expected row (`--expected-row`, `--expected-rows-file`) that is gone or whose hash differs, a chain checked with a key that is not the chain's, and a chain that names a key in a shell that holds no key and whose settings allow the store to run keyless. Those print a `FAIL` line that says which. A key, key-provider or database error that stops the check part way prints one too, such as a Transit outage or a row that is not UTF-8. That line names the error's class and its cause's class, never its text. It says the rest of the chain was not checked. Before vault BACKLOG #3054 these exited 1 or 2 with no `FAIL` line. An error the command does not classify still exits 1 with none. |
+| `1` | The chain did not verify. It covers at least a broken chain, a mismatch with `--expected-anchor`, an expected row (`--expected-row`, `--expected-rows-file`) that is gone or whose hash differs, a chain checked with a key that is not the chain's, and a chain that names a key in a shell that holds no key and whose settings allow the store to run keyless. Those print a `FAIL` line that says which. A key, key-provider or database error that stops the check part way prints one too, such as a Transit outage or a row that is not UTF-8. That line names the error's class and its cause's class, never its text. It says the rest of the chain was not checked. Before vault BACKLOG #3054 these exited 1 or 2 with no `FAIL` line. Under `key_provider = "host"`, the store id pin refusing the chain's first row itself also exits 1 with a `FAIL` line, which says the rest of the chain and any expected anchor or rows were not checked: at least when the row is not a genesis record, the walk refuses it, there is none at sequence number 1 while the log holds rows, it fails its MAC (its action included) under a key the host blob holds, or it names this store's id under a key the blob does not hold. Before vault BACKLOG #3411 these exited 2. An error the command does not classify still exits 1 with none. |
 | `2` | The command could not start. It covers at least an absent path, a zero-byte file, a file carrying no `audit_log` table, a path that is not a SQLite database at all, settings that cannot be read or fail validation (a `--service-config` path that is a directory or unreadable included, which exited 1 before vault BACKLOG #2725), a store key the settings name that cannot be resolved, a store key that is not base64 of 32 bytes (which exited 1 before vault BACKLOG #3054), an expected row the parser refuses as malformed (it passes a `vault:v` head unchecked, so a `vault:v` row or anchor with a valid count and a malformed head exits `1`, not `2`; the `_audit_head_shape` docstring in [`store/store.py`](../messagefoundry/store/store.py) states that cost), two expected rows giving one `seq` different hashes, or an `--expected-rows-file` that cannot be read, is not UTF-8, is over its bound or holds no pair (vault BACKLOG #2612), and an empty log in a shell that holds no key and whose settings require one. |
 | `3` | A clean walk over an **empty** log. |
 | `4` | The chain's first row names a key, this shell holds no key, and its settings do not allow the store to run keyless. No row was checked against its MAC. It prints a `NOT CHECKED` line. This is not a pass. |
@@ -8679,6 +9008,14 @@ out of band, verified in a shell that holds no key and whose settings require on
 store open refuses it, as the paragraph on that setup below says. A writer can cause it, so a 2
 from a job that ran clean before is worth the same look as a 1. A store-open error that quotes a
 row's text has that text cut from its line.
+
+Under `key_provider = "host"`, the store id pin also exits 2 when the chain's first row names a
+store id the host blob does not, or names none, and that row does not fail its MAC under a key the
+blob holds: the blob may be another store's, or the store may have been made under another key
+provider. Where the row names a key the blob does not hold, the pin cannot tell that from an altered
+row, so a writer who edits the row's text to name another key, and another store id or none, can
+still turn it into this 2. Read a 2 that names a store id like a 1 when the blob and the store are
+the ones the engine runs with.
 
 Exits 4 and 5 are each decided by a flag the store's verify sets only in a process that holds no
 key, so nothing a database holds can turn a verify run with the key into either (vault BACKLOG

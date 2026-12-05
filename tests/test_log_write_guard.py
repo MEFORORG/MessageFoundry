@@ -4922,6 +4922,28 @@ async def test_a_raise_from_the_first_page_still_unbinds_and_pauses(
     assert sorted(name for name, _ in sink.stopped) == [INBOUND, OUTBOUND]
 
 
+class _FailingStopSource:
+    async def stop(self) -> None:
+        raise OSError("port release failed")
+
+
+async def test_a_bound_inbound_whose_halt_stop_fails_alerts_once(store: MessageStore) -> None:
+    # A bound inbound with no earlier failed record, whose stop fails under the halt: the failed
+    # stop is recorded without its own alert, so the halt's alert, naming the dead sink, is the
+    # one it gets, as on main.
+    sink = _RecordingSink()
+    runner, _source = _graph(store, sink)
+    runner._sources[INBOUND] = _FailingStopSource()  # type: ignore[assignment]
+    await runner._stop_all_for_log_failure(sink="file", reason="disk full")
+
+    assert INBOUND in runner._held_out_sources
+    assert runner.inbound_failed(INBOUND) is not None
+    inbound_alerts = [detail for name, detail in sink.stopped if name == INBOUND]
+    assert len(inbound_alerts) == 1
+    assert "application log sink 'file' is unwritable" in inbound_alerts[0]
+    assert [name for name, _ in sink.stopped].count(OUTBOUND) == 1
+
+
 async def test_an_ownership_check_that_raises_still_unbinds_and_pauses_that_outbound(
     store: MessageStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

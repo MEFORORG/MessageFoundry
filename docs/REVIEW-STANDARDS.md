@@ -3,8 +3,8 @@
 Pass this file to the `code-review` skill with the diff. Name it as an instruction to read it, not
 as a bare path, or the skill reviews this file instead of the diff. Each rule is a judgement call
 that no linter, type checker, test or hook makes for you. Each one says what a violation looks like
-in a diff and where its source of record is. Read the source for the reasoning; this sheet does not
-repeat it.
+in a diff and where its source of record is. Read each rule's source for the reasoning; this sheet
+does not repeat it.
 
 Cite the rule number in a finding, for example "R5: full body logged at INFO".
 
@@ -57,14 +57,11 @@ else catches it. Source: [CLAUDE.md](../CLAUDE.md) section 6.
 
 **R9. A bad message goes to the error or dead-letter path, never down with the connection.** Flag a
 raise that would end a listener or worker on one bad input, and any path that accepts a message and
-records no disposition. Source: [CLAUDE.md](../CLAUDE.md) section 2, *Count-and-log invariant*,
-and [CLAUDE.md](../CLAUDE.md) section 6.
+records no disposition. Source: [CLAUDE.md](../CLAUDE.md) section 2, *Count-and-log invariant*, and [CLAUDE.md](../CLAUDE.md) section 6.
 
-**R10. Never block the event loop.** Flag sync I/O, `time.sleep`, a blocking DB driver call or heavy
-CPU work inside `async def` without `asyncio.to_thread` or an executor. Source: [CLAUDE.md](../CLAUDE.md) section 6.
+**R10. Never block the event loop.** Flag sync I/O, `time.sleep`, a blocking DB driver call or heavy CPU work inside `async def` without `asyncio.to_thread` or an executor. Source: [CLAUDE.md](../CLAUDE.md) section 6.
 
-**R11. Long loops stop when told.** Flag a worker loop that ignores its stop signal, or one that
-catches `CancelledError` and carries on. Source: [CLAUDE.md](../CLAUDE.md) section 6.
+**R11. Long loops stop when told.** Flag a worker loop that ignores its stop signal, or one that catches `CancelledError` and carries on. Source: [CLAUDE.md](../CLAUDE.md) section 6.
 
 **R12. Untrusted input and dial-out hops are gated.** Flag SQL built by string formatting, a file
 path or argv built from a message field, an outbound or poller hop bypassing `[egress]`
@@ -85,14 +82,12 @@ hot routing/transform path, HL7-parsing a non-`hl7v2` `RawMessage`, `latin-1` in
 for binary bytes, or NAKing post-ACK stage failures instead of dead-lettering. Source: [messagefoundry/CLAUDE.md](../messagefoundry/CLAUDE.md), and [CLAUDE.md](../CLAUDE.md) section 8.
 
 **R15. No built channel element.** Flag a new class, runner or config surface that bundles inbound,
-router, handlers and outbound into one object. The words "channel" and "route" are fine in prose.
-Source: [CLAUDE.md](../CLAUDE.md) section 1, *No grouping unit*, and [CLAUDE.md](../CLAUDE.md) section 12.
+router, handlers and outbound into one object. The words "channel" and "route" are fine in prose. Source: [CLAUDE.md](../CLAUDE.md) section 1, *No grouping unit*, and [CLAUDE.md](../CLAUDE.md) section 12.
 
 ## Vocabulary
 
 **R16. Connection, Router, Handler.** Flag new code or docs that call these building blocks by other
-names, such as "source", "destination", "filter step" or "transformer", where the project term fits.
-Existing transport-layer `Source*` and `Destination*` internals are not a finding. Source: [CLAUDE.md](../CLAUDE.md) section 12.
+names, such as "source", "destination", "filter step" or "transformer", where the project term fits. Existing transport-layer `Source*` and `Destination*` internals are not a finding. Source: [CLAUDE.md](../CLAUDE.md) section 12.
 
 **R17. Always qualify "shard".** Flag a bare "shard" or "sharding". Write "engine shard" or "database
 shard"; they are different axes. Source: [CLAUDE.md](../CLAUDE.md) section 12.
@@ -130,6 +125,10 @@ Flag `"vault cell"` / `"gate cell"` ([CLAUDE.md](../CLAUDE.md) section 12) and p
 logic authoring beyond Steps view, Serial/ASTM connectivity, per-key message ordering, or ISO 5055
 scoring ([CLAUDE.md](../CLAUDE.md) section 12); ad-hoc or hallucinated dependencies ([CLAUDE.md](../CLAUDE.md) section 7);
 and unallocated `#N` citations ([CLAUDE.md](../CLAUDE.md) section 5).
+
+## Reviewing
+
+**R24. Refusals during a review.** R24 governs the reviewer's own conduct and QA lines, not the diff. Apply korus `roles/COMMON.md`, *A refusal stops the act: Q1 and Q3*, and the affected-agent definition and condition 1 report fields of korus `roles/LANDER.md`, *Work a refusal touched*, as they stand at korus `origin/main`; this rule does not restate them, and no brief or rule opens Q1 or Q3. A brief or seat rule that stops work at any refusal binds as well. A reviewer never takes the worktree-guard route: it stops and reports. Report each refusal you or any agent you start meets, or say none was reported to you. Source: korus `roles/COMMON.md` and `roles/LANDER.md`, the korus playbooks [CLAUDE.md](../CLAUDE.md) section 5 names.
 
 ## Enforced on CI -- do not duplicate these exact slices
 

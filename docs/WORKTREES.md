@@ -742,11 +742,20 @@ pwsh -File scripts\worktree\install-daily-prune.ps1 -At 03:00                   
 pwsh -File scripts\worktree\install-daily-prune.ps1 -At 03:00 -Apply -RemoveFinishedClaudeWorktrees
 ```
 
+**Both scripts require pwsh 7.2 or later.** On an older pwsh, PowerShell refuses every mode of the
+installer, `-Json` and `-Uninstall` included, with its `#Requires` message naming the version. The
+remedy is to install pwsh 7.2 or later and run the installer from it again. A task registered earlier
+under pwsh 7.0 or 7.1 must be re-registered that way, or removed by hand with
+`Unregister-ScheduledTask`.
+
 **`-RemoveFinishedClaudeWorktrees` is the one opt-in that reaches `.claude/worktrees`** (owner request,
 2026-11-05). `prune-merged.ps1` still removes nothing there; it lists the trees that look finished under
 `REPORT-ONLY`, and its `-Json` carries them as `reportOnly` rows with `path`, `branch`, `idleHours`,
-`claudeManaged` and `whyFinished`. With the switch, the runner runs `prune-merged.ps1 -Json` a second
-time, after the prune, and takes that fresh list, never an earlier table. It keeps the rows under a
+`claudeManaged` and `whyFinished`. With the switch, the runner passes `-ReceiptPath` to its one
+`prune-merged.ps1` run, which writes that same receipt to the file, and the step takes the list from
+there once the run has exited: a list from this invocation, never an earlier table. It used to run
+`prune-merged.ps1 -Json` a second time for the list, a second full scan of every worktree (about 12
+minutes on ~1,700 worktrees, 2026-12-04). The list only nominates trees. It keeps the rows under a
 `.claude/worktrees/` segment and hands them to
 [`finished-worktree-removal.ps1`](../scripts/worktree/finished-worktree-removal.ps1), which re-checks
 each one immediately before acting; any one failing refuses that tree. **The list of re-checks is
@@ -773,18 +782,45 @@ line with the counts and the drive's free space. The installer sets the deadline
 time limit (`-TimeLimitHours`, default 4); a task registered before either existed keeps its old
 one-hour limit and no deadline until `install-daily-prune.ps1` is run again.
 
-**The deadline bounds both `prune-merged.ps1` runs too**, the prune and the step's listing run. With
-it, each is started as a child process and waited on for the time left. One still running at the
-deadline is killed with its whole process tree, `git` included, and logged as `--- prune-merged.ps1
-TIMED OUT after N min, killed at HH:mm:ss ---` after what it printed. The kill is a hard one, the
+**The deadline bounds the `prune-merged.ps1` run too.** With it, the run is started as a child
+process and waited on for the time left. One still running at the deadline is killed with its whole
+process tree, `git` included, and logged as `--- prune-merged.ps1 TIMED OUT after N min, killed at
+HH:mm:ss ---` after what it printed. The kill is a hard one, the
 same Task Scheduler's limit would make, only earlier and logged. Under `-Apply` it can leave what the
 child was doing half done, and no later run is sure to report it: a worktree partly deleted before git
 deregistered it, a stale git lock file in the primary that refuses later git commands until removed
 by hand, claims left behind, or a truncated orphan ledger. Past the deadline before the prune run,
 nothing is started and the log says `NOT STARTED`. The step is skipped with one `SKIPPED`
-line when the prune run was not started or was killed, when the deadline passed before the listing
-run, or when the listing run was killed. Without a deadline both runs are started with `&`, unbounded,
-as before.
+line in at least these cases: the prune run was not started or was killed; the deadline passed
+before the step; or the prune run left no readable receipt, because it crashed or its receipt write
+failed. Without a deadline the run is started with `&`, unbounded, as before.
+
+**The logs and the receipt files are trimmed separately.** `-KeepLogs` (default 30) keeps that many
+dated `prune-*.log` files and counts nothing else. The `prune-receipt-*.json` files a killed run left,
+and the `.prune-receipt-*.tmp` files a run killed mid-write leaves, are deleted once they were last
+written more than 24 hours before a run started. A receipt is live only between the child writing it
+and the parent reading it; a run that stalls more than 24 hours in that window loses its receipt, its
+step logs `SKIPPED`, and the exit code rises to `1` under `-Apply`, or `2` on a dry run. A run refused
+before Exit-Run does not trim.
+**`-KeepLogs 0` is now refused at binding, before anything runs**, because it would keep no logs. Use
+`-KeepLogs 1` or more.
+
+**Progress goes to the console, on stderr, and not to the log.** Each line starts `[progress] ` and
+ends with the elapsed time: the runner's phase starts and ends, and the lines `prune-merged.ps1` and
+`finished-worktree-removal.ps1` print, a running count every 50 trees and one line per tree removed
+or refused. The runner echoes the child's lines as they arrive, under a deadline too, and keeps them
+out of the log. Every progress line in the runner and the finished step is queued for one background
+writer ([`progress-writer.ps1`](../scripts/worktree/progress-writer.ps1)), so a progress line that
+blocks, such as one under a QuickEdit selection in the task's console, cannot hold the deadline kill
+or the log's last lines; at exit the writer gets at most 2 s and is then abandoned, so lines it had
+not written by then never reach the console. If the writer cannot be compiled, progress is dropped and
+the run goes on. Not progress, and still written on the main thread as on origin/main: the
+`Write-Error` calls in the bounded run's kill-failed cleanup, the trap, the step refusal before the
+prune, and the exit-line fallback when the log cannot take the exit line.
+A progress write that fails is swallowed and changes nothing the run does or records.
+The log changed in at least three ways with the single scan: the listed line ends `(prune exit N)`
+where it said `(listing exit N)`, the listing run's `  stderr: ` lines are gone with that run, and the
+progress lines are dropped.
 
 **A deadline stop exits `4`, DEADLINE, where the run earned no other code**: a killed or unstarted
 run, a skipped step, or a `NOT-REACHED` tree. `4` is the runner's own code, not one `prune-merged.ps1`
@@ -1117,8 +1153,13 @@ a whole seat at once, and a long-lived seat branch never clears.
 is in the vault (`CLAUDE.md` section 5). Without `-LedgerRepo` it reads this repository's stub,
 which holds no item, and refuses. With it, every banner is read from that checkout's `origin/main`, pinned to one SHA that the report prints beside the
 checkout's path, and a checkout with no `origin/main` refuses rather than read its local `main`. The
-claims, branches and citations stay this repository's. Fetch the vault checkout first: a banner it
-has not fetched reads as absent.
+claims, branches and citations stay this repository's. A `-LedgerRepo` that shows it is a checkout
+of this repository refuses; the script's header names the signs it reads, and a checkout that shows
+none of them is still not proven to be the vault. **Fetch the vault checkout first. A stale one errs in both directions:** a banner
+it has not fetched reads as absent, which only holds a claim that could go, but a row reopened since
+its last fetch can still read CLOSED there, which prints a release line for open work. The report
+prints when the checkout last fetched `origin/main`, and warns when it records no fetch in the last
+day.
 
 ### The criterion is the project's own, and it is not "is the work done"
 
@@ -1128,7 +1169,11 @@ it is a **weak** guard against a duplicate build, weak because it exists on one 
 question is not whether the work finished but whether something durable has replaced the guard:
 
 > **SUPERSEDED** = the item exists in the backlog namespace on `origin/main` **and** its banner there
-> already protects it — a CLOSED status glyph, or a do-not-rebuild banner naming the landing.
+> already protects it — a CLOSED status glyph, or a do-not-rebuild banner naming the landing where
+> no OPEN status line stands — in every copy of the row the ledger holds. Within the item's
+> opening banner lines, a line carrying a symbol the tool does not know can hold the claim;
+> `-Json` can show it as `UNKNOWN-STATUS/U+<code point>`. `Test-UnknownGlyph` and `$BANNER_SHAPE`
+> in `scripts/coord/claim-adjudicate.ps1` are the source of record for which lines and symbols.
 
 Nothing else is ever proposed for release. Not age, not quiet, not a note saying the work is done.
 The tool has **no `-Apply`** and will not grow one: `claim.ps1` owns the `.history` ledger and writes

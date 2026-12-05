@@ -598,8 +598,8 @@ class EmailDestination(DestinationConnector):
             # authority every other cleartext-egress transport consumes (raw TCP / X12 / plaintext DIMSE /
             # anonymous FTP), so SMTP decides identically: REFUSE an enforcing production-PHI hop
             # off-loopback, WARN a non-enforcing PHI hop, ALLOW loopback / synthetic / per-connection-
-            # attested. No-op off the enforced construction gate (posture unstamped), so no existing
-            # dev/lab lane that already carried the escape breaks.
+            # attested. Off the construction gate (posture unstamped) the hop is judged as enforcing
+            # (BACKLOG #4527).
             self._hop_guard = InsecureHopGuard.capture(
                 host=self.host,
                 port=self.port,
@@ -685,6 +685,12 @@ class EmailDestination(DestinationConnector):
         # delivery: SMTP submission has no application reply to capture, so return None (like File).
         await asyncio.to_thread(self._send, payload)
         return None
+
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The refusals :meth:`send` makes before it dials (vault BACKLOG #2829): the message it
+        would submit is built, which refuses a body its ``encoding`` cannot carry and a configured
+        header that cannot be encoded, and then discarded."""
+        self._build_message(payload)
 
     def _build_message(self, payload: str) -> EmailMessage:
         # set_content() below encodes with a bare str.encode(charset), whose UnicodeEncodeError names

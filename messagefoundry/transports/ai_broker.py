@@ -81,9 +81,8 @@ from messagefoundry.transports.egress import http_egress_allowed
 # Reuse rest.py's hardened, TLS-verifying, no-redirect opener + URL redaction (no new HTTP plumbing) —
 # exactly as smart.py / fhir.py / soap.py do. No import cycle: rest.py never imports this module.
 from messagefoundry.transports.rest import (
-    _no_redirect_opener,
     _redact_url,
-    _shared_no_redirect_opener,
+    _verifying_opener,
     find_outbound_length_violation,
     http_family_trust_anchor,
     opener_tls_context,
@@ -121,19 +120,24 @@ _AI_HOP_CELL = "[ai] engine AI broker (verified TLS, no revocation check)"
 #: as REST's and remotefile's cells do not on a relaxed hop (vault BACKLOG #4912).
 _AI_HOP_CELL_OTHER = "[ai] engine AI broker (verified TLS)"
 
-#: The ways across that refusal under an enforcing posture where no CRL can reach the hop: the
-#: attestation pair, or an endpoint the refusal reads as on the box, in the reading
-#: :func:`_refuse_an_unrevoked_ai_hop` states. So the remedy names spellings that read as on the
-#: box rather than "this machine". Each remedy is written out in full, with no text made from
-#: another, so a grep for its opening words finds it (BACKLOG #5527 item 13).
-_AI_ATTESTATION_LEVER = (
-    "Set [ai].endpoint_revocation_attested = true with an "
+#: What both remedies below say after "... = true with an " (BACKLOG #8413 item 7). Each remedy
+#: writes its own words up to there, so a grep for its opening words finds it (BACKLOG #5527
+#: item 13).
+_AI_ATTESTATION_TAIL = (
     "[ai].endpoint_revocation_attested_reason that says what covers revocation of the AI "
     "endpoint's certificate, or use an endpoint URL whose host reads as loopback here, such as "
     "localhost, 127.0.0.1 or [::1], and list that host in [ai].allowed_endpoints as the URL "
     "writes it. Such an endpoint is verified against the OS trust store alone, with neither "
     "[tls] file. The host is not resolved: at least a spelling with a trailing dot, or a "
     "shortened IPv4 address such as 127.1, reads as remote."
+)
+
+#: The ways across that refusal under an enforcing posture where no CRL can reach the hop: the
+#: attestation pair, or an endpoint the refusal reads as on the box, in the reading
+#: :func:`_refuse_an_unrevoked_ai_hop` states. So the remedy names spellings that read as on the
+#: box rather than "this machine".
+_AI_ATTESTATION_LEVER = (
+    "Set [ai].endpoint_revocation_attested = true with an " + _AI_ATTESTATION_TAIL
 )
 
 #: The ways across that refusal under an enforcing posture, on the terms below:
@@ -149,12 +153,7 @@ _AI_CRL_LEVER = (
     "Set [tls].crl_file to a CRL file that covers the issuer of the AI endpoint's certificate (it "
     "is instance-wide: every non-loopback hop it reaches then needs its issuer's CRL in that file, "
     "or its handshake fails), or set [ai].endpoint_revocation_attested = true with an "
-    "[ai].endpoint_revocation_attested_reason that says what covers revocation of the AI "
-    "endpoint's certificate, or use an endpoint URL whose host reads as loopback here, such as "
-    "localhost, 127.0.0.1 or [::1], and list that host in [ai].allowed_endpoints as the URL "
-    "writes it. Such an endpoint is verified against the OS trust store alone, with neither "
-    "[tls] file. The host is not resolved: at least a spelling with a trailing dot, or a "
-    "shortened IPv4 address such as 127.1, reads as remote."
+    + _AI_ATTESTATION_TAIL
 )
 
 
@@ -207,10 +206,10 @@ def endpoint_host_allowed(url: str, allowed: list[str]) -> bool:
 class AiOpenerSlot:
     """Where one app holds the AI endpoint's anchored opener, with the anchor it was built for
     (BACKLOG #5527 items 3 to 5). ``create_app`` puts one on ``app.state.ai_opener_slot`` and the
-    ``POST /ai/chat`` route hands it to the broker, so no process-wide holder keeps the opener.
-    Beyond the app's state, at least the broker of an assist call in flight holds it too, and an
-    opener no longer held lasts until a collection frees it. Two apps in one
-    process each hold their own. Only :func:`_ai_endpoint_opener` fills and clears it."""
+    ``POST /ai/chat`` route hands it to the broker, so two apps in one process with different
+    ``[tls]`` policies do not evict each other's opener, and the slot goes with its app. Only
+    :func:`_ai_endpoint_opener` fills and empties it, and its docstring says when, and what else
+    can hold the opener."""
 
     __slots__ = ("_held", "_lock")
 
@@ -243,48 +242,52 @@ def _ai_endpoint_opener(
     slot holds one, keyed on the resolved anchor. A call whose anchor differs from the one held
     empties the slot first, then builds and holds the new one if its anchor narrows; so a build
     that raises leaves the slot empty, and a call whose anchor narrows nothing leaves it empty.
-    Only such a call empties it: an assist call refused before it reaches the opener, or no call
-    at all, leaves the slot as it was. Held, its context is a live hop as every connection's is,
-    so ``loaded_crls`` records the CRL it holds, the expiry monitor judges that copy, and
-    ``crl_reload`` brings it current when the file is replaced. An opener that is no longer held
-    keeps its ``loaded_crls`` record until it is garbage-collected. An opener and its handlers form
-    a reference cycle, so only the cyclic collector frees it. The engine's expiry monitor, and
-    ``crl_reload`` on a newly changed file, run a full collection before they read
-    ``loaded_crls``, so neither judges a dropped opener's copy; a ``crl_reload`` pass whose changes
-    are all retries reads without collecting and can still see it. With no slot, as for a broker
-    built directly, a call whose anchor narrows nothing returns the shared opener and builds no
-    opener of its own. A call whose anchor narrows builds an opener of its own, held only by that
-    broker: it reads and judges the CA and CRL files every time, and records a copy in
-    ``loaded_crls`` for each such context until that is collected.
+    An assist call refused before it reaches this function, or no call at all, leaves the slot as
+    it was. Beyond the slot, at least the broker of an assist call in flight holds the opener.
+    Held, its context is a live hop as every connection's is, so ``loaded_crls`` records the CRL it
+    holds, the expiry monitor judges that copy, and ``crl_reload`` brings it current when the file
+    is replaced. An opener that is no longer held keeps its ``loaded_crls`` record until it is
+    garbage-collected. An opener and its handlers form a reference cycle, so only the cyclic
+    collector frees it. The engine's expiry monitor, and ``crl_reload`` on a newly changed file,
+    run a full collection before they read ``loaded_crls``, so neither judges a dropped opener's
+    copy; a ``crl_reload`` pass whose changes are all retries reads without collecting and can
+    still see it.
+
+    With no slot, as for a broker built directly, a call whose anchor narrows nothing returns the
+    shared opener and builds no opener of its own. A call whose anchor narrows builds an opener of
+    its own, held in no slot: it reads and judges the CA and CRL files every time, and
+    records a copy in ``loaded_crls`` for each such context until that is collected.
 
     Raises ``ValueError`` or ``OSError`` for a file that cannot be loaded or a CRL that
     ``harden_crl_check`` refuses."""
     anchor = http_family_trust_anchor(
         {}, url=endpoint, trust_anchor_policy=policy, cell="[ai].endpoint"
     )
-    # A slot made for this call alone, held nowhere, so a broker with none takes the one build
-    # path below.
-    held_by = slot if slot is not None else AiOpenerSlot()
-    if anchor.narrows:
-        # Read without the lock first, as the shared opener's getter does: a hit, every request
-        # after the first, takes no lock.
-        held = held_by._held
+    # The hop's own label in both calls below, so a refusal raised while an anchored context is
+    # built or asserted does not name the HTTP-family destinations (BACKLOG #5527 item 9).
+    if slot is None or not anchor.narrows:
+        # BACKLOG #5527 item 3: an opener held for an anchor this call no longer resolves would
+        # keep its context, and its loaded_crls record, live for nothing. The lock is taken only
+        # where there is an opener to empty, or a build running that may store one (BACKLOG #8413
+        # item 6). It is read before _held: the other order would miss a build that finished
+        # between the two reads.
+        if slot is not None and (slot._lock.locked() or slot._held is not None):
+            with slot._lock:
+                slot._held = None
+        return _verifying_opener(trust_anchor=anchor, connector="AI endpoint")
+    # Read without the lock first, as the shared opener's getter does: a hit, every request after
+    # the first, takes no lock.
+    held = slot._held
+    if held is not None and held[0] == anchor:
+        return held[1]
+    with slot._lock:
+        held = slot._held
         if held is not None and held[0] == anchor:
             return held[1]
-    with held_by._lock:
-        held = held_by._held
-        if anchor.narrows and held is not None and held[0] == anchor:
-            return held[1]
-        # BACKLOG #5527 item 3: an opener held for an anchor this call no longer resolves would
-        # keep its context, and its loaded_crls record, live for nothing. Emptied under the lock,
-        # before any build, so neither a racing build nor one that raises leaves it held.
-        held_by._held = None
-        if not anchor.narrows:
-            return _shared_no_redirect_opener()
-        # The hop's own label, so a refusal raised while the context is built or asserted does not
-        # name the HTTP-family destinations (BACKLOG #5527 item 9).
-        opener = _no_redirect_opener(trust_anchor=anchor, connector="AI endpoint")
-        held_by._held = (anchor, opener)
+        # Emptied before the build, so one that raises leaves no opener held for another anchor.
+        slot._held = None
+        opener = _verifying_opener(trust_anchor=anchor, connector="AI endpoint")
+        slot._held = (anchor, opener)
         return opener
 
 
@@ -509,7 +512,9 @@ class AiBroker:
                 "no escape. Use an https endpoint."
             )
         if scheme != "https":
-            raise AiBrokerError(f"[ai].endpoint must be https, got scheme {scheme!r}")
+            from messagefoundry.urlscreen import setting_must_be  # BACKLOG #5111
+
+            raise AiBrokerError(setting_must_be("[ai].endpoint", "https"))
         refuse_url_credentials(endpoint, "[ai].endpoint", use="[ai].api_key", error=AiBrokerError)
         if not api_key:
             raise AiBrokerError(

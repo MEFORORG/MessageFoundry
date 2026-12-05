@@ -473,7 +473,51 @@ class _Scope:
         self.binds: set[str] = set()
 
 
-_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+#: How :func:`_walk_module` treats a node, looked up by its exact class. ``ast.parse`` builds only
+#: concrete node classes, and none of them subclasses another, so the exact lookup reads a parsed
+#: tree as ``isinstance`` would. A class not listed is walked into and has no other effect.
+#: ``tests/test_crypto_inventory_scanner.py`` drops each entry in turn and checks a reading changes.
+_NODE_KINDS: dict[type[ast.AST], str] = {
+    ast.Call: "site",
+    ast.Assign: "site",
+    ast.AugAssign: "site",
+    ast.AnnAssign: "site",
+    ast.Import: "import",
+    ast.ImportFrom: "import",
+    ast.FunctionDef: "function",
+    ast.AsyncFunctionDef: "function",
+    ast.Lambda: "function",
+    ast.ClassDef: "class",
+    ast.ListComp: "comprehension",
+    ast.SetComp: "comprehension",
+    ast.DictComp: "comprehension",
+    ast.GeneratorExp: "comprehension",
+    ast.comprehension: "generator",
+    ast.Global: "global",
+    ast.Nonlocal: "nonlocal",
+    ast.Name: "name",
+    ast.ExceptHandler: "handler",
+}
+
+#: A walk stack entry's context: the scope a node is read in (``None`` in a subtree the
+#: scope-aware reading skips), the module-level function it is inside, and its depth in the tree.
+_Context = tuple[_Scope | None, str | None, int]
+
+
+@dataclass
+class _ModuleWalk:
+    """What :func:`_walk_module` reads from one module."""
+
+    #: :func:`scoped_bindings` says what these three hold.
+    names: dict[int, list[str]]
+    module_reach: set[int]
+    module_aliases: dict[str, list[str]]
+    #: Every ``Import`` and ``ImportFrom``, in ``ast.walk`` order.
+    imports: list[ast.AST]
+    #: Every ``Call``, ``Assign``, ``AugAssign`` and ``AnnAssign``, in ``ast.walk`` order.
+    sites: list[ast.AST]
+    #: ``id(site) -> name`` of the module-level function a site is inside, for each site in one.
+    owner: dict[int, str]
 
 
 def scoped_bindings(
@@ -496,66 +540,130 @@ def scoped_bindings(
     still not a binding for this reading, as in :func:`import_aliases`, so a name that only a
     parameter shadows reads as the enclosing import; it is tracked only to place a ``nonlocal``.
 
-    The walk keeps its own stack rather than recursing, so a deeply nested expression (a long
-    ``+`` chain) cannot exhaust the interpreter's recursion limit and crash the gate."""
+    This is the reading's named entry point; the gate itself takes it from :func:`_parse`, which
+    calls :func:`_walk_module` once per module and keeps the rest of what that walk reads, so
+    calling this beside :func:`_parse` walks the module a second time. :func:`_walk_module` says
+    which part of each node is read in which scope, and how the walk avoids recursing."""
+    walk = _walk_module(tree, mod, is_init)
+    return walk.names, walk.module_reach, walk.module_aliases
+
+
+def _walk_module(tree: ast.Module, mod: str, is_init: bool) -> _ModuleWalk:
+    """One walk over a module for everything the two readings take from its tree: the scope-aware
+    reading (:func:`scoped_bindings`), its imports, its operation sites, and the module-level
+    function each site is inside.
+
+    :func:`scoped_bindings` states Python's scoping rule this reading follows. A function's or
+    lambda's body is read in the function's own scope, and the rest of the ``def`` (its arguments'
+    defaults and annotations, its decorators and return annotation) in the enclosing scope. A
+    class body is read in the class's scope and its decorators, bases and keywords in the
+    enclosing one. A comprehension is read in its own scope, except its first iterable, which runs
+    in the enclosing scope. The type parameters of a ``def`` or ``class`` are outside the
+    scope-aware reading: a name there resolves to nothing.
+
+    The walk starts from the module's body and visits each node under it once, depth first, with
+    its own stack rather than recursing, so a deeply nested expression (a long ``+`` chain) cannot
+    exhaust the interpreter's recursion limit and crash the gate. It visits a node's children in
+    ``ast.iter_child_nodes`` order, and so meets the nodes at each depth in the order
+    ``ast.walk``'s breadth-first walk does. The imports and sites are kept per depth and joined in
+    depth order, which is ``ast.walk``'s order."""
     module = _Scope("module", None)
     pending: list[tuple[_Scope, str, str]] = []
     names: list[tuple[ast.Name, _Scope]] = []
-    stack: list[tuple[ast.AST, _Scope]] = [(top, module) for top in reversed(tree.body)]
-
-    def push(nodes: list[ast.AST], scope: _Scope) -> None:
-        stack.extend((child, scope) for child in reversed(nodes))
+    owner: dict[int, str] = {}
+    imports_at: dict[int, list[ast.AST]] = {}
+    sites_at: dict[int, list[ast.AST]] = {}
+    #: ``id(first generator of a comprehension) -> the scope its iterable runs in``.
+    first_generators: dict[int, _Scope] = {}
+    stack: list[tuple[ast.AST, _Context]] = []
+    for top in reversed(tree.body):
+        fn = top.name if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)) else None
+        stack.append((top, (module, fn, 1)))
+    # Bound once: this loop runs once per node of every walked file.
+    node_ast, kinds = ast.AST, _NODE_KINDS
 
     while stack:
-        node, scope = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            # Defaults, decorators and annotations run in the enclosing scope; the body in its own.
-            args = node.args
-            outer: list[ast.AST] = [*args.defaults, *(d for d in args.kw_defaults if d)]
-            every = [*args.posonlyargs, *args.args, *args.kwonlyargs]
-            every += [a for a in (args.vararg, args.kwarg) if a]
-            inner = _Scope("function", scope)
-            inner.binds.update(a.arg for a in every)
-            if isinstance(node, ast.Lambda):
-                body: list[ast.AST] = [node.body]
-            else:
+        node, context = stack.pop()
+        cls = type(node)
+        kind = kinds.get(cls)
+        fields = cls._fields
+        kids: list[tuple[ast.AST, _Context]] = []
+        if kind is None:
+            # Most nodes: no effect of their own, and every child is read in the same context.
+            child: _Context = (context[0], context[1], context[2] + 1)
+            for name in fields:
+                value = getattr(node, name, None)
+                if isinstance(value, node_ast):
+                    kids.append((value, child))
+                elif isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, node_ast):
+                            kids.append((item, child))
+            kids.reverse()
+            stack.extend(kids)
+            continue
+        scope, fn, depth = context
+        #: The fields read in a scope other than ``scope``.
+        field_scopes: dict[str, _Scope | None] = {}
+        if kind == "site":
+            sites_at.setdefault(depth, []).append(node)
+            if fn is not None:
+                owner[id(node)] = fn
+        elif kind == "import":
+            imports_at.setdefault(depth, []).append(node)
+        if scope is not None:
+            if kind == "name":
+                assert isinstance(node, ast.Name)
+                names.append((node, scope))
+                if not isinstance(node.ctx, ast.Load):
+                    scope.binds.add(node.id)
+            elif kind == "import":
+                for local, target in _import_bindings(node, mod, is_init):
+                    scope.binds.add(local)
+                    pending.append((scope, local, target))
+            elif kind == "function":
+                assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+                args = node.args
+                every = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+                every += [a for a in (args.vararg, args.kwarg) if a]
+                inner = _Scope("function", scope)
+                inner.binds.update(a.arg for a in every)
+                if not isinstance(node, ast.Lambda):
+                    scope.binds.add(node.name)
+                field_scopes = {"body": inner, "type_params": None}
+            elif kind == "class":
+                assert isinstance(node, ast.ClassDef)
                 scope.binds.add(node.name)
-                body = [*node.body]
-                outer += [*node.decorator_list, *(a.annotation for a in every if a.annotation)]
-                outer += [node.returns] if node.returns else []
-            push(outer, scope)
-            push(body, inner)
-            continue
-        if isinstance(node, ast.ClassDef):
-            scope.binds.add(node.name)
-            push([*node.decorator_list, *node.bases, *node.keywords], scope)
-            push([*node.body], _Scope("class", scope))
-            continue
-        if isinstance(node, _COMPREHENSIONS):
-            # The first iterable runs in the enclosing scope; everything else in the comprehension.
-            first, *rest = node.generators
-            inner = _Scope("function", scope)
-            parts: list[ast.AST] = [first.target, *first.ifs]
-            for gen in rest:
-                parts += [gen.target, gen.iter, *gen.ifs]
-            parts += [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
-            push([first.iter], scope)
-            push(parts, inner)
-            continue
-        if isinstance(node, ast.Global):
-            scope.globals.update(node.names)
-        elif isinstance(node, ast.Nonlocal):
-            scope.nonlocals.update(node.names)
-        elif isinstance(node, ast.Name):
-            names.append((node, scope))
-            if not isinstance(node.ctx, ast.Load):
-                scope.binds.add(node.id)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            scope.binds.add(node.name)
-        for local, target in _import_bindings(node, mod, is_init):
-            scope.binds.add(local)
-            pending.append((scope, local, target))
-        push(list(ast.iter_child_nodes(node)), scope)
+                field_scopes = {"body": _Scope("class", scope), "type_params": None}
+            elif kind == "comprehension":
+                assert isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp))
+                first_generators[id(node.generators[0])] = scope
+                field_scopes = dict.fromkeys(fields, _Scope("function", scope))
+            elif kind == "generator":
+                outer = first_generators.pop(id(node), None)
+                if outer is not None:
+                    field_scopes = {"iter": outer}
+            elif kind == "global":
+                assert isinstance(node, ast.Global)
+                scope.globals.update(node.names)
+            elif kind == "nonlocal":
+                assert isinstance(node, ast.Nonlocal)
+                scope.nonlocals.update(node.names)
+            elif kind == "handler":
+                assert isinstance(node, ast.ExceptHandler)
+                if node.name:
+                    scope.binds.add(node.name)
+        for name in fields:
+            value = getattr(node, name, None)
+            ctx = (field_scopes.get(name, scope), fn, depth + 1)
+            if isinstance(value, node_ast):
+                kids.append((value, ctx))
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, node_ast):
+                        kids.append((item, ctx))
+        kids.reverse()
+        stack.extend(kids)
 
     def nonlocal_scope(scope: _Scope, name: str) -> _Scope:
         """The nearest enclosing function that binds ``name`` and does not pass it further up."""
@@ -596,7 +704,14 @@ def scoped_bindings(
             if hit or at is module:
                 break
             at = at.parent
-    return resolved, module_reach, {k: list(v) for k, v in module.imports.items()}
+    return _ModuleWalk(
+        names=resolved,
+        module_reach=module_reach,
+        module_aliases={k: list(v) for k, v in module.imports.items()},
+        imports=[node for depth in sorted(imports_at) for node in imports_at[depth]],
+        sites=[node for depth in sorted(sites_at) for node in sites_at[depth]],
+        owner=owner,
+    )
 
 
 #: The attribute names a PEP 562 hook may still serve at one point of its body:
@@ -781,8 +896,15 @@ def classify_qualified(name: str) -> str | None:
 class ParsedModule:
     path: str
     mod: str
+    #: Kept so every node stays alive: ``owner``, ``scope_names`` and ``module_reach`` are keyed
+    #: by ``id(node)``, and an id is only unique while its node lives.
     tree: ast.Module
-    nodes: list[ast.AST]  # one walk, reused by every pass over the module
+    #: From the one walk over the module (:class:`_ModuleWalk` says what each holds), reused by
+    #: every pass over it. ``calls`` is the ``Call`` nodes of ``sites``, in the same order.
+    imports: list[ast.AST]
+    sites: list[ast.AST]
+    calls: list[ast.Call]
+    owner: dict[int, str]
     aliases: dict[str, list[str]]
     local_defs: set[str]
     functions: set[str]
@@ -817,14 +939,14 @@ class ParsedModule:
 
 def _parse(relpath: str, source: str) -> ParsedModule:
     tree = ast.parse(source)
-    nodes = list(ast.walk(tree))
     mod = module_name(relpath)
     is_init = relpath.endswith("__init__.py")
     functions = {
         node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
     classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
-    scope_names, module_reach, module_aliases = scoped_bindings(tree, mod, is_init)
+    walk = _walk_module(tree, mod, is_init)
+    module_aliases = walk.module_aliases
     for local, targets in _hook_exports(tree, mod, is_init).items():
         for target in targets:
             _bind(module_aliases, local, target)
@@ -832,12 +954,15 @@ def _parse(relpath: str, source: str) -> ParsedModule:
         path=relpath,
         mod=mod,
         tree=tree,
-        nodes=nodes,
-        aliases=import_aliases(nodes, mod, is_init),
+        imports=walk.imports,
+        sites=walk.sites,
+        calls=[node for node in walk.sites if isinstance(node, ast.Call)],
+        owner=walk.owner,
+        aliases=import_aliases(walk.imports, mod, is_init),
         local_defs=functions | classes,
         functions=functions,
-        scope_names=scope_names,
-        module_reach=module_reach,
+        scope_names=walk.names,
+        module_reach=walk.module_reach,
         module_aliases=module_aliases,
     )
 
@@ -861,16 +986,6 @@ def _resolve_siblings(modules: list[ParsedModule]) -> None:
                     targets[i] = f"{package}.{target}"
             # Two imports can rewrite to one target; keep the list unique, as ``_bind`` does.
             targets[:] = dict.fromkeys(targets)
-
-
-def _enclosing_functions(tree: ast.Module) -> dict[int, str]:
-    """``id(node) -> top-level function name`` for every node inside a module-level function."""
-    owner: dict[int, str] = {}
-    for top in tree.body:
-        if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for node in ast.walk(top):
-                owner[id(node)] = top.name
-    return owner
 
 
 def _resolve_reexport(name: str, reexports: dict[str, list[str]]) -> set[str]:
@@ -988,27 +1103,34 @@ _AUG_OPERATORS: dict[type[ast.operator], str] = {
 }
 
 
+def _posture_target(
+    target: ast.expr, value: ast.expr | None, out: list[tuple[str, ast.expr | None]]
+) -> None:
+    """Append to ``out`` each TLS posture attribute one assignment target sets, with its value.
+
+    A module-level function rather than a closure inside :func:`_posture_targets`: a recursive
+    closure is a reference cycle, one per assignment the gate reads, left for the cyclic garbage
+    collector, which the gate's command line turns off."""
+    if isinstance(target, (ast.Tuple, ast.List)):
+        values = (
+            value.elts
+            if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts)
+            else [None] * len(target.elts)
+        )
+        for sub, sub_value in zip(target.elts, values, strict=True):
+            _posture_target(sub, sub_value, out)
+    elif isinstance(target, ast.Attribute) and target.attr in TLS_POSTURE_ATTRIBUTES:
+        out.append((target.attr, value))
+
+
 def _posture_targets(node: ast.AST) -> list[tuple[str, ast.expr | None]]:
     """``(attribute, assigned value)`` for every TLS posture attribute an assignment sets."""
     out: list[tuple[str, ast.expr | None]] = []
-
-    def visit(target: ast.expr, value: ast.expr | None) -> None:
-        if isinstance(target, (ast.Tuple, ast.List)):
-            values = (
-                value.elts
-                if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts)
-                else [None] * len(target.elts)
-            )
-            for sub, sub_value in zip(target.elts, values, strict=True):
-                visit(sub, sub_value)
-        elif isinstance(target, ast.Attribute) and target.attr in TLS_POSTURE_ATTRIBUTES:
-            out.append((target.attr, value))
-
     if isinstance(node, ast.Assign):
         for target in node.targets:
-            visit(target, node.value)
+            _posture_target(target, node.value, out)
     elif isinstance(node, ast.AnnAssign):
-        visit(node.target, node.value)
+        _posture_target(node.target, node.value, out)
     elif (
         isinstance(node, ast.AugAssign)
         and isinstance(node.target, ast.Attribute)
@@ -1023,7 +1145,7 @@ def _direct_operations(
 ) -> list[tuple[ast.AST, int, str, str]]:
     """``(node, line, class, callee)`` for every direct operation in one module."""
     found: list[tuple[ast.AST, int, str, str]] = []
-    for node in m.nodes:
+    for node in m.sites:
         if isinstance(node, ast.Call):
             if (
                 isinstance(node.func, ast.Name)
@@ -1125,26 +1247,21 @@ def discover_operations_in_modules(
     known_functions = {f"{m.mod}.{name}" for m in modules for name in m.functions}
 
     direct: dict[str, list[tuple[ast.AST, int, str, str]]] = {}
-    owners: dict[str, dict[int, str]] = {}
     # provider qualified name -> the operation classes it performs, directly or transitively.
     providers: dict[str, set[str]] = {}
     for m in modules:
         ops = _direct_operations(m, known_functions, reexports)
         direct[m.path] = ops
-        owner = _enclosing_functions(m.tree)
-        owners[m.path] = owner
         for node, _line, op, _callee in ops:
-            fn = owner.get(id(node))
+            fn = m.owner.get(id(node))
             if fn is not None:
                 providers.setdefault(f"{m.mod}.{fn}", set()).add(op)
 
     # Calls that land on a first-party module-level function: (module, node, enclosing fn, target).
     first_party_calls: list[tuple[ParsedModule, ast.Call, str | None, str]] = []
     for m in modules:
-        owner = owners[m.path]
-        for node in m.nodes:
-            if not isinstance(node, ast.Call):
-                continue
+        owner = m.owner
+        for node in m.calls:
             # Every name the chain REACHES, not only its ends: a def its module also binds by an
             # import (function-local, earlier, or the same name re-imported) may still be what the
             # call reaches at runtime, and binding order and scope are not modelled. Counting it

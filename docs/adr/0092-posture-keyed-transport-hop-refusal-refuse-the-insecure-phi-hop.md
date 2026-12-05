@@ -238,15 +238,22 @@ shipping interpreter (Python 3.14.6 / OpenSSL 3.5.7):
 3. *"…a client offering only a non-approved FFDHE group is refused"* — the opposite is true. Measured by
    pinning a client to one group at a time via `set_ecdh_curve` and handshaking against the real
    `build_api_ssl_context`, at both `tls_min_version` 1.2 and 1.3: `ffdhe2048`, `ffdhe3072` and
-   `secp521r1` are all **accepted**. (`secp224r1` and `sect571r1` are refused.)
+   `secp521r1` are all **accepted**.
 
 A skip was concealing a false assertion, and this ADR cited it as proof. That is worse than an untested
 claim, because it reads as evidence.
 
-**What this ADR relies on is unaffected.** The forward-secrecy property comes from the **TLS 1.2+ floor**,
-which *is* enforced, and the inherited default list is itself forward-secret — the residual is *wider than
-policy*, not *weak*. §4(a) (the `service_cert_auth` audit row) and §4(c) (the real mutual-TLS handshake
+**What this ADR relies on is unaffected.** At a TLS 1.2 floor, the forward-secrecy property does not
+come from the TLS version floor; at a TLS 1.3 floor, the API's default, the floor is what guarantees
+it. [PHI.md](../PHI.md) section 4 states the host condition and what gives it at each floor. The inherited default list is itself
+forward-secret — the residual is *wider than policy*. §4(a) (the `service_cert_auth` audit row) and §4(c) (the real mutual-TLS handshake
 against the built `CERT_REQUIRED` context) were re-confirmed and stand.
+
+> **Corrected 2026-12-01.** Two claims were removed from this amendment.
+> Removing a claim does not mean that its opposite is true.
+> Item 3 no longer says that `secp224r1` and `sect571r1` are refused.
+> The paragraph that begins "What this ADR relies on is unaffected" no longer says "not *weak*".
+> This correction changes no other wording in this amendment.
 
 **Fixed alongside this amendment:** `harden_kex_groups` now **returns the group list it actually pinned**
 (`None` today), so the inertness is observable rather than silent; a failed pin returns `None` too, where
@@ -259,3 +266,14 @@ interpreter to grow the API turns the suite red and forces this amendment, `PHI.
 `SSLContext.set_ecdh_curve` does exist and genuinely constrains the TLS 1.3 `supported_groups`, but it
 takes exactly one OpenSSL curve short name — it cannot express a preference list, and pinning through it
 would refuse two of the three approved groups. It is a costed hardening option, not a drop-in.
+
+> **Note 2026-12-04 (BACKLOG #8724).** The approved list changed: it now leads with the hybrid ML-KEM
+> groups and adds `secp521r1`, so "the three approved groups" above counts the old list, and item 3's
+> `secp521r1` is no longer a non-approved group. What the engine's contexts negotiate, on Python 3.14
+> and once the pin takes effect, is stated in [PHI.md](../PHI.md) section 4, not here.
+>
+> **Corrected 2026-12-04.** The paragraph that begins "What this ADR relies on is unaffected" read
+> that the forward-secrecy property comes from the TLS 1.2+ floor. A TLS 1.2 floor alone does not
+> exclude static-RSA key transport. Its "does not come from the TLS version floor" is limited to a
+> TLS 1.2 floor. These two notes change no other
+> wording in this ADR.

@@ -24,8 +24,10 @@ prose is a regression in every log line the engine writes. Every value is synthe
 
 from __future__ import annotations
 
+import math
 import random
 import re
+import statistics
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -36,6 +38,7 @@ import pytest
 from messagefoundry import redaction
 from messagefoundry.redaction import redact, safe_text
 from messagefoundry.support.redact import redact_log_line
+from tests._cpu_clock import lockstep_thread_cpu
 
 #: Synthetic stand-ins. None is name-shaped to ``_NAME_RUN`` (no two adjacent capitalized tokens),
 #: none is date-shaped and none carries two HL7 delimiters, so no HL7-era pass can reach any of them.
@@ -407,32 +410,692 @@ def test_every_hostile_fixture_reaches_a_structured_pass(
     assert calls > 0, "the XML walk never ran, so this fixture times nothing of the XML pass"
 
 
-def _best_of(work: Callable[[], object], reps: int = 3) -> float:
-    best = float("inf")
-    for _ in range(reps):
-        start = time.perf_counter()
+#: The growth ceiling for 8x the input: a linear pass reads about 8 and a quadratic one about 64. It
+#: is the line ``tests/test_log_redaction_secret_domain.py`` draws for the same question.
+_MAX_GROWTH = 24
+
+#: How many :func:`_yardstick` walks one window of any hostile shape must cost less than (BACKLOG
+#: #4899). It stands beside the absolute 0.5 s ceiling, :data:`_WINDOW_CPU_CEILING_SECONDS`, and
+#: does not replace it. On the one box it was set on, a 32-CPU Windows workstation, it is about
+#: 0.5 s: a walk read 11 to 14 ms of CPU in most readings there, so 40 walks
+#: are about 0.5 s. Some processes there read walks of 7.4 to 8.5 ms, where 40 walks are about
+#: 0.3 s. No hosted runner had been read in walks when it was set; the tests below record their
+#: readings in the junit file on every run so one can be.
+_WINDOW_BUDGET = 40
+
+#: The absolute ceiling on one window's thread CPU, in seconds, held BESIDE :data:`_WINDOW_BUDGET`
+#: so a slowdown that hits both arms, which the relative bound moves with, still has a line (BACKLOG
+#: #4899). **It is asserted on the LEAST seconds per call over the first three passes**
+#: (``_Reading.top_least``), as the earlier wall-clock form of the window test asserted the same
+#: 0.5 s on the best of three wall-clock calls. The relative bound reads the median pass ratio.
+#:
+#: The newest hosted readings when this was written are of ``[json-deep]`` in CI run 46955964551
+#: (head 702d13f), from the junit property ``top_cpu_seconds``. **They are MEANS over the passes,
+#: not the least reading asserted here**; the least goes into the junit file as
+#: ``top_least_cpu_seconds``. The growth arm is the growth test's large arm on the same 64 KiB,
+#: which does not assert this ceiling:
+#:
+#: =============  ===========  ==========
+#: runner         window test  growth arm
+#: =============  ===========  ==========
+#: windows-2025   0.328 s      0.422 s
+#: ubuntu-latest  0.173 s      0.270 s
+#: windows-2022   0.219 s      0.234 s
+#: =============  ===========  ==========
+#:
+#: One runner read the same text at 0.328 and 0.422 s, so a mean can come close to 0.5 s with no
+#: regression, which is why the mean is not what is asserted. No hosted least had been read when
+#: this was written. These are readings, not a margin any runner is promised.
+#:
+#: In the window readings of an earlier run, 46831284618, 40 walks cost 0.35 to 0.82 s. Where one
+#: walk costs more than 12.5 ms, 40 walks are more than 0.5 s, so there the working budget can be
+#: fewer than 40 walks. The two bounds read different statistics, so which fails first also turns on
+#: how far the least pass sits below the median pass.
+#:
+#: A shared core's cache and SMT contention, a hypervisor's stolen time, and coverage tracing of
+#: ``messagefoundry`` are still charged; the least pass sheds only what did not last through all
+#: three. **The Windows clock moves in 15.625 ms ticks, so the least can read low**, and a window
+#: that costs a little over 0.5 s can pass. One tick is about 3% of a 0.5 s run, but a preempted run
+#: can be off by more than one: with the process pinned to one CPU beside one to three busy ones, a
+#: code review read a least of three 6.3% low on about 0.55 s. That is a reading, not a limit. A
+#: cheap shape's run is sized to about 0.1 s, where one tick is about 16%.
+#: ``test_the_window_cpu_ceiling_fails_a_subject_over_it`` is its control.
+_WINDOW_CPU_CEILING_SECONDS = 0.5
+
+#: The yardstick's input, as a shape :func:`_hostile` reads: short JSON tokens, 64 KiB of them. A
+#: fixed size, not ``redaction._REDACT_WINDOW``, so a wider window reads as more walks.
+_YARDSTICK_SHAPE = ("", '"k": ["v", 1], ')
+_YARDSTICK_TEXT = _hostile(_YARDSTICK_SHAPE, 64 * 1024)
+#: One token of :data:`_YARDSTICK_TEXT`. The test's own pattern, so no change to the redactor's
+#: code can move the yardstick it is measured against.
+_YARDSTICK_TOKEN = re.compile(r"""\s++|[\[\]{}(),:]|"[^"\r\n]*+"?|[^\s\[\]{}(),:"]++""")
+
+
+def _walk(text: str) -> int:
+    """One token walk over ``text`` in Python, a regex match per token: the kind of work a
+    structured pass does. Returns the token count. The loop holds no ``assert`` statement, because
+    pytest rewrites those in a test module and the walk's cost would then depend on how it ran."""
+    count = pos = 0
+    end = len(text)
+    while pos < end:
+        match = _YARDSTICK_TOKEN.match(text, pos)
+        if match is None:  # unreachable: every character starts one alternative
+            raise AssertionError(f"no yardstick token at {pos}")
+        pos = match.end()
+        count += 1
+    return count
+
+
+def _yardstick() -> int:
+    """The unit the window bound is counted in: one :func:`_walk` over :data:`_YARDSTICK_TEXT`."""
+    return _walk(_YARDSTICK_TEXT)
+
+
+@dataclass(frozen=True)
+class _Reading:
+    """One cost reading: ``top_runs`` and ``bottom_runs`` are each arm's CPU seconds per call in
+    every pass, in pass order; ``top`` and ``bottom`` are each arm's mean over the passes;
+    ``top_least`` is the least ``top`` run above 0 among the first :data:`_LEAST_PASSES` passes,
+    NaN where none read above 0; and each span is how many calls of that arm one pass ran in a
+    row. :attr:`ratio` is what the bounds assert on."""
+
+    top: float
+    top_least: float
+    bottom: float
+    top_span: int
+    bottom_span: int
+    top_runs: tuple[float, ...]
+    bottom_runs: tuple[float, ...]
+
+    @property
+    def pass_ratios(self) -> tuple[float, ...]:
+        """Each pass's top run over its bottom run. **A run shorter than a clock tick reads 0**:
+        a top run that read 0 leaves its pass unmeasured (NaN), and a bottom run that read 0 under
+        a top run that did not reads as unbounded growth (inf). Either way a 0 never reads as a
+        free large call, which would pass a bound unmeasured."""
+        return tuple(
+            math.nan if high <= 0 else high / low if low > 0 else math.inf
+            for high, low in zip(self.top_runs, self.bottom_runs, strict=True)
+        )
+
+    @property
+    def _measured(self) -> list[float] | None:
+        """The pass ratios that are not NaN, where they are a majority of the passes."""
+        ratios = self.pass_ratios
+        measured = [ratio for ratio in ratios if not math.isnan(ratio)]
+        return measured if 2 * len(measured) > len(ratios) else None
+
+    @property
+    def ratio(self) -> float:
+        """The median of the measured pass ratios, the LOWER middle one where a NaN pass left an
+        even count, so a burst on half of them or fewer is still set aside. **Where the measured
+        passes are not a majority it is the ratio of the means**, which the sampler's floor keeps
+        above 0 on both arms."""
+        measured = self._measured
+        return statistics.median_low(measured) if measured else self.top / self.bottom
+
+    @property
+    def statistic(self) -> str:
+        """Which figure :attr:`ratio` is, for the junit record."""
+        return "median_pass_ratio" if self._measured else "ratio_of_means"
+
+
+#: The least time one arm's run in a pass is sized to take: about six ticks of the Windows thread
+#: clock, which moves in 15.625 ms ticks. A run is timed whole, so its charge is off by about a
+#: tick, or by several where the thread is preempted; a run of one call much shorter than a tick
+#: is charged a whole tick or none, and over a window of such runs that read cheap shapes off by up
+#: to about 2x (BACKLOG #4899).
+_RUN_SECONDS = 0.1
+
+#: How many passes a shape arm reads at least: five, so the median pass ratio
+#: (:func:`_cpu_ratio`) holds against a burst that lands on up to two of them.
+_MIN_PASSES = 5
+
+#: How many passes, from the first, ``_Reading.top_least`` is the least of: three, as many as a
+#: shape arm read before it read :data:`_MIN_PASSES`. **Not all of them**, because the least of
+#: more draws reads lower on the tick, and the absolute ceiling asserted on it would loosen. A run
+#: that read 0 is left out: it is shorter than a tick, not free.
+_LEAST_PASSES = 3
+
+
+def _calls_per_run(work: Callable[[], object]) -> tuple[int, float]:
+    """``(calls, seconds)``: how many calls of ``work`` make a run of :data:`_RUN_SECONDS`, and
+    the least wall time one call took, over calls made until :data:`_RUN_SECONDS` of wall time
+    has passed; at least one call, which also warms it. The least, because load only ever adds
+    wall time. A call longer than the run is one sample, so load on it can still size a span
+    short or long: that moves how alike the two arms' stretches are, and how coarsely the clock's
+    tick shows in ``top_least``, not what each arm's mean reads."""
+    best = math.inf
+    began = time.perf_counter()
+    while True:
+        started = time.perf_counter()
         work()
-        best = min(best, time.perf_counter() - start)
-    return best
+        finished = time.perf_counter()
+        best = min(best, finished - started)
+        if finished - began >= _RUN_SECONDS:
+            return max(1, math.ceil(_RUN_SECONDS / max(best, 1e-6))), best
 
 
-@pytest.mark.parametrize("shape", list(_HOSTILE.values()), ids=list(_HOSTILE))
-def test_each_pass_grows_linearly_in_its_input(shape: tuple[str, str]) -> None:
-    """8x the input must cost well under 64x the time. A quadratic pass shows ~64x; a linear one ~8x.
-    The ceiling of 24 is the one ``tests/test_log_redaction_secret_domain.py`` uses for the same
-    question, and a ratio rather than an absolute budget keeps a slow runner from faking a red."""
+def _cpu_ratio(
+    top: Callable[[], object],
+    bottom: Callable[[], object],
+    *,
+    top_span: int,
+    bottom_span: int,
+    min_passes: int,
+    clock: Callable[[], float] = time.thread_time,
+) -> _Reading:
+    """``top``'s CPU time per call over ``bottom``'s, both sampled in every pass on this thread's
+    clock (:func:`tests._cpu_clock.lockstep_thread_cpu` says how), each arm its span of calls a
+    pass.
+
+    **CPU time, in lockstep, because wall time in blocks did not cancel load (BACKLOG #4899).** The
+    earlier form timed best of three of one arm, then best of three of the other, on the wall clock.
+    In one run of four copies pinned to four CPUs of a 32-CPU Windows workstation, it read over 24
+    for 8x the input on 12 of 256 readings, one of them 53x, where every shape is linear; later runs
+    of that set-up did not reproduce it. The host's time away is charged to neither arm here, and
+    the callers size the spans so each pass gives both arms about the same stretch of time, so a
+    stretch of load lifts both. That is the design; the readings in the tests' docstrings are what
+    it measured, not a guarantee.
+
+    **The ratio is the MEDIAN over the passes of each pass's own ratio, not the ratio of the two
+    means** (``_Reading.ratio`` says what it does with a run that read 0). A burst shorter than a
+    pass still lands on one arm only. A windows-2025 run (47175028020) read a linear shape at
+    26.2x against the line of 24: over three passes the large arm's mean was 0.375 s a call and
+    its least pass 0.109 s, and the small arm's mean was 0.0143 s a call, 0.1146 s over the eight
+    calls of a pass. The junit record holds no per-pass figures, so it cannot say whether one
+    pass took the whole 1.0 s excess or two passes took about half each, nor what charged it; a
+    Windows thread
+    clock is charged by the tick, and on a VM it can be charged time the host took away. A pass
+    ratio pairs two runs that sit next to each other in time, and the median sets aside a burst on
+    fewer than half the passes: both splits of that run, as long as they land on at most two of
+    five. A slowdown in most passes still moves it, as it moved the means.
+    :func:`test_a_burst_on_a_few_passes_does_not_move_the_ratio` reads those figures.
+
+    ``clock`` is :func:`tests._cpu_clock.lockstep_thread_cpu`'s, passed through so a test can drive
+    the ratio on a stand-in clock."""
+    runs: dict[str, list[float]] = {}
+    per_call = lockstep_thread_cpu(
+        {"top": top, "bottom": bottom},
+        spans={"top": top_span, "bottom": bottom_span},
+        min_passes=min_passes,
+        clock=clock,
+        runs=runs,
+    )
+    return _Reading(
+        top=per_call["top"],
+        top_least=min((run for run in runs["top"][:_LEAST_PASSES] if run > 0), default=math.nan),
+        bottom=per_call["bottom"],
+        top_span=top_span,
+        bottom_span=bottom_span,
+        top_runs=tuple(runs["top"]),
+        bottom_runs=tuple(runs["bottom"]),
+    )
+
+
+def _growth(
+    redactor: Callable[[str], object], shape: tuple[str, str], *, min_passes: int = _MIN_PASSES
+) -> _Reading:
+    """``redactor``'s cost on 64 KiB of ``shape`` over its cost on 8 KiB. Each arm's least wall
+    time per call (:func:`_calls_per_run`) sets the spans, as in :func:`_window_cost`, so both arms
+    take about the same stretch of each pass: for a linear redactor that is eight small calls a
+    large one. **Not eight to one fixed**, because where growth is superlinear that made the small
+    run short: a subject that grows 30x for 8x the input ran its small input for about two ticks
+    of the Windows clock, and its pass ratios read only 24 or 32, one of them on the line itself."""
     small, large = _hostile(shape, 8 * 1024), _hostile(shape, 64 * 1024)
-    t_small = max(_best_of(lambda: redact(small)), 1e-4)
-    t_large = _best_of(lambda: redact(large))
-    assert t_large / t_small < 24, f"{t_large / t_small:.1f}x for 8x the input on {shape!r}"
+
+    def on_large() -> object:
+        return redactor(large)
+
+    def on_small() -> object:
+        return redactor(small)
+
+    calls, large_call = _calls_per_run(on_large)
+    _, small_call = _calls_per_run(on_small)
+    return _cpu_ratio(
+        on_large,
+        on_small,
+        top_span=calls,
+        bottom_span=max(1, round(calls * large_call / small_call)),
+        min_passes=min_passes,
+    )
 
 
-@pytest.mark.parametrize("shape", list(_HOSTILE.values()), ids=list(_HOSTILE))
-def test_a_full_window_of_hostile_structure_stays_affordable(shape: tuple[str, str]) -> None:
-    """One window (the most any clamped caller hands the redactor) of the worst shape must stay well
-    under a second on the event loop. Measured at about a tenth of this budget when written."""
+def _window_cost(
+    redactor: Callable[[str], object], shape: tuple[str, str], *, min_passes: int = _MIN_PASSES
+) -> _Reading:
+    """``redactor``'s cost on one window of ``shape``, in :func:`_yardstick` walks. Each arm's
+    least wall time per call (:func:`_calls_per_run`) sets the spans, so that both arms take about
+    the same stretch of each pass."""
     text = _hostile(shape, redaction._REDACT_WINDOW)
-    assert _best_of(lambda: redact(text)) < 0.5
+
+    def on_window() -> object:
+        return redactor(text)
+
+    calls, window = _calls_per_run(on_window)
+    _, walk = _calls_per_run(_yardstick)
+    return _cpu_ratio(
+        on_window,
+        _yardstick,
+        top_span=calls,
+        bottom_span=max(1, round(calls * window / walk)),
+        min_passes=min_passes,
+    )
+
+
+def _record(
+    record_property: Callable[[str, object], None],
+    reading: _Reading,
+    line: float,
+    *,
+    over: bool,
+    unit: str,
+) -> None:
+    """Write ``reading`` into the junit file before the test asserts on it, so a hosted leg keeps
+    what it read, pass or fail, and which arm moved. The names and ``margin`` follow
+    ``_record_reading`` in ``tests/test_redaction.py``: ``margin`` is how many times the reading
+    clears ``line``, and ``over`` marks a control held over its line. Each arm's CPU seconds per
+    call (a mean) and its span are added, the top arm's least pass, and each arm's run in every
+    pass, so a pass ratio far from the rest says which arm moved."""
+    above, below = (reading.ratio, line) if over else (line, reading.ratio)
+    record_property("reading", reading.ratio)
+    record_property("statistic", reading.statistic)
+    record_property("line", line)
+    record_property("side", "over" if over else "under")
+    record_property("margin", above / below if below > 0 else float("nan"))
+    record_property("unit", unit)
+    record_property("top_cpu_seconds", reading.top)
+    record_property("top_least_cpu_seconds", reading.top_least)
+    record_property("bottom_cpu_seconds", reading.bottom)
+    record_property("top_span", reading.top_span)
+    record_property("bottom_span", reading.bottom_span)
+    record_property("top_runs", ",".join(f"{run:.4f}" for run in reading.top_runs))
+    record_property("bottom_runs", ",".join(f"{run:.5f}" for run in reading.bottom_runs))
+
+
+#: The step of :func:`_with_a_quadratic_pass`'s prefixes, in characters.
+_QUADRATIC_STEP = 384
+
+
+def _with_a_quadratic_pass(text: str) -> None:
+    """THE CONTROLS' SUBJECT: :func:`redact`, then a DELIBERATELY QUADRATIC PASS, a :func:`_walk`
+    over every prefix of ``text`` that ends on a :data:`_QUADRATIC_STEP` boundary, the shape of a
+    pass that rescans from the start at each match.
+
+    The quadratic pass is the test's own walk, so its cost does not move with the redactor's. On
+    the yardstick's text it does about 85 walks' worth of work on 64 KiB and about 1.35 on 8 KiB:
+    over 2 times :data:`_WINDOW_BUDGET`, and with :func:`redact` added, a growth of about 50x."""
+    redact(text)
+    for end in range(_QUADRATIC_STEP, len(text) + 1, _QUADRATIC_STEP):
+        _walk(text[:end])
+
+
+#: ``record_property`` warns that a ``<properties>`` element inside a ``<testcase>`` is outside the
+#: xunit2 schema, the default family; pytest writes it there all the same.
+_RECORD_PROPERTY_WARNING = "ignore:record_property is incompatible:pytest.PytestWarning"
+
+
+@pytest.mark.filterwarnings(_RECORD_PROPERTY_WARNING)
+@pytest.mark.parametrize("shape", list(_HOSTILE.values()), ids=list(_HOSTILE))
+def test_each_pass_grows_linearly_in_its_input(
+    shape: tuple[str, str], record_property: Callable[[str, object], None]
+) -> None:
+    """8x the input must cost well under 64x the time. A quadratic pass shows ~64x; a linear one ~8x.
+
+    A ratio between two sizes cancels a runner's speed, and :func:`_cpu_ratio` says how its clock
+    and its lockstep passes meet a runner's load.
+
+    **Measured beside the old form, in the same processes, on one shared 32-CPU Windows
+    workstation while it was busy (BACKLOG #4899).** The old form, best of three of each size in
+    turn on the wall clock, read over 24 on 22 of 178 readings, up to 102x. This form read at most
+    13.1. A draft of it whose runs were not sized to :data:`_RUN_SECONDS` read at most 14.8 over
+    256 readings, where the old form read over 24 on 45. The reading goes into this test's junit
+    properties on every run, pass or fail, so a hosted leg records what it read.
+
+    **Those readings were of the ratio of the two arms' means.** That form read a linear shape
+    over the line on a hosted runner, so the reading is now the median pass ratio, over
+    :data:`_MIN_PASSES` passes; :func:`_cpu_ratio` gives the run and says why."""
+    reading = _growth(redact, shape)
+    _record(record_property, reading, _MAX_GROWTH, over=False, unit="growth_8x")
+    assert reading.ratio < _MAX_GROWTH, f"{reading.ratio:.1f}x for 8x the input on {shape!r}"
+
+
+@pytest.mark.filterwarnings(_RECORD_PROPERTY_WARNING)
+def test_the_growth_check_fails_a_quadratic_pass(
+    record_property: Callable[[str, object], None],
+) -> None:
+    """Control: the growth check above must fail :func:`_with_a_quadratic_pass`, or its passes
+    prove nothing. It asserts exactly the negation of that test's pass condition, on the same
+    instrument, at ``min_passes=1`` rather than :data:`_MIN_PASSES`, because one run of this
+    subject's large input is about a second of CPU. The small run is sized to about the large
+    one's time, so one pass meets the floor. In the runs the growth test's docstring describes it
+    read 48x to 65x, and 50x to 71x under the unsized draft. **At one pass the median is that pass's
+    ratio, and at two it is the lower of the two** (``_Reading.ratio``), so this shows the bound
+    rejects the added work, not how the median over :data:`_MIN_PASSES` behaves; the stand-in-clock
+    tests below pin that arithmetic."""
+    reading = _growth(_with_a_quadratic_pass, _YARDSTICK_SHAPE, min_passes=1)
+    _record(record_property, reading, _MAX_GROWTH, over=True, unit="growth_8x")
+    assert reading.ratio >= _MAX_GROWTH, (
+        f"a quadratic pass grew only {reading.ratio:.1f}x for 8x the input"
+    )
+
+
+@pytest.mark.filterwarnings(_RECORD_PROPERTY_WARNING)
+@pytest.mark.parametrize("shape", list(_HOSTILE.values()), ids=list(_HOSTILE))
+def test_a_full_window_of_hostile_structure_stays_affordable(
+    shape: tuple[str, str], record_property: Callable[[str, object], None]
+) -> None:
+    """One window (the most any clamped caller hands the redactor) of each shape must cost less
+    than :data:`_WINDOW_BUDGET` :func:`_yardstick` walks, which on the box the bound was set on is
+    about 0.5 s. The walk bound stands beside the 0.5 s ceiling below and does not replace it.
+
+    **A bound in walks, because the bound in seconds measured the runner (BACKLOG #4899).** Hosted
+    runners read ``[json-deep]`` at 0.50 to 0.59 s against 0.5 s, most of them on pull requests
+    that do not touch the redactor, as BACKLOG #4899 and #3349 record them, while one process on that
+    workstation read 0.18 to 0.21 s. The bound moves with a slowdown that hits both arms. One that
+    slows the package alone, such as coverage measured over ``messagefoundry`` or a mutation tool,
+    raises the reading, as it raised the seconds the old bound read.
+
+    **When this form was written, ``[json-deep]`` was the worst shape, at about 16 to 19 walks.**
+    In the runs the growth test's docstring describes, it read at most 17.9, and a code review's
+    serial run read 19.3; the old bound read over 0.5 s on 13 of 178 readings, up to 2.3 s, and on
+    30 of 256, up to 2.4 s, beside the unsized draft. Read against an earlier draft of this walk
+    and sampler, it was about 8 at the commit that added this test (BACKLOG #1711) and 13 to 15 at
+    the commit this form was written on: about 1.7 times. Its growth for 8x the input read about 8
+    at every commit measured. Most of the rise came with the widened second stage (BACKLOG #2079),
+    and a smaller step with the stray-closer walk (BACKLOG #5814).
+
+    **The window must also cost less than :data:`_WINDOW_CPU_CEILING_SECONDS` of thread CPU on its
+    least pass**, of the first three (:data:`_LEAST_PASSES`): an absolute line beside the relative
+    one, so neither bound is dropped. The walks above are the median pass ratio over every pass.
+    The newest hosted readings of ``[json-deep]`` in this test when this was written are means of
+    the top arm's seconds, not the least: 0.328 s on windows-2025, 0.173 s on ubuntu-latest and
+    0.219 s on windows-2022. The constant's comment gives their run,
+    the growth arm's readings beside them, and what the clock's tick can hide. The junit file
+    records the mean as ``top_cpu_seconds``, the least as ``top_least_cpu_seconds``, and the
+    least's margin under the ceiling as ``cpu_margin``."""
+    reading = _window_cost(redact, shape)
+    _record(record_property, reading, _WINDOW_BUDGET, over=False, unit="yardstick_walks")
+    least = reading.top_least
+    record_property("cpu_ceiling_seconds", _WINDOW_CPU_CEILING_SECONDS)
+    # The least is NaN where none of its runs read above 0; NaN fails the ceiling below.
+    record_property(
+        "cpu_margin", _WINDOW_CPU_CEILING_SECONDS / least if least > 0 else float("nan")
+    )
+    assert reading.ratio < _WINDOW_BUDGET, (
+        f"one window of {shape!r} cost {reading.ratio:.1f} yardstick walks"
+    )
+    assert least < _WINDOW_CPU_CEILING_SECONDS, (
+        f"one window of {shape!r} cost {least:.3f} s of thread CPU on its least pass"
+    )
+
+
+@pytest.mark.filterwarnings(_RECORD_PROPERTY_WARNING)
+def test_the_window_bound_fails_a_quadratic_pass(
+    record_property: Callable[[str, object], None],
+) -> None:
+    """Control: the window bound above must fail :func:`_with_a_quadratic_pass`, or its passes
+    prove nothing. It asserts exactly the negation of that test's walk bound, on the same
+    instrument, at ``min_passes=1``, as the growth control says why; the thread-CPU ceiling beside
+    it has its own control, :func:`test_the_window_cpu_ceiling_fails_a_subject_over_it`. In the
+    runs the growth test's docstring describes it read 74 to 101 walks, and 73 to 90 under the
+    unsized draft.
+
+    **What it shows, and what it does not.** Its quadratic pass is the walk itself, so it reads
+    about 85 walks plus :func:`redact` on any runner: it shows the instrument and the bound reject
+    that much added work. It does not show how :func:`redact`'s own passes cost against the walk
+    on a given runner; the shape arms above read that, and record it in the junit file."""
+    reading = _window_cost(_with_a_quadratic_pass, _YARDSTICK_SHAPE, min_passes=1)
+    _record(record_property, reading, _WINDOW_BUDGET, over=True, unit="yardstick_walks")
+    assert reading.ratio >= _WINDOW_BUDGET, (
+        f"a quadratic pass cost only {reading.ratio:.1f} yardstick walks"
+    )
+
+
+#: What :func:`_over_the_ceiling` spends per call, in thread CPU seconds. The sampler's run
+#: brackets the spin's own reads of the same clock, so it charges the call at least this much.
+_OVER_THE_CEILING_SECONDS = _WINDOW_CPU_CEILING_SECONDS + 0.05
+
+
+def _over_the_ceiling(text: str) -> None:
+    """THE CEILING CONTROL'S SUBJECT: :func:`redact`, then a spin on this thread's CPU clock until
+    the call has spent :data:`_OVER_THE_CEILING_SECONDS`. Its cost is set in CPU seconds, not in
+    work, so it reads over the ceiling on any runner, fast or slow, loaded or idle."""
+    started = time.thread_time()
+    redact(text)
+    while time.thread_time() - started < _OVER_THE_CEILING_SECONDS:
+        pass
+
+
+@pytest.mark.filterwarnings(_RECORD_PROPERTY_WARNING)
+def test_the_window_cpu_ceiling_fails_a_subject_over_it(
+    record_property: Callable[[str, object], None],
+) -> None:
+    """Control: the thread-CPU ceiling in the window test must fail a subject that spends more than
+    it, or that half of the test proves nothing. It asserts exactly the negation of that half, on
+    the same reading, ``top_least`` from :func:`_window_cost`, at ``min_passes=1`` rather than
+    :data:`_MIN_PASSES`, because every call of this subject is over the line. So it shows that
+    figure is in absolute seconds and the line can be crossed;
+    :func:`test_a_reading_keeps_its_least_pass_and_its_mean` shows it is the least of several
+    passes. It does not show how :func:`redact`'s own cost sits
+    against the line on a given runner; the shape arms record that as ``top_least_cpu_seconds``."""
+    reading = _window_cost(_over_the_ceiling, _YARDSTICK_SHAPE, min_passes=1)
+    record_property("top_cpu_seconds", reading.top)
+    record_property("top_least_cpu_seconds", reading.top_least)
+    record_property("cpu_ceiling_seconds", _WINDOW_CPU_CEILING_SECONDS)
+    record_property("side", "over")
+    assert reading.top_least >= _WINDOW_CPU_CEILING_SECONDS, (
+        f"the subject's least pass read only {reading.top_least:.3f} s of thread CPU"
+    )
+
+
+def _spin(seconds: float) -> None:
+    """Spend ``seconds`` of this thread's CPU clock."""
+    started = time.thread_time()
+    while time.thread_time() - started < seconds:
+        pass
+
+
+def test_a_reading_keeps_its_least_pass_and_its_mean() -> None:
+    """:func:`_cpu_ratio`'s ``top_least`` is the top arm's least pass, ``top`` and ``bottom`` stay
+    on the mean, and ``ratio`` is the median pass ratio. The top arm's first call spends 0.5 s and
+    the others 0.05 s, so over three passes the mean is about 0.2 s and the least about 0.05 s.
+    Every bottom call spends at least 0.1 s, so its mean is at least 0.1 s, and at about 0.1 s it sits under the top arm's mean
+    of about 0.2 s. That bounds ``bottom``; with a bottom arm of one cost a pass, it cannot tell the
+    mean from the least."""
+    costs = iter([0.5])
+    reading = _cpu_ratio(
+        lambda: _spin(next(costs, 0.05)),
+        lambda: _spin(0.1),
+        top_span=1,
+        bottom_span=1,
+        min_passes=3,
+    )
+    assert 0 < reading.top_least < reading.top / 2, reading
+    assert 0.1 <= reading.bottom < reading.top, reading
+    assert len(reading.pass_ratios) == 3, reading
+    assert reading.ratio == statistics.median(reading.pass_ratios), reading
+    assert reading.statistic == "median_pass_ratio", reading
+
+
+def _charging(now: list[float], *costs: float) -> Callable[[], None]:
+    """An arm whose calls move the stand-in clock ``now[0]`` by ``costs``, one a call, in turn."""
+    left = iter(costs)
+
+    def work() -> None:
+        cost = next(left, None)
+        if cost is None:
+            raise AssertionError(
+                f"a stand-in arm ran past its {len(costs)} costs: the sampler's floor added a pass"
+            )
+        now[0] += cost
+
+    return work
+
+
+def _stand_in_reading(top: list[float], bottom: list[float], *, bottom_span: int) -> _Reading:
+    """:func:`_cpu_ratio` on a stand-in clock, one top call a pass charged ``top`` in turn and
+    ``bottom_span`` bottom calls a pass, each charged its pass's ``bottom`` over the span. Each
+    arm's costs must reach the sampler's 0.2 s floor within ``len(top)`` passes, or it runs one
+    more and the arm runs out of costs."""
+    if len(bottom) != len(top):
+        raise ValueError(f"{len(top)} top costs beside {len(bottom)} bottom costs")
+    now = [0.0]
+    return _cpu_ratio(
+        _charging(now, *top),
+        _charging(now, *(cost / bottom_span for cost in bottom for _ in range(bottom_span))),
+        top_span=1,
+        bottom_span=bottom_span,
+        min_passes=len(top),
+        clock=lambda: now[0],
+    )
+
+
+def test_a_burst_on_a_few_passes_does_not_move_the_ratio() -> None:
+    """The figures of the windows-2025 reading :func:`_cpu_ratio` describes, on a stand-in clock: a
+    large call whose least pass cost 0.109 s and whose mean over three passes was 0.375 s, beside
+    eight small calls that cost 0.1146 s together in every pass. The record does not say how the
+    1.0 s excess split, so both splits are read: all of it on one pass, or half on each of two. As a
+    ratio of means either reads 26.2x, over the line of 24, for a shape that reads 7.6x in every
+    quiet pass. The median pass ratio reads 7.6x where the burst lands on one pass of three, or on
+    one or two passes of five; that is why a shape arm runs five. On three of five, a majority, it
+    reads over the line, so the median does not hide a cost that lasts."""
+    quiet, small = 0.109, 0.1146
+    whole = 3 * 0.375 - 2 * quiet
+    half = (3 * 0.375 - quiet) / 2
+    linear = 8 * quiet / small
+    assert linear < _MAX_GROWTH
+    for top in ([quiet, whole, quiet], [quiet, half, half]):
+        run = _stand_in_reading(top, [small] * 3, bottom_span=8)
+        assert run.top / run.bottom == pytest.approx(26.2, abs=0.05), run
+    assert _stand_in_reading([quiet, whole, quiet], [small] * 3, bottom_span=8).ratio == (
+        pytest.approx(linear)
+    )
+    for burst in (whole, half):
+        two_of_five = _stand_in_reading(
+            [quiet, burst, quiet, burst, quiet], [small] * 5, bottom_span=8
+        )
+        assert two_of_five.ratio == pytest.approx(linear), two_of_five
+        lasting = _stand_in_reading([quiet, burst, burst, quiet, burst], [small] * 5, bottom_span=8)
+        assert lasting.ratio > _MAX_GROWTH, lasting
+    # A top run that read 0 leaves four measured passes; the lower middle one is read, so the two
+    # bursts among them are still set aside.
+    four = _stand_in_reading([0.0, whole, quiet, whole, quiet], [small] * 5, bottom_span=8)
+    assert four.statistic == "median_pass_ratio", four
+    assert four.ratio == pytest.approx(linear), four
+
+
+def test_a_run_that_read_zero_is_not_read_as_free() -> None:
+    """A run shorter than a clock tick reads 0. A pass whose top run read 0 is left out of the
+    median, and where that leaves no majority the ratio of the means is read instead, so three top
+    runs that read 0 out of five cannot pull the reading to 0 and pass a bound unmeasured. A pass
+    whose bottom run read 0 reads as unbounded growth, the side that fails the bound."""
+    zeros = _stand_in_reading([0.0, 0.0, 0.0, 0.5, 0.5], [0.05] * 5, bottom_span=1)
+    assert sum(map(math.isnan, zeros.pass_ratios)) == 3, zeros
+    assert zeros.statistic == "ratio_of_means", zeros
+    assert zeros.ratio == pytest.approx(4.0), zeros
+    one = _stand_in_reading([0.0, 0.2, 0.2, 0.2, 0.2], [0.05] * 5, bottom_span=1)
+    assert one.ratio == pytest.approx(4.0), one
+    small_zeros = _stand_in_reading([0.2] * 5, [0.15, 0.15, 0.0, 0.0, 0.0], bottom_span=1)
+    assert small_zeros.ratio == math.inf, small_zeros
+    unread = _stand_in_reading([0.0, 0.0, 0.0, 0.5], [0.06] * 4, bottom_span=1)
+    assert math.isnan(unread.top_least), unread
+
+
+def _thirty_times(text: str) -> None:
+    """A subject that takes about 30 times as long on 64 KiB as on 8 KiB, spun on the wall clock
+    that :func:`_calls_per_run` sizes on: the thread clock moves in ticks on Windows, longer than
+    the small call."""
+    seconds = 0.04 if len(text) > 8 * 1024 else 0.04 / 30
+    started = time.perf_counter()
+    while time.perf_counter() - started < seconds:
+        pass
+
+
+def test_the_growth_arm_sizes_its_small_run_on_its_own() -> None:
+    """Where growth is superlinear, eight small calls a large call make a short run: here about
+    eight ticks against two, which the clock reads in whole ticks. :func:`_growth` sizes the small
+    run on its own least call time, so its span is the larger. It asserts on the spans only, sized
+    on the least wall time, not on a timed ratio near the line."""
+    reading = _growth(_thirty_times, _YARDSTICK_SHAPE, min_passes=1)
+    assert reading.bottom_span > 8 * reading.top_span, reading
+
+
+def _ticking_clock() -> Callable[[], float]:
+    """A stand-in clock that moves one second per read, so every run is charged exactly one."""
+    reads = iter(range(1_000_000))
+    return lambda: float(next(reads))
+
+
+def test_the_lockstep_sampler_runs_every_arm_in_every_pass() -> None:
+    """:func:`tests._cpu_clock.lockstep_thread_cpu`, which the cost arms above read, on a stand-in
+    clock: every pass runs every arm, a spanned arm its span of calls in a row, in both orders
+    across passes; exactly ``min_passes`` passes run once each arm is over its floor; and a call's
+    charge is its run's over the span."""
+    calls: list[str] = []
+
+    def arm(name: str) -> Callable[[], None]:
+        return lambda: calls.append(name)
+
+    per_call = lockstep_thread_cpu(
+        {"one": arm("one"), "three": arm("three")},
+        spans={"three": 3},
+        floor=0.5,
+        min_passes=70,
+        clock=_ticking_clock(),
+    )
+    assert len(calls) == 70 * 4, len(calls)
+    passes = {tuple(calls[i : i + 4]) for i in range(0, len(calls), 4)}
+    one_first, three_first = ("one", "three", "three", "three"), ("three", "three", "three", "one")
+    # One order in all 70 drawn passes would be one chance in 2**69.
+    assert passes == {one_first, three_first}, passes
+    assert per_call == {"one": 1.0, "three": 1.0 / 3}, per_call
+
+
+def test_the_lockstep_sampler_samples_to_its_floor_past_min_passes() -> None:
+    """The floor, not ``min_passes``, ends the sampling when it is the later of the two: at one
+    second a run, a floor of 4.5 takes five passes."""
+    calls: list[str] = []
+    lockstep_thread_cpu(
+        {"arm": lambda: calls.append("arm")}, floor=4.5, min_passes=1, clock=_ticking_clock()
+    )
+    assert len(calls) == 5, len(calls)
+
+
+def test_the_lockstep_sampler_hands_back_every_pass() -> None:
+    """``runs`` is each arm's seconds per call in every pass, in pass order, its least pass among
+    them, and asking for it leaves the means as they were. ``two`` runs two calls a pass and is
+    charged 8, 2 and 5 seconds a run; ``one`` runs one and is charged 9, 12 and 6."""
+
+    def sample(runs: dict[str, list[float]] | None) -> dict[str, float]:
+        now = [0.0]
+        return lockstep_thread_cpu(
+            {"two": _charging(now, 4, 4, 1, 1, 2, 3), "one": _charging(now, 9, 12, 6)},
+            spans={"two": 2},
+            min_passes=3,
+            clock=lambda: now[0],
+            runs=runs,
+        )
+
+    runs: dict[str, list[float]] = {}
+    assert sample(runs) == sample(None) == {"two": 2.5, "one": 9.0}
+    assert runs == {"two": [4.0, 1.0, 2.5], "one": [9.0, 12.0, 6.0]}
+
+
+def test_the_lockstep_sampler_refuses_rather_than_spin() -> None:
+    """An arm that never moves the clock ends the sampling with an error naming it after exactly
+    ``max_passes`` passes, not a hang; a span under one, or one naming no arm, is refused before
+    any call."""
+    calls: list[str] = []
+    with pytest.raises(RuntimeError, match=r"\['idle'\] still under .* after 3 passes"):
+        lockstep_thread_cpu(
+            {"idle": lambda: calls.append("idle")}, floor=10.0, max_passes=3, clock=lambda: 0.0
+        )
+    assert len(calls) == 3, len(calls)
+    with pytest.raises(ValueError, match="span must be at least 1"):
+        lockstep_thread_cpu({"none": lambda: None}, spans={"none": 0})
+    with pytest.raises(ValueError, match="name no arm"):
+        lockstep_thread_cpu({"bottom": lambda: None}, spans={"bottm": 16})
 
 
 def _alternation(pattern: re.Pattern[str]) -> set[str]:
@@ -817,8 +1480,12 @@ def test_the_widened_stage_runs_where_a_widened_rule_can_match(text: str) -> Non
 
 
 def _structured_or_mismatch(text: str, *, widened: bool) -> str | None:
-    """The structured passes' output, or ``None`` where a mismatched JSON closer makes
-    :func:`redact` return the placeholder alone (BACKLOG #5814)."""
+    """The structured passes' output, or ``None`` where they raise on a mismatched JSON closer in
+    ``text``. Where that raise happens inside :func:`redact`, it returns the placeholder for the
+    whole text, followed by any trailing bound note (BACKLOG #5814). ``None`` here does not say
+    :func:`redact` blanks ``text``: inside it these passes read the flat passes' output, which may
+    hold no such closer. Nor does a string here say it keeps ``text``: its stray-closer walk
+    (``redaction._stray_json_closer``) blanks some text these passes do not raise on."""
     try:
         return redaction._redact_structured(text, widened=widened)
     except redaction._MismatchedJsonCloser:

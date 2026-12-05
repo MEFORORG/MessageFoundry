@@ -45,6 +45,7 @@ graceful in-flight drain on restart.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import math
@@ -302,11 +303,26 @@ async def preflight_shard_config(config: str) -> str | None:
             f"config {config!r} did not finish loading under an engine shard's import path "
             f"within {PREFLIGHT_SECONDS:g}s; no engine shard was started"
         )
+    except asyncio.CancelledError:
+        # The supervisor is stopping while the child still loads the config. Kill and reap it
+        # before re-raising, so it does not outlive the preflight with nothing left to wait on it.
+        # Shielded, so a second cancel during the wait still leaves the reap running to its end.
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+        await asyncio.shield(process.wait())
+        raise
     if process.returncode == 0:
         return None
     lines = [line for line in err.decode("utf-8", "replace").splitlines() if line.strip()]
-    # One line, the child's own summary: the exception and its message, never a traceback.
-    said = scrub_control_chars(lines[-1])[:300] if lines else f"exit {process.returncode}"
+    # One line, the child's own summary: the exception and its message, never a traceback. It is
+    # selected by its prefix, because the unraisable hook can write after it (BACKLOG #4035); a
+    # child that died before writing one falls back to its last line.
+    prefix = _config_preflight.SUMMARY_PREFIX
+    last = next((ln.removeprefix(prefix) for ln in reversed(lines) if ln.startswith(prefix)), None)
+    if last is None and lines:
+        last = lines[-1]
+    said = scrub_control_chars(last)[:300] if last is not None else f"exit {process.returncode}"
     refusal = (
         f"config {config!r} loads in the supervisor but not in an engine shard ({said}); "
         "no engine shard was started."

@@ -67,6 +67,7 @@ from messagefoundry.config.settings import BackupSettings, StoreBackend, StoreSe
 from messagefoundry.config.tls_policy import HopPosture
 from messagefoundry.controlchars import scrub_log_argument
 from messagefoundry.last_resort import run_guarded
+from messagefoundry.path_reach import is_absent
 from messagefoundry.pipeline.alerts import AlertSink, LoggingAlertSink, utc_or_unknown
 from messagefoundry.pipeline.cluster import ClusterCoordinator, NullCoordinator
 from messagefoundry.redaction import json_loads_or_refusal, safe_exc, safe_text, shown_class_name
@@ -108,23 +109,29 @@ from messagefoundry.store.gcm_bound import bounded_cipher
 from messagefoundry.store.schema_verify import SchemaMismatchError, is_schema_step_error
 from messagefoundry.terminal_text import escape_for_terminal
 from messagefoundry.transports.file import (
+    _FILE_SUPPORTS_REPARSE_POINTS,
     _FLAG_BACKUP_SEMANTICS,
     _FLAG_OPEN_REPARSE_POINT,
     _NAME_SURROGATE,
     _SHARE_ALL,
+    _WIN_PATH_NOT_FOUND,
     _WIN_UNSUPPORTED,
     _attribute_tag,
     _fd_for,
     _file_id,
+    _FinalPathUnread,
     _handle_final_path,
+    _open_confined,
     _os_handle,
     _Replaced,
+    _RootUnheld,
     _Unconfined,
     _win_create,
     _win_hold_dirs,
     _win_lstat,
     _win_open_file,
     _win_release,
+    _win_volume_flags,
 )
 
 __all__ = [
@@ -133,6 +140,7 @@ __all__ = [
     "RestoreResult",
     "VerifyResult",
     "BackupError",
+    "RestoreCleanupError",
     "RESTORE_NEEDS_A_DESTINATION",
     "run_restore",
     "run_restore_verify",
@@ -480,6 +488,17 @@ class RestoreResult:
     sessions_revoked: int = 0
 
 
+class RestoreCleanupError(BackupError):
+    """Kind ``cleanup``: the restore completed and is in place, and only its staging teardown
+    failed (BACKLOG #5097). ``result`` is the whole restore's own :class:`RestoreResult`, so the
+    caller can still report what was restored, the audit time, the session count and the re-apply
+    notice, rather than reading the refusal as a failed restore."""
+
+    def __init__(self, message: str, *, result: RestoreResult) -> None:
+        super().__init__("cleanup", message)
+        self.result = result
+
+
 class _HashingReader:
     """A read-only view of ``raw`` that hashes every bytes-like read it hands out (BACKLOG #2614);
     a read that is not bytes-like passes through unhashed (see :meth:`read`). The restore reads the
@@ -670,7 +689,7 @@ class BackupRunner:
         self._task = asyncio.create_task(self._run())
         log.info(
             "DR backup enabled: destination=%r schedule_at=%r retention_keep=%d snapshot_method=%r",
-            self._settings.destination,
+            self._settings.destination_for_log,
             self._settings.schedule_at,
             self._settings.retention_keep,
             self._settings.snapshot_method,
@@ -1425,14 +1444,10 @@ class BackupRunner:
         directory link the walk lists as a directory is named in one WARNING, since the loader and
         the config digest may read through it.
 
-        Not covered, at least: the walk reads each entry, then lists or opens it by name, so a path
-        swapped for a link in between is followed. The swaps that reach it include at least these.
-        A directory swapped for a junction in that gap is descended, as :func:`_walk_unfollowed`
-        says, and the files behind it are bundled. A parent folder swapped for a junction after the
-        walk had already decided to descend into the folder lets ``tar.add`` open each name listed
-        under the folder through the junction. A swapped file adds one member, since ``tar.add`` is
-        not recursive. This walk does not close that race, and this docstring does not bound who
-        can win it; closing it is separate work.
+        Each file is added from the handle :func:`_open_config_file` opened (vault BACKLOG #6573),
+        and its member is described and filled from that handle, never by its name again. What a
+        link swapped in still reaches, which files are passed over and which fail the backup, is
+        stated once, in the ``include_config`` row of ``docs/CONFIGURATION.md``.
 
         A config editor's lock file and candidate directories are skipped (vault BACKLOG #2782): a
         candidate lives only for one validation, so one listed here may be gone by the add, and a
@@ -1470,35 +1485,80 @@ class BackupRunner:
         # The names this walk added as regular members, which a second hard link may name; their
         # count is the regular files it added.
         regular_names: set[str] = set()
+        # Resolved once: every file is opened down from it, never through a link below it. A
+        # share that cannot resolve leaves the path as given, so on Windows its files' final
+        # paths, where they can be read, do not match it and the files are passed over.
+        try:
+            root_real = base.resolve()
+        except OSError:
+            root_real = base.absolute()
+        # The files added without the check that each was reached through no link (vault BACKLOG
+        # #6573): Windows could not report the final path, or the volume reports it holds no
+        # links and the file was opened by name. Then how many were opened by name, and the
+        # codes seen.
+        unverified_names: list[str] = []
+        by_name_count = 0
+        unverified_codes: set[str] = set()
         # Sorted whole, as the earlier `sorted(rglob)` was, so the member order is unchanged.
         for path in sorted(found):
             rel = path.relative_to(base)
             if _is_config_edit_artifact(rel):
                 continue
-            try:
-                st = path.lstat()
-                regular = stat.S_ISREG(st.st_mode) and not _stat_names_another_path(st)
-            except FileNotFoundError:
-                # Gone since the listing, such as an editor's save probe: no longer config.
+            if tar.name is not None and os.path.abspath(path) == tar.name:
+                continue  # the archive being written, which tar.add skipped too
+            opened = _open_config_file(path, base, root_real)
+            if isinstance(opened, str):
+                # "gone" is gone since the listing, such as an editor's save probe: no longer
+                # config.
+                if opened == "passed-over":
+                    passed_over.add(rel.as_posix())
                 continue
-            except OSError:
-                regular = False
-            if not regular:
-                passed_over.add(rel.as_posix())
-                continue
-            before = len(tar.getmembers())
-            tar.add(path, arcname=f"{_CONFIG_PREFIX}{rel.as_posix()}", recursive=False)
-            # Counted from the member tar wrote, so a path swapped for a link or a folder after the
-            # check above does not count as a file, nor one tar skipped, such as a socket.
-            members = tar.getmembers()
-            last = members[-1] if len(members) > before else None
-            # A second name of a file this walk already added is carried too, so it is not passed
-            # over: tar stores it as a link member naming that one, and a restore writes it as a
-            # copy of that file's bytes (`_extract_config_members`) (vault BACKLOG #5233).
-            if last is not None and last.isreg():
-                regular_names.add(last.name)
-            elif not (last is not None and last.islnk() and last.linkname in regular_names):
-                passed_over.add(rel.as_posix())
+            fd, unchecked = opened
+            if unchecked is not None:
+                unverified_names.append(rel.as_posix())
+                by_name_count += unchecked.by_name
+                unverified_codes.add(_error_code(unchecked.error))
+            with _reader_over(fd) as handle:
+                # The member is described and filled from the handle opened above, never by name
+                # again, so a name swapped for a link after that open adds nothing behind it. A
+                # read or write that fails here fails the backup naming the file.
+                try:
+                    info = tar.gettarinfo(
+                        arcname=f"{_CONFIG_PREFIX}{rel.as_posix()}", fileobj=handle
+                    )
+                    # A second name of a file this walk already added is carried too, so it is
+                    # not passed over: tar stores it as a link member naming that one, and a
+                    # restore writes it as a copy of that file's bytes
+                    # (`_extract_config_members`) (vault BACKLOG #5233).
+                    if info.isreg():
+                        tar.addfile(info, handle)
+                        regular_names.add(info.name)
+                    elif info.islnk() and info.linkname in regular_names:
+                        tar.addfile(info)
+                    else:
+                        passed_over.add(rel.as_posix())
+                except OSError as exc:
+                    raise _config_file_error(path, base, exc) from exc
+        if unverified_names:
+            log.warning(
+                "DR backup: the config bundle of %s added %d file(s) without the check that each "
+                "was reached through no link: %d whose final path Windows could not report, and "
+                "%d opened by name because a step of the confined open is unsupported on a volume "
+                "that reports it holds no reparse points. At least these go undetected: for the "
+                "first kind, a folder above the config dir swapped for a link after the backup "
+                "resolved the dir, and a held folder swapped for a link and back between a file's "
+                "open and the re-check of the held folders, which sees one instant; for the "
+                "second, which held nothing, a folder above the config dir or the dir itself "
+                "swapped for a link, and any link on a volume that reports its reparse-point "
+                "support falsely. Codes seen for both kinds: %s. First %d by name: %s",
+                base,
+                len(unverified_names),
+                len(unverified_names) - by_name_count,
+                by_name_count,
+                ", ".join(sorted(unverified_codes)),
+                min(len(unverified_names), _MAX_SKIPPED_RECORDED),
+                scrub_log_argument(", ".join(unverified_names[:_MAX_SKIPPED_RECORDED])),
+            )
         if passed_over:
             from messagefoundry.config.fingerprint import describe_left_out
 
@@ -1841,8 +1901,14 @@ class BackupRunner:
             log.warning(
                 "DR backup destination %s is not writable at startup: %s "
                 "(the scheduled backup will fail until this is fixed)",
-                self._settings.destination,
-                safe_exc(exc),
+                self._settings.destination_for_log,
+                safe_exc(
+                    OSError(exc.errno, exc.strerror)
+                    if getattr(exc, "winerror", None) is None
+                    else OSError(exc.errno, exc.strerror, None, getattr(exc, "winerror", None))
+                )
+                if exc.strerror
+                else shown_class_name(exc),
             )
             return
         try:
@@ -2998,10 +3064,10 @@ _HELD_MARKER_NAME = ".lock-held"
 _LOCK_UNSUPPORTED = frozenset({errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP})
 
 #: A restore's spare marker, beside a file in its staging directory (BACKLOG #5617): the file's
-#: name plus this suffix, holding one of the reasons below, read by the staging teardown and
-#: sweeps. Held in memory alone, the decision lasted one run, and the next run's sweep of the
-#: leftover handed the file to the fail-safe, which on a volume that hard-links and reports one
-#: link truncated the restored store through it.
+#: name plus this suffix, holding one of the reasons below. The staging teardown reads it, the
+#: one a sweep runs on a leftover included. Held in memory alone, a restore's decision to spare a
+#: file lasted one run, and the next run's sweep of the leftover handed the file to the fail-safe,
+#: which on a volume that hard-links and reports one link truncated the restored store through it.
 _SPARE_SUFFIX = ".mefor-spared"
 #: The file is still a name for the restored store.
 _SPARE_RESTORED = "restored-store"
@@ -3082,8 +3148,8 @@ def _fsync_dir(directory: Path) -> None:
 
 
 def _write_spare_marker(item: Path, reason: str) -> bool:
-    """Write ``item``'s spare marker, holding ``reason``, beside it, read by the staging teardown
-    and sweeps.
+    """Write ``item``'s spare marker, holding ``reason``, beside it. The staging teardown reads
+    the marker, the one a sweep runs included.
     Atomic: written whole to a temporary name and renamed over the marker, so a reader finds the
     old reason or the new one, never part of one. Never raises; ``False``, logged, when it did not
     land."""
@@ -3727,11 +3793,261 @@ def _stat_names_another_path(st: os.stat_result) -> bool:
     )
 
 
+class _Unchecked(NamedTuple):
+    """Why a config file was added without the check that it was reached through no link (vault
+    BACKLOG #6573): ``by_name`` is true when it was opened by name on a volume that reports it
+    holds no reparse points, false when Windows could not report its final path; ``error`` is the
+    failure that left the check unrun."""
+
+    by_name: bool
+    error: OSError
+
+
+def _open_config_file(
+    path: Path, base: Path, root_real: Path
+) -> tuple[int, _Unchecked | None] | Literal["gone", "passed-over"]:
+    """Open the config file ``path``, listed under ``base``, to read, through no link below
+    ``base`` (vault BACKLOG #6573), and return its descriptor, which the caller closes, with why
+    the check that it was reached through no link did not run, else None. ``root_real`` is
+    ``base`` resolved. ``"gone"`` means the file is gone since it was listed, and
+    ``"passed-over"`` that the walk passes it over.
+
+    The open is the file connector's confined open
+    (:func:`~messagefoundry.transports.file._open_confined`), opted in to return a handle whose
+    final path Windows cannot report. Which outcome each fault gets, and what a link swapped in
+    still reaches, is stated once, in the ``include_config`` row of ``docs/CONFIGURATION.md``. A
+    failure raised names the file relative to ``base``, which is operator configuration, or
+    ``base`` itself when the config dir could not be held."""
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        if is_absent(exc):
+            return "gone"
+        if isinstance(exc, FileNotFoundError):
+            raise _config_file_error(path, base, exc) from exc
+        return "passed-over"
+    if not stat.S_ISREG(st.st_mode) or _stat_names_another_path(st):
+        return "passed-over"
+    unverified: list[OSError] = []
+    dir_step = False
+    try:
+        fd, _st = _open_confined(path, base, root_real, unverified=unverified)
+    except (_Unconfined, _Replaced):
+        return "passed-over"
+    except _RootUnheld as exc:
+        if getattr(exc, "winerror", None) not in _WIN_UNSUPPORTED:
+            # Another process holding the config dir open for delete, say: the dir's fault. A dir
+            # gone since the listing leaves its files gone too, but a step of the hold can report
+            # a name it did not find although the dir is there, so the dir is screened again.
+            if is_absent(exc.error):
+                try:
+                    root_real.lstat()
+                except OSError as screen_exc:
+                    if is_absent(screen_exc):
+                        return "gone"
+            # A sharing violation is given in short with its remedy, so the 200-character cut
+            # the dr_backup audit row's error makes keeps both and still names the dir.
+            held_open = getattr(exc, "winerror", None) == _WIN_SHARING_VIOLATION
+            reason = _HELD_OPEN_REASON if held_open else None
+            raise _config_dir_error(base, exc, reason) from exc
+        # The volume does not do what the hold asked: a step of the open, as below, except that a
+        # refusal names the config dir, whose step it was.
+        failed: OSError = exc
+        dir_step = True
+    except OSError as exc:
+        # The final-path query's own failure is wrapped in the class that names its step.
+        cause = exc.error if isinstance(exc, _FinalPathUnread) else exc
+        if isinstance(cause, FileNotFoundError) and not is_absent(cause):
+            # A share or network path that cannot be reached, which Windows maps to ENOENT: the
+            # file was there at the screen, so this is a fault, as the add by name met it before.
+            raise _config_file_error(path, base, exc) from exc
+        failed = exc
+    else:
+        return fd, _Unchecked(False, unverified[0]) if unverified else None
+    # Windows refuses to open a folder or a junction as a file with ERROR_ACCESS_DENIED, and a
+    # step of the confined open can report a name it did not find although the file is there, so
+    # the name is screened again rather than read from the error.
+    try:
+        again = path.lstat()
+    except OSError as screen_exc:
+        if is_absent(screen_exc):
+            return "gone"
+        raise _config_file_error(path, base, screen_exc) from screen_exc
+    if not stat.S_ISREG(again.st_mode) or _stat_names_another_path(again):
+        return "passed-over"
+    winerror = getattr(failed, "winerror", None)
+    if winerror in _WIN_UNSUPPORTED:
+        # The volume does not do what a step of the open asked.
+        return _open_where_no_link_can_be(path, base, root_real, failed, dir_step=dir_step)
+    if isinstance(failed, _FinalPathUnread) and winerror == _WIN_PATH_NOT_FOUND:
+        # The file was open and regular; only the query for its final path failed, which at least
+        # a volume with no drive letter does for every file, so the text names that and a remedy,
+        # before the name (_open_where_no_link_can_be says which cut that is for). As safe_exc
+        # renders it, a name of up to 41 characters survives that cut whole.
+        reason = (
+            "final path unreadable; if the volume has no drive letter, "
+            "assign it one, or set include_config = false"
+        )
+        raise _refusal(failed, "config file not added", reason, _rel_name(path, base)) from failed
+    raise _config_file_error(path, base, failed) from failed
+
+
+def _open_where_no_link_can_be(
+    path: Path, base: Path, root_real: Path, exc: OSError, *, dir_step: bool = False
+) -> tuple[int, _Unchecked] | Literal["gone", "passed-over"]:
+    """The config file ``path``, whose confined open failed with ``exc``, a code that says the
+    volume does not do what a step of the open asked, opened by name as it was before vault
+    BACKLOG #6573, but only where the config dir's volume reports it holds no reparse points, so
+    no link can be there to follow. The file is opened down from ``root_real``, the dir whose
+    volume answered, not through ``base`` again. Nothing is held, so at least a folder above
+    ``root_real``, or ``root_real`` itself, swapped for a link before the open is still followed.
+    A volume that reports it holds reparse points, or whose answer cannot be read, fails the
+    backup, naming the file, the cause and the remedy; where ``dir_step`` says the step was the
+    hold of the config dir, it names the config dir instead. The error keeps ``exc``'s codes.
+    The name comes last (:func:`_refusal`), so the cause and the remedy survive the
+    200-character cut the ``dr_backup`` audit row's error makes, whatever the name's length. As
+    ``safe_exc`` renders the error, its class included, with a Windows code of up to two digits
+    for the step and for the volume query, the text before the name is at most 145 characters,
+    so a name of up to 55 characters survives whole beside them, and a longer one with no space
+    in it is dropped whole (``tests/test_backup_runner.py`` pins each arm's length). Where the
+    failed run also left its staging behind, that row's error starts with 18 more characters,
+    and the alert's text starts with the leftover, so neither is measured here."""
+
+    def refused(reason: str) -> OSError:
+        if dir_step:
+            return _config_dir_error(base, exc, reason)
+        return _refusal(exc, "config file not added", reason, _rel_name(path, base))
+
+    try:
+        flags = _win_volume_flags(root_real)
+    except OSError as query_exc:
+        reason = (
+            f"volume link support unreadable ({_error_code(query_exc)}); "
+            "use local NTFS or ReFS or include_config = false"
+        )
+        raise refused(reason) from query_exc
+    if flags & _FILE_SUPPORTS_REPARSE_POINTS:
+        # A local filter driver, or a share's client, refused the step.
+        reason = (
+            "volume holds links but refused a no-link open; "
+            "fix its filter or share, or include_config = false"
+        )
+        raise refused(reason) from exc
+    try:
+        fd = os.open(
+            root_real.joinpath(*path.relative_to(base).parts),
+            os.O_RDONLY | getattr(os, "O_BINARY", 0),
+        )
+    except OSError as open_exc:
+        if is_absent(open_exc):
+            return "gone"
+        # Windows refuses to open a folder as a file with an access error, so a name swapped
+        # for a folder since the screen is passed over, as the confined open's failure is.
+        try:
+            again = path.lstat()
+        except OSError:
+            raise _config_file_error(path, base, open_exc) from open_exc
+        if not stat.S_ISREG(again.st_mode) or _stat_names_another_path(again):
+            return "passed-over"
+        raise _config_file_error(path, base, open_exc) from open_exc
+    # What was opened is checked by its descriptor, as the confined open checks it, before a
+    # reader is built on it: a reader over a folder fails the whole backup. Only Windows reaches
+    # this open, where os.open refuses a folder, so this guards at least an object such as a
+    # device; POSIX os.open would open a folder, which the tests fake here.
+    try:
+        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError as stat_exc:
+        os.close(fd)
+        raise _config_file_error(path, base, stat_exc) from stat_exc
+    if not regular:
+        os.close(fd)
+        return "passed-over"
+    return fd, _Unchecked(True, exc)
+
+
+def _error_code(exc: OSError) -> str:
+    """``exc``'s Windows code, else its errno, else its class name, for a log line."""
+    winerror = getattr(exc, "winerror", None)
+    if isinstance(winerror, int):
+        return f"WinError {winerror}"
+    return f"errno {exc.errno}" if exc.errno is not None else shown_class_name(exc)
+
+
+def _reader_over(fd: int) -> io.BufferedReader:
+    """A buffered reader that owns ``fd`` and closes it. ``fd`` is closed here if the reader
+    cannot be built, and never twice: ``FileIO`` does not close a descriptor it was handed when
+    it fails, and once it is built the reader is closed through it."""
+    try:
+        raw = io.FileIO(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        return io.BufferedReader(raw)
+    except BaseException:
+        raw.close()
+        raise
+
+
+def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:
+    """The error that fails the backup for the config file ``path``, naming it relative to
+    ``base`` and keeping ``exc``'s errno, its Windows code where it has one, and its text."""
+    what = f"the config file {_rel_name(path, base)} could not be added to the backup"
+    return _error_like(exc, what, None)
+
+
+#: Windows ERROR_SHARING_VIOLATION: another process holds the config dir open without the sharing
+#: the hold asks for.
+_WIN_SHARING_VIOLATION = 32
+#: The config dir refusal's cause and remedy for a sharing violation. As ``safe_exc`` renders the
+#: error, a dir of up to 68 characters survives the ``dr_backup`` audit row's 200-character cut
+#: whole beside them, as long a dir as Windows' own text left room for
+#: (``tests/test_backup_runner.py`` pins that length, and that the docs row quotes this text).
+_HELD_OPEN_REASON = "in use by another process; close what holds it open, or include_config = false"
+
+
+def _config_dir_error(base: Path, exc: OSError, reason: str | None = None) -> OSError:
+    """The error that fails the backup when the config dir ``base`` itself could not be held as
+    itself (vault BACKLOG #6573), naming the dir rather than a file under it, and keeping
+    ``exc``'s codes. It gives ``reason``, else ``exc``'s text less the period Windows ends it
+    with. The dir comes after that (:func:`_refusal`), so the 200-character cut the ``dr_backup``
+    audit row's error makes takes a long path before the cause."""
+    cause = reason if reason is not None else exc.strerror if exc.strerror is not None else str(exc)
+    return _refusal(
+        exc, "config dir not held", cause.rstrip().removesuffix("."), scrub_log_argument(str(base))
+    )
+
+
+def _rel_name(path: Path, base: Path) -> str:
+    """The config file ``path`` named relative to ``base``, scrubbed for a log line."""
+    return scrub_log_argument(path.relative_to(base).as_posix())
+
+
+def _refusal(exc: OSError, what: str, reason: str, where: str) -> OSError:
+    """An ``OSError`` reading ``what: reason: where``, with ``exc``'s codes as :func:`_error_like`
+    keeps them. ``where``, a name whose length is not fixed, comes last, so the cut a failure
+    record makes takes it before the cause and the remedy in ``reason``."""
+    return _error_like(exc, what, f"{reason}: {where}")
+
+
+def _error_like(exc: OSError, what: str, reason: str | None) -> OSError:
+    """An ``OSError`` reading ``what: reason``, ``reason`` defaulting to ``exc``'s text, with
+    ``exc``'s errno and its Windows code where it has one."""
+    if reason is None:
+        reason = exc.strerror if exc.strerror is not None else str(exc)
+    text = f"{what}: {reason}"
+    winerror = getattr(exc, "winerror", None)
+    if isinstance(winerror, int):
+        return OSError(exc.errno, text, None, winerror)
+    return OSError(exc.errno, text)
+
+
 def _tree_size(root: Path) -> int:
     """The total size of the regular files under ``root``, on the walk ``_add_config_dir`` uses
     (:func:`_walk_unfollowed`), so a directory link it passes over is not counted. Unlike that
     walk it does not skip the backup's own staging or a config editor's lock file. 0 when ``root``
-    cannot be walked."""
+    cannot be walked. It reads each file by name, not through the handle the walk adds it from
+    (:func:`_open_config_file`, vault BACKLOG #6573)."""
     total = 0
     for dirpath, dirs, files in _walk_unfollowed(root):
         # Candidate directories are pruned, as _add_config_dir skips their files.
@@ -5781,7 +6097,8 @@ def _restore_blocking(
     directory marked for the next sweep. That is a leftover, not a restore to undo -- undoing it would
     delete a placed, verified store to answer a directory that could not be deleted. Where a file in
     it could not be emptied, as the extracted store hard-linked to the placed one cannot be, it raises
-    ``BackupError("cleanup", ...)`` naming the directory, with the store and bundle intact; where
+    :class:`RestoreCleanupError` (kind ``cleanup``) naming the directory and carrying the whole
+    restore's result, with the store and bundle intact; where
     every file was emptied, it returns the result and the teardown logs the empty leftover.
 
     **``dest_store_path`` is ``None`` only for a CONFIG-ONLY archive's bundle (vault BACKLOG #5233).**
@@ -5891,6 +6208,9 @@ def _restore_blocking(
     spared_item: Path | None = None
     spared_reason = _SPARE_RESTORED
     config_written: list[Path] = []
+    # Set where the restore completes, so a teardown that fails after it can still hand the
+    # caller what was restored (BACKLOG #5097).
+    result: RestoreResult | None = None
     try:
         # Stage on the DESTINATION volume, not the system temp dir: the extracted store is then placed
         # by a hard link rather than a second multi-GB copy, and the decrypted PHI never lands on a
@@ -6156,6 +6476,13 @@ def _restore_blocking(
                 nonlocal published
                 published = True
 
+            copying = False
+
+            def _before_copy() -> None:
+                nonlocal copying
+                _unspare_before_copy(snap)
+                copying = True
+
             spared_item = snap
             try:
                 try:
@@ -6163,11 +6490,16 @@ def _restore_blocking(
                         snap,
                         dest_store_path,
                         before_link=lambda: _spare_before_link(snap),
-                        before_copy=lambda: _unspare_before_copy(snap),
+                        before_copy=_before_copy,
                         on_placed=_placed,
                     )
                 except BaseException:
-                    if not (
+                    if copying and published:
+                        # The file at --to is the copy this placement created, never a second
+                        # name for the staged store, whatever a same-file test that cannot answer
+                        # would keep it as; its marker went before the copy.
+                        spared_item = None
+                    elif not (
                         _still_there(dest_store_path) and _names_same_file(snap, dest_store_path)
                     ):
                         spared_item, spared_reason = _unspare(snap)
@@ -6213,6 +6545,20 @@ def _restore_blocking(
                 config_files = _restore_config_members(
                     tar_path, config_dest, written=config_written
                 )
+            result = RestoreResult(
+                archive_path=archive_path,
+                store_path=str(dest_store_path) if dest_store_path is not None else None,
+                store_bytes=store_bytes,
+                row_counts=row_counts,
+                encrypted=encrypted,
+                key_id=key_id,
+                config_dir=str(config_dest) if config_dest is not None else None,
+                config_files=config_files,
+                archive_sha256=archive_sha256,
+                archive_created_at=archive_created_at,
+                last_audit_at=last_audit_at,
+                sessions_revoked=sessions_revoked,
+            )
             # The restore is whole from here. Nothing after this line may roll it back.
             completed = True
         except BaseException as exc:
@@ -6271,10 +6617,7 @@ def _restore_blocking(
                     dest_store_path, store_removed, config_written, spared_item, spared_reason
                 )
             if left_at_dest:
-                kept = (
-                    f"the partially restored store at {dest_store_path} could not be removed: "
-                    "delete it by hand, or a retry refuses to overwrite it"
-                )
+                kept = _kept_store(dest_store_path)
                 leftover = kept if leftover is None else f"{leftover}. Separately, {kept}"
             refusal: BaseException = exc
             if isinstance(exc, OSError):
@@ -6303,11 +6646,13 @@ def _restore_blocking(
         finally:
             # A `finally` rather than an `else`, because the config-only route returns from inside
             # the `try`. On the exception path `release` already ran above and this returns None,
-            # so only a restore that completed reaches the refusal below. The store and bundle are
-            # intact; what is left is the staging directory, which its own remover could not
-            # delete. A BackupError, so the CLI prints a refusal line rather than a traceback, and a
-            # kind of its own, so the line does not read as the restore having failed. The outer
-            # `finally` sees `completed` and leaves the restore alone.
+            # so a restore that completed is what normally reaches the report below. The store and
+            # bundle are intact; what is left is the staging directory, which its own remover
+            # could not delete. A BackupError of a kind of its own, carrying the result, so the
+            # CLI reports what was restored and then the leftover, never a failed restore
+            # (BACKLOG #5097). The outer `finally` sees `completed` and leaves the restore alone.
+            # Where the handler above raised before its own release, this release is the first,
+            # and the restore did not complete: its leftover is noted on that failure instead.
             # The release runs in a `finally` of its own: an interrupt during the retry's sleeps
             # must not skip it, and an unfinished retry leaves the name spared.
             try:
@@ -6315,46 +6660,47 @@ def _restore_blocking(
                     spared_item = None
             finally:
                 leftover = work.release(spared=_spare_of(spared_item, spared_reason))
-            if leftover is not None:
+            if leftover is None:
+                pass
+            elif not completed or result is None:
+                # Not logged again here: the staging teardown already logged this leftover at
+                # ERROR, as it does every one it returns. Noted on the failure for a caller that
+                # reads notes; no CLI arm prints one.
+                in_flight = sys.exception()
+                if in_flight is not None:
+                    _note_leftover(in_flight, leftover)
+            else:
                 intact: list[str] = []
                 if dest_store_path is not None:
                     intact.append(f"the restored store at {dest_store_path}")
                 if config_dest is not None:
                     intact.append(f"the config bundle at {config_dest}")
-                raise BackupError(
-                    "cleanup",
+                raise RestoreCleanupError(
                     join_before_checks(
                         f"the restore completed, but {leftover}",
                         ". ",
                         f"Intact: {', and '.join(intact)}. Do not re-run the restore; the "
                         "destination is now in use.",
                     ),
+                    result=result,
                 )
     finally:
         if published and not completed and not rolled_back:
-            # Only where the staging block's own handler did not reach its rollback.
+            # Only where the staging block's own handler did not reach its rollback. What it
+            # leaves at --to is noted on the failure, as the handler's refusal would name it.
             rolled_back = True
-            _finish_rollback(
+            if _finish_rollback(
                 dest_store_path, store_removed, config_written, spared_item, spared_reason
-            )
+            ):
+                in_flight = sys.exception()
+                if in_flight is not None:
+                    in_flight.add_note(_kept_store(dest_store_path))
         if not completed:
             # After the staging directory's own teardown and the rollback, so each is empty again.
             _remove_made_dirs(made_dirs)
 
-    return RestoreResult(
-        archive_path=archive_path,
-        store_path=str(dest_store_path) if dest_store_path is not None else None,
-        store_bytes=store_bytes,
-        row_counts=row_counts,
-        encrypted=encrypted,
-        key_id=key_id,
-        config_dir=str(config_dest) if config_dest is not None else None,
-        config_files=config_files,
-        archive_sha256=archive_sha256,
-        archive_created_at=archive_created_at,
-        last_audit_at=last_audit_at,
-        sessions_revoked=sessions_revoked,
-    )
+    # Only a completed restore gets here, and the completion set the result.
+    return result
 
 
 def _staging_refusal(parent: Path, anchor: Path, exc: OSError) -> str:
@@ -6363,6 +6709,14 @@ def _staging_refusal(parent: Path, anchor: Path, exc: OSError) -> str:
         f"could not create {parent}, or the restore's staging directory in it ({safe_exc(exc)}). "
         f"The restore stages the decrypted archive there, beside {anchor}, so that directory must "
         "exist or be creatable, and be writable. Nothing was decrypted"
+    )
+
+
+def _kept_store(dest_store_path: Path | None) -> str:
+    """What a failed restore says of a placed store its rollback could not remove."""
+    return (
+        f"the partially restored store at {dest_store_path} could not be removed: delete it by "
+        "hand, or a retry refuses to overwrite it"
     )
 
 

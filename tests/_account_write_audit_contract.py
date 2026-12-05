@@ -11,7 +11,9 @@ change, so its refusal leaves no row either.
 ``tests/test_account_write_audit.py`` runs this against SQLite; ``tests/test_postgres_store.py`` and
 ``tests/test_sqlserver_store.py`` run it against the server backends, which only the live-server CI
 legs do. The failed append is the store's own ``_append_audits`` raising, the one append every one
-of these writes goes through. Synthetic accounts only.
+of these writes goes through. One more case fails ``RevokeSealOutcome.report`` after the revoke
+committed: each backend must enter its ``AuditedWrite`` inside ``outcome.committing``, so the
+committed row is still teed. Synthetic accounts only.
 """
 
 from __future__ import annotations
@@ -25,8 +27,16 @@ from typing import Any
 import pytest
 
 from messagefoundry.auth.tokens import hash_token, mint_token
-from messagefoundry.store.store import AdminRemoval, AuditAppend, RevokeResult, no_audit_row
+from messagefoundry.store.store import (
+    REVOKE_COMMITTED_NOTE,
+    AdminRemoval,
+    AuditAppend,
+    RevokeResult,
+    RevokeSealOutcome,
+    no_audit_row,
+)
 from tests._last_admin_store_contract import ADMIN, VIEWER, seed
+from tests._operator_audit_atomic_contract import TeeTap
 
 _ACTION = "contract.account_write"
 
@@ -153,3 +163,28 @@ async def assert_account_write_audit_contract(store: Any) -> None:
     await sign_in(store, "c")
     assert (await store.revoke_user_sessions("c", audit=no_audit_row)).count == 1
     assert await _rows(store) == before, "a revoke whose audit returned None wrote a row"
+
+    # --- revoke_user_sessions: a seal report that raises after the commit keeps the tee ---------
+    # The tee scope sits inside the seal report's, so it exits, and tees, before the report runs;
+    # swapping the two would drop the tee whenever the report raised.
+    await sign_in(store, "c")
+    failure = RuntimeError("synthetic: the seal report raised after the commit")
+
+    async def failing_report(*_a: object, **_kw: object) -> None:
+        raise failure
+
+    tap = TeeTap()
+    try:
+        with pytest.MonkeyPatch.context() as patch, pytest.raises(RuntimeError) as raised:
+            patch.setattr(RevokeSealOutcome, "report", failing_report)
+            await store.revoke_user_sessions(
+                "c", audit=lambda result: _row(json.dumps({"teed": result.count}))
+            )
+    finally:
+        tap.stop()
+    assert raised.value is failure
+    assert REVOKE_COMMITTED_NOTE in getattr(raised.value, "__notes__", [])
+    assert await store.list_sessions("c") == [], "the revoke did not commit"
+    assert [e.get("detail") for e in tap.teed if e.get("action") == _ACTION] == [
+        json.dumps({"teed": 1})
+    ], "the committed row was not teed"

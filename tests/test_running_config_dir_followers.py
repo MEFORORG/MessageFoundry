@@ -140,24 +140,29 @@ async def test_a_backup_records_what_its_config_fingerprint_left_out(
 async def test_a_lock_the_archive_walk_meets_fails_a_bundled_backup(
     backup_engine: tuple[Engine, Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``tar.add`` opens each file itself, so a file still locked at the walk fails the run, and
+    """The archive walk opens each file itself, through the confined open (vault BACKLOG #6573),
+    so a file still locked at the walk fails the run, naming the file, and
     ``config_unreadable_files`` is never written for it."""
+    from messagefoundry.transports.file import _open_confined as real_open
+
     engine, live, _staging = backup_engine
     runner = engine._backup_runner
     assert runner is not None
     (live / "environments").mkdir()
     (live / "environments" / "dev.toml").write_text('X = "1"\n', encoding="utf-8")
     _unreadable(monkeypatch, "dev.toml")
-    real_open = tarfile.bltn_open  # type: ignore[attr-defined]
+    locked: list[Path] = []
 
-    def _open(name: Any, *args: Any, **kwargs: Any) -> Any:
-        if Path(name).name == "dev.toml":
-            raise PermissionError(13, "Permission denied", str(name))
-        return real_open(name, *args, **kwargs)
+    def _open(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if path.name == "dev.toml":
+            locked.append(path)
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(tarfile, "bltn_open", _open)
-    with pytest.raises(BackupError) as failed:
+    monkeypatch.setattr("messagefoundry.pipeline.dr_backup._open_confined", _open)
+    with pytest.raises(BackupError, match="dev.toml") as failed:
         await runner.run_once(now=1.0)
+    assert locked, "the lock ran at the walk"
     assert failed.value.kind == "write"
     assert "config_unreadable_files" not in await _last_audit(engine.store)
 

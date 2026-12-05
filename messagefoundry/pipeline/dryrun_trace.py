@@ -601,6 +601,7 @@ def trace_dry_run(
     show_phi: bool = False,
     snapshot_on_send: bool = True,
     reference_view: Mapping[str, Mapping[str, Any]] | None = None,
+    simulate_all_egress: bool = False,
 ) -> dict[str, Any]:
     """Dry-run ``raw`` against ``registry`` with the execution tracer installed; return the trace JSON.
 
@@ -618,7 +619,11 @@ def trace_dry_run(
     ``reference_view`` is passed straight through too, as :func:`dry_run` takes it: ``None`` builds
     the reference sets on this call, and a caller tracing many messages against one graph builds
     :func:`~messagefoundry.pipeline.dryrun.dry_run_reference_view` once and passes it, so each file
-    is read once (BACKLOG #6820)."""
+    is read once (BACKLOG #6820).
+
+    ``simulate_all_egress`` is passed straight through as well, for the same byte-identical reason:
+    it is the service's ``[shadow].simulate_all_egress``, which the frame check reads (vault BACKLOG
+    #2824)."""
     tracer = _Tracer(show_phi=show_phi)
     with _patched_message_writes():
         result = dry_run(
@@ -628,6 +633,7 @@ def trace_dry_run(
             tracer=tracer,
             snapshot_on_send=snapshot_on_send,
             reference_view=reference_view,
+            simulate_all_egress=simulate_all_egress,
         )
     disposition = result.disposition.value
     return {

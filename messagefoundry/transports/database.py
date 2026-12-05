@@ -743,6 +743,20 @@ def _refuse_none(value: object, *, what: str, connection: str | None) -> None:
         raise ValueError(f"{hop_name_prefix(connection)}DATABASE {what} must not be None")
 
 
+def _refuse_boolean(
+    value: object, *, what: str, connection: str | None, remedy: str = "write the value as a string"
+) -> None:
+    """A ValueError when ``value`` is a boolean (BACKLOG #2705, #5033). ``str()`` would send the text
+    ``True`` or ``False``, which no driver is known to spell its own way (psqlODBC reads
+    ``SSLmode=True`` as disable). A TOML boolean on any of these settings, an ``odbc_params`` entry
+    included, is refused at load, so one reaches here only from code-first config or, on
+    ``server``, ``database`` and ``username``, an ``env()`` bool cast."""
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{hop_name_prefix(connection)}DATABASE {what} must not be a boolean; {remedy}"
+        )
+
+
 # The characters a value sent WITHOUT braces must not hold (BACKLOG #2705): the three that end a
 # value or open a braced one, ``=``, and both quote characters. The quotes sat inside braces on
 # main, and how a driver reads one in a plain value has not been measured.
@@ -755,13 +769,14 @@ def _odbc_literal(value: object, *, what: str, connection: str | None) -> str:
 
     Braced values were measured to be misread (psqlODBC ran ``SSLmode={verify-full}`` with no TLS).
     A plain value cannot be quoted, so at least these are refused instead: the characters in
-    :data:`_ODBC_UNBRACED_REFUSED`, a value that is not printable ASCII, ``None``, and an empty,
-    blank or padded value. docs/CONNECTIONS.md, *Values on the generic dialect*, holds the rules,
-    the reasons and the measurements; this docstring does not restate them.
+    :data:`_ODBC_UNBRACED_REFUSED`, a value that is not printable ASCII, ``None``, a boolean, and an
+    empty, blank or padded value. docs/CONNECTIONS.md, *Values on the generic dialect*, holds the
+    rules, the reasons and the measurements; this docstring does not restate them.
 
     The refusal names the setting and never the value. A password follows its own rule
     (:func:`_odbc_password`), and the driver name stays braced."""
     _refuse_none(value, what=what, connection=connection)
+    _refuse_boolean(value, what=what, connection=connection)
     text = str(value)
     _refuse_unsafe_text(text, what=what, connection=connection, refused=_ODBC_UNBRACED_REFUSED)
     if not text or text != text.strip():
@@ -779,13 +794,13 @@ def odbc_param_text(name: str, value: object, *, connection: str | None) -> str:
     the lane check (``auth.trust_anchors.database_ca_anchor_spec``) both run, so the lane check
     refuses what the build refuses, in the build's words (vault BACKLOG #5197)."""
     what = f"odbc_params value for '{name}'"
-    if isinstance(value, bool):
-        # str() would send True or False, which no driver is known to spell its own way
-        # (psqlODBC reads SSLmode=True as disable). BACKLOG #2705.
-        raise ValueError(
-            f"{hop_name_prefix(connection)}DATABASE {what} must not be a boolean; write the "
-            "driver's own spelling as a string"
-        )
+    # Ahead of _odbc_literal's own boolean check, for the remedy that fits a driver keyword.
+    _refuse_boolean(
+        value,
+        what=what,
+        connection=connection,
+        remedy="write the driver's own spelling as a string",
+    )
     return _odbc_literal(value, what=what, connection=connection)
 
 
@@ -2116,11 +2131,12 @@ def _build_odbc_dsn(s: dict[str, Any], *, connection: str | None = None) -> str:
 
     Every value must be printable ASCII (STORE-5 injection guard). ``database``, ``username`` and
     every ``odbc_params`` value are sent WITHOUT braces (:func:`_odbc_literal`, BACKLOG #2705), so
-    they refuse at least ``;``, ``{``, ``}``, ``=``, a quote, an empty or blank value and a leading
-    or trailing space. ``server`` and every ``odbc_params`` value also refuse ``None``, a ``server``
-    that :func:`~messagefoundry.hostlist.names_no_host` reads is refused whatever the
-    posture or declaration (BACKLOG #5512), an
-    ``odbc_params`` value refuses a boolean, and ``sslmode`` takes only the spellings
+    they refuse at least ``;``, ``{``, ``}``, ``=``, a quote, a blank value and a leading or trailing
+    space; an empty ``odbc_params`` value is refused too. ``server`` refuses the same characters, a leading or trailing space,
+    and a ``server`` that :func:`~messagefoundry.hostlist.names_no_host` reads is refused whatever
+    the posture or declaration (BACKLOG #5512). ``server`` and every ``odbc_params`` value refuse
+    ``None``; an unset or empty ``database`` or ``username`` is left out instead. All four refuse a boolean,
+    ``False`` included (BACKLOG #5033), and ``sslmode`` takes only the spellings
     :func:`_refuse_unread_sslmode` accepts for the driver. ``odbc_driver`` is braced and
     refuses ``;``, ``{`` and ``}``, and must be on the generic driver allowlist. ``password`` is
     always braced with the ``}}`` escape (:func:`_odbc_password`; the comment above
@@ -2149,6 +2165,7 @@ def _build_odbc_dsn(s: dict[str, Any], *, connection: str | None = None) -> str:
     # SERVER is emitted UNBRACED (validated, not brace-quoted) so a driver that parses a ",port"/":port"
     # suffix in SERVER can resolve the host — mirrors the SQL Server preset's rationale.
     _refuse_none(s["server"], what="server", connection=connection)
+    _refuse_boolean(s["server"], what="server", connection=connection)
     server = str(s["server"])
     if _odbc_unsafe_text(server, _ODBC_UNBRACED_REFUSED):
         raise ValueError(
@@ -2161,6 +2178,12 @@ def _build_odbc_dsn(s: dict[str, Any], *, connection: str | None = None) -> str:
         raise InsecureHopRefused(
             f"{where}DATABASE server names no host; name the host to connect to"
         )
+    # BACKLOG #5033: after the no-host check, which already refuses an empty or blank server. A
+    # padded one names a host, but a driver may trim the space or keep it as part of the name.
+    if server != server.strip():
+        raise ValueError(
+            f"{where}DATABASE server must not start or end with a space; remove the space"
+        )
     # The driver name stays braced: names hold spaces and parentheses, and no probe found a driver
     # manager that reads a braced DRIVER wrongly. The delimiters are still refused, not escaped.
     _refuse_unsafe_text(driver, what="odbc_driver", connection=connection, refused=";{}")
@@ -2170,11 +2193,13 @@ def _build_odbc_dsn(s: dict[str, Any], *, connection: str | None = None) -> str:
     if family is None:
         raise ValueError(f"{where}DATABASE {GENERIC_DRIVER_REFUSAL}")
     parts = [f"DRIVER={odbc_brace(driver)}", f"SERVER={server}"]
-    if s.get("database"):
-        database = _odbc_literal(s["database"], what="database", connection=connection)
-        parts.append(f"DATABASE={database}")
+    # A boolean is checked even when false (BACKLOG #5033): an unset value is left out of the string,
+    # but a False was set, and _odbc_literal refuses it rather than leaving it out.
+    database = s.get("database")
+    if database or isinstance(database, bool):
+        parts.append(f"DATABASE={_odbc_literal(database, what='database', connection=connection)}")
     username = s.get("username")
-    if username:
+    if username or isinstance(username, bool):
         user_key = _odbc_credential_keyword(
             s.get("odbc_user_key", "UID"), "odbc_user_key", _ODBC_USER_KEYS, connection=connection
         )
@@ -2243,9 +2268,9 @@ def _warn_generic_tls_unenforced(
     **This line is visibility, not the control.** It never gates or changes the connection, and until
     BACKLOG #1178 it was the whole of what stood between a generic PHI connection with no TLS keyword
     and a plaintext crossing. The refusal now lives in :func:`generic_cleartext_hop_guard`, which puts
-    the same classifier's verdict through the shared hop authority. This still fires beside that gate,
-    and it is the ONLY report on the arm the gate no-ops: an unstamped posture, such as a direct
-    embedding or test build. The runner stamps its live serve builds, so they reach the gate.
+    the same classifier's verdict through the shared hop authority. This still fires beside that gate.
+    An unstamped posture, such as a direct embedding or test build, does not bypass the gate: it is
+    judged as enforcing there (BACKLOG #4527).
 
     ``connection`` names the declaring connection (#333). Without it a site running several generic DB
     connections gets a line it cannot act on — the remedy is per-connection, so the report must be too.
@@ -3067,9 +3092,11 @@ def _safe_db_error(
     its text a driver's (vault BACKLOG #8153, item 21). ``driver`` is
     :func:`_raised_by_a_driver`'s answer for ``exc`` where the caller already holds it.
     Otherwise, an error whose state :func:`_shown_state`
-    does not name renders as ``<type> [message withheld]``: at least an error that is no known
-    driver's own, a class whose driver test raises, and an asyncpg error whose state was read from
-    its message; and anything else with no SQLSTATE keeps the ``safe_exc``
+    does not name renders as ``<type> [message withheld]`` when no driver raised it, at least an
+    error that is no known driver's own, and as :func:`_withheld` renders it when a driver did, at
+    least a class whose driver test raises and an error whose state was read from its message, so
+    a withheld message never says whether it had a SQLSTATE's shape (vault BACKLOG #1661); and
+    anything else with no SQLSTATE keeps the ``safe_exc``
     rendering, which is the more useful text for a bug or an unreachable host. That is a bound,
     not a guarantee:
     an error a driver raises as a builtin type with any other arguments, or wraps in another
@@ -3094,7 +3121,9 @@ def _safe_db_error(
             return _withheld(exc) if driver else safe_exc(exc)
         shown = _shown_state(state, exc)
         if shown is None:  # its arguments may carry a value: name no state
-            return f"{type(exc).__name__} [message withheld]"
+            # A driver's error reads as it reads with no SQLSTATE at all, so the line does not say
+            # that the message it withholds had a SQLSTATE's shape (vault BACKLOG #1661).
+            return _withheld(exc) if driver else f"{type(exc).__name__} [message withheld]"
         code = _driver_code(str(exc))
     except Exception as failure:  # noqa: BLE001 - see docstring
         return (
@@ -5125,6 +5154,11 @@ class DatabaseDestination(DestinationConnector):
             await _close_and_release(pool, conn, cur, discard=discard)
         return captured
 
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The payload refusal :meth:`send` makes before it borrows a connection: a body that is
+        not a JSON object holding every statement parameter (vault BACKLOG #2829)."""
+        _bind_params(payload, self._param_names)
+
     async def _capture(self, cur: Any) -> DeliveryResponse:
         """Serialize the statement's RETURNING/OUTPUT result-set to a bounded JSON body (ADR 0013).
 
@@ -6079,8 +6113,14 @@ def _lookup_connect_failure(connection: str, exc: Exception) -> str:
 
 def _credential_free_detail(exc: BaseException) -> str:
     """A driver error's SQLSTATE and native number, or its type alone: never its text, which can
-    carry DSN attributes (the rule :func:`_lookup_connect_failure` states)."""
-    return _safe_db_error(exc) if _log_sqlstate(exc) else type(exc).__name__
+    carry DSN attributes (the rule :func:`_lookup_connect_failure` states). An error whose state
+    :func:`_shown_state` does not name takes its type alone, whatever its message's shape, so the
+    text never says whether the withheld message had a SQLSTATE's shape (vault BACKLOG #1661)."""
+    try:
+        named = (state := _log_sqlstate(exc)) is not None and _shown_state(state, exc) is not None
+    except Exception:  # noqa: BLE001 - _safe_db_error renders a fault while rendering as a fixed note
+        named = True
+    return _safe_db_error(exc) if named else type(exc).__name__
 
 
 #: Row ceiling for one ``db_lookup`` call when its ``DatabaseLookup`` sets no ``max_rows``

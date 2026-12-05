@@ -222,10 +222,14 @@ The reference manifest ([`ha-postgres.yaml`](../docker/k8s/ha-postgres.yaml)) se
   evict at most one replica at a time, so the cluster never drops below 2 live nodes (one leader + one warm
   standby). Combined with the rolling-update `maxUnavailable: 0` / `maxSurge: 1`, a config rollout replaces
   pods one at a time without dropping the floor ([ADR 0047 AC-4](adr/0047-cloud-kubernetes-ha-deployment-packaging.md)).
-- **No readinessProbe.** `/health` is tokenless and answers before startup completes, and there is no
-  unauthenticated readiness endpoint — a readinessProbe on `/health` would mark a pod Ready prematurely.
-  A standby is intentionally "Ready": it must be a warm failover target. Primary-vs-standby routing is the
-  **LB health check's** job (TCP-connect to the MLLP port), not a k8s probe's.
+- **A startupProbe, and no readinessProbe.** `/health` is tokenless, but the API port opens only once
+  the engine's startup has finished, so liveness alone would kill a slow start. Both manifests
+  therefore carry a `startupProbe` on `/health`, which disables liveness and keeps the pod not Ready
+  until `/health` answers, for up to 10 minutes. For a store whose startup takes longer, raise its
+  `failureThreshold`, and in the HA manifest raise the Deployment's `progressDeadlineSeconds`
+  (default 600) above the new budget too. Each manifest's comment says more. A standby is intentionally
+  "Ready": it must be a warm failover target, so no readinessProbe is wired. Primary-vs-standby routing
+  is the **LB health check's** job (TCP-connect to the MLLP port), not a k8s probe's.
 - **`enableServiceLinks: false`.** Both shipped manifests set it on the pod. The engine reads no
   service-link variable, and it treats `MEFOR_<SECTION>_<KEY>` as a setting. With links on, a Service
   named `mefor` or `mefor-<section>` in the engine's namespace would inject names the settings loader
@@ -252,7 +256,7 @@ The reference manifest ([`ha-postgres.yaml`](../docker/k8s/ha-postgres.yaml)) se
 The strongest objection to cloud for HL7 is **connectivity**, not compliance: every MLLP message would
 cross a WAN to an on-prem EHR, and MLLP has no native TLS. The industry answer — and MessageFoundry's
 recommended cloud path — is **hybrid**: terminate MLLP **near the EHR** and forward it over a **private
-encrypted link** to the cloud engine.
+link** to the cloud engine.
 
 ### 5.1 The sender's MLLP ends at the edge relay, and the relay's store buffers the WAN
 
@@ -284,7 +288,7 @@ flowchart TB
     end
   end
 
-  WAN_LINK["Private encrypted link<br/>site-to-site VPN, AWS Direct Connect<br/>or Azure ExpressRoute"]:::ext
+  WAN_LINK["Private link<br/>site-to-site VPN, AWS Direct Connect<br/>or Azure ExpressRoute"]:::ext
 
   subgraph CLOUD["Your cloud VPC"]
     LB["L4 load balancer<br/>operator-built, section 3"]:::ext
@@ -325,13 +329,13 @@ MLLP/TCP connectors** verbatim.
 
 **Why the staged store is the selling point.** The relay's **at-least-once staged store** ([ADR
 0001](adr/0001-staged-pipeline-architecture.md)) is the **WAN buffer**: a WAN blip queues outbound rows in
-the relay's durable store and **drains on reconnect** — nothing is dropped (the count-and-log invariant
+the relay's durable store and **drains on reconnect** — a row that uses up its retries is dead-lettered, replayable (the count-and-log invariant
 holds end to end). The same property protects the cloud engine's inbound. This sidesteps the real cloud
 objection (a WAN-crossing, TLS-less MLLP feed) **without changing the engine**:
 
 - MLLP stays on the **LAN** (loopback-or-segment near the EHR), so it never crosses the WAN in cleartext.
-- The relay→cloud hop rides the **private encrypted link** (VPN / Direct Connect / ExpressRoute) — and you
-  can additionally run the relay's outbound MLLP with `tls=True` (MLLP-over-TLS) for defense in depth.
+- The relay→cloud hop rides the **private link** (VPN / Direct Connect / ExpressRoute) — and
+  run the relay's outbound MLLP with `tls=True` (MLLP-over-TLS).
 - A WAN outage is a **buffered queue**, not lost messages.
 
 The edge relay can be a **single node** (POC/edge SQLite is fine — its job is buffering, and DB-tier HA
@@ -348,7 +352,9 @@ in `forward_tls_ca_file` and a revocation check in `forward_tls_crl_file`) to a 
 on this host, and on the `[egress].allowed_syslog` list.
 The HA manifest names these inputs in its block *what an enforcing start needs*, but ships them
 commented out, so an unedited manifest is refused rather than started with a placeholder collector.
-Uncomment them with your own collector, then read the overlay note under *Residuals / gotchas* in
+Uncomment them with your own collector, mount the CA and CRL from a volume as the manifest's
+commented `pki` volume shows, never baked into the image, then read the overlay note under
+*Residuals / gotchas* in
 [`docker/README.md`](../docker/README.md#residuals--gotchas). The `log-spool` emptyDir holds the records the collector has
 not yet taken, as plaintext on the node's disk. Their redaction is best-effort, so they may hold PHI,
 and the engine's at-rest encryption does not cover them ([`PHI.md`](PHI.md) §2, the spool row).
@@ -366,12 +372,15 @@ and the engine's at-rest encryption does not cover them ([`PHI.md`](PHI.md) §2,
 2. **Build a config-baked image** (`FROM messagefoundry:postgres; COPY config /config`, root-owned files)
    and push it to your private registry. Base it on the `runtime-postgres` variant
    ([`docker/README.md`](../docker/README.md), "Image variants"): the slim default carries no `asyncpg`,
-   so the Postgres store cannot open on it. Bake the syslog CA and CRL and the store CRL the
-   manifest names under `/config/pki/` into the same image, then read the overlay note under
-   *Residuals / gotchas* in [`docker/README.md`](../docker/README.md#residuals--gotchas).
+   so the Postgres store cannot open on it. Do not bake the syslog CA and CRL or the store CRL
+   into the image: a baked file sits on the container's overlay root, which the path check refuses
+   for these anchors at `enforce` (BACKLOG #8509). Put them in a `mefor-pki` Secret and mount it at
+   `/config/pki/`, as the manifest's commented `pki` volume shows, then read the overlay note
+   under *Residuals / gotchas* in [`docker/README.md`](../docker/README.md#residuals--gotchas).
 3. **Create the Secret** ([`docker/k8s/secret.example.yaml`](../docker/k8s/secret.example.yaml)) with
    `store-encryption-key`, `store-password`, `tls-revocation-attested`, and the API TLS cert/key (and
-   optional `api-tls-key-password`). Both manifests, `ha-postgres.yaml` and `statefulset.yaml`, read
+   optional `api-tls-key-password`). Load the store key and the passwords with `--from-file`, never
+   `--from-literal`; the example's header says why, and how to write those files. Both manifests, `ha-postgres.yaml` and `statefulset.yaml`, read
    `MEFOR_TLS_REVOCATION_ATTESTED` from the `tls-revocation-attested` key, with no default and not
    optional, so without it the kubelet refuses each pod with `CreateContainerConfigError`, at the
    first container that reads it. The attestation is yours

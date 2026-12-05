@@ -69,6 +69,6 @@ jobs:
         # REDUNDANT, which is a different finding: code scanning holds the same findings and is what
         # a human actually queries, and `publish_results: true` above additionally sends the score to
         # the public OpenSSF API. A third copy on a retention clock served neither reader.
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: results.sarif

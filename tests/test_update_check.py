@@ -192,7 +192,12 @@ async def test_start_runs_immediate_pass_then_stops() -> None:
     )
     runner.start()
     try:
-        # start() runs one immediate pass so /status has a result without waiting the interval.
+        # The loop runs its first pass at once (off the event loop), so /status has a result
+        # without waiting the interval.
+        for _ in range(500):
+            if runner.latest is not None:
+                break
+            await asyncio.sleep(0.01)
         assert runner.latest is not None
         assert runner.latest.update_available is True
         assert sink.calls == [("messagefoundry", "0.2.9", "0.3.0")]

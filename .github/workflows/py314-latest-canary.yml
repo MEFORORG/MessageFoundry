@@ -64,8 +64,9 @@ jobs:
         # Windows is the deployment target; Linux is the cheap breadth.
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    # Setup and install, plus the suite step's 90-minute cap and the quarantine step's 20.
-    timeout-minutes: 130
+    # Setup and install, plus the suite step's per-OS cap (that step's expression) and the
+    # quarantine step's 20.
+    timeout-minutes: 180
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONFAULTHANDLER: "1"
@@ -162,10 +163,18 @@ jobs:
       # cause was never read. At least two fit, and this step now answers both:
       #   * Size. On merge-group run 41500538639 (2026-11-02) the required legs' `Tests (pytest)`
       #     steps took 36:12 (ubuntu), 41:47 (windows-2022) and 44:40 (windows-2025), and this
-      #     canary's ubuntu leg took 44:58 on run 41243486028. Hence 90 minutes.
+      #     canary's ubuntu leg took 44:58 on run 41243486028. Hence 90 minutes, raised for windows
+      #     below.
       #   * The xdist worker-restart hang. ci.yml's note beside its own `--max-worker-restart=0` is the
       #     source of record for it; the flag is copied here. Its cost, as there: one test past the
       #     120s per-test cap kills its worker and ends the whole smoke with a partial count.
+      #
+      # THE 90-MINUTE CAP THEN KILLED THE windows-latest LEG with tests still progressing, at 97 to 99
+      # percent, on scheduled run 46802090200 of py315-canary.yml (2026-12-02) and scheduled run
+      # 47063348563 of this workflow (2026-12-03), while the ubuntu legs ran 66 to 68 minutes. Hence
+      # 130 on windows; ubuntu keeps 90. Both windows runs were killed, so their full duration was
+      # never observed and 130's headroom is an estimate. py315-canary.yml's suite step copies this
+      # expression; change both together.
       # The selection matches the required legs, `timing_quarantine` excluded; the next step runs the
       # quarantined tests on this interpreter, outside the verdict, as ci.yml's timing-quarantine job
       # does on the pin.
@@ -178,7 +187,7 @@ jobs:
         id: suite
         if: steps.install.outcome == 'success'
         continue-on-error: true
-        timeout-minutes: 90
+        timeout-minutes: ${{ startsWith(matrix.os, 'windows') && 130 || 90 }}
         run: |
           set -o pipefail
           STATUS=0

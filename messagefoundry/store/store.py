@@ -196,6 +196,7 @@ from messagefoundry.store.queue_tag import (
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
+    check_claim_limit,
     is_transient_open_failure,
     log_unopenable,
     log_unopenable_write_failed,
@@ -209,6 +210,7 @@ from messagefoundry.store.queue_tag import (
     reseal_unless_tag_failure,
     set_aside_deadline,
 )
+from messagefoundry.store.reference_keys import refuse_unstorable_reference_keys
 from messagefoundry.store.row_seal import (
     ADSET_KIND,
     APPROVAL_KIND,
@@ -275,6 +277,10 @@ _READ_POOL_SIZE = 4
 _FIFO_HEADS_LANE_CHUNK = 200
 # ADR 0066 §3.1: release_claimed id-chunk bound (ids per UPDATE statement).
 _RELEASE_CHUNK = 500
+# BACKLOG #5723: the claims' id-chunk bound (ids per UPDATE and re-SELECT). A claim's limit is the
+# caller's, so an unchunked IN list could pass SQLite's bound-variable limit (999 before 3.32) and
+# fail the claim with OperationalError.
+_CLAIM_ID_CHUNK = 500
 # ADR 0073: ownership-scoped reset lane-chunk bound (lane names per UPDATE's IN list). Keeps every
 # statement under the legacy SQLite 999-variable floor (and SQL Server's 2100) with room for the
 # fixed parameters; the chunks run inside the reset's single transaction, so atomicity is unchanged.
@@ -7712,6 +7718,22 @@ class StoreIdPinRefused(KeyProviderError):
     which are not secret, and never a key."""
 
 
+class StoreGenesisRecordRefused(StoreIdPinRefused):
+    """The pin refused the store for the row at the start of its audit chain itself: there is no
+    genesis record there while the log holds rows, the row there is not one, the walk refuses it,
+    it fails its MAC (its action included) under a key the host blob holds, or it names an accepted
+    store id under a key the blob does not hold (vault BACKLOG #3411 added item 20). The row is the
+    evidence, so ``audit-verify`` reports a broken chain for it, not a store that could not start.
+    A record naming another store's id, or none, under a key the blob does not hold is a plain
+    :class:`StoreIdPinRefused`: the blob may be another store's, or the store may have been made
+    under another key provider.
+    Raised by the open's chain load (:func:`load_audit_chain`), which is where a read-only open, the
+    only kind ``audit-verify`` makes, checks the pin. A writable open's earlier pin check refuses
+    such a row as :class:`StoreIdPinRefusedBeforeWrite`, but a writable open whose genesis append
+    lost a race to another process re-reads that process's row here, so it may raise this class
+    after its at-open writes. Every other caller still reads it as a :class:`StoreIdPinRefused`."""
+
+
 class StoreIdPinRefusedBeforeWrite(StoreIdPinRefused):
     """The pin refused the store before the open wrote anything to it: raised by
     :func:`check_open_store_pin`, ahead of the salt bind. Any other :class:`StoreIdPinRefused`
@@ -7813,6 +7835,58 @@ def create_batch_failure(raised: Exception, translated: Exception | None = None)
     return wrapped
 
 
+class _PinRefusal(NamedTuple):
+    """Why the chain does not hold the store to a pin, and whether that is a chain never started
+    (:class:`StoreChainNeverStarted`) or a refusal of the genesis row itself
+    (:class:`StoreGenesisRecordRefused`), each told by a flag rather than by the text."""
+
+    text: str
+    never_started: bool = False
+    record_refused: bool = False
+
+
+def _store_pin_problem(genesis: Mapping[str, Any] | None, pin: StorePin) -> _PinRefusal | None:
+    """:func:`store_pin_problem`'s answer, with ``record_refused`` set where the row itself is
+    refused, whichever host blob judges it: no row there, a row that is not a genesis record, and
+    one the walk refuses. A record that names another store's id, or none, is not flagged here: a
+    host blob of another store, or a store made under another key provider, is refused that way
+    with no row altered. :func:`_store_pin_refusal` replaces it with a flagged refusal once the
+    record fails its MAC under a key the blob holds (vault BACKLOG #3411 added item 20)."""
+    if genesis is None:
+        return _PinRefusal(
+            "the store's audit chain has no genesis record, so the store id the host blob names "
+            "cannot be compared with the store's",
+            record_refused=True,
+        )
+    try:  # a driver row (sqlite3.Row among them) is read by key, and has no .get
+        detail = genesis["detail"]
+    except (KeyError, IndexError):
+        detail = None
+    label = parse_audit_genesis_store_id(detail)
+    if label is None:
+        return _PinRefusal(
+            "the row at the start of the store's audit chain is not a genesis record",
+            record_refused=True,
+        )
+    if label.refused:
+        return _PinRefusal(
+            "the store's audit genesis record is one this engine refuses", record_refused=True
+        )
+    if label.store_id is None:
+        return _PinRefusal(
+            "the store's audit genesis record names no store id, so the store was not created "
+            "under this host blob"
+        )
+    if label.store_id in pin.accepted:
+        return None
+    return _PinRefusal(
+        f"the store's audit genesis record names store id {label.store_id.hex()}, and the host "
+        f"blob names {pin.current.hex()}"
+        + (f" and {len(pin.accepted) - 1} earlier id(s)" if len(pin.accepted) > 1 else "")
+        + ": the host blob belongs to another store"
+    )
+
+
 def store_pin_problem(genesis: Mapping[str, Any] | None, pin: StorePin) -> str | None:
     """Why the audit row at sequence number 1, ``genesis`` (``None`` when there is none), does not
     hold the store to ``pin``, or ``None`` when it names an id the pin accepts.
@@ -7821,33 +7895,8 @@ def store_pin_problem(genesis: Mapping[str, Any] | None, pin: StorePin) -> str |
     that names no store id, and one that names an id the host blob does not. Total over
     attacker-written rows: every answer is a string or ``None``. Whether the row is authentic is
     :func:`_store_pin_refusal`'s question, not this one's."""
-    if genesis is None:
-        return (
-            "the store's audit chain has no genesis record, so the store id the host blob names "
-            "cannot be compared with the store's"
-        )
-    try:  # a driver row (sqlite3.Row among them) is read by key, and has no .get
-        detail = genesis["detail"]
-    except (KeyError, IndexError):
-        detail = None
-    label = parse_audit_genesis_store_id(detail)
-    if label is None:
-        return "the row at the start of the store's audit chain is not a genesis record"
-    if label.refused:
-        return "the store's audit genesis record is one this engine refuses"
-    if label.store_id is None:
-        return (
-            "the store's audit genesis record names no store id, so the store was not created "
-            "under this host blob"
-        )
-    if label.store_id in pin.accepted:
-        return None
-    return (
-        f"the store's audit genesis record names store id {label.store_id.hex()}, and the host "
-        f"blob names {pin.current.hex()}"
-        + (f" and {len(pin.accepted) - 1} earlier id(s)" if len(pin.accepted) > 1 else "")
-        + ": the host blob belongs to another store"
-    )
+    refusal = _store_pin_problem(genesis, pin)
+    return None if refusal is None else refusal.text
 
 
 #: Why a writable open refuses to start an empty chain under a pin that carries no recovery wrap.
@@ -7860,18 +7909,17 @@ _PIN_NEEDS_THE_WRAP: Final = (
 )
 
 
-class _PinRefusal(NamedTuple):
-    """Why the chain does not hold the store to a pin, and whether that is a chain never started
-    (:class:`StoreChainNeverStarted`), told by this flag rather than by the text."""
-
-    text: str
-    never_started: bool = False
-
-
 async def _store_pin_refusal(
     host: AuditRangeHost, first: Mapping[str, Any] | None, pin: StorePin, *, writable: bool
-) -> _PinRefusal | None:
-    """Why the chain does not hold the store to ``pin``, or ``None``.
+) -> tuple[_PinRefusal | None, Mapping[str, Any] | None]:
+    """Why the chain does not hold the store to ``pin``, or ``None``, and the row at sequence
+    number 1 it judged, which the caller judges the chain by from then on.
+
+    ``first`` is the caller's read of that row. When it is ``None`` and the log holds rows, the row
+    is read once more, after that rows read: another process may have committed its genesis row
+    between the caller's read and the rows read, and that is not a chain with no genesis record
+    (vault BACKLOG #3411 added item 20). A genesis row is a chain's first write, so once the rows
+    read sees any row, a later read of sequence number 1 sees it too unless it is gone.
 
     An EMPTY chain passes a read-only open, which writes nothing, and a writable open whose pin
     carries the recovery wrap: the minting command's, which writes the genesis record with the pin
@@ -7879,32 +7927,76 @@ async def _store_pin_refusal(
     so no chain under a host blob is ever started without the wrap its recovery key opens. A
     genesis record must name an id the pin accepts AND verify under a key this handle holds, which
     is derived from the host blob, so a database writer without the key cannot name the blob's id
-    on another store's chain."""
-    if first is None and not await host._audit_rows(limit=1):
-        if writable and not pin.recovery_wrap:
-            return _PinRefusal(_PIN_NEEDS_THE_WRAP, never_started=True)
-        return None
-    problem = store_pin_problem(first, pin)
-    if problem is not None or first is None:
-        return None if problem is None else _PinRefusal(problem)
-    genesis = _audit_genesis(first)
-    secret = (
-        None
-        if genesis is None
-        else _audit_secret_for(genesis[0], host._audit_mac_keys, host._audit_mac_fn)
-    )
-    expected: str | None = None
-    if secret is not None:
-        with suppress(AuditKeyVersionRefusedError):
-            expected = await cipher_call(secret[1], _audit_row_mac, first, "", secret[0], secret[1])
-    if expected is None or not hmac.compare_digest(
-        audit_mac_bytes(first["row_hash"]), audit_mac_bytes(expected)
-    ):
+    on another store's chain.
+
+    Every refusal of a record that names a key this handle holds and fails its MAC under it, the
+    action included, is a refusal of the row itself (``record_refused``): the row was altered,
+    whichever store id it names, or none (vault BACKLOG #3411 added item 20). A record that names
+    an accepted store id and a key the handle does not hold is one too, since the id it names
+    cannot be trusted. Only a record naming another store's id, or none, under a key the handle
+    does not hold, stays a plain refusal: the host blob may be another store's."""
+    if first is None:
+        if not await host._audit_rows(limit=1):
+            if writable and not pin.recovery_wrap:
+                return _PinRefusal(_PIN_NEEDS_THE_WRAP, never_started=True), None
+            return None, None
+        first = await host._audit_genesis_row()
+    return await _judge_genesis_row(host, first, pin), first
+
+
+async def _judge_genesis_row(
+    host: AuditRangeHost, first: Mapping[str, Any] | None, pin: StorePin
+) -> _PinRefusal | None:
+    """:func:`_store_pin_refusal`'s verdict on a chain that holds rows, ``first`` being its row at
+    sequence number 1 (``None`` when there is none)."""
+    problem = _store_pin_problem(first, pin)
+    if first is None or (problem is not None and problem.record_refused):
+        return problem
+    verified = await _genesis_mac_verifies(host, first)
+    if verified is False:
+        return _PinRefusal(_GENESIS_ALTERED, record_refused=True)
+    if problem is not None:
+        return problem
+    if verified is None:
         return _PinRefusal(
-            "the store's audit genesis record does not verify under the key the host blob "
-            "holds, so the store id it names cannot be trusted"
+            "the store's audit genesis record does not verify: it names a key the host blob does "
+            "not hold, so the store id it names cannot be trusted",
+            record_refused=True,
         )
     return None
+
+
+#: The pin's refusal of a genesis record that fails its MAC under a key the host blob holds.
+_GENESIS_ALTERED: Final = (
+    "the store's audit genesis record does not verify under the key it names, which the host "
+    "blob holds, so the record was altered and the store id it names cannot be trusted"
+)
+
+
+async def _genesis_mac_verifies(host: AuditRangeHost, first: Mapping[str, Any]) -> bool | None:
+    """Whether the row ``first``, whose ``detail`` is a genesis record, verifies as the genesis row
+    under the key that record names: ``None`` when this handle holds no such key, or the key
+    version is refused, so the MAC cannot say either way. A row whose action is not the genesis
+    action, or whose chained columns hold a type no engine writes, is ``False`` under a held key:
+    the walk reads both as a break (vault BACKLOG #3411 added item 20)."""
+    record = parse_audit_genesis_record(first["detail"])
+    secret = (
+        None
+        if record is None
+        else _audit_secret_for(record[0], host._audit_mac_keys, host._audit_mac_fn)
+    )
+    if secret is None:
+        return None
+    if first["action"] != AUDIT_KEY_EPOCH_ACTION:
+        return False
+    expected: str | None = None
+    try:
+        expected = await cipher_call(secret[1], _audit_row_mac, first, "", secret[0], secret[1])
+    except AuditKeyVersionRefusedError:
+        return None
+    if expected is None:  # a chained column of a type no engine build writes
+        return False
+    return hmac.compare_digest(audit_mac_bytes(first["row_hash"]), audit_mac_bytes(expected))
 
 
 async def check_open_store_pin(host: AuditRangeHost) -> None:
@@ -7916,7 +8008,9 @@ async def check_open_store_pin(host: AuditRangeHost) -> None:
     pin = OPEN_STORE_PIN.get()
     if pin is None:
         return
-    refusal = await _store_pin_refusal(host, await host._audit_genesis_row(), pin, writable=True)
+    refusal, _first = await _store_pin_refusal(
+        host, await host._audit_genesis_row(), pin, writable=True
+    )
     if refusal is None:
         if (check := OPEN_STORE_PIN_CHECK.get()) is not None:
             check.passed = True  # the open may write under the key from here on
@@ -8704,14 +8798,18 @@ async def _load_audit_chain(host: AuditRangeHost, *, read_only: bool) -> None:
                 expect_prev="",
             )
         first = await host._audit_genesis_row()
-    if (
-        pin is not None
-        and (refusal := await _store_pin_refusal(host, first, pin, writable=not read_only))
-        is not None
-    ):
+    refusal: _PinRefusal | None = None
+    if pin is not None:
+        # The pin may re-read row 1 (a genesis row committed after the read above); the chain
+        # is judged below by the row it judged.
+        refusal, first = await _store_pin_refusal(host, first, pin, writable=not read_only)
+    if refusal is not None:
         # Vault BACKLOG #3411: at EVERY open under the host key provider, the host blob's store id
-        # must be the one the store was created under, or an earlier one of the same blob.
-        raise StoreIdPinRefused(f"refusing to open the store: {refusal.text}")
+        # must be the one the store was created under, or an earlier one of the same blob. A
+        # refusal of the genesis row itself has its own class, which audit-verify reads as a
+        # broken chain (added item 20).
+        refused = StoreGenesisRecordRefused if refusal.record_refused else StoreIdPinRefused
+        raise refused(f"refusing to open the store: {refusal.text}")
     genesis = _audit_genesis(first) if first is not None else None
     if first is None or genesis is None:
         # No genesis row at seq 1. On an empty log that is a chain nobody has started, and a
@@ -12593,6 +12691,14 @@ class StreamingAttachmentsUnsupported(NotImplementedError):
     clear message rather than silently degrading."""
 
 
+class AttachmentDamagedError(KeyError):
+    """An attachment read found the stored copy damaged: its chunks skip a ``seq`` or do not add up
+    to its header's byte count (BACKLOG #5728). A retry cannot mend it, so delivery refuses the row
+    permanently, which dead-letters it and keeps it for replay, rather than re-pending it as the
+    plain :class:`KeyError` of a race with a collection. A ``KeyError`` still, so a caller that
+    catches the missing-attachment case catches this one too."""
+
+
 class MessageStore:
     """Async SQLite-backed durable queue. Open with :meth:`open`."""
 
@@ -15679,7 +15785,9 @@ class MessageStore:
         (served from the in-memory cache) until this commits; a **failed** sync rolls back wholesale, so
         the last-good snapshot stays active (graceful degradation). The cache is swapped **only after**
         commit — a rolled-back write never leaks into :meth:`reference_view`. Replaces the whole set
-        (build-new-then-flip), so it is idempotent on a re-run with the same rows."""
+        (build-new-then-flip), so it is idempotent on a re-run with the same rows. The key rules every
+        backend shares are applied first (BACKLOG #6613)."""
+        refuse_unstorable_reference_keys(name, rows)
         encoded = [(k, encode_reference_value(v)) for k, v in rows.items()]
         encrypted = [
             (
@@ -16121,7 +16229,10 @@ class MessageStore:
         ``channel_id`` / ``destination_name`` scope the claim so a per-lane worker only takes its own
         rows; omitting both claims across all lanes at the stage (tests / single-dispatcher). This is
         the UNORDERED claim — it skips a backing-off row to drain others; :meth:`claim_next_fifo` is
-        the strict-order variant."""
+        the strict-order variant. On this backend the rows come back in the order they fall due;
+        the protocol promises no order, and the server backends return theirs unsorted. A negative
+        ``limit`` is refused: SQLite reads a negative ``LIMIT`` as no limit (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         params: list[object] = [stage, OutboxStatus.PENDING.value, now]
@@ -16140,14 +16251,7 @@ class MessageStore:
             ids = [r["id"] for r in await cur.fetchall()]
             if not ids:
                 return []
-            placeholders = ",".join("?" * len(ids))
-            await self._db.execute(
-                f"UPDATE queue SET status=?, attempts=attempts+1, updated_at=?"
-                f" WHERE id IN ({placeholders})",
-                (OutboxStatus.INFLIGHT.value, now, *ids),
-            )
-            cur = await self._db.execute(f"SELECT * FROM queue WHERE id IN ({placeholders})", ids)
-            rows = await cur.fetchall()
+            rows = await self._claim_ids(ids, now)
             await self._commit()
         # Decrypt per row (outside the lock): a single undecryptable payload (corrupt blob, or a
         # rotated MEFOR_STORE_ENCRYPTION_KEY) must not blow up the whole claim — that would strand
@@ -16163,6 +16267,29 @@ class MessageStore:
                 if await self._dead_letter_unopenable(row, exc) is not None:
                     await self._set_aside_claimed([row], now)
         return items
+
+    async def _claim_ids(self, ids: Sequence[str], now: float) -> list[aiosqlite.Row]:
+        """Flip the claimed ``ids`` to ``inflight`` with ``attempts+1`` and ``updated_at`` ``now``,
+        and re-read them so each row carries the POST-increment ``attempts`` the G6 ceiling reads,
+        in the order of ``ids`` (BACKLOG #5723): an ``IN`` re-read has no order of its own. The
+        caller holds the write lock and commits. Chunked by :data:`_CLAIM_ID_CHUNK`, so a large
+        claim stays inside SQLite's bound-variable limit."""
+        rows: list[aiosqlite.Row] = []
+        for i in range(0, len(ids), _CLAIM_ID_CHUNK):
+            chunk = ids[i : i + _CLAIM_ID_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            await self._db.execute(
+                f"UPDATE queue SET status=?, attempts=attempts+1, updated_at=?"
+                f" WHERE id IN ({placeholders})",
+                (OutboxStatus.INFLIGHT.value, now, *chunk),
+            )
+            cur = await self._db.execute(
+                f"SELECT * FROM queue WHERE id IN ({placeholders})", tuple(chunk)
+            )
+            rows.extend(await cur.fetchall())
+        # Under the write lock every id is still there; an id the re-read did not return is dropped.
+        by_id = {r["id"]: r for r in rows}
+        return [by_id[rid] for rid in ids if rid in by_id]
 
     async def _outbox_item_from_row(self, row: aiosqlite.Row) -> OutboxItem:
         """Build an :class:`OutboxItem` from a claimed queue row, dereferencing a shared body if any.
@@ -16430,7 +16557,9 @@ class MessageStore:
         stalls the lane and never reorders the surviving tail), mirroring :meth:`claim_ready`. A row
         that could not be opened for a reason that is not the row (BACKLOG #5735) ends the list
         instead, and it and every later claimed row are set aside (:meth:`_set_aside_claimed`).
+        A negative ``limit`` is refused (BACKLOG #5723).
         """
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         # Lane column is a code-controlled literal (chosen by stage), never user input — same mapping as
         # claim_next_fifo. ingress/routed/response key by channel_id; outbound by destination_name (the
@@ -16456,20 +16585,10 @@ class MessageStore:
                 due_ids.append(row["id"])
             if not due_ids:
                 return []  # head not due / nothing pending — block the lane (== single-claim None)
-            placeholders = ",".join("?" * len(due_ids))
-            await self._db.execute(
-                f"UPDATE queue SET status=?, attempts=attempts+1, updated_at=?"
-                f" WHERE id IN ({placeholders})",
-                (OutboxStatus.INFLIGHT.value, now, *due_ids),
-            )
-            # RE-SELECT so OutboxItem.attempts is the POST-increment value (the G6 poison ceiling reads
-            # it); reusing the pre-UPDATE snapshot would shift the ceiling by one pass. Re-order by the
-            # lane total order so the returned list stays oldest-first (the worker never re-sorts).
-            cur = await self._db.execute(
-                f"SELECT * FROM queue WHERE id IN ({placeholders}) ORDER BY rowid",
-                due_ids,
-            )
-            claimed_rows = await cur.fetchall()
+            # The re-read carries the POST-increment attempts the G6 poison ceiling reads; reusing
+            # the pre-UPDATE snapshot would shift the ceiling by one pass. It keeps due_ids' rowid
+            # order, so the returned list stays oldest-first (the worker never re-sorts).
+            claimed_rows = await self._claim_ids(due_ids, now)
             await self._commit()
         # Decrypt per row OUTSIDE the lock; a single undecryptable payload (corrupt blob / rotated key)
         # must not blow up the whole claim — dead-letter the bad row STANDALONE and deliver the rest
@@ -16522,7 +16641,8 @@ class MessageStore:
             if stage in (Stage.INGRESS.value, Stage.ROUTED.value, Stage.RESPONSE.value)
             else "destination_name"
         )
-        assert per_lane_limit >= 1, "per_lane_limit must be >= 1"  # nosec B101 — caller contract
+        # A caller contract, refused explicitly so ``python -O`` cannot strip it (BACKLOG #5723).
+        check_claim_limit("per_lane_limit", per_lane_limit, 1)
         if stage not in (Stage.INGRESS.value, Stage.ROUTED.value):
             # HARD-1 for OUTBOUND/RESPONSE (ADR 0066 §3.2 STEP 6): H2 atomicity + the single-
             # outstanding-head retry semantics — exactly as ADR 0058 excludes them from batching.
@@ -16552,21 +16672,10 @@ class MessageStore:
                     due_ids.append(row["id"])
                 if not due_ids:
                     continue  # lane EMPTY — head not due / nothing pending; tail rows untouched
-                placeholders = ",".join("?" * len(due_ids))
-                await self._db.execute(
-                    f"UPDATE queue SET status=?, attempts=attempts+1, updated_at=?"
-                    f" WHERE id IN ({placeholders})",
-                    (OutboxStatus.INFLIGHT.value, now, *due_ids),
-                )
-                # RE-SELECT so OutboxItem.attempts is the POST-increment value (the G6 poison
-                # ceiling reads it), re-ordered by the lane total order — the shipped
-                # claim_next_fifo_batch pattern.
-                cur = await self._db.execute(
-                    f"SELECT * FROM queue WHERE id IN ({placeholders}) ORDER BY rowid",
-                    due_ids,
-                )
+                # The re-read carries the POST-increment attempts (the G6 poison ceiling reads
+                # them), in the lane total order — the claim_next_fifo_batch pattern.
                 kept: list[aiosqlite.Row] = []
-                for claimed in await cur.fetchall():
+                for claimed in await self._claim_ids(due_ids, now):
                     # H2 SKIP-AND-COMPLETE in the SAME claim txn — code-identical to
                     # claim_next_fifo's (the only _maybe_finalize call site in this primitive; the
                     # same caller class and txn discipline as the single claim). The consumed head
@@ -16692,17 +16801,51 @@ class MessageStore:
             await self._commit()
 
     async def reschedule_claimed(
-        self, ids: Sequence[str], next_attempt_at: float, now: float | None = None
+        self,
+        ids: Sequence[str],
+        next_attempt_at: float,
+        now: float | None = None,
+        *,
+        error: str | None = None,
     ) -> None:
         """Re-pend never-dispatched INFLIGHT rows with a DURABLE backoff — the pooled T17 head-fault
         path (ADR 0070 fix A; see the base protocol for the full contract). Identical to
         :meth:`release_claimed`'s attempts undo (``attempts=MAX(attempts-1,0)``, status inflight→
         pending, ``updated_at=now``) but sets ``next_attempt_at`` to the supplied backoff deadline so
         the faulting head reads **not-due** and the sweep arms an exact timer instead of re-readying it
-        ~4×/s. FIFO-neutral (``rowid`` never re-minted); ``status='inflight'``-guarded + idempotent."""
+        ~4×/s. FIFO-neutral (``rowid`` never re-minted); ``status='inflight'``-guarded + idempotent.
+        An ``error`` is recorded per re-pended row, as the base contract says (vault BACKLOG #5147)."""
         now = time.time() if now is None else now
         id_list = list(dict.fromkeys(ids))
         if not id_list:
+            return
+        if error is not None:
+            error = safe_text(error)  # PHI chokepoint (#120)
+            async with _writer_guard(self._db, self._lock):
+                for outbox_id in id_list:
+                    row = await self._row(outbox_id)
+                    if row is None or row["status"] != OutboxStatus.INFLIGHT.value:
+                        continue
+                    await self._db.execute(
+                        "UPDATE queue SET status=?, attempts=MAX(attempts-1, 0), next_attempt_at=?,"
+                        " last_error=?, updated_at=? WHERE id=? AND status=?",
+                        (
+                            OutboxStatus.PENDING.value,
+                            next_attempt_at,
+                            await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id)),
+                            now,
+                            outbox_id,
+                            OutboxStatus.INFLIGHT.value,
+                        ),
+                    )
+                    await self._event(
+                        row["message_id"],
+                        "failed",
+                        row["destination_name"],
+                        f"held, attempt not charged: {error}",
+                        now,
+                    )
+                await self._commit()
             return
         async with _writer_guard(self._db, self._lock):
             for i in range(0, len(id_list), _RELEASE_CHUNK):

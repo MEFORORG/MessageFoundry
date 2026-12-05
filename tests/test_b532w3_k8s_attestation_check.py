@@ -141,5 +141,12 @@ def test_the_example_secret_still_names_every_key() -> None:
         if key in {"api.crt", "api.key"}:
             assert f"--from-file={key}=" in text, key
             continue
-        assert f"--from-literal={key}=" in text, key
+        if key == "tls-revocation-attested":
+            # Not a secret, so the one literal the example command keeps.
+            assert f"--from-literal={key}=" in text, key
+        else:
+            # BACKLOG #6182: a secret value on a command line sits in the process list and in
+            # shell history, so the example reads it from a file the operator writes.
+            assert f"--from-file={key}=" in text, key
+            assert f"--from-literal={key}=" not in text, key
         assert f'  # {key}: "REPLACE' in text, f"no commented REPLACE entry for {key}"

@@ -738,9 +738,14 @@ _USERINFO_SPAN = len(_USERINFO_OPENER) + _USERINFO_TAIL_MAX + 1
 #:
 #: **Those figures predate the structured passes of BACKLOG #1711, which walk tokens in Python and
 #: cost more.** Measured when they landed: about 30 ms on a realistic 64 KiB FHIR Bundle and 50 to
-#: 65 ms on the worst shapes in ``tests/test_redaction_structured_shapes.py`` (which pins a linear-
-#: growth ratio and a 0.5 s ceiling per window), against about 5 ms for the HL7 passes alone. A line
-#: carrying no structured shape pays a few microseconds for their prefilters and nothing more.
+#: 65 ms on the worst shapes in ``tests/test_redaction_structured_shapes.py``, against about 5 ms for
+#: the HL7 passes alone. They cost more now: measured for BACKLOG #4899 on one 32-CPU Windows
+#: workstation, one process, the worst shape there (``json-deep``) took 0.18 to 0.21 s a window. That
+#: file pins a linear-growth ratio, and a bound per window counted in walks of a test-owned
+#: yardstick, and beside it an absolute thread-CPU ceiling (``_WINDOW_CPU_CEILING_SECONDS``);
+#: ``_WINDOW_BUDGET`` there says what the walk bound comes to in seconds. The walk bound moves with
+#: the runner, for a slowdown that hits both of its arms; the ceiling does not. A line carrying no
+#: structured shape pays a few microseconds for their prefilters and nothing more.
 #:
 #: **BACKLOG #2079 added a second stage (:func:`redact`), which roughly doubles these on text that
 #: carries one of its triggers** (:func:`_needs_widened_stage`: an ``mrn``, a ``0010``, a ``name`` or
@@ -3624,11 +3629,15 @@ def _a_driver_class(kind: type) -> bool:
     )
 
 
-#: Driver packages whose error holds its MESSAGE in ``args[0]``, never a SQLSTATE: at least
-#: asyncpg, which names its state in a ``sqlstate`` attribute when it names one. Not a complete
-#: list of such drivers; SQLite is tested apart (:func:`is_a_sqlite_error`). What each reader does
-#: with such an error is in :func:`args_hold_a_message`.
-_MESSAGE_IN_ARGS_DRIVERS = frozenset({"asyncpg"})
+#: Driver packages whose error holds its MESSAGE in ``args[0]``, never a SQLSTATE: asyncpg and
+#: psycopg (3), which name their state in a ``sqlstate`` attribute when they name one, psycopg2,
+#: which names it in ``pgcode``, and DuckDB, which has none (``_duckdb`` too, the extension module a
+#: DuckDB build may define its error classes in). A message of five digits or
+#: uppercase letters, such as an identifier the statement carried, would otherwise read as a
+#: SQLSTATE and print (vault BACKLOG #1661). Not a complete list of such drivers; SQLite is tested
+#: apart (:func:`is_a_sqlite_error`). What each reader does with such an error is in
+#: :func:`args_hold_a_message`.
+_MESSAGE_IN_ARGS_DRIVERS = frozenset({"_duckdb", "asyncpg", "duckdb", "psycopg", "psycopg2"})
 
 
 def args_hold_a_message(exc: BaseException) -> bool:

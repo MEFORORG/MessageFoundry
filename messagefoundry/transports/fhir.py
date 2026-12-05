@@ -154,6 +154,7 @@ from messagefoundry.transports.rest import (
     url_scheme,
 )
 from messagefoundry.transports.signing import MessageSigner, signer_from_destination
+from messagefoundry.urlscreen import setting_must_be
 
 __all__ = ["FhirDestination", "FhirLookupExecutor"]
 
@@ -1117,7 +1118,10 @@ class FhirDestination(DestinationConnector):
         _reject_config_control_chars(url, "url")
         scheme = url_scheme(url, "FHIR destination 'url'")
         if scheme not in ("http", "https"):
-            raise ValueError(f"FHIR destination 'url' must be http or https, got scheme {scheme!r}")
+            raise ValueError(
+                f"{hop_name_prefix(config.name)}"
+                + setting_must_be("FHIR destination 'url'", "http or https")
+            )
         refuse_url_credentials(url, "FHIR destination 'url'")
         self.base_url = url
         # BACKLOG #2060: names this hop in a bounded-read refusal, which never carries the URL.
@@ -1551,20 +1555,7 @@ class FhirDestination(DestinationConnector):
         # it would dead-letter the row instead (Lander finding 6 on engine PR 2576).
         if self._hop_guard is not None:
             self._hop_guard.assert_delivery_url(self.base_url, connector="FHIR")
-        request = self._resolve_request(payload)
-        # #68: fold this message's dynamic http.header.* entries into the per-request headers, MERGED
-        # OVER the static ones but UNDER the connector's interaction headers (If-Match/If-None-Exist),
-        # which are semantically required and must win. Pure; None → {} → byte-identical.
-        dynamic_headers = outbound_headers_from_metadata(metadata)
-        if self._header_rule is not None:
-            # Only the Handler's headers: request.headers are the connector's own interaction headers.
-            refuse_held_dynamic_headers(
-                dynamic_headers,
-                rule=self._header_rule,
-                connector="FHIR destination",
-                connection=self._connection_name,
-            )
-        extra_headers = {**dynamic_headers, **request.headers}
+        request, extra_headers = self._request_for(payload, metadata)
         # urllib is blocking — keep it off the event loop (the delivery worker awaits this). The
         # transaction wrap and its reply parse ride the same thread: both scale with the body.
         body, status, headers, entry_outcome = await asyncio.to_thread(
@@ -1585,6 +1576,51 @@ class FhirDestination(DestinationConnector):
         outcome = entry_outcome if entry_outcome is not None else _capture_outcome(body)
         return DeliveryResponse(
             body=body, outcome=outcome, detail=f"HTTP {status}", headers=headers
+        )
+
+    def _request_for(
+        self, payload: str, metadata: Mapping[str, str] | None
+    ) -> tuple[_FhirRequest, dict[str, str]]:
+        """The resolved request and its extra headers, as :meth:`send` and :meth:`check_send` derive
+        them from the body and the message's metadata. Pure, and raises the same refusals."""
+        request = self._resolve_request(payload)
+        # #68: fold this message's dynamic http.header.* entries into the per-request headers, MERGED
+        # OVER the static ones but UNDER the connector's interaction headers (If-Match/If-None-Exist),
+        # which are semantically required and must win. Pure; None gives none, byte-identical.
+        dynamic_headers = outbound_headers_from_metadata(metadata)
+        if self._header_rule is not None:
+            # Only the Handler's headers: request.headers are the connector's own interaction headers.
+            refuse_held_dynamic_headers(
+                dynamic_headers,
+                rule=self._header_rule,
+                connector="FHIR destination",
+                connection=self._connection_name,
+            )
+        return request, {**dynamic_headers, **request.headers}
+
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The refusals :meth:`send` makes before it posts (vault BACKLOG #2829): the body's peek
+        and path gates, the per-message headers, a Bundle the entry allow-lists do not cover, a
+        body, or the transaction wrapping an update, its ``encoding`` cannot carry, and the
+        send-time length gate over the message-derived URL and headers. No bearer or signature is
+        minted, so the gate's arm over a minted credential is not here."""
+        request, extra_headers = self._request_for(payload, metadata)
+        if self._entry_screen is not None:
+            _screen_bundle(payload, self.interaction, self._entry_screen)
+        if request.transaction:
+            base = self.base_url.rstrip("/")
+            conditionals = {**self._static_conditionals, **extra_headers}
+            sent_headers, body = _as_transaction(base, request, conditionals, payload)
+            url = base
+        else:
+            sent_headers, body, url = extra_headers, payload, request.url
+        encode_wire_body(body, self.encoding, transport="FHIR")
+        enforce_send_time_length_limits(
+            url,
+            {**self._headers, **sent_headers},
+            connector=f"FHIR {_redact_url(self.base_url)}",
+            url_is_message_derived=True,
+            message_header_names=frozenset(sent_headers) - self._connector_header_names,
         )
 
     def _exchange(
@@ -2259,9 +2295,7 @@ class FhirLookupExecutor:
         _reject_config_control_chars(url, "url", f"lookup {cname!r}")
         scheme = url_scheme(url, f"FhirLookup {cname!r} 'url'")
         if scheme not in ("http", "https"):
-            raise ValueError(
-                f"FhirLookup {cname!r} 'url' must be http or https, got scheme {scheme!r}"
-            )
+            raise ValueError(setting_must_be(f"FhirLookup {cname!r} 'url'", "http or https"))
         refuse_url_credentials(url, f"FhirLookup {cname!r} 'url'")
         # Named by hop_name_prefix, whose `;` keeps a credential-word lookup name from making
         # the log scrubber redact the rest of the refusal.

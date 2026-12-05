@@ -722,9 +722,11 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             # A correct code on a session revoked mid-enrolment: the rotation failed before MFA was
             # enabled, so MFA stays OFF (BACKLOG #1902) and no codes exist to show. This browser's
             # cookie is dead; land on login, and the operator enrols again from the account page.
-            # The same answer when a reset or a second confirm beat this one to the enable
-            # (BACKLOG #2224): this confirm turned nothing on and its session was ended. After a
-            # second confirm TOTP is already on, so the operator signs in with it, not enrols.
+            # The same answer when the enable matched no row, for any of the reasons the
+            # ``auth.mfa_enroll_refused`` row records, at least a reset or a second confirm that
+            # beat this one to it (BACKLOG #2224, #3025): this confirm turned nothing on and asked
+            # the store to end its session, which docs/SECURITY.md says can still stay live. After
+            # a second confirm TOTP is already on, so the operator signs in with it, not enrols.
             return login_redirect_response()
         if elevation.token is None:
             # A wrong code answers "Invalid code.". So does the login-to-MFA floor, on purpose,

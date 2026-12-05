@@ -142,7 +142,9 @@ def test_the_fused_route_body_returns_sys_exit_as_a_content_fault(store: Message
     runner = _runner(store, router=_exit)
     ic = runner.registry.inbound["IB"]
 
-    result = runner._run_fused_route("IB", ic, _item(Stage.INGRESS), RunContext(), None)
+    result = runner._run_fused_route(
+        "IB", ic, _item(Stage.INGRESS), RunContext(), None, registry=runner.registry
+    )
 
     assert isinstance(result.route_exc, UserCodeCalledSysExit)
     assert result.handoff_exc is None and not result.handed_off

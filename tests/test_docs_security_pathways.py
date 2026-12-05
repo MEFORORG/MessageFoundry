@@ -601,7 +601,9 @@ def test_the_rows_do_not_draw_the_directory_pathways_weaker_than_the_code() -> N
     # BACKLOG #3780; _provider_reads counts either form). Since BACKLOG #3780 item 2 verify_mfa
     # reads it once itself, re-derived against the rows: for a directory account its in-queue
     # read stands in for the holder re-read the helper no longer runs for it, so it adds a
-    # refusal (lookup keys moved since the role test) and asks the lock before TOTP and the lapse.
+    # refusal (lookup keys moved since the role test, or the directory object id the lookup asked
+    # by moved before it; either ends that session, vault BACKLOG #8242 items 1 and 4) and asks the
+    # lock before TOTP and the lapse.
     # Both only add or reorder refusals; nothing is exempted, and the lockout feed below is pinned
     # as before.
     def _tree(func: object) -> ast.AST:
@@ -621,6 +623,56 @@ def test_the_rows_do_not_draw_the_directory_pathways_weaker_than_the_code() -> N
     ), (
         "verify_mfa's provider reads changed; re-derive the pathway rows, which say a directory "
         "account's TOTP leg feeds and meets the lockout."
+    )
+    # Vault BACKLOG #8242 item 5: the count above cannot tell a branch that exempts a directory
+    # account from one that adds a refusal. So verify_mfa's one branch on that reading is held to
+    # refuse, itself, on every check the local path after it refuses on: an ``if`` that returns on
+    # the lapse, one that returns on ``locked`` as ``_mfa_lock_refused`` set it, and one that
+    # returns on ``not ...totp_enabled``. A branch that dropped any of them would exempt a
+    # directory account. This reads the code's shape; the behaviour is pinned in
+    # tests/test_mfa_directory_recheck.py.
+    directory_branches = [
+        n
+        for n in ast.walk(verify_tree)
+        if isinstance(n, ast.If) and isinstance(n.test, ast.Name) and n.test.id == "directory"
+    ]
+    assert len(directory_branches) == 1, (
+        "verify_mfa no longer has exactly one `if directory:` branch; re-derive this guard and the "
+        "pathway rows it protects."
+    )
+    body = [n for stmt in directory_branches[0].body for n in ast.walk(stmt)]
+    refusing = [
+        n.test
+        for n in body
+        if isinstance(n, ast.If) and any(isinstance(b, ast.Return) for b in n.body)
+    ]
+    lock_set = any(
+        isinstance(n, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "locked" for t in n.targets)
+        and "_mfa_lock_refused" in _attrs(n.value)
+        for n in body
+    )
+    refuses = {
+        "the lapse": any("_mfa_lapsed" in _attrs(t) for t in refusing),
+        "the lock": lock_set
+        and any(isinstance(t, ast.Name) and t.id == "locked" for t in refusing),
+        "TOTP off": any(
+            isinstance(t, ast.UnaryOp)
+            and isinstance(t.op, ast.Not)
+            and isinstance(t.operand, ast.Attribute)
+            and t.operand.attr == "totp_enabled"
+            for t in refusing
+        ),
+    }
+    # An empty table would leave nothing to miss, so the absence assertion below would pass on it.
+    assert len(refuses) >= 3, (
+        f"the directory-branch guard checks {sorted(refuses)}, not the lapse, the lock and TOTP off."
+    )
+    missing = sorted(name for name, found in refuses.items() if not found)
+    assert not missing, (
+        f"verify_mfa's directory branch no longer refuses on {missing}, which the local path "
+        "refuses on, so it exempts a directory account; the pathway rows say it meets the same "
+        "checks."
     )
     assert "BACKLOG #2023" in _section(), (
         "the pathway section no longer names verify_mfa's directory check (BACKLOG #2023)."
@@ -3565,8 +3617,9 @@ def test_the_twelfth_sweep_second_round_probes_what_is_built() -> None:
     ), (
         "`[store].require_encryption` no longer wins over the opt-out; the same sentences say it does."
     )
-    # 4. Raw TCP and X12 take no TLS setting, so they are the remaining transport gap. A factory
-    #    cut down to ``**settings`` shows one name, so each has a floor of 10 (Tcp() showed 22 and
+    # 4. Raw TCP and X12 take TLS on their outbounds only; their listeners are the remaining
+    #    transport gap. A factory cut down to ``**settings`` shows one name, so each has a floor of
+    #    10 (Tcp() showed 22 and
     #    X12() 19 on 2026-10-12). The joint floor of 30 would pass that factory once the other
     #    held 30 names alone (vault BACKLOG #2993, item 8). It stays because the absence lint
     #    counts only a top-level guard on the list the scan walks.
@@ -3585,11 +3638,24 @@ def test_the_twelfth_sweep_second_round_probes_what_is_built() -> None:
         f"Tcp() and X12() show {len(parameters)} parameter(s) between them, floor 30: the TLS scan "
         "reads too little to clear them."
     )
-    tls = [f"{factory}({name})" for factory, name in parameters if "tls" in name.lower()]
-    assert not tls, (
-        f"{tls} are TLS settings now; the guide's security controls table marks raw TCP and X12 "
-        "transport TLS not built."
+    # Since BACKLOG #311 each takes `tls` for its OUTBOUND, and the guide's table marks that built.
+    # Its listeners have none, and the table marks inbound TLS not built: a listener refuses every
+    # client TLS setting rather than ignoring it.
+    tls = {name for _factory, name in parameters if "tls" in name.lower()}
+    assert "tls" in tls, (
+        "Tcp() and X12() take no `tls` any more; the guide's security controls table marks their "
+        "outbound TLS built."
     )
+    from messagefoundry.config.models import ConnectorType, Source
+    from messagefoundry.transports.tcp import TcpSource
+    from messagefoundry.transports.x12 import X12Source
+
+    for listener, type_, extra in (
+        (TcpSource, ConnectorType.TCP, {"framing": "stx_etx"}),
+        (X12Source, ConnectorType.X12, {}),
+    ):
+        with pytest.raises(ValueError, match="no TLS"):
+            listener(Source(type=type_, settings={"port": 0, "tls": True, **extra}))
     # 5. `[auth].enabled`, and the `[security].require_sign_in` it had moved to, are removed keys,
     #    refused at load: no config turns sign-in off.
     for key in (("auth", "enabled"), ("security", "require_sign_in")):
@@ -4012,9 +4078,13 @@ def test_the_twelfth_sweep_guide_names_the_real_transport_gap_and_encryption_def
         label: row[1] for label, row in _security_table().items() if re.search(r"\bm?TLS\b", label)
     }
     assert len(transport) >= 4, f"the table has {len(transport)} TLS row(s), floor 4: {transport}"
+    # Since BACKLOG #311 the gap is the raw TCP and X12 LISTENERS; their outbounds take TLS.
     assert [label for label, status in transport.items() if status == "Not built"] == [
-        "Transport TLS for raw TCP and X12"
-    ], f"the table must mark raw TCP and X12, and only them, as the transport gap: {transport}"
+        "Inbound TLS for raw TCP and X12 listeners"
+    ], (
+        "the table must mark the raw TCP and X12 listeners, and only them, as the transport gap: "
+        f"{transport}"
+    )
     opt_in = [
         c
         for c in clauses
@@ -4282,11 +4352,12 @@ def test_the_security_controls_table_states_what_the_code_does() -> None:
     # so the row must open by saying so. The CRL setting it names as its example must exist.
     assert settings_module.LoggingSettings.model_fields["forward_tls_crl_file"].default is None
     assert "`[logging].forward_tls_crl_file`" in row(r"revocation", "Built", "Not on every hop.")
-    # Raw TCP and X12 take no TLS setting. The second-round probe floors each signature at 10.
-    assert not any(
-        "tls" in name.lower() for f in (Tcp, X12) for name in inspect.signature(f).parameters
-    )
-    row(r"raw TCP and X12", "Not built")
+    # Raw TCP and X12 take TLS on their outbounds, off by default (BACKLOG #311), and their
+    # listeners refuse it: the second-round probe holds both.
+    for factory in (Tcp, X12):
+        assert inspect.signature(factory).parameters["tls"].default is False
+    row(r"^Outbound TLS for raw TCP and X12", "Built", "Off.")
+    row(r"^Inbound TLS for raw TCP and X12", "Not built")
     on = AuthSettings.model_fields["require_mfa"].default is True
     row(r"second factor", "Built", "On." if on else "Off.")
     # No collector by default, and serve's forwarding gate refuses that default.
@@ -4512,12 +4583,20 @@ def test_the_thirteenth_sweep_probes_the_code_the_docs_now_state(
         "allow_insecure_bind"
         not in inspect.signature(wiring_runner.check_http_intake_auth).parameters
     )
+    # Both callers reach it through the one list of listener gates (BACKLOG #6026), which must
+    # still call it.
+    gates = ast.parse(
+        textwrap.dedent(inspect.getsource(wiring_runner.check_inbound_listener_gates))
+    )
+    assert _called(gates, "check_http_intake_auth"), "the listener gate list lost the intake gate"
     for caller in (
         wiring_runner.RegistryRunner._start_inbound_unsafe,
         wiring_runner._build_check_connectors,
     ):
         tree = ast.parse(textwrap.dedent(inspect.getsource(caller)))
-        assert _called(tree, "check_http_intake_auth"), f"{caller.__name__} lost the intake gate"
+        assert _called(tree, "check_inbound_listener_gates"), (
+            f"{caller.__name__} lost the intake gate"
+        )
 
     # 3. The only directory bind a user's password reaches is the step-up re-bind. Two layers. In
     #    the LDAP client, a connection is opened only by the service-account helper and by

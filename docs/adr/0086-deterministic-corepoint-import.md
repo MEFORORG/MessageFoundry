@@ -191,10 +191,24 @@ the export put it**, so a conditional send stays conditional. Nothing is ever si
 The importer rendered that send as `Send(dest, msg)`, which delivers the unmodified input in place of
 the message Corepoint built.
 
-A role-parsed `MsgSend` now sends only when its handle is the list's single input handle, or a
-whole-tree clone of it that nothing else overwrites. Anything else renders as a TODO marker and
-`raise NotImplementedError(...)` at the send site: another handle, a `$variable`, a partial path, or
-no handle. A `Try` whose body holds such a raise gains an `except NotImplementedError: raise` arm
+On the step 1 path, that is in a list the whole-list gate of §2(b‴) does not fully understand, a
+role-parsed `MsgSend` now sends only when its handle is in the set the handle scan holds
+(`_message_handles` in `corepoint_import.py`): the list's single input handle and its whole-tree
+clones. The overwrites the scan counts, the trees it marks as replaced but not named, and where it
+empties the set are stated once, in `_message_handles`; they include at least a role-parsed
+`MsgTreeCopy` whose destination it reads as a whole tree and a role-parsed `MsgCreate`. A handle
+the scan counts as overwritten from outside the clone set drops out of the set, and an overwritten
+input empties it. A role-parsed copy the role layer splits into more than two operands is skipped
+where `_copies_into_a_node` passes it, and otherwise empties the set; that reader checks spans,
+not that the copy has one destination. In a list holding a markup-free send with a destination,
+which the set does not gate (the first gap below), role-parsed writes are mapped against the
+reading without the #313 overwrites, as main mapped them; the set that gates role-parsed sends
+keeps them. Any replacement the
+scan does not count may leave a handle held, so a role-parsed send of it stays live and sends the
+unchanged input; the gaps below give examples. A
+role-parsed send of anything outside the set renders as a TODO marker and
+`raise NotImplementedError(...)` at the send site: another handle, a `$variable`, a partial path,
+or no handle. A `Try` whose body holds such a raise gains an `except NotImplementedError: raise` arm
 ahead of its `Catch` arms, so a `Catch` cannot swallow it. The destination stays declared and the
 handler keeps its `sends` list, so the handler neither filters silently nor gains a trailing `Send`.
 `messagefoundry check` reports that outbound as unreferenced until someone finishes the send, which
@@ -214,12 +228,26 @@ At least these gaps remain:
   the exporter meant: so is text holding a `<...>` run or an entity, a legacy one with no
   semicolon included. There a `MsgSend` is refused like a send of an unknown handle, a field write
   the flat reading would map is left unmapped, and the handle scan counts the send as a delivery of
-  no known handle and a `MsgTreeCopy` as holding nothing.
+  no known handle and a `MsgTreeCopy` or a `MsgCreate` as holding nothing (the `_unread_markup`
+  branch of `_message_handles`).
 - A field write that takes the flat reading checks no handle: the flat reading keeps only a path's
   leaf, so `ItemClear %OUT/PID-19`, read flat, writes `msg`, even in a list that delivers two
   handles. `ItemClear %OUT/MSH-2` and `ItemClear %OUT/OBX-5`, read flat, also map onto `msg`.
+- A replacement of a handle the scan does not count may leave the handle held, so a role-parsed
+  send of it on the step 1 path stays live and sends the unchanged input where Corepoint sends the
+  replaced tree. Known examples include at least a `MsgParse` or a `MsgLoad` into the handle, an
+  `ItemCopy` of a root into it, a `MsgTreeCopy` into a root path carrying a suffix the scan reads
+  as a node, a `MsgTreeMerge` into it, and a replacement on an element other than a `<Line>` whose
+  `@Data` `_label_statement` does not name as a statement (one it names empties the set, as
+  above). Do not
+  rely on the scan to catch a replacement it does not list (`_message_handles` says what it
+  counts). A markup-free send is not gated by the scan's held handles at all (the first gap above).
 - The handle scan does not see statement order or branches. A send that runs before its clone is
-  made, or a clone made on one branch only, still counts as `msg`.
+  made, or a clone made on one branch only, still counts as `msg`. The same blindness over-refuses
+  on the step 1 path: after `MsgCreate %OUT` and then a clone of the input into `%OUT`, the send of
+  `%OUT` raises instead of sending, and the clone renders as a TODO. The refusal text is wrong for
+  that case: it says `%OUT` is not the input handle or a whole-tree clone of it, though the clone
+  made it one.
 
 Building the other tree, and the flow the scan cannot see, is step 2 of #313.
 
@@ -579,12 +607,18 @@ At least these limits remain:
   that was not measured: the validated export is not in this repository.
 - The marker and the statement share one 200-character comment, so a statement longer than about
   90 characters is cut. Under a `@Disabled` ancestor the preview shows only the verb.
-- A statement with no role markup names no handle the scan can read. So a write that takes the
+- A statement with no role markup carries no handle role. So a write that takes the
   flat reading still maps onto `msg` and such a send still sends it, in such a list as in any
-  other. The same holds for such a `MsgTreeCopy` on a `<Line>`. Which statements take the flat
-  reading is stated once, in the first gap under §2(b″) (BACKLOG #5556).
-- The refusal at a send on a `<Line>`, and the reason on a declined write, still name the two
-  older causes: no single input handle, or an overwritten input. The marker carries the true one.
+  other, so a list that replaces its input and sends it markup-free still renders a send of `msg`
+  (BACKLOG #313). The scan does read the destination of a markup-free
+  `MsgTreeCopy <source> to <handle>[/]`, and counts other markup-free copies and `MsgCreate`s, as
+  §2(b″) says. Which statements take the flat reading is stated once, in the first gap under
+  §2(b″) (BACKLOG #5556).
+- The overwrites the handle scan counts, and where it empties the set, are stated once under
+  §2(b″), anchored to `_message_handles` in `corepoint_import.py`. A replacement it does not
+  count may leave the handle held (BACKLOG #313).
+- A send on a `<Line>` refused where the scan holds nothing names no cause. The reason on a
+  declined write may still say the list works on several messages, whatever left nothing to map.
   A send in a Block's or a Call's `@Data` names its own cause in its refusal.
 - A construct carrying a statement counts twice: once as the construct, as before, and once
   unmapped for the statement. A `<Call>` carrying one counts once, for the statement. A send in
@@ -612,8 +646,10 @@ is never edited and its blob id stays pinned. This amendment is
 listed in the guard's `_STEP1_AMENDMENTS`, with the rule copied as text, so a later change to the
 head's rule turns the guard red until the copy is amended on purpose. Two more tests,
 `test_the_amendment_changes_only_a_list_holding_a_statement_off_a_line` and
-`test_the_amendment_reaches_every_seed_written_for_it`, run the battery and compare `step1` with
-`step1_unlabelled`, the tree this amendment loads onto. *Corrected 2026-11-26 (BACKLOG #5823, code
+`test_the_amendment_reaches_every_seed_written_for_it`, run the battery and compare
+`step1_labelled`, the tree this amendment makes, with `step1_unlabelled`, the tree it loads onto.
+The #313 scan amendment loads onto `step1_labelled` to make `step1`, and is bounded against it
+(`_scan_313_breaches`). *Corrected 2026-11-26 (BACKLOG #5823, code
 review):* this said the guard loads this amendment alone and that the two tests run against the
 file as vendored. They check
 that the amendment changes only lists that may carry a statement off a `<Line>`, by a wider reading
@@ -639,7 +675,7 @@ counts by name, so a name main counted can go unseen where the amendment adds a 
 same name.
 
 It holds the head to the same bound, against the same tree (`step1_unlabelled`), wherever the
-gate is closed. And `test_no_raw_list_is_quieter_than_main` runs it over the 4,000 lists drawn
+gate is closed and the head renders otherwise than `step1`. And `test_no_raw_list_is_quieter_than_main` runs it over the 4,000 lists drawn
 with no grammar, which the next paragraphs describe. *Corrected 2026-10-02 (the Lander's second
 hold):* the bound checked none of that and read the battery alone. Every seed put a send main
 DELIVERS where a label belongs, so no shape it read held a refusal that could go.

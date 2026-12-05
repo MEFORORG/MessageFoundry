@@ -133,8 +133,9 @@ export const TLS_MIN_VERSION = "TLSv1.2";
  * The TLS 1.2 suites every https request here offers, in preference order (BACKLOG #300).
  *
  * A COPY of `APPROVED_TLS12_SUITES` in the engine's `messagefoundry/config/tls_policy.py`, which is
- * the source of record. The engine's API listener offers exactly these by default, so this client
- * and the engine it talks to agree by construction. `tests/test_tls_default_suites.py` in the Python
+ * the source of record. The engine's API listener offers exactly these as its TLS 1.2 suites, which
+ * it negotiates only at `[api].tls_min_version = "1.2"` (the default is 1.3, BACKLOG #8725), so this
+ * client and the engine it talks to agree by construction. `tests/test_tls_default_suites.py` in the Python
  * suite reads this array and pins it to the engine's tuple, order included, so the two cannot drift.
  *
  * Owner ruling R4 of 2026-09-26 (BACKLOG #2042) took the three AES-128-GCM suites out, here and in

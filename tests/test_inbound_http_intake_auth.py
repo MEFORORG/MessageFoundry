@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import enum
 import inspect
 import json
 from typing import Any
@@ -142,6 +143,139 @@ def test_credential_configured_without_a_mode_is_refused() -> None:
         Http(port=8080, intake_client_subjects={PARTNER_CA: ["CN:partner.example"]})
 
 
+@pytest.mark.parametrize(
+    "mode",
+    ["API_KEY", "apikey", "api-key", "mtls", "basic", " bearer", "a-pasted-credential", False, 0],
+)
+def test_the_listener_refuses_an_intake_auth_mode_it_does_not_know(mode: object) -> None:
+    """A Source built other than through ``Http()`` skips the factory's mode check, and the listener
+    read any mode it did not know as no authentication: a typo checked no credential. It refuses
+    instead, as the factory does. The whole message is pinned, so no part of the value is in it."""
+    with pytest.raises(ValueError) as refused:
+        HttpSource(
+            Source(
+                type=ConnectorType.HTTP,
+                name="IB_MODE",
+                settings={"host": "127.0.0.1", "port": 0, "intake_auth": mode},
+            )
+        )
+    assert str(refused.value) == (
+        "HTTP source IB_MODE: intake_auth must be one of "
+        "none/api_key/bearer/mtls_subject (value withheld)"
+    )
+
+
+@pytest.mark.parametrize("mode", [None, ""])
+def test_the_listener_refuses_an_explicit_empty_intake_auth(mode: str | None) -> None:
+    """Only an absent key reads as ``none``; ``Http()`` refuses an explicit None or empty value."""
+    with pytest.raises(ValueError, match="intake_auth must be one of"):
+        HttpSource(
+            Source(
+                type=ConnectorType.HTTP,
+                name="IB_MODE",
+                settings={"host": "127.0.0.1", "port": 0, "intake_auth": mode},
+            )
+        )
+    with pytest.raises(WiringError, match="intake_auth must be one of"):
+        Http(port=8080, intake_auth=mode)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("mode", ["absent", "none", "api_key", "bearer"])
+def test_the_listener_builds_every_intake_auth_mode_it_knows(mode: str) -> None:
+    settings: dict[str, Any] = {"host": "127.0.0.1", "port": 0}
+    if mode != "absent":
+        settings["intake_auth"] = mode
+    if mode in ("api_key", "bearer"):
+        settings["intake_api_key"] = KEY
+    source = HttpSource(Source(type=ConnectorType.HTTP, name="IB_MODE", settings=settings))
+    assert source.intake_auth == ("none" if mode == "absent" else mode)
+
+
+#: Each shape a value equal to a mode can take without being a plain ``str``. The plain strings
+#: themselves are built by ``test_the_listener_builds_every_intake_auth_mode_it_knows`` and
+#: ``test_valid_configurations_build`` above.
+_NOT_PLAIN_STR = {
+    "str-enum-member": lambda mode: _Mode(mode),
+    "StrEnum-member": lambda mode: _StrMode(mode),
+    "str-subclass": lambda mode: _StrSubclass(mode),
+}
+_PLAIN_STR_REFUSAL = (
+    "intake_auth must be one of none/api_key/bearer/mtls_subject, as a plain str: pass the "
+    "string itself, such as an enum member's .value (value withheld)"
+)
+
+
+class _Mode(str, enum.Enum):  # noqa: UP042 -- the (str, Enum) shape is the case under test
+    NONE = "none"
+    API_KEY = "api_key"
+    BEARER = "bearer"
+    MTLS_SUBJECT = "mtls_subject"
+
+
+class _StrMode(enum.StrEnum):
+    NONE = "none"
+    API_KEY = "api_key"
+    BEARER = "bearer"
+    MTLS_SUBJECT = "mtls_subject"
+
+
+class _StrSubclass(str):
+    pass
+
+
+@pytest.mark.parametrize("shape", sorted(_NOT_PLAIN_STR))
+@pytest.mark.parametrize("mode", ["none", "api_key", "bearer", "mtls_subject"])
+def test_an_intake_auth_mode_that_is_not_a_plain_str_is_refused(mode: str, shape: str) -> None:
+    """A ``(str, Enum)`` member equal to ``"api_key"`` passed the membership check, but the listener
+    stored ``str(mode)``, which is ``"_Mode.API_KEY"``, a mode no authorisation check knows, so the
+    source checked no credential (BACKLOG #6979); under ``mtls_subject`` no certificate was checked.
+    Both the listener and the factory now refuse any value that is not a plain ``str``, so the
+    value checked is the value stored and enforced. A ``StrEnum`` member and a ``str`` subclass
+    rendered correctly before; they are refused too, and the refusal names the remedy."""
+    value = _NOT_PLAIN_STR[shape](mode)
+    assert value == mode and type(value) is not str
+    with pytest.raises(ValueError) as refused:
+        HttpSource(
+            Source(
+                type=ConnectorType.HTTP,
+                name="IB_MODE",
+                settings={
+                    "host": "127.0.0.1",
+                    "port": 0,
+                    "intake_auth": value,
+                    "intake_api_key": KEY,
+                },
+            )
+        )
+    assert str(refused.value) == f"HTTP source IB_MODE: {_PLAIN_STR_REFUSAL}"
+    with pytest.raises(WiringError) as factory_refused:
+        Http(port=8080, intake_auth=value, intake_api_key=env("acme_intake_key"))  # type: ignore[arg-type]
+    assert str(factory_refused.value) == f"Http {_PLAIN_STR_REFUSAL}"
+
+
+@pytest.mark.parametrize("shape", sorted(_NOT_PLAIN_STR))
+def test_the_peer_control_gate_weighs_the_allowlist_for_a_mode_that_is_not_a_plain_str(
+    shape: str,
+) -> None:
+    """The gate judges a key mode alone only for a value ``Http()`` and the listener accept: a
+    ``StrEnum`` member equal to ``"api_key"`` reads as ``"api_key"`` through ``str()``, so the gate
+    judged it alone though both refuse it (BACKLOG #6979)."""
+    from messagefoundry.pipeline.wiring_runner import _allowlist_weighed
+
+    assert _allowlist_weighed({"intake_auth": _NOT_PLAIN_STR[shape]("api_key")})
+    assert not _allowlist_weighed({"intake_auth": "api_key"})
+
+
+def test_the_listener_accepts_exactly_the_modes_the_factory_accepts() -> None:
+    """The listener keeps its own list, the modes it enforces, so a mode added to the factory alone
+    is refused rather than served unauthenticated; this pins the two lists equal. ``mtls_subject``
+    is built in ``tests/test_inbound_http_mtls_health.py``, which needs a TLS context."""
+    from messagefoundry.config.wiring import INTAKE_AUTH_MODES
+    from messagefoundry.transports.http_listener import _INTAKE_AUTH_MODES
+
+    assert _INTAKE_AUTH_MODES == INTAKE_AUTH_MODES
+
+
 def test_settings_are_carried_onto_the_spec() -> None:
     spec = Http(
         port=8080,
@@ -200,13 +334,17 @@ class _CountingLimiter:
         #: The keys whose charge also spent the global window (BACKLOG #5525).
         self.global_charges: list[str] = []
         self.successes: list[str] = []
+        #: The own-arm-only consults: MLLP's allowlist and the HTTP mtls_subject arm read it ahead
+        #: of the certificate (BACKLOG #6627 item 3); the header modes read ``check``.
+        self.peer_checks: list[str] = []
 
     def check(self, peer: str) -> bool:
         self.checks.append(peer)
         return self.allow
 
-    def check_peer(self, peer: str) -> bool:  # MLLP's; the HTTP listener reads check
-        raise AssertionError("the HTTP listener consults check, never check_peer")
+    def check_peer(self, peer: str) -> bool:
+        self.peer_checks.append(peer)
+        return self.allow
 
     def charge_failure(self, peer: str, *, charge_global: bool = True) -> None:
         self.charges.append(peer)

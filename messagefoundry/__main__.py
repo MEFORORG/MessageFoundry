@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     from messagefoundry.config.tls_policy import HopPosture
     from messagefoundry.config.wiring import Registry
     from messagefoundry.pipeline.alert_sinks import NotifierAlertSink
+    from messagefoundry.pipeline.dr_backup import RestoreCleanupError, RestoreResult
     from messagefoundry.pipeline.security_notify import NoticeAuditSink, SecurityEventNotifier
     from messagefoundry.store.base import AdminStore, Store
     from messagefoundry.store.custody_host import MintedCustody
@@ -738,7 +739,7 @@ def _build_parser() -> tuple[argparse.ArgumentParser, Dispatch]:
 
     cert_self_signed = cert_sub.add_parser(
         "self-signed",
-        help="mint a self-signed EC P-256 cert+key (cert.pem / key.pem) as a TLS PLACEHOLDER (no "
+        help="mint a self-signed EC P-384 cert+key (cert.pem / key.pem) as a TLS PLACEHOLDER (no "
         "chain of trust: better than cleartext, worse than an operator-supplied chain, so replace "
         "it); key.pem is written owner-only (mode 0600 on POSIX, a restrictive access list on "
         "Windows). It refuses to overwrite an existing cert.pem or key.pem, refuses a directory "
@@ -5000,29 +5001,57 @@ def _serve(args: argparse.Namespace) -> int:
     # notifier now refuses to build, so this gate names the allowlist rather than reporting a
     # healthy channel. The test is alert_host_allowed, the one the build and every send apply. It
     # lives here and not in an AlertsSettings validator, so `messagefoundry check` does not catch it.
-    from messagefoundry.pipeline.alert_sinks import alert_host_allowed
+    from messagefoundry.pipeline.alert_sinks import (
+        alert_host_allowed,
+        configured_alert_transport_names,
+    )
 
     security_channel_ready = bool(
         settings.auth.notify_security_events
         and settings.alerts.email_smtp_host
         and settings.alerts.email_from
     )
-    if security_channel_ready and not alert_host_allowed(
+    # BACKLOG #6600: the [alerts] email transport, which carries at least the engine alerts and the
+    # credential reminders, dials the same relay. The lifespan builds it through
+    # notifier_from_settings, which refuses the relay with a ValueError the lifespan re-raises
+    # (unless an SMTP CA refusal already dropped the email transport): a traceback before the API
+    # listened, not a refusal naming the setting. So the gate covers it too.
+    # configured_alert_transport_names is the no-build mirror of that build's predicate.
+    alert_email_ready = "email" in configured_alert_transport_names(settings.alerts)
+    if (security_channel_ready or alert_email_ready) and not alert_host_allowed(
         settings.alerts.email_smtp_host or "", settings.alerts.smtp_allowed_hosts
     ):
-        # At every enforcement level and despite the waiver: the lifespan builds the security
-        # notifier on exactly this condition, and that build refuses the relay, so a start let
-        # through here would fail later, after the store opened. Refused here instead, naming the
-        # allowlist, so an operator is never told to configure an SMTP relay that is configured.
-        # The setting is named, never its value.
+        # At every enforcement level and despite the waiver: the lifespan builds each notifier on
+        # at least these conditions, and each build refuses the relay, so a start let through here
+        # would fail later. Refused here instead, naming the allowlist, so an operator is never
+        # told to configure an SMTP relay that is configured. The setting is named, never its
+        # value. Checked before the waiver's AUDIT line, so a start that never happens audits no
+        # waiver.
+        users: list[str] = []
+        if security_channel_ready:
+            users.append("the security notifier")
+        if alert_email_ready:
+            users.append("the alert notifier")
+        lead = (
+            "the out-of-band security-notification channel cannot send; refusing to start "
+            "(ASVS 6.3.5/6.3.7)"
+            if security_channel_ready
+            else "the [alerts] email transport cannot send; refusing to start"
+        )
+        # What was refused, why, and the primary remedy. The CLI names only that remedy; the
+        # full steps, including those to send no alert mail to the relay instead, live in the
+        # smtp_allowed_hosts row of the [alerts] table in docs/CONFIGURATION.md. One stderr line,
+        # so a line-oriented reader that keeps the error: line keeps the remedy too.
         print(
-            "error: the out-of-band security-notification channel cannot send; refusing to start "
-            "(ASVS 6.3.5/6.3.7). [alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts, "
-            "so the security notifier refuses to build and every notice to that relay would be "
-            "refused. List the relay in [alerts].smtp_allowed_hosts, or point "
-            "[alerts].email_smtp_host at a host it lists. [security].enforcement = warn and "
-            "[alerts].security_notifications_required=false do not admit it; to rely on the "
-            "pull-only feed instead, set that waiver and turn [auth].notify_security_events off.",
+            f"error: {lead}. [alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts, so "
+            f"{' and '.join(users)} would refuse to build and every message to that relay would "
+            "be refused, at every [security].enforcement level and whatever "
+            "[alerts].security_notifications_required says. "
+            "Remedy: check that [alerts].email_smtp_host (or MEFOR_ALERTS_EMAIL_SMTP_HOST; an "
+            "env var overrides the TOML) names the relay you meant; if it does, add that host to "
+            "[alerts].smtp_allowed_hosts (or MEFOR_ALERTS_SMTP_ALLOWED_HOSTS). The later start "
+            "checks still apply. To send no alert mail to it instead, see the smtp_allowed_hosts "
+            "row of the [alerts] table in docs/CONFIGURATION.md in the source repository.",
             file=sys.stderr,
         )
         return 2
@@ -5704,7 +5733,11 @@ def _serve(args: argparse.Namespace) -> int:
         "ws": floored_ws,
         "timeout_graceful_shutdown": _UVICORN_DRAIN_SECONDS,  # BACKLOG #3256; see the constant
     }
-    from messagefoundry.api.tls import ApiHandshakeRecord, build_api_ssl_context
+    from messagefoundry.api.tls import (
+        ApiHandshakeRecord,
+        build_api_ssl_context,
+        serves_p384_placeholder,
+    )
 
     api_handshakes: ApiHandshakeRecord | None = None
     if _material is not None:
@@ -5762,7 +5795,11 @@ def _serve(args: argparse.Namespace) -> int:
             return 2
         run_kwargs["ssl_context_factory"] = lambda config, default_factory: ctx
         # Vault BACKLOG #3302: the loop runs every API handshake, so a failed one left no record.
-        api_handshakes = ApiHandshakeRecord(ctx)
+        # The WARNING names a remedy where it has one, which depends on the context's floor and
+        # on whether the served certificate is the minted P-384 placeholder.
+        api_handshakes = ApiHandshakeRecord(
+            ctx, p384_placeholder=serves_p384_placeholder(settings.api, _cert)
+        )
         # ADR 0083 activation: only when in-process mTLS (client CA) AND a cert-identity map are BOTH
         # configured, swap in the scope-populating HTTP protocol so a verified peer cert reaches
         # resolve_client_cert_identity. Gated on both so a mutual-auth-only bind (console mTLS, no map)
@@ -6623,6 +6660,28 @@ def _snapshot_on_send_setting(service_config: str | None) -> bool:
         return PipelineSettings().snapshot_on_send
 
 
+def _simulate_all_egress_setting(service_config: str | None) -> bool:
+    """Best-effort ``[shadow].simulate_all_egress`` for ``dryrun``'s frame check (vault BACKLOG
+    #2824), loaded as :func:`_snapshot_on_send_setting` loads its flag: live treats a batch as shadow
+    when this or the outbound's own ``simulate`` is set, and a shadow batch never rewrites its
+    envelope. When no settings load it falls back to the ``ShadowSettings`` default, as that helper
+    does; a :class:`~messagefoundry.config.settings.SectionNameEnvError` is raised for the caller."""
+    from pydantic import ValidationError
+
+    from messagefoundry.config.settings import (
+        SectionNameEnvError,
+        ShadowSettings,
+        load_settings,
+    )
+
+    try:
+        return load_settings(config_path=service_config).shadow.simulate_all_egress
+    except SectionNameEnvError:
+        raise  # why: SectionNameEnvError's docstring
+    except (FileNotFoundError, ValueError, ValidationError, OSError):
+        return ShadowSettings().simulate_all_egress
+
+
 def _dryrun_loop_error(exc: ValueError | KeyError) -> str:
     """The text ``dryrun`` reports for an error that stopped its per-message loop.
 
@@ -6685,6 +6744,9 @@ def _dryrun(args: argparse.Namespace) -> int:
     # True, is the PipelineSettings default and applies only where nothing is passed (BACKLOG #5794).
     try:
         snapshot_on_send = _snapshot_on_send_setting(service_config)
+        # The frame check reads it as live does (vault BACKLOG #2824): a shadow batch never
+        # rewrites its envelope, so the preview must know when every outbound is shadow.
+        simulate_all_egress = _simulate_all_egress_setting(service_config)
     except SectionNameEnvError as exc:
         return _emit_error(str(exc), as_json=args.json)
 
@@ -6723,6 +6785,7 @@ def _dryrun(args: argparse.Namespace) -> int:
                     show_phi=show_phi,
                     snapshot_on_send=snapshot_on_send,
                     reference_view=reference_view,
+                    simulate_all_egress=simulate_all_egress,
                 )
                 traced.append({"source": source, "path": path, **entry})
         except (ValueError, KeyError) as exc:  # e.g. ambiguous/unknown --inbound
@@ -6739,6 +6802,7 @@ def _dryrun(args: argparse.Namespace) -> int:
                 inbound=args.inbound,
                 snapshot_on_send=snapshot_on_send,
                 reference_view=reference_view,
+                simulate_all_egress=simulate_all_egress,
             )
             out.append(
                 {
@@ -6752,8 +6816,14 @@ def _dryrun(args: argparse.Namespace) -> int:
                     # payloads — dryrun stdout is routinely piped to files/CI logs (review H-12).
                     "summary": result.summary if show_phi else None,
                     "handlers": result.handlers,
+                    # A delivery a live MLLP or TCP send would refuse stays listed, marked `refused`,
+                    # so --show-phi still shows the payload it refused (vault BACKLOG #2824).
                     "deliveries": [
-                        {"to": d.to, "payload": d.payload if show_phi else _redact_body(d.payload)}
+                        {
+                            "to": d.to,
+                            "payload": d.payload if show_phi else _redact_body(d.payload),
+                            "refused": d.refused,
+                        }
                         for d in result.deliveries
                     ],
                     # Destinations a Handler addressed that are present but NOT deployed (#233,
@@ -7353,7 +7423,7 @@ def _san_labels(names: list[str]) -> str:
 
 
 def _cert_self_signed(args: argparse.Namespace) -> int:
-    """`cert self-signed` — mint a self-signed EC P-256 cert+key, a TLS PLACEHOLDER.
+    """`cert self-signed` — mint a self-signed EC P-384 cert+key, a TLS PLACEHOLDER.
 
     Writes cert.pem + key.pem to ``--out-dir``. It refuses an existing cert.pem, key.pem or
     ca-chain.pem before it mints, and both writes are exclusive, so a file that appears meanwhile
@@ -10736,7 +10806,11 @@ def _build_provision_auth_service(
     from messagefoundry.auth.service import AuthService
     from messagefoundry.auth.webauthn import configured_rp_id
     from messagefoundry.config.ai_policy import SecurityEnforcement
-    from messagefoundry.config.secretprovider import SecretProviderError, resolve_secret_provider
+    from messagefoundry.config.secretprovider import (
+        SecretProviderBuildError,
+        SecretProviderError,
+        resolve_secret_provider,
+    )
     from messagefoundry.config.tls_policy import InsecureHopRefused, is_vault_hop_refusal
     from messagefoundry.transports.signing import SigningError
 
@@ -10771,6 +10845,14 @@ def _build_provision_auth_service(
                 f"the [secrets] Vault hop was refused ({type(cause).__name__}); its text is not "
                 "shown, because it is not the Vault hop's own fixed refusal"
             )
+        elif isinstance(exc, SecretProviderBuildError) and exc.missing_file:
+            # Before the conversion a FileNotFoundError reached the arm below, whose fixed text
+            # prints no path, --json included.
+            refusal = _PROVISION_AUTH_REFUSALS["file"]
+        elif isinstance(exc, SecretProviderBuildError):
+            # BACKLOG #4881: before the build failure was converted it reached the dispatch floor,
+            # which printed it as `safe_exc` renders it. `detail` is that rendering.
+            refusal = f"{_sentence(exc)} {exc.detail}"
         else:
             refusal = _PROVISION_AUTH_REFUSALS["reference"]
     except LdapError:
@@ -12918,13 +13000,15 @@ def _audit_verify(args: argparse.Namespace) -> int:
         _warn_on_an_unrevoked_store_hop(settings)  # serve's WARNING at warn (#2532)
         try:
             store = await _open_store_or_refuse(
-                open_store(
-                    settings.store,
-                    read_only=True,
-                    posture=posture,
-                    keyless_chain_refusal=keyless_opt_out_refusal(
-                        settings.store, settings.security
-                    ),
+                _genesis_refusal_as_broken_chain(
+                    open_store(
+                        settings.store,
+                        read_only=True,
+                        posture=posture,
+                        keyless_chain_refusal=keyless_opt_out_refusal(
+                            settings.store, settings.security
+                        ),
+                    )
                 )
             )
         except CipherError as exc:
@@ -12957,6 +13041,16 @@ def _audit_verify(args: argparse.Namespace) -> int:
 
     try:
         verdict = run_guarded(run())
+    except _AuditGenesisRefused as exc:
+        # EXIT 1 WITH A FAIL LINE (vault BACKLOG #3411 added item 20), where it was 2. The text is
+        # the engine's own refusal, which names no row's content and no key. The open stopped at
+        # row 1, so the line says nothing after it was checked.
+        print(
+            f"FAIL: audit chain broken at its first row, which the host key provider's store id "
+            f"pin refused ({exc}). The rest of the chain, and any expected anchor or rows, were "
+            "not checked"
+        )
+        return 1
     # #1916; #1780: a server database with no store; #2725: no key; #2532: a store hop the posture
     # refuses; #5000: the hop's own TLS settings the open refuses (`StoreTlsRefused` lists them).
     # Could not start, never the broken chain's 1.
@@ -14841,14 +14935,27 @@ def _restore(args: argparse.Namespace) -> int:
     refuses anything but a ``PASS``, then decrypts it and writes the store to ``--to``. A config-only
     archive carries no store, so ``--to`` refuses one, and ``--config-to`` alone writes its config
     bundle instead. **Never overwrites:** an existing destination is refused rather than clobbered.
-    PHI-safe output (paths, counts, fingerprints — never a body or key bytes)."""
+    It also refuses, before the store or bundle is placed, an archive older than
+    ``--max-age-days`` and one whose age is unknown or that says it was taken more than an hour
+    after this host's clock (``_ARCHIVE_CLOCK_SKEW_SECONDS``), unless
+    ``--allow-old-archive`` is given (BACKLOG #2614).
+    PHI-safe output (paths, counts, fingerprints — never a body or key bytes).
+
+    Exit 0 on a whole restore. A restore that completed but whose staging teardown left a file it
+    could neither remove nor empty still prints what it restored and the re-apply notice, then the
+    leftover, and exits 1, or 120 where the interpreter's exit flush of stdout fails
+    (BACKLOG #5097).
+    A refusal, a failure and an OS error exit 1; a store key or cipher that cannot be resolved
+    exits 2."""
     from messagefoundry.last_resort import run_guarded
     from messagefoundry.pipeline.dr_backup import (
         RESTORE_NEEDS_A_DESTINATION,
         BackupError,
+        RestoreCleanupError,
         join_before_checks,
         run_restore,
     )
+    from messagefoundry.redaction import safe_exc
 
     # Before the settings load, so a broken service config cannot hide this usage error.
     if args.to is None and args.config_to is None:
@@ -14879,6 +14986,11 @@ def _restore(args: argparse.Namespace) -> int:
                 max_age_seconds=None if args.allow_old_archive else args.max_age_days * 86400,
             )
         )
+    except RestoreCleanupError as exc:
+        # BACKLOG #5097: the restore is in place, so this is not "restore failed". What it restored
+        # and what to re-apply print as on success; the leftover follows, and the command exits 1,
+        # or 120 where the interpreter's exit flush of stdout fails.
+        return _report_restore_cleanup_failure(exc, as_json=args.json)
     except BackupError as exc:
         # BACKLOG #2614: the primitive states the age; the override is this command's to name.
         hint = ""
@@ -14894,12 +15006,62 @@ def _restore(args: argparse.Namespace) -> int:
         )
     except _key_unresolved() as exc:  # BACKLOG #3471: it reached the dispatch floor
         return _emit_key_unresolved(exc, as_json=args.json)
+    except OSError as exc:
+        # BACKLOG #5097: one the primitive does not translate, such as a --config-to directory
+        # it may not list, met before the staging starts. A refusal line naming the restore,
+        # rather than the dispatch floor's uncaught-exception line.
+        return _emit_error(f"restore failed (os): {safe_exc(exc)}", as_json=args.json)
 
+    if args.json:
+        _print_json(_restore_payload(result), compact=True)
+    else:
+        _print_restore_summary(result)
+    return 0
+
+
+def _report_restore_cleanup_failure(exc: RestoreCleanupError, *, as_json: bool) -> int:
+    """Report a restore that completed but whose staging teardown failed (BACKLOG #5097): what was
+    restored and what to re-apply, as on success, then the leftover as an error. Exit 1, because
+    the leftover needs the operator, or 120 where the interpreter's exit flush of stdout
+    fails; and never as "restore failed", because the restore did not."""
+    message = f"restore cleanup failed (cleanup): {exc}"
+    # The leftover names a directory that can hold decrypted data, and the notice names what to
+    # re-apply, so when a write to stdout, or the text arm's flush, fails here (a closed pipe, a full
+    # volume, a closed stream) the notice and the leftover still go to stderr. The --json arm does
+    # not flush: its error object, leftover included, is stdout's, and where only the interpreter's
+    # exit flush fails, this report puts neither on stderr. Bytes still buffered for stdout are left
+    # to that flush.
+    try:
+        if as_json:
+            return _emit_error(
+                message,
+                as_json=True,
+                code="cleanup",
+                extra={"restored": _restore_payload(exc.result)},
+            )
+        _print_restore_summary(exc.result, lead="RESTORED, CLEANUP FAILED")
+        # Flushed first, so a redirect of both streams to one file reads summary, then leftover.
+        if sys.stdout is not None:
+            sys.stdout.flush()
+    except (OSError, ValueError) as write_exc:
+        from messagefoundry.redaction import safe_exc
+        from messagefoundry.restore_notice import RESTORE_ROLLBACK_NOTICE
+
+        logging.getLogger(__name__).warning(
+            "restore: the summary and the re-apply notice did not reach stdout: %s",
+            safe_exc(write_exc),
+        )
+        if sys.stderr is not None:
+            print(RESTORE_ROLLBACK_NOTICE, file=sys.stderr)
+    return _emit_error(message, as_json=False)
+
+
+def _restore_payload(result: RestoreResult) -> dict[str, object]:
+    """The ``restore`` command's JSON summary of what it restored (PHI-free)."""
     from messagefoundry.pipeline.alerts import utc_or_unknown
-    from messagefoundry.pipeline.dr_backup import restored_accounts_notice
     from messagefoundry.restore_notice import RESTORE_ROLLBACK_NOTICE
 
-    payload = {
+    return {
         "archive": result.archive_path,
         "archive_sha256": result.archive_sha256,
         "archive_created_at": utc_or_unknown(result.archive_created_at),
@@ -14918,33 +15080,43 @@ def _restore(args: argparse.Namespace) -> int:
         "config_dir": result.config_dir,
         "config_files": result.config_files,
     }
-    if args.json:
-        _print_json(payload, compact=True)
-    elif result.store_path is None:
+
+
+def _print_restore_summary(result: RestoreResult, *, lead: str = "OK") -> None:
+    """Print the ``restore`` command's text summary: what was restored, the archive's age and,
+    on the store route, its newest audit time, and what to re-apply by hand. ``lead`` starts its
+    first line, so a restore whose cleanup failed does not open with ``OK``."""
+    archive = result.archive_path
+    from messagefoundry.pipeline.alerts import utc_or_unknown
+    from messagefoundry.pipeline.dr_backup import restored_accounts_notice
+    from messagefoundry.restore_notice import RESTORE_ROLLBACK_NOTICE
+
+    taken = utc_or_unknown(result.archive_created_at)
+
+    if result.store_path is None:
         print(
-            f"OK: restored the config bundle of the CONFIG-ONLY archive {args.archive}: "
+            f"{lead}: restored the config bundle of the CONFIG-ONLY archive {archive}: "
             f"{result.config_files} file(s) into {result.config_dir}"
         )
         print(f"  encrypted={result.encrypted} key_id={result.key_id}")
-        print(f"  archive taken {payload['archive_created_at']}")
+        print(f"  archive taken {taken}")
         print(
             "  It carries no store. Restore the store by other means: a whole-store archive with "
             "--to, or on a server-DB store the DBA's own backup. That restore rolls back the store: "
             f"{RESTORE_ROLLBACK_NOTICE}"
         )
     else:
-        print(f"OK: restored {result.store_path} ({result.store_bytes} bytes) from {args.archive}")
+        print(f"{lead}: restored {result.store_path} ({result.store_bytes} bytes) from {archive}")
         print(
             f"  encrypted={result.encrypted} key_id={result.key_id} row_counts={result.row_counts}"
         )
         if result.config_dir is not None:
             print(f"  config: {result.config_files} file(s) into {result.config_dir}")
         print(
-            f"  archive taken {payload['archive_created_at']}; newest audit row in it "
-            f"{payload['last_audit_at']}"
+            f"  archive taken {taken}; newest audit row in it "
+            f"{utc_or_unknown(result.last_audit_at)}"
         )
         print(f"  {restored_accounts_notice(result.sessions_revoked)}")
-    return 0
 
 
 def _ai_policy(args: argparse.Namespace) -> int:
@@ -14957,13 +15129,16 @@ def _ai_policy(args: argparse.Namespace) -> int:
     WHAT IT GUARANTEES, stated as what it is rather than as what it is not. This docstring said
     "Prints config only -- never message data (PHI-safe)" and nothing else. That sentence is TRUE --
     no HL7 reaches this function -- and it is what let a disclosure through review, because the value
-    that leaked was CONFIG, which the sentence says nothing about. So: NO MESSAGE DATA AND NO
-    CONFIGURED VALUE. On the success path that is the [ai] fields named in ``payload`` below; on the
-    failure path it is a field path and a message from
-    :func:`~messagefoundry.config.settings.settings_error_detail`, whose docstring carries the
-    argument for why ``str(exc)`` is not safe here. Measured at ``19c98e023``: this subcommand, on a
-    ``[store]`` missing ``server`` with ``MEFOR_STORE_PASSWORD`` set as it is on any server-DB node,
-    printed that password to the stdout the IDE's ``runJson`` bridge reads.
+    that leaked was CONFIG, which the sentence says nothing about. So: ON STDOUT, NO MESSAGE DATA,
+    and config only as follows. On the success path that is the [ai] fields named in ``payload``
+    below; on the failure path it is the text
+    :func:`~messagefoundry.config.settings.settings_error_detail` returns, which drops pydantic's
+    ``input`` but not a value an error's own message quotes. That function's docstring names at
+    least some messages that quote one, and carries the argument for not printing ``str(exc)``.
+    Stderr is not covered: the load's warnings go there, and some quote a configured value. Measured
+    at ``19c98e023``: this subcommand, on a ``[store]`` missing ``server`` with
+    ``MEFOR_STORE_PASSWORD`` set as it is on any server-DB node, printed that password to the stdout
+    the IDE's ``runJson`` bridge reads.
     ``tests/test_cli_ai_policy.py`` pins the absence with a planted secret and a control.
 
     ``OSError`` is in the catch for the reason ``_cluster_vip`` states at length: a
@@ -15024,7 +15199,8 @@ def _cluster_vip(args: argparse.Namespace) -> int:
     installer reads them, so ``test_cli_cluster_vip`` asserts them rather than leaving two fields in
     a machine contract with no reader at all.
 
-    Prints config only -- never message data (PHI-safe). Exit 2 and a ``{"error": ...}`` line on a
+    What it prints, and what that does not cover, is what :func:`_ai_policy` states for itself, with
+    ``payload`` below as the success path's fields. Exit 2 and a ``{"error": ...}`` line on a
     config that will not load, mirroring ``ai-policy``, so a caller parsing stdout as JSON sees the
     reason rather than an empty read. ``OSError`` is in the catch, and ``OSError`` is what the catch
     has to name: a ``--service-config`` that names a DIRECTORY passes ``Path.exists()`` and then
@@ -15034,14 +15210,16 @@ def _cluster_vip(args: argparse.Namespace) -> int:
     is an easy typo for the file inside the directory, and a traceback there would leave stdout empty
     and the caller reporting "printed nothing" instead of the reason.
 
-    THE ERROR IS RENDERED, NEVER STRINGIFIED. ``str(ValidationError)`` carries ``input_value=`` for
-    each failing field, and an ``after``-mode section validator's input is the whole section mapping
-    -- so a ``[store]`` missing ``server`` renders the env-supplied ``MEFOR_STORE_PASSWORD`` into
-    this line. The installer then puts that line in a ``throw`` (``Get-VipSettings``: "Could not read
-    [cluster.vip]: ..."), which lands in the operator's transcript and in whatever captured the
-    install. :func:`~messagefoundry.config.settings.settings_error_detail` gives the field path and
-    the message and no configured value; ``tests/test_cli_cluster_vip.py`` pins it with a planted
-    secret."""
+    A VALIDATION ERROR IS RENDERED, NEVER STRINGIFIED. ``str(ValidationError)`` carries
+    ``input_value=`` for each failing field, and an ``after``-mode section validator's input is the
+    whole section mapping -- so a ``[store]`` missing ``server`` renders the env-supplied
+    ``MEFOR_STORE_PASSWORD`` into this line. The installer then puts that line in a ``throw``
+    (``Get-VipSettings``: "Could not read [cluster.vip]: ..."), which lands in the operator's
+    transcript and in whatever captured the install.
+    :func:`~messagefoundry.config.settings.settings_error_detail` drops pydantic's ``input`` but not
+    a value an error's own message quotes, and its docstring names at least some messages that quote
+    one. ``tests/test_cli_settings_error_render.py`` pins the renderer on this
+    arm; ``tests/test_cli_cluster_vip.py`` pins the absence of a planted env secret."""
     from pydantic import ValidationError
 
     from messagefoundry.config.settings import load_settings, settings_error_detail
@@ -16090,6 +16268,26 @@ def _store_label(settings: StoreSettings) -> str:
 class _StoreUnreachable(RuntimeError):
     """A driver or connection error ``audit-verify``'s open raised outside its read of the chain's
     rows: "could not start", exit 2 (vault BACKLOG #3054, item 10). The error is its cause."""
+
+
+class _AuditGenesisRefused(RuntimeError):
+    """``audit-verify``'s open was refused by the host key provider's store id pin for the row at
+    the start of the audit chain itself (``StoreGenesisRecordRefused``): a broken chain, exit 1
+    (vault BACKLOG #3411 added item 20). Its text is the open's refusal, which the engine wrote."""
+
+
+async def _genesis_refusal_as_broken_chain(opening: Awaitable[Store]) -> Store:
+    """Await ``audit-verify``'s store open, turning a ``StoreGenesisRecordRefused`` into
+    :class:`_AuditGenesisRefused` before :func:`_open_store_or_refuse` would read it, as the
+    ``KeyProviderError`` it also is, as "could not start" (vault BACKLOG #3411 added item 20). Every
+    other pin refusal, one over which store id the record names among them, passes through."""
+    from messagefoundry.redaction import codec_safe_str
+    from messagefoundry.store.store import StoreGenesisRecordRefused
+
+    try:
+        return await opening
+    except StoreGenesisRecordRefused as exc:
+        raise _AuditGenesisRefused(codec_safe_str(exc)) from exc
 
 
 class _AuditWalkStopped(RuntimeError):

@@ -408,9 +408,10 @@ function Add-HistoryLine([string]$Line) {
 #
 # POLARITY, and it is the same rule the blanket-stage guard carries (#1341, #1229): recognition may
 # only ever SUPPRESS. Downgrading to `unoccupied` requires a POSITIVE determination -- the occupancy
-# probe loaded, reported itself Available, and returned zero vetoing sessions for that exact path.
-# Every other outcome, including the probe failing to load at all, stays `present`. A missing
-# answer must cost a refusal, never a licence.
+# probe loaded, reported itself Available, and returned zero vetoing sessions for a worktree it lists
+# as that path: the exact spelling, or one that differs only by case and that the disk confirms is
+# the same directory (Get-OnDiskSpelling, BACKLOG #5870). Every other outcome, including the probe
+# failing to load at all, stays `present`. A missing answer must cost a refusal, never a licence.
 #
 # ONE PROBE PER HOLDER REPOSITORY (BACKLOG #5870). Get-WorktreeOccupancy places a session only inside
 # the worktrees of the repository it was asked about, and -AsWorktree can record a holder in another
@@ -421,11 +422,21 @@ function Add-HistoryLine([string]$Line) {
 # hundreds of claims. A path alone is not a safe key, because a stale listing in one repository can
 # name a path that is now a worktree of another.
 #
-# THE CACHE KEY IS CASE-FOLDED AND THE LISTING CHECK IS NOT. Get-OwningGitCommonDir folds case, so on
-# a case-sensitive filesystem two repositories can share a key. The exact check below is what stops
-# one answering for the other: a holder spelled differently from the listing reads `present`. Nothing
-# here can tell whether a case-only difference is the same directory, so it never counts as a match.
-# Only the drive letter folds, because it is case-insensitive on every volume.
+# THE CACHE KEY IS CASE-FOLDED, SO THE LISTING CHECK MUST CONFIRM THE PATH. Get-OwningGitCommonDir
+# folds case, so on a case-sensitive filesystem two repositories can share a key. What stops one
+# answering for the other is that the answer counts only when the listing names the holder: either
+# exactly (only the drive letter folds, because it is case-insensitive on every volume), or in
+# another case that the disk's spelling check below confirms is the same directory.
+#
+# A CASE-ONLY DIFFERENCE COUNTS ONLY WHEN THE DISK SAYS IT IS ONE DIRECTORY (BACKLOG #5870). A
+# case-only rename leaves git's listing and the claim spelled differently, so the exact check alone
+# read such a holder as `present`, even with a live session in it. So when the exact check misses, a
+# listed path equal to the holder's but for case is spelled the way the disk spells it, and so is the
+# holder. Only the same spelling then counts. A spelling the disk does not have is never walked onto
+# another entry, so on a case-sensitive directory a stale listing cannot answer for a different
+# directory. That is all this check guards: in occupancy.ps1, Get-WorktreeOccupancy places sessions
+# through a case-folded worktree index, and Get-WorktreeOccupants matches the holder case-folded too.
+# Any path that cannot be spelled reads `present`, the safe direction.
 $script:OccupancyProbes = @{}
 $script:OccupancyLoaded = $null   # $null = not looked up yet. Whether occupancy.ps1 loaded cannot change.
 
@@ -433,6 +444,90 @@ function ConvertTo-ExactPathKey([string]$Path) {
     $p = ($Path -replace '\\', '/').TrimEnd('/')
     if ($p -match '^[A-Za-z]:') { $p = $p.Substring(0, 1).ToUpperInvariant() + $p.Substring(1) }
     return $p
+}
+
+# The directory a path names, spelled the way the disk spells each part of it, or $null.
+#
+# THE PATH AS GIVEN MUST EXIST FIRST. On a case-sensitive directory a spelling that is not on disk
+# names nothing, so it must never be walked onto another entry that differs from it only by case.
+# Where the disk folds case, every spelling of the directory exists and the walk below names it.
+# Then each part is the entry spelled exactly as asked, or else the one entry equal to it but for
+# case; no entry, or several, gives $null. The root is upper-cased, because a drive letter and a UNC
+# server and share name are case-insensitive. Every comparison is ordinal, because PowerShell's -ceq
+# and -ieq compare by culture and call some distinct names equal.
+function Get-OnDiskSpelling([string]$Path) {
+    # Memoised per exact spelling, because many holders can share one listed path.
+    if ($script:OnDiskSpelling.ContainsKey($Path)) { return $script:OnDiskSpelling[$Path] }
+    $script:OnDiskSpelling[$Path] = $null
+    $spelled = Get-OnDiskSpellingUncached $Path
+    $script:OnDiskSpelling[$Path] = $spelled
+    return $spelled
+}
+
+function Get-OnDiskSpellingUncached([string]$Path) {
+    if (-not $script:AnyCaseMatch) { return $null }
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path)
+        if (-not [System.IO.Directory]::Exists($full)) { return $null }
+        $root = [System.IO.Path]::GetPathRoot($full)
+        if (-not $root) { return $null }
+        $cur = $root
+        $spelled = $root.ToUpperInvariant()
+        foreach ($part in $full.Substring($root.Length).Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            # The part is used as a search pattern, so a wildcard in it could match other names.
+            if ($part.IndexOfAny([char[]]@('*', '?')) -ge 0) { return $null }
+            $names = @([System.IO.Directory]::EnumerateFileSystemEntries($cur, $part, $script:AnyCaseMatch) |
+                    ForEach-Object { [System.IO.Path]::GetFileName($_) } |
+                    Where-Object { [string]::Equals($_, $part, [System.StringComparison]::OrdinalIgnoreCase) })
+            $exact = @($names | Where-Object { [string]::Equals($_, $part, [System.StringComparison]::Ordinal) })
+            if ($exact.Count -eq 1) { $name = $exact[0] }
+            elseif ($names.Count -eq 1) { $name = $names[0] }
+            else { return $null }
+            $cur = Join-Path $cur $name
+            $spelled = Join-Path $spelled $name
+        }
+        return $spelled
+    }
+    catch { return $null }
+}
+
+# Case-insensitive on every platform, or a case-sensitive one would hide the very entry the walk looks
+# for. Nothing is skipped, because a profile's AppData and every dot-directory are Hidden. Windows
+# PowerShell 5.1 has no EnumerationOptions: there Get-OnDiskSpelling answers $null, and a case-only
+# difference reads `present` as before.
+$script:AnyCaseMatch = $null
+try {
+    $script:AnyCaseMatch = [System.IO.EnumerationOptions]@{
+        MatchCasing = 'CaseInsensitive'; MatchType = 'Simple'; AttributesToSkip = 0
+    }
+}
+catch { }
+
+# Whether the listing names the holder, exactly or in another case that the disk spells the same way.
+# The disk walk is memoised per repository and holder spelling, ordinally, because -List walks every
+# claim and one worktree holds many, and a PowerShell @{} would fold two spellings into one entry.
+$script:OnDiskListed = [System.Collections.Generic.Dictionary[string, bool]]::new([System.StringComparer]::Ordinal)
+$script:OnDiskSpelling = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+
+function Test-ProbeListsHolder($Probe, [string]$RepoKey, [string]$HeldPath) {
+    $heldKey = ConvertTo-ExactPathKey $HeldPath
+    if ($Probe.Listed.Contains($heldKey)) { return $true }
+    $memo = "$RepoKey|$heldKey"
+    if ($script:OnDiskListed.ContainsKey($memo)) { return $script:OnDiskListed[$memo] }
+    $script:OnDiskListed[$memo] = $false
+    $candidates = @($Probe.Listed | Where-Object { [string]::Equals($_, $heldKey, [System.StringComparison]::OrdinalIgnoreCase) })
+    if ($candidates.Count -eq 0) { return $false }
+    $held = Get-OnDiskSpelling $HeldPath
+    if (-not $held) { return $false }
+    $heldOnDisk = ConvertTo-ExactPathKey $held
+    foreach ($c in $candidates) {
+        $listed = Get-OnDiskSpelling $c
+        if ($listed -and [string]::Equals((ConvertTo-ExactPathKey $listed), $heldOnDisk, [System.StringComparison]::Ordinal)) {
+            $script:OnDiskListed[$memo] = $true
+            return $true
+        }
+    }
+    return $false
 }
 
 function Get-OccupancyForHolder([string]$HeldPath) {
@@ -460,7 +555,7 @@ function Get-OccupancyForHolder([string]$HeldPath) {
         }
         $probe = $script:OccupancyProbes[$key]
         # Zero occupants means something only for a worktree the answer actually lists.
-        if ($probe -and $probe.Listed.Contains((ConvertTo-ExactPathKey $HeldPath))) { return $probe.Answer }
+        if ($probe -and (Test-ProbeListsHolder $probe $key $HeldPath)) { return $probe.Answer }
         return $false
     }
     catch { return $false }
@@ -558,7 +653,8 @@ function Get-HolderPresence([string]$HeldPath, $Record = $null) {
             # One state cannot mean both "I measured this" and "I could not measure this", and the
             # deny text is where that conflation becomes a false statement to an operator. `occupied`
             # is now the only state that claims a session, and it is reachable only through a probe
-            # that returned Available with a vetoing occupant for this exact path.
+            # that returned Available with a vetoing occupant for a worktree it lists as this path
+            # (exactly, or in another case the disk confirms is the same directory).
             return [pscustomobject]@{ State = 'present'; QuietHours = $quiet; Occupants = $null }
         }
         # Present on disk but no commit to date it by -- a brand-new worktree looks exactly like this.

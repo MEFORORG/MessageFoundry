@@ -107,8 +107,8 @@ from typing import Any
 #: older or partial caller gets the interstitial on every absolute destination, never none.
 #: seam v18 (ASVS 11.6.2, #338): SecurityPosture gained the additive REPORT-ONLY `kex_groups` field — a
 #: read-out of whether the approved TLS key-exchange groups are PINNED on built contexts or INHERITED
-#: from OpenSSL's default group list (today always inherited: `SSLContext.set_groups` is a Python 3.15
-#: API). Report-only, reflects/changes NO live TLS behaviour; additive with a default, so an older
+#: from OpenSSL's default group list (inherited on Python 3.14, which has no `SSLContext.set_groups`).
+#: Report-only, reflects/changes NO live TLS behaviour; additive with a default, so an older
 #: console simply ignores it. Bumped because the golden seam snapshot introspects SecurityPosture's
 #: field set, so any added field trips the handshake even when it is purely additive.
 #: seam v20 (ASVS 8.2.2, BACKLOG #1152): ``UploadedFileList`` gained a REQUIRED
@@ -1011,12 +1011,35 @@ from typing import Any
 #: failure is what refuses that pair. Re-derived with ``--write``, from ``605d329d7e840bb8`` to
 #: ``4033184244d47e90``.
 #:
+#: Vault BACKLOG #3771: ``_reauth_redirect``'s default continuation is now the new
+#: ``_routed_path``, the decoded path the request was routed on, encoded once. The snapshot hashes
+#: the helpers a gate calls, so the digest moved. No engine surface changed. Re-derived with
+#: ``--write``, from ``4033184244d47e90`` to ``be04f29ecb86c73b``.
+#:
+#: BACKLOG #6638: ``CoreHandlers`` gained ``refuse_connection_flag``, the engine's one flag-route
+#: scope refusal, which the console's flag route now calls in place of its own copy, so the console
+#: no longer imports ``api.message_scope.CONNECTION_DENIED_DETAIL`` (the blind spot the #3378 entry
+#: above names). ``AlertRuleInfo`` gained ``id_withheld``. Re-derived with ``--write``, from
+#: ``4033184244d47e90`` to ``649e40ac2b7f6902``.
+#:
+#: Merge of the #6638 entry with main after engine PR 3568 (#3771): each digest was derived without
+#: the other's change, so neither held for the merged surface. Re-derived with ``--write`` over
+#: both, from ``649e40ac2b7f6902`` and ``be04f29ecb86c73b`` to ``955191cd49e25c20``.
+#:
+#: Vault BACKLOG #4851: ``SecurityPosture`` gains ``vault_privilege``, each Vault token as the
+#: startup preflight judged it, with its two new view models. Re-derived with ``--write``, from
+#: ``4033184244d47e90`` to ``55c01eec8a5e8c61``.
+#:
+#: Merge of the #4851 entry with main after the #3771 and #6638 entries: each digest was derived
+#: without the other's change. Re-derived with ``--write`` over both, from ``55c01eec8a5e8c61`` and
+#: ``955191cd49e25c20`` to ``95183db8e6f17738``.
+#:
 #: The digest below covers the surface DISCOVERED from the console's own imports and uses, which is
 #: strictly larger than the five hand-maintained tuples it replaced -- those had drifted, and the
 #: proof is that commit 40a4d5d9 added a REQUIRED ``UploadedFileList.scope`` field the console renders
 #: unconditionally while touching no seam file at all. Regenerate with
 #: ``python scripts/webconsole_seam_snapshot.py --write``; never hand-edit it to silence a gate.
-ENGINE_UI_SEAM: str = "4033184244d47e90"
+ENGINE_UI_SEAM: str = "95183db8e6f17738"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1112,6 +1135,10 @@ class CoreHandlers:
     # arrives once a shutdown's drain has begun or reaches the engine's write lock after that. One
     # still queued for that lock when its wait runs out is refused 503 instead.
     set_connection_flag: Callable[..., Awaitable[Any]]
+    # BACKLOG #6638: the flag routes' one scope refusal (``_refuse_connection_flag``), which the
+    # console runs on the form's raw direction before it validates the form, so a channel-scoped
+    # caller's bad name or direction is the audited 403 the JSON route gives.
+    refuse_connection_flag: Callable[..., Awaitable[Any]]
     # Dual-control approvals (ASVS 2.3.5, BACKLOG #1982): the console's Approvals page. The JSON
     # gates are require(APPROVALS_APPROVE) on the list and require_paced(APPROVALS_APPROVE) on
     # reject, so those /ui routes assert approvals:approve through require_ui, which paces a /ui

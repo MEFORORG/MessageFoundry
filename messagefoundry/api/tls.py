@@ -4,7 +4,7 @@
 
 Builds the ``ssl.SSLContext`` uvicorn terminates the engine API + ``/ws/stats`` WebSocket with, from the
 ``[api]`` ``tls_*`` settings. Pure stdlib ``ssl`` — no FastAPI/uvicorn import — so it is unit-testable in
-isolation. The ``tls_min_version`` floor (NIST SP 800-52r2: 1.2+) is enforced via
+isolation. The ``tls_min_version`` floor (``1.3`` by default, ``1.2`` by choice) is enforced via
 ``SSLContext.minimum_version``; an encrypted key's passphrase comes from ``MEFOR_API_TLS_KEY_PASSWORD``.
 """
 
@@ -20,6 +20,7 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -75,6 +76,7 @@ __all__ = [
     "plaintext_upstream_hop_off_loopback_remedy",
     "plaintext_upstream_hop_unacknowledged",
     "record_generated_pair_replacements",
+    "serves_p384_placeholder",
 ]
 
 log = logging.getLogger(__name__)
@@ -123,7 +125,7 @@ def build_api_ssl_context(api: ApiSettings, *, enforcing: bool = True) -> ssl.SS
         # Unset is no longer "whatever the interpreter enables": the approved AEAD names are the
         # default on every context the engine builds (BACKLOG #300, the ADR 0188 amendment).
         narrow_to_approved_suites(ctx)
-    harden_kex_groups(ctx)  # pin approved ECDHE groups where the runtime supports it (ASVS 11.6.2)
+    harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
     harden_cipher_suites(ctx, connector="API/UI listener")  # assert forward secrecy (ASVS 12.1.2)
     harden_verify_flags(ctx)  # strict RFC 5280 cert validation (ASVS 12.1.4)
     client_ca = api_client_anchor_spec(api)
@@ -183,12 +185,23 @@ class ApiHandshakeRecord:
     a browser before the operator trusts it, is counted and logged at WARNING too. Kept at WARNING
     by owner ruling 2026-10-26 (vault BACKLOG #3785 item 6): the throttle bounds it. A client that
     refuses by closing the socket with no alert looks like a hang-up and is not counted.
+
+    Where the last cause has a remedy the operator can apply, the line names it
+    (:func:`_handshake_remedy`). The floor is read from ``ctx`` itself. ``p384_placeholder`` is
+    true when the listener serves the minted placeholder on P-384
+    (:func:`serves_p384_placeholder`), not an operator certificate or an older P-256 mint.
     """
 
-    def __init__(self, ctx: ssl.SSLContext) -> None:
+    def __init__(self, ctx: ssl.SSLContext, *, p384_placeholder: bool) -> None:
         # A plain emitter, so a line is logged at once and never waits on a task that uvicorn's
-        # closing loop could cancel before it ran.
-        self.failures = HandshakeFailures(_log_api_handshake_failures)
+        # closing loop could cancel before it ran. A partial holds two flags and not this object,
+        # so the context's hook still makes no cycle through it.
+        self._emit = partial(
+            _log_api_handshake_failures,
+            floor_tls13=ctx.minimum_version == ssl.TLSVersion.TLSv1_3,
+            p384_placeholder=p384_placeholder,
+        )
+        self.failures = HandshakeFailures(self._emit)
         self.failures.watch(ctx)
 
     def close(self) -> None:
@@ -196,11 +209,65 @@ class ApiHandshakeRecord:
         self.failures.close()
         held = self.failures.take_held()
         if held is not None:
-            _log_api_handshake_failures(*held)
+            self._emit(*held)
 
 
-def _log_api_handshake_failures(_peer_host: str | None, reason: str) -> None:
-    log.warning("TLS handshake failed on the API listener: %s", reason)
+def serves_p384_placeholder(api: ApiSettings, cert_file: str) -> bool:
+    """True when the API serves the engine's minted placeholder (``api_tls_source`` reads
+    ``generated``) and the certificate at ``cert_file`` is on P-384. A pair minted before BACKLOG
+    #8726 is P-256 and is reused until replaced, and a certificate the engine did not mint may sit
+    at the generated path, so the curve is read rather than assumed. An unreadable or unparseable
+    certificate reads ``False``: the start that serves it fails on its own terms."""
+    from messagefoundry import pki
+
+    source = api_tls_source(
+        cert_file=api.tls_cert_file, tls_terminated_upstream=api.tls_terminated_upstream
+    )
+    if source != "generated":
+        return False
+    try:
+        return pki.ec_curve_name(Path(cert_file).read_bytes()) == "secp384r1"
+    except (OSError, ValueError):
+        return False
+
+
+#: The last cause that may mean a client cannot speak TLS 1.3: the server's own protocol_version
+#: alert, which OpenSSL records as UNSUPPORTED_PROTOCOL when a ClientHello offers no version the
+#: floor allows. A TLSV1_ALERT_PROTOCOL_VERSION cause is an alert the CLIENT sent, after the server
+#: chose a version the client had offered, so lowering the floor cannot change it; it is not mapped.
+_PROTOCOL_VERSION_CAUSES = frozenset({"UNSUPPORTED_PROTOCOL"})
+
+
+def _handshake_remedy(reason: str, *, floor_tls13: bool, p384_placeholder: bool) -> str:
+    """The remedy to append to an API handshake WARNING whose last cause is in ``reason``, or ``""``.
+
+    ``reason`` ends with the cause :func:`messagefoundry.tls_handshake_failures.handshake_cause`
+    built, whose last word is OpenSSL's mnemonic when it has one. The 1.2 floor's remedy is named
+    only at the 1.3 floor: below a 1.2 floor no setting admits the client. The P-384 note is named
+    only at a 1.2 floor, where a TLS 1.2 client reaches cipher selection at all, and only while
+    the P-384 placeholder is served, since an operator certificate's curve is the operator's. Both
+    are stated beside the floor in ``docs/SERVICE.md``, *Verify it's running*."""
+    mnemonic = reason.rsplit(" ", 1)[-1]
+    if mnemonic in _PROTOCOL_VERSION_CAUSES and floor_tls13:
+        return (
+            "; the client may speak TLS 1.2 but not 1.3, the API's floor. If it does and cannot "
+            'move to a TLS stack that speaks 1.3, set [api].tls_min_version = "1.2", a named '
+            "loosening. A client below TLS 1.2 is refused at any floor"
+        )
+    if mnemonic == "NO_SHARED_CIPHER" and p384_placeholder and not floor_tls13:
+        return (
+            "; the cause may be the minted placeholder certificate's P-384 curve, which a TLS 1.2 "
+            "client that does not offer secp384r1 cannot use. Supply an operator certificate "
+            "([api].tls_cert_file), or have the client offer secp384r1"
+        )
+    return ""
+
+
+def _log_api_handshake_failures(
+    _peer_host: str | None, reason: str, *, floor_tls13: bool, p384_placeholder: bool
+) -> None:
+    remedy = _handshake_remedy(reason, floor_tls13=floor_tls13, p384_placeholder=p384_placeholder)
+    log.warning("TLS handshake failed on the API listener: %s%s", reason, remedy)
 
 
 def _attach_issuer_index(ctx: ssl.SSLContext, cadata: str, cert_map: Mapping[str, object]) -> None:
@@ -237,7 +304,7 @@ _GENERATED_KEY_NAME = "api-generated-key.pem"
 #: it is the whole mechanism (see :func:`_generated_pair_lock`), so the file is only a handle.
 _GENERATED_LOCK_NAME = "api-generated.lock"
 #: How long a starting engine waits for ANOTHER process's mint before it gives up. A mint is one
-#: P-256 key and two small writes, so this is far past any real mint; it bounds only a hung holder.
+#: P-384 key and two small writes, so this is far past any real mint; it bounds only a hung holder.
 _MINT_LOCK_TIMEOUT_S = 60.0
 _MINT_LOCK_POLL_S = 0.05
 #: The generated pair's lifetime, inheriting the ``cert self-signed`` CLI default rather than

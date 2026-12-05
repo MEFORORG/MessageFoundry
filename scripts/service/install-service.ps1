@@ -172,7 +172,8 @@ $NssmMirrorUrls = @(
 # pins as $NssmSha256. Both installers check every nssm.exe they copy or run against this value,
 # whichever source it came from - -NssmPath, PATH, an installed copy, or a download (BACKLOG #2364).
 # Only the download used to be checked. The two uninstallers do not run nssm at all. The block also
-# carries the folder check and the registration read-back, which both installers need.
+# carries the folder check, the registration read-back and the nssm argument guards, which both
+# installers need (BACKLOG #6308).
 $NssmExeSha256 = "F689EE9AF94B00E9E3F0BB072B34CAAF207F32DCB4F5782FC9CA351DF9A06C97"
 
 function Get-FilePinProblem {
@@ -205,7 +206,8 @@ function Get-BroadWriteHolders {
 
       NOT install-service.ps1's Get-BroadAclResidue, and deliberately not a copy of it. That one
       allows the engine's service account, because the engine has to write its data directory; it
-      takes any Allow entry rather than write-class ones, and it has no owner arm. Here nothing
+      takes any plain Allow entry rather than write-class ones, plus every entry that is not a
+      plain allow or deny, and it has no owner arm. Here nothing
       outside the five may write at all - whoever can write this folder can replace a binary that
       an administrator runs, or that later runs as SYSTEM. Same shape, different question; naming them apart keeps a reader from
       assuming one answers the other's.
@@ -277,8 +279,19 @@ function Get-BroadWriteHolders {
     # `[int]"2271478464"` throws "Value was either too large or too small for an Int32" -- which
     # under $ErrorActionPreference = "Stop" aborted this whole check on an ordinary Program Files
     # folder. A string compare answers the only question being asked and cannot overflow.
-    $ownerRid = if ($ownerSid -match '-(\d+)$') { $Matches[1] } else { "" }
-    if (($allowed -notcontains $ownerSid) -and ($ownerRid -notin @("500", "512", "518", "519"))) {
+    #
+    # ONLY INSIDE A MACHINE OR DOMAIN SID (BACKLOG #6184): S-1-5-21, exactly three sub-authorities,
+    # then the RID, the shape wiring.py's _is_well_known_admin_sid takes, and stricter than it: the
+    # sub-authorities must be digits and the RID exactly 500, 512, 518 or 519, so '-0500' is not
+    # one. It keeps that function's recorded limit: any machine's authority passes, not only this
+    # one's or a trusted domain's.
+    # A match on the last group alone also took
+    # an AppContainer or cloud SID that happens to end in 500, and, when GetOwner threw, the owner's
+    # untranslated NAME, such as 'CONTOSO\svc-500'. [0-9], not \d, which matches other scripts'
+    # digits; -cmatch, because a SID's 'S' is upper case; \z, not $, which also matches before a
+    # trailing line feed.
+    $adminOwner = $ownerSid -cmatch '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-(500|512|518|519)\z'
+    if (($allowed -notcontains $ownerSid) -and (-not $adminOwner)) {
         $found += "$($acl.Owner) (owner, so implicitly WRITE_DAC)"
     }
 
@@ -458,6 +471,83 @@ function Disable-RefusedService {
             "start= disabled.")
     }
 }
+
+function Get-NssmHomeProblem {
+    <#
+      Who, other than administrators, could replace $File: through the file itself, its folder, or
+      any folder above that up to, not including, the drive root. "" when nobody.
+
+      $File may name several files, as the engine install check does (vault BACKLOG #2626) and the
+      helper install check does (BACKLOG #6308). Each folder is then read once, however many of the
+      files sit below it, and a holder of a file itself is named with that file's path.
+
+      THE PARENTS COUNT. Whoever can delete or rename a folder's child can move the checked folder
+      aside and put their own in its place. The drive root is left out because Windows lets
+      Authenticated Users create folders there by default, which moves nothing that already exists.
+    #>
+    param([Parameter(Mandatory)][string[]]$File)
+    $found = @()
+    # Case-insensitive keys, as Windows paths are.
+    $read = @{}
+    foreach ($one in $File) {
+        if (Test-Path -LiteralPath $one) {
+            $found += @(Get-BroadWriteHolders -Path $one | ForEach-Object {
+                if ($File.Count -gt 1) { "$_ on '$one'" } else { $_ } })
+        }
+        $dir = Split-Path -Parent $one
+        while ($dir -and (Split-Path -Parent $dir)) {
+            if (-not $read.ContainsKey($dir)) {
+                $read[$dir] = $true
+                $found += @(Get-BroadWriteHolders -Path $dir | ForEach-Object { "$_ on '$dir'" })
+            }
+            $dir = Split-Path -Parent $dir
+        }
+    }
+    return ($found -join "; ")
+}
+
+function Assert-NoNssmExpansion {
+    <#
+      Throw when $Path holds '%'. nssm stores at least the service's arguments, interpreter path,
+      working directory and log paths as expandable strings and expands %NAME% at start, and the
+      SCM expands the image path that names nssm.exe. Either way the service would use a path
+      other than the one this installer checked (vault BACKLOG #2626, #6308).
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
+    if ($Path.Contains('%')) { throw "A path the service is registered with cannot contain '%': $Path" }
+}
+
+function Test-LegacyNativeArgumentPassing {
+    <#
+      Whether this host hands a native program its arguments the old way: Windows PowerShell 5.1,
+      PowerShell 7.0 to 7.2, or a later one set to 'Legacy'. Such a host puts an argument that holds
+      a space inside double quotes and does not escape the double quotes already in it, so the
+      program's parser strips them (vault BACKLOG #2626). PowerShell 7.3 and later escape them for a
+      program such as nssm.exe.
+    #>
+    $mode = Get-Variable -Name PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
+    return (-not $mode) -or ($mode -eq 'Legacy')
+}
+
+function ConvertTo-NativeArgument {
+    <#
+      $Value as one argument that reaches a native program unchanged. With -Legacy (see
+      Test-LegacyNativeArgumentPassing), each double quote is escaped as the program's parser reads
+      it: the backslashes before it are doubled and a backslash goes in front of it. When $Value
+      holds white space, the host adds quotes around it, so its trailing backslashes are doubled
+      as well. Without -Legacy the host escapes, so $Value goes as it is.
+
+      At least Invoke-Nssm, Invoke-EngineBuildStep and Invoke-HelperNssm send every argument through
+      this (BACKLOG #6308). Measured
+      2026-10-11 on Windows PowerShell 5.1.26100: without it, nssm received --config
+      "D:\hl7 cfg\config" as two words with no quotes.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value, [switch]$Legacy)
+    if (-not $Legacy) { return $Value }
+    $escaped = $Value -replace '(\\*)"', '$1$1\"'
+    if ($escaped -match '\s') { $escaped = $escaped -replace '(\\+)$', '$1$1' }
+    return $escaped
+}
 # END pinned-hash check
 
 function Set-AdminOnlyAcl {
@@ -499,40 +589,6 @@ function New-AdminOnlyFolder {
     }
     New-Item -ItemType Directory -Force -Path $Path | Out-Null
     foreach ($dir in $missing) { Set-AdminOnlyAcl -Path $dir }
-}
-
-function Get-NssmHomeProblem {
-    <#
-      Who, other than administrators, could replace $File: through the file itself, its folder, or
-      any folder above that up to, not including, the drive root. "" when nobody.
-
-      $File may name several files, as the engine install check does (vault BACKLOG #2626). Each
-      folder is then read once, however many of the files sit below it, and a holder of a file
-      itself is named with that file's path.
-
-      THE PARENTS COUNT. Whoever can delete or rename a folder's child can move the checked folder
-      aside and put their own in its place. The drive root is left out because Windows lets
-      Authenticated Users create folders there by default, which moves nothing that already exists.
-    #>
-    param([Parameter(Mandatory)][string[]]$File)
-    $found = @()
-    # Case-insensitive keys, as Windows paths are.
-    $read = @{}
-    foreach ($one in $File) {
-        if (Test-Path -LiteralPath $one) {
-            $found += @(Get-BroadWriteHolders -Path $one | ForEach-Object {
-                if ($File.Count -gt 1) { "$_ on '$one'" } else { $_ } })
-        }
-        $dir = Split-Path -Parent $one
-        while ($dir -and (Split-Path -Parent $dir)) {
-            if (-not $read.ContainsKey($dir)) {
-                $read[$dir] = $true
-                $found += @(Get-BroadWriteHolders -Path $dir | ForEach-Object { "$_ on '$dir'" })
-            }
-            $dir = Split-Path -Parent $dir
-        }
-    }
-    return ($found -join "; ")
 }
 
 function Resolve-Nssm {
@@ -785,7 +841,8 @@ function Set-SecureDataDirAcl {
     }
     $residue = Get-BroadAclResidue -Path $Path -Account $Account
     if ($residue) {
-        Write-Warning ("'$Path' still grants access to: $($residue -join ', '). The engine's logs " +
+        Write-Warning ("'$Path' still grants access to, or carries an entry the installer cannot " +
+            "judge for: $($residue -join ', '). The engine's logs " +
             "under it can contain operational/PHI detail (docs/PHI.md); remove those grants by hand " +
             "or point -DataDir at a directory only SYSTEM and Administrators can reach.")
     }
@@ -818,16 +875,28 @@ function Set-DataDirOwner {
 
 function Get-BroadAclResidue {
     <#
-      READ THE DACL BACK and return the names of any principals holding Allow access beyond SYSTEM,
-      Administrators and the service account. Returns an empty array when the directory is locked
-      down, which is what makes "the lockdown worked" a reading rather than an assumption.
+      READ THE DACL BACK and return the names of any principals holding a plain Allow entry beyond
+      SYSTEM, Administrators and the service account, and every object, conditional (callback) or
+      other entry that is not a plain allow or deny, whoever it names, the service account's own
+      included. Returns an empty array when the directory is locked down, which is what makes "the
+      lockdown worked" a reading rather than an assumption.
+
+      THE LIST IS READ FROM THE SECURITY DESCRIPTOR'S BINARY FORM (Get-DaclEntry, BACKLOG #8387), not
+      from Get-Acl's .Access, which leaves an object entry out although Windows grants what it says.
+      An entry that is not plain is never removed by the callers' icacls /remove:g, and its grant
+      depends on more than its SID, so it is named here for the caller to refuse or warn about.
+
+      -Sid returns, instead of names, the SIDs of the plain Allow entries for other principals: the
+      ones a caller can remove with icacls '*SID'. A name such as an APPLICATION PACKAGE AUTHORITY
+      one is refused by icacls, so the removal goes by SID.
 
       An unresolvable identity is reported rather than skipped: a SID nobody can translate is still
       a grant, and dropping it here would turn a residue into a clean result.
     #>
     param([Parameter(Mandatory)][string]$Path, [string]$Account,
         # A list the caller has already read, so a tree walk reads each one once.
-        [System.Security.AccessControl.FileSystemSecurity]$Acl)
+        [System.Security.AccessControl.FileSystemSecurity]$Acl,
+        [switch]$Sid)
     $allowed = @("S-1-5-18", "S-1-5-32-544")
     if ($Account) {
         try {
@@ -848,17 +917,92 @@ function Get-BroadAclResidue {
             return @()
         }
     }
-    foreach ($rule in $acl.Access) {
-        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
-        $name = "$($rule.IdentityReference)"
-        $sid = $name
-        try {
-            $sid = $rule.IdentityReference.Translate(
-                [Security.Principal.SecurityIdentifier]).Value
-        } catch { }
-        if (($allowed -notcontains $sid) -and ($allowed -notcontains $name)) { $found += $name }
+    try { $entries = @(Get-DaclEntry -Acl $acl) } catch {
+        # Fails closed: a list that cannot be read in full is not a clean one. With -Sid there is
+        # then nothing this can name to remove, so it returns none; every -Sid caller reads the list
+        # back without -Sid afterwards, and that read-back refuses.
+        if ($Sid) { return @() }
+        return @("an access list this installer could not read in full ($($_.Exception.Message))")
+    }
+    foreach ($entry in $entries) {
+        if ($entry.Kind -ne "plain") {
+            if (-not $Sid) {
+                $what = if ($entry.Allow) { "allow" } else { "deny" }
+                # The SID too: a localized host prints a group's name in its own language.
+                $found += ("$($entry.Name) [$($entry.Sid)] ($what entry of kind $($entry.Kind), " +
+                    "which this installer cannot remove or judge)")
+            }
+            continue
+        }
+        if (-not $entry.Allow) { continue }
+        if (($allowed -notcontains $entry.Sid) -and ($allowed -notcontains $entry.Name)) {
+            $found += if ($Sid) { $entry.Sid } else { $entry.Name }
+        }
     }
     return ($found | Select-Object -Unique)
+}
+
+function Get-DaclEntry {
+    <#
+      The entries of the access list $Acl, read from its security descriptor's binary form, one
+      object each: Sid, Name (the account's name, else its SID), Allow ($false for a deny), Kind
+      ("plain", "callback", "object", "other" for any other type, or "null" for a descriptor with
+      no access list, below), Mask (the access mask, unsigned; -1 when it cannot be read),
+      Inherited, InheritOnly and FilesInherit.
+
+      NOT .Access (vault BACKLOG #8387). .Access holds only the entries .NET turns into a
+      FileSystemAccessRule, so an object entry such as (OA;;FA;<guid>;;BU) is not in it, yet Windows
+      grants what it says: a review measured a Users member listing, writing and reading a directory
+      through one. GetSecurityDescriptorBinaryForm keeps object and callback entries (measured on
+      Windows PowerShell 5.1 and PowerShell 7). It is .NET's re-serialization of the list Get-Acl
+      read, so an entry .NET drops when it reads the list, if there is any such kind, is not here
+      either. The branch for a descriptor with no access list, which lets everyone in, fails closed
+      in case .NET ever returns one.
+    #>
+    param([Parameter(Mandatory)][System.Security.AccessControl.FileSystemSecurity]$Acl)
+    $raw = [System.Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($null -eq $raw.DiscretionaryAcl) {
+        return @([pscustomobject]@{ Sid = "S-1-1-0"; Name = "Everyone (no access list at all)"; Allow = $true
+                Kind = "null"; Mask = -1; Inherited = $false; InheritOnly = $false; FilesInherit = $true })
+    }
+    # AceType and AceFlags are byte enums, and Windows PowerShell 5.1 throws "Specified cast is not
+    # valid" on -band between them (measured), so both are read as integers.
+    $t = [System.Security.AccessControl.AceType]
+    $plain = @([int]$t::AccessAllowed, [int]$t::AccessDenied)
+    $callback = @([int]$t::AccessAllowedCallback, [int]$t::AccessDeniedCallback)
+    $object = @([int]$t::AccessAllowedObject, [int]$t::AccessDeniedObject,
+        [int]$t::AccessAllowedCallbackObject, [int]$t::AccessDeniedCallbackObject)
+    $denies = @([int]$t::AccessDenied, [int]$t::AccessDeniedCallback, [int]$t::AccessDeniedObject,
+        [int]$t::AccessDeniedCallbackObject)
+    $f = [System.Security.AccessControl.AceFlags]
+    foreach ($ace in $raw.DiscretionaryAcl) {
+        $type = [int]$ace.AceType
+        $aceFlags = [int]$ace.AceFlags
+        $kind = "other"
+        if ($plain -contains $type) { $kind = "plain" }
+        elseif ($callback -contains $type) { $kind = "callback" }
+        elseif ($object -contains $type) { $kind = "object" }
+        $sid = ""
+        $name = "an entry of type $($ace.AceType)"
+        # A type .NET does not know carries no mask it can read, so it counts as every right.
+        $mask = -1
+        if ($ace -is [System.Security.AccessControl.KnownAce]) {
+            $sid = $ace.SecurityIdentifier.Value
+            # AccessMask is a signed int: GENERIC_READ reads as negative, so it is made unsigned.
+            $mask = [int64]$ace.AccessMask
+            if ($mask -lt 0) { $mask += 4294967296 }
+            $name = $sid
+            try { $name = $ace.SecurityIdentifier.Translate([Security.Principal.NTAccount]).Value } catch { }
+        }
+        [pscustomobject]@{
+            Sid = $sid; Name = $name; Kind = $kind; Mask = $mask
+            # An unknown type counts as an allow, so it is never read as harmless.
+            Allow = ($denies -notcontains $type)
+            Inherited = [bool]($aceFlags -band [int]$f::Inherited)
+            InheritOnly = [bool]($aceFlags -band [int]$f::InheritOnly)
+            FilesInherit = [bool]($aceFlags -band [int]$f::ObjectInherit)
+        }
+    }
 }
 
 function Get-ReparsePointAncestor {
@@ -1013,12 +1157,16 @@ function Set-SecretsDirAcl {
       THE ACCOUNT'S GRANT IS ADDED, NEVER REPLACED. An existing directory may give a dedicated engine
       account more than read, for the Vault Agent sink route docs/CONFIGURATION.md describes, and a
       rerun must not take that away. Inheritance comes off, so a grant the directory inherited goes.
-      Every Allow entry for another account that Get-Acl lists is targeted for removal (icacls
-      /remove:g removes grants only, so an explicit Deny entry stays; at least a conditional
-      (callback) Allow entry and an APPLICATION PACKAGE AUTHORITY Allow entry survive it, and the
-      read-back below refuses them; an object entry is not listed, so it is neither removed nor
-      refused):
-      none is offered one, and anyone may have made the folder first under ProgramData.
+      Every plain Allow entry for another account is targeted for removal, by SID, so an APPLICATION
+      PACKAGE AUTHORITY one, whose name icacls refuses, goes too (icacls /remove:g removes grants
+      only, so an explicit Deny entry stays): none is offered one, and anyone may have made the
+      folder first under ProgramData. The read-back reads the descriptor's binary form
+      (Get-DaclEntry, vault BACKLOG #8387) and refuses every object, conditional (callback) or other
+      entry that is not a plain allow or deny, whoever it names, the service account's own
+      included, since none of them is removed. It refuses, too, a plain deny entry on the directory
+      that takes a right a read of it, or of a file made in it, needs, whoever it names: one for the
+      account, or for a group it is in, which is not read here, would keep the service from its
+      secrets. A file's own list is not read here.
 
       THROWS WHEN THE RESULT IS NOT RESTRICTED. Each step runs whatever the one before it did, so one
       failure does not leave a broad entry standing; then the owner and the list are read back, and
@@ -1041,6 +1189,7 @@ function Set-SecretsDirAcl {
             "and re-run the installer.")
     }
     $problems = @()
+    $denyRefusal = ""
     & icacls $Path /setowner "*S-1-5-32-544" | Out-Null
     if ($LASTEXITCODE -ne 0) { $problems += "Administrators could not be made its owner (icacls exit $LASTEXITCODE)" }
     & icacls $Path /inheritance:r /grant:r "*S-1-5-18:(OI)F" "*S-1-5-32-544:(OI)F" | Out-Null
@@ -1058,22 +1207,52 @@ function Set-SecretsDirAcl {
     $broad = Get-WellKnownBroadSids
     & icacls $Path /remove:g @broad | Out-Null
     # No other account is offered a grant here (docs/CONFIGURATION.md), and a folder made under
-    # ProgramData may have been made by any local user first. So every other Allow entry is
-    # targeted; a listed one that survives /remove:g is refused by the read-back, and an object
-    # entry is neither.
-    foreach ($holder in @(Get-BroadAclResidue -Path $Path -Account $Account)) {
-        $spelled = if ($holder -match '^S-1-') { "*$holder" } else { $holder }
-        & icacls $Path /remove:g $spelled | Out-Null
+    # ProgramData may have been made by any local user first. So every other plain Allow entry is
+    # targeted, by SID; one that survives /remove:g, and every entry that is not plain, is refused
+    # by the read-back.
+    foreach ($holder in @(Get-BroadAclResidue -Path $Path -Account $Account -Sid)) {
+        & icacls $Path /remove:g "*$holder" | Out-Null
     }
-    # The read-back is the verdict. Get-BroadAclResidue returns nothing when it cannot read the
-    # list, so the list is read here first, and an unread one is a problem.
+    # The read-back is the verdict. Get-BroadAclResidue returns nothing when Get-Acl cannot read
+    # the list, so the list is read here first, and an unread one is a problem.
     try {
         $acl = Get-Acl -LiteralPath $Path
         $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
         if ($owner -ne "S-1-5-32-544" -and $owner -ne "S-1-5-18") { $problems += "its owner is still $owner" }
         if (-not $acl.AreAccessRulesProtected) { $problems += "it still inherits entries from the folder above" }
-        $residue = @(Get-BroadAclResidue -Path $Path -Account $Account)
-        if ($residue) { $problems += "it still grants access to: $($residue -join ', ')" }
+        $residue = @(Get-BroadAclResidue -Path $Path -Account $Account -Acl $acl)
+        if ($residue) {
+            $problems += "it still grants access to, or carries an entry the installer cannot judge for: $($residue -join ', ')"
+        }
+        # A plain deny on the directory that takes a right a read open asks for, from the directory
+        # or from the files made in it (one that is not plain is in the residue). An inherit-only
+        # one that only folders inherit reaches neither, since the directory holds files only. A
+        # read open asks for FILE_GENERIC_READ (0x120089: read data, extended attributes and
+        # attributes, READ_CONTROL and SYNCHRONIZE), so a deny of any of those bits blocks it. The
+        # generic bits are mapped as a file maps them first: GENERIC_READ to 0x120089,
+        # GENERIC_WRITE to 0x120116, GENERIC_EXECUTE to 0x1200A0 and GENERIC_ALL to 0x1F01FF, each
+        # of which shares READ_CONTROL and SYNCHRONIZE with a read.
+        $denied = @(Get-DaclEntry -Acl $acl | Where-Object {
+                $_.Kind -eq "plain" -and -not $_.Allow -and (-not $_.InheritOnly -or $_.FilesInherit) } |
+            Where-Object {
+                $m = $_.Mask
+                if ($m -band [int64]2147483648) { $m = $m -bor 0x120089 }
+                if ($m -band [int64]0x40000000) { $m = $m -bor 0x120116 }
+                if ($m -band [int64]0x20000000) { $m = $m -bor 0x1200A0 }
+                if ($m -band [int64]0x10000000) { $m = $m -bor 0x1F01FF }
+                [bool]($m -band 0x120089) })
+        # Its own message, apart from $problems: a deny keeps the service out and lets nobody in,
+        # so the "not restricted" refusal below would be false for it. The remedy names each
+        # holder by SID, since icacls refuses some names, such as APPLICATION PACKAGE AUTHORITY's.
+        if ($denied) {
+            $who = @($denied | ForEach-Object {
+                    "$($_.Name) [$($_.Sid)] (access mask 0x$('{0:X}' -f $_.Mask))" } | Select-Object -Unique)
+            $sids = @($denied | ForEach-Object { "*$($_.Sid)" } | Select-Object -Unique)
+            $denyRefusal = ("a deny entry on it for $($who -join ', ') takes a right that a read of " +
+                "it, or of a file made in it, needs, so the service may be unable to read its " +
+                "secrets. Remove it with the command on the next line, then re-run the installer:" +
+                "`nicacls ""$Path"" /remove:d $($sids -join ' ')")
+        }
         # The account's own read, read back by SID: a spelling of the account that does not
         # translate would have made its grant look like residue, and the loop above removed it.
         $accountSid = $null
@@ -1096,9 +1275,47 @@ function Set-SecretsDirAcl {
         $problems += "its access list could not be read back ($($_.Exception.Message))"
     }
     if ($problems) {
+        $also = if ($denyRefusal) { " Also, $denyRefusal" } else { "" }
         throw ("The secrets directory '$Path' is not restricted: $($problems -join '; '). Anyone it " +
-            "still lets in could read the service's secrets. $remedy")
+            "still lets in could read the service's secrets. $remedy$also")
     }
+    if ($denyRefusal) {
+        throw "The secrets directory '$Path' is restricted, but $denyRefusal"
+    }
+}
+
+function Get-SecretsDirRefusalConsequence {
+    <#
+      What the caller's Disabled line says after Set-SecretsDirAcl refused with $Message. A refusal
+      for a deny entry alone ("is restricted, but a deny entry") lets nobody in, so saying the
+      secrets directory is one others can read would be false there (vault BACKLOG #8387).
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Message)
+    if ($Message -match "(?s)^The secrets directory '.*' is restricted, but a deny entry") {
+        return "it does not start while a deny entry on its secrets directory may keep it from reading its secrets"
+    }
+    # Anything it cannot classify, an empty message included, keeps the line every other
+    # refusal gets.
+    return "it cannot start with a secrets directory others can read"
+}
+
+function Get-SecretsDirRefusalText {
+    <#
+      What the installer throws after Set-SecretsDirAcl refused with $Message: the message, then,
+      on a line of its own, what Disable-RefusedService did. The message can end with an icacls
+      command on its own line, so nothing goes after the command on that line, in any shape.
+
+      THE SERVICE IS DISABLED WHATEVER THE CLASSIFIER DOES. Get-SecretsDirRefusalConsequence only
+      words the Disabled line; if it throws, the line every other refusal gets is used, and
+      Disable-RefusedService still runs. A refusal disables the service; if disabling fails,
+      Disable-RefusedService's sentence warns of it, and the service can still start.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Message,
+        [Parameter(Mandatory)][string]$ServiceName)
+    $consequence = "it cannot start with a secrets directory others can read"
+    try { $consequence = Get-SecretsDirRefusalConsequence -Message $Message }
+    catch { Write-Warning "The secrets directory refusal could not be classified ($($_.Exception.Message))." }
+    return "$Message`n$(Disable-RefusedService -ServiceName $ServiceName -Consequence $consequence)"
 }
 
 function Get-SecretsDirHeldProblem {
@@ -1246,11 +1463,12 @@ function Set-CustodyDirAcl {
       to it at start.
 
       THE ACCOUNT'S GRANT IS REPLACED, unlike the secrets directory's: no route needs more, so a
-      rerun takes back a wider plain grant; a conditional one survives, and the read-back refuses
-      it only when it is wider. Every entry for another account that Get-Acl lists is targeted for
-      removal; at least conditional entries and APPLICATION PACKAGE AUTHORITY entries survive it,
-      an object entry is not listed, and the read-back judges only what is listed. The owner goes
-      first, for the reason Set-SecretsDirAcl gives. Throws when the result is not that.
+      rerun takes back a wider plain grant. Every plain entry for another account, and every
+      explicit plain deny, is targeted for removal, by SID, so an APPLICATION PACKAGE AUTHORITY one
+      goes too. The read-back reads the descriptor's binary form (Get-DaclEntry, through
+      Get-BroadAclResidue, vault BACKLOG #8387) and refuses every object, conditional or other
+      entry that is not a plain allow or deny, whoever it names, the account's own included. The
+      owner goes first, for the reason Set-SecretsDirAcl gives. Throws when the result is not that.
     #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Account)
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
@@ -1271,21 +1489,16 @@ function Set-CustodyDirAcl {
         $problems += "inheritance could not be turned off with SYSTEM and Administrators granted (icacls exit $LASTEXITCODE)"
     }
     # A deny for the account, or for a group it is in, would outrank its grant, and /grant:r and
-    # /remove:g leave every deny in place, so each one Get-Acl lists is targeted. At least a
-    # conditional deny and an APPLICATION PACKAGE AUTHORITY deny survive; the read-back refuses one
+    # /remove:g leave every deny in place, so each explicit plain one is targeted, by SID. One that
+    # is not plain survives and the read-back refuses it; of the plain ones it refuses a survivor
     # that applies to the directory itself, and not an inherit-only one.
-    $denied = @(try { (Get-Acl -LiteralPath $Path).Access } catch { @() }) | Where-Object {
-        $_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Deny -and -not $_.IsInherited }
-    foreach ($holder in @($denied | ForEach-Object {
-                $who = $_.IdentityReference
-                try { $who.Translate([Security.Principal.SecurityIdentifier]).Value } catch { "$who" }
-            } | Select-Object -Unique)) {
-        $spelled = if ($holder -match '^S-1-') { "*$holder" } else { $holder }
-        & icacls $Path /remove:d $spelled | Out-Null
+    $denied = @(try { Get-DaclEntry -Acl (Get-Acl -LiteralPath $Path) } catch { @() }) | Where-Object {
+        $_.Kind -eq "plain" -and -not $_.Allow -and -not $_.Inherited }
+    foreach ($holder in @($denied | ForEach-Object { $_.Sid } | Select-Object -Unique)) {
+        & icacls $Path /remove:d "*$holder" | Out-Null
     }
     # /grant:r replaces only an entry with the same inheritance flags, so every plain allow entry for
-    # the account goes first; a conditional one survives, and the read-back refuses it only when it
-    # is wider than the grant.
+    # the account goes first; a conditional one survives, and the read-back refuses it.
     & icacls $Path /remove:g $Account | Out-Null
     # No inheritance flag: the grant is on the directory, and the key files carry their own lists.
     & icacls $Path /grant:r "${Account}:(RX,WD)" | Out-Null
@@ -1294,9 +1507,8 @@ function Set-CustodyDirAcl {
     }
     $broad = Get-WellKnownBroadSids
     & icacls $Path /remove:g @broad | Out-Null
-    foreach ($holder in @(Get-BroadAclResidue -Path $Path -Account $Account)) {
-        $spelled = if ($holder -match '^S-1-') { "*$holder" } else { $holder }
-        & icacls $Path /remove:g $spelled | Out-Null
+    foreach ($holder in @(Get-BroadAclResidue -Path $Path -Account $Account -Sid)) {
+        & icacls $Path /remove:g "*$holder" | Out-Null
     }
     try {
         $acl = Get-Acl -LiteralPath $Path
@@ -1304,7 +1516,9 @@ function Set-CustodyDirAcl {
         if ($owner -ne "S-1-5-32-544" -and $owner -ne "S-1-5-18") { $problems += "its owner is still $owner" }
         if (-not $acl.AreAccessRulesProtected) { $problems += "it still inherits entries from the folder above" }
         $residue = @(Get-BroadAclResidue -Path $Path -Account $Account -Acl $acl)
-        if ($residue) { $problems += "it still grants access to: $($residue -join ', ')" }
+        if ($residue) {
+            $problems += "it still grants access to, or carries an entry the installer cannot judge for: $($residue -join ', ')"
+        }
         $accountSid = $null
         try { $accountSid = ([Security.Principal.NTAccount]$Account).Translate([Security.Principal.SecurityIdentifier]).Value }
         catch [System.Security.Principal.IdentityNotMappedException] {
@@ -1682,13 +1896,17 @@ function Reset-ConfigTreeAcl {
                           catch { $false }) })
                 if (-not $reads) { "'$Item' gives '$Account' no read, so the service could not load its config" }
             }
-        } elseif (-not @($acl.Access | Where-Object { -not $_.IsInherited })) {
+        } elseif (-not @(try { @(Get-DaclEntry -Acl $acl | Where-Object { -not $_.Inherited }) }
+                    catch { "unread" })) {
             # Everything here came down from a folder already read back; naming it again on every
-            # file would bury the one place to fix it.
+            # file would bury the one place to fix it. Read from the raw descriptor, so an explicit
+            # object entry, which .Access leaves out, is not taken for nothing (vault BACKLOG #8387).
             return
         }
         $residue = @(Get-BroadAclResidue -Path $Item -Account $Account -Acl $acl)
-        if ($residue) { "'$Item' still grants access to: $($residue -join ', ')" }
+        if ($residue) {
+            "'$Item' still grants access to, or carries an entry the installer cannot judge for: $($residue -join ', ')"
+        }
     }
     $problems = @(& $readBack $Path)
     # Stop before the walk when the root itself is not locked: each child is reset to inherit from
@@ -2718,17 +2936,6 @@ function Build-EngineInstall {
     Write-Host "Engine installed to $InstallRoot from $(Split-Path -Leaf $Wheel)"
 }
 
-function Assert-NoNssmExpansion {
-    <#
-      Throw when $Path holds '%'. nssm stores at least the service's arguments, interpreter path,
-      working directory and log paths as expandable strings and expands %NAME% at start, and the
-      SCM expands the image path that names nssm.exe. Either way the service would use a path
-      other than the one this installer checked (vault BACKLOG #2626).
-    #>
-    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
-    if ($Path.Contains('%')) { throw "A path the service is registered with cannot contain '%': $Path" }
-}
-
 function Format-QuotedPath {
     <#
       $Path in double quotes for the service's command line. A drive root such as D:\ ends in a
@@ -2741,36 +2948,6 @@ function Format-QuotedPath {
     if ($Path.Contains('"')) { throw "A path on the service's command line cannot contain a double quote: $Path" }
     Assert-NoNssmExpansion $Path
     return '"' + ($Path -replace '\\+$', '$0$0') + '"'
-}
-
-function Test-LegacyNativeArgumentPassing {
-    <#
-      Whether this host hands a native program its arguments the old way: Windows PowerShell 5.1,
-      PowerShell 7.0 to 7.2, or a later one set to 'Legacy'. Such a host puts an argument that holds
-      a space inside double quotes and does not escape the double quotes already in it, so the
-      program's parser strips them (vault BACKLOG #2626). PowerShell 7.3 and later escape them for a
-      program such as nssm.exe.
-    #>
-    $mode = Get-Variable -Name PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
-    return (-not $mode) -or ($mode -eq 'Legacy')
-}
-
-function ConvertTo-NativeArgument {
-    <#
-      $Value as one argument that reaches a native program unchanged. With -Legacy (see
-      Test-LegacyNativeArgumentPassing), each double quote is escaped as the program's parser reads
-      it: the backslashes before it are doubled and a backslash goes in front of it. When $Value
-      holds white space, the host adds quotes around it, so its trailing backslashes are doubled
-      as well. Without -Legacy the host escapes, so $Value goes as it is.
-
-      Invoke-Nssm sends every argument through this. Measured 2026-10-11 on Windows PowerShell
-      5.1.26100: without it, nssm received --config "D:\hl7 cfg\config" as two words with no quotes.
-    #>
-    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value, [switch]$Legacy)
-    if (-not $Legacy) { return $Value }
-    $escaped = $Value -replace '(\\*)"', '$1$1\"'
-    if ($escaped -match '\s') { $escaped = $escaped -replace '(\\+)$', '$1$1' }
-    return $escaped
 }
 
 function Test-ListenHost {
@@ -3664,7 +3841,7 @@ Set-DataDirOwner -Path $DataDir
 # disabled first, as the other refusals after registration are.
 try { Set-SecretsDirAcl -Path $SecretsDir -Account $ServiceAccount }
 catch {
-    throw "$($_.Exception.Message) $(Disable-RefusedService -ServiceName $ServiceName -Consequence 'it cannot start with a secrets directory others can read')"
+    throw (Get-SecretsDirRefusalText -Message "$($_.Exception.Message)" -ServiceName $ServiceName)
 }
 try {
     $replacedSecretsDir = Set-ServiceEnvironmentValue -ServiceName $ServiceName -Name "MEFOR_SECRETS_DIRECTORY" -Value $SecretsDir
@@ -3898,7 +4075,25 @@ Write-Host "  Start-Service '$ServiceName'"
 # probe is https, and it must trust that certificate - printing the old plaintext `curl http://...`
 # line told an operator to do the exact thing that no longer answers.
 $GeneratedCert = Join-Path (Split-Path -Parent $DbPath) "api-generated-cert.pem"
-Write-Host "  curl.exe --cacert `"$GeneratedCert`" https://${ListenHost}:${Port}/health"
+# BACKLOG #8725: the API's default floor is TLS 1.3. curl.exe and Invoke-WebRequest use the Windows
+# TLS stack, which has none on at least Windows Server 2019 and Windows 10, so a curl.exe line would
+# fail the handshake on a healthy engine there. The engine's own interpreter brings its own TLS
+# library and works on every supported version, so it is the one probe printed. It ignores any
+# system proxy, so a proxy setting cannot send the loopback request off the machine.
+# No client can dial a wildcard bind, so the probe dials its family's loopback, which the generated
+# certificate names for that bind; an IPv6 literal goes in brackets, as a URL needs. The wildcard is
+# read as an address, not a spelling, so '::0' and '0:0:0:0:0:0:0:0' map as '::' does.
+$ProbeHost = $ListenHost
+$ProbeAddress = $null
+if ([System.Net.IPAddress]::TryParse($ListenHost, [ref]$ProbeAddress)) {
+    if ($ProbeAddress.Equals([System.Net.IPAddress]::Any)) { $ProbeHost = "127.0.0.1" }
+    elseif ($ProbeAddress.Equals([System.Net.IPAddress]::IPv6Any)) { $ProbeHost = "::1" }
+}
+if ($ProbeHost.Contains(":")) { $ProbeHost = "[$ProbeHost]" }
+Write-Host ("  & `"$PythonExe`" -I -c `"import ssl, sys, urllib.request as u; ctx = " +
+    "ssl.create_default_context(cafile=sys.argv[2]); print(u.build_opener(u.ProxyHandler({}), " +
+    "u.HTTPSHandler(context=ctx)).open(sys.argv[1], timeout=10).read().decode())`" " +
+    "https://${ProbeHost}:${Port}/health `"$GeneratedCert`"")
 Write-Host ("           (that PEM is the placeholder pair the engine mints on first start. With your " +
     "own [api].tls_cert_file configured, verify against THAT chain instead - the generated pair is " +
     "never created.)")
