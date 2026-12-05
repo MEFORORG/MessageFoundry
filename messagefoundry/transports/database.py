@@ -165,6 +165,7 @@ from messagefoundry.transports.base import (
     SourceConnector,
     count_setting,
     float_setting,
+    insecure_hop_refused,
     intake_open,
     poll_interval,
     port_setting,
@@ -5092,16 +5093,22 @@ class DatabaseDestination(DestinationConnector):
         # BEHIND the construction-time _build_dsn gate (which already refused an unattested weakened hop),
         # catching a reload / build that reached send() around it. Fixed DSN target → this only ever
         # fires as a tripwire.
-        _assert_send_hop(
-            weakened=self._weakened_tls,
-            attested=self._hop_attested,
-            connection=self._connection_name,
-        )
+        #
+        # Both refusals are raised classified, as the lane-stopping configuration fault, not a bare
+        # ValueError the worker would file as an internal error (BACKLOG #8214 item 22).
+        try:
+            _assert_send_hop(
+                weakened=self._weakened_tls,
+                attested=self._hop_attested,
+                connection=self._connection_name,
+            )
+        except InsecureHopRefused as exc:
+            raise insecure_hop_refused(exc, connector="DATABASE") from exc
         # BACKLOG #1178: the generic dialect's twin of the line above. That tripwire is keyed on
         # `weakened`, which the generic path never sets, so this arm needed its own re-assertion at the
         # byte crossing. None when there is no cleartext arm to re-assert.
         if self._cleartext_guard is not None:
-            self._cleartext_guard.assert_send()
+            self._cleartext_guard.assert_delivery(connector="DATABASE")
         params = _bind_params(payload, self._param_names)  # NegativeAckError(permanent) on bad data
         pool, conn = await _connect(self._get_pool, self._acquire_timeout)
         cur: Any = None

@@ -759,7 +759,9 @@ class EmailDestination(DestinationConnector):
         if self._hop_guard is not None:
             # Zero-I/O send-time backstop at the byte crossing (the tcp/x12/dicom pattern): re-assert the
             # captured cleartext decision so a reload can't route PHI around the construction-only gate.
-            self._hop_guard.assert_send()
+            # Raised classified, as the lane-stopping configuration fault, not a bare ValueError the
+            # worker would file as an internal error (BACKLOG #8214 item 22).
+            self._hop_guard.assert_delivery(connector="EMAIL")
         msg = self._build_message(payload)
         refusal: DeliveryError | None = None
         try:

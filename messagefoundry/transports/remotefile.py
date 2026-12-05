@@ -2920,8 +2920,10 @@ class RemoteFileDestination(DestinationConnector):
     ) -> None:  # metadata (#68): unused — no per-message header knob here
         if self._hop_guard is not None:
             # Zero-I/O byte-crossing backstop (#200) before the upload (defense in depth against a reload
-            # routing PHI around the construction gate).
-            self._hop_guard.assert_send()
+            # routing PHI around the construction gate). Raised classified, as the lane-stopping
+            # configuration fault, not a bare ValueError the worker would file as an internal
+            # error (BACKLOG #8214 item 22).
+            self._hop_guard.assert_delivery(connector="REMOTEFILE")
         try:
             await asyncio.to_thread(self._upload, payload)
         except _RemoteError as exc:

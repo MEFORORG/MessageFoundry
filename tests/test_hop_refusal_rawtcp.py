@@ -445,8 +445,8 @@ def test_tcp_and_x12_acceptance_is_transitional() -> None:
 
 
 #: The outbounds whose send raises the refusal classified, as a NegativeAckError (BACKLOG #5719,
-#: #5718).
-_CLASSIFIED = (MLLPDestination, X12Destination)
+#: #5718, and #8214 item 22 for the remote-file outbound).
+_CLASSIFIED = (MLLPDestination, X12Destination, RemoteFileDestination)
 
 
 def refuse_guard() -> InsecureHopGuard:

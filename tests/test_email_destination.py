@@ -429,8 +429,14 @@ async def test_send_time_backstop_refuses_at_the_byte_crossing(
         attested_reason=None,
         posture=PROD_PHI,
     )
-    with pytest.raises(InsecureHopRefused):
+    # Raised classified, as the lane-stopping configuration fault MLLP and the HTTP family raise
+    # (BACKLOG #8214 item 22): a bare InsecureHopRefused is a ValueError, which the delivery worker
+    # files as an internal error and, under the default policy, dead-letters row by row.
+    with pytest.raises(NegativeAckError) as refused:
         await d.send("PID|1|patient")
+    assert refused.value.code == "insecure-hop-refused"
+    assert (refused.value.permanent, refused.value.config_fault) == (True, True)
+    assert isinstance(refused.value.__cause__, InsecureHopRefused)
     assert _FakeSMTP.instances == []  # never dialed — refused before any socket
 
 
