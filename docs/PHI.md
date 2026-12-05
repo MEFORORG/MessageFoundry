@@ -1768,7 +1768,7 @@ of the table above states the API hop's posture: the engine always serves TLS
 and a declared upstream terminator is the one exception. This paragraph read `[ROADMAP]`, designed
 and *Proposed* until 2026-10-10 (BACKLOG #1133).
 
-**Key-exchange parameters `[PARTIAL — on Python 3.14 X25519MLKEM768 is the one hybrid group negotiated,
+**Key-exchange parameters `[MIXED — on Python 3.14 X25519MLKEM768 is the one hybrid group negotiated,
 where the linked OpenSSL is 3.5 or later and the peer offers it; the group pin is INERT until Python 3.15]` (ASVS
 11.6.2; NSA advisory PP-26-4956, action 2).** This paragraph is the one statement of what the engine's
 TLS contexts negotiate for key exchange. The code is
@@ -1813,7 +1813,7 @@ and `kex_groups_report`, which `GET /security/posture` returns as `kex_groups`.
   SP 800-57 Part 1 rates a 2048-bit finite-field group at 112 bits of security strength. Do not
   describe the groups as pinned while `harden_kex_groups` returns `None`.
 - **The pin reaches only contexts built through a site that calls `harden_kex_groups`.** Read
-  2026-12-05 by searching for that call: at least the API/WebSocket listener, the MLLP server and
+  2026-12-04 by searching for that call: at least the API/WebSocket listener, the MLLP server and
   client contexts, both DICOM contexts, the remote-file FTPS context, the LDAPS and Vault contexts,
   the SMTP context and the `verify` smoke check call it. At least these build a TLS context without
   it, so on Python 3.15 they still carry the linked OpenSSL's default group list, with what the

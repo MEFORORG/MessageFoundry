@@ -1344,8 +1344,9 @@ request off the machine:
 & "$env:ProgramFiles\MessageFoundry\engine\Scripts\python.exe" -I -c "import ssl, sys, urllib.request as u; ctx = ssl.create_default_context(cafile=sys.argv[2]); print(u.build_opener(u.ProxyHandler({}), u.HTTPSHandler(context=ctx)).open(sys.argv[1], timeout=10).read().decode())" https://127.0.0.1:8765/health <DataDir>\api-generated-cert.pem
 ```
 
-Browsers, the tray, the harness and the VS Code extension bring their own TLS libraries and speak
-TLS 1.3 on every supported Windows version. Lower the floor with `[api].tls_min_version = "1.2"`
+The tray, the harness, the VS Code extension and current Chromium and Firefox browsers bring their
+own TLS libraries and speak TLS 1.3. A client on SChannel does not where SChannel lacks 1.3, at
+least Internet Explorer 11 on Windows Server 2019. Lower the floor with `[api].tls_min_version = "1.2"`
 only for a client that cannot speak 1.3, such as a re-encrypting proxy that uses SChannel on one of
 those versions; it is then a named loosening
 ([SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#apitls_min_version--12--the-api-also-accepts-tls-12)).
