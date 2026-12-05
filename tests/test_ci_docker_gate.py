@@ -334,6 +334,7 @@ def test_every_engine_module_the_smoke_sender_runs_trips_the_gate() -> None:
     assert expected <= closure, (
         f"the sender's import reader has drifted; it found {sorted(closure)}"
     )
+    assert len(closure) >= 3, closure  # the walk below has a population
     missed = sorted(path for path in closure if not gate([path]))
     assert not missed, (
         f"the smoke sender runs these, and editing one does not run the job: {missed}"

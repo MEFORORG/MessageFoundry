@@ -324,7 +324,8 @@ _POSITIVE_ACK_CODES = frozenset({"AA", "CA"})
 
 
 def _ack_code(frame: bytes) -> str | None:
-    """Extract MSA-1 (AA/AE/AR) from an MLLP-stripped ACK, reading the field separator from MSH."""
+    """Extract MSA-1 (such as AA, AE, AR or CA) from an MLLP-stripped ACK, reading the field
+    separator from MSH."""
     body = frame.replace(b"\x0b", b"").replace(b"\x1c", b"").replace(b"\x0d", b"\r").strip()
     if not body.startswith(b"MSH") or len(body) < 4:
         return None

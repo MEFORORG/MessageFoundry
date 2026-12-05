@@ -3257,12 +3257,14 @@ def _bare_key_shape(exc: BaseException) -> str | None:
     pattern recognises, a bare MRN or account number, would otherwise pass :func:`safe_text` whole.
     So a plain ``KeyError`` with one argument that is not prose renders as the key's length or
     type, as :func:`~messagefoundry.config.code_sets.miss_text` does for a code set miss (#5320).
-    Prose is a string holding whitespace between words: the engine's own ``KeyError`` messages are
-    sentences, and keep their text. Whitespace at either end does not count, since a padded or
-    fixed-width field carries it. ``None`` for every other error. A key with whitespace inside it,
-    such as a spaced name, takes the pattern path, as the text of any other error does.
-    :func:`codec_safe_str`, which the sandbox worker reports a Router's or Handler's error
-    through, applies the same rule."""
+    Prose is a string holding whitespace between words, and keeps its text, as many of the engine's
+    own ``KeyError`` messages are sentences. Whitespace at either end does not count, since a padded
+    or fixed-width field carries it. ``None`` for every other error. The test is by shape alone, so
+    at least these fall the other way: a key with whitespace inside it, such as a spaced name, and
+    a library's sentence that quotes the key, take the pattern path, as the text of any other error
+    does; and an engine ``KeyError`` that is a bare name, such as a connection's, renders as its
+    shape and loses the name. :func:`codec_safe_line`, which the sandbox worker reports a Router's
+    or Handler's error through, applies the same rule."""
     if type(exc) is not KeyError or len(exc.args) != 1:
         return None
     key = exc.args[0]
@@ -3986,15 +3988,10 @@ def codec_safe_str(exc: BaseException) -> str:
 
     For an arm that catches a Unicode error beside an ``OSError`` or a ``TOMLDecodeError``, whose
     text an operator reads to fix a path or a file. :func:`safe_exc` would redact and cut that path,
-    and only the Unicode error carries message content (vault BACKLOG #3185). A plain lookup miss
-    renders as its key's shape, as :func:`safe_exc` renders it (BACKLOG #8269): its text is the key,
-    never a path, and the sandbox worker's report of a Router's or Handler's error is built here."""
+    and only the Unicode error carries message content (vault BACKLOG #3185)."""
     if isinstance(exc, UnicodeError):
         return safe_exc(exc)
-    if prints_a_codec_error(exc):
-        return _HOLDER_TEXT
-    bare = _bare_key_shape(exc)
-    return str(exc) if bare is None else bare
+    return _HOLDER_TEXT if prints_a_codec_error(exc) else str(exc)
 
 
 def own_message(exc: BaseException) -> str | None:
@@ -4022,9 +4019,14 @@ def own_message(exc: BaseException) -> str | None:
 
 def codec_safe_line(exc: BaseException) -> str:
     """``Type: message`` with the message as :func:`codec_safe_str` gives it, and the class named
-    once. For a report that prints any error with its class, as the sandbox worker's does."""
+    once. For a report that prints any error with its class, as the sandbox worker's does. A plain
+    lookup miss renders as its key's shape, as :func:`safe_exc` renders it (BACKLOG #8269): the
+    worker's report is the text the parent records for a Router's or Handler's error.
+    :func:`codec_safe_str` keeps the key, since its arms read an operator's own file or path."""
     if isinstance(exc, UnicodeError):
         return safe_exc(exc)
+    if not prints_a_codec_error(exc) and (bare := _bare_key_shape(exc)) is not None:
+        return f"{type(exc).__name__}: {bare}"
     return f"{type(exc).__name__}: {codec_safe_str(exc)}"
 
 

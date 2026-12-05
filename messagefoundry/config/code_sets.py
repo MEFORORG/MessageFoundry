@@ -74,6 +74,7 @@ __all__ = [
     "CodeSetError",
     "CodeSetKeyError",
     "CodeSetMissError",
+    "miss_text",
     # --- #162: declared unmapped-value policy + re-run-safe capture ---
     "UnmappedKind",
     "UnmappedPolicy",

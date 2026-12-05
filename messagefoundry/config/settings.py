@@ -160,6 +160,7 @@ __all__ = [
     "SandboxSettings",
     "DiagnosticsSettings",
     "EnvironmentsSettings",
+    "is_valid_environment_name",
     "LoggingSettings",
     "LogWriteFailurePolicy",
     "LogFormat",

@@ -435,6 +435,8 @@ def _local_pointer(text: str) -> bool:
     whose target is a UNC share still reaches that share. That is the same class as trusting an
     ancestor ``.git`` that another account wrote, which this check does not close either."""
     text = text.strip()
+    if not text:  # names no directory, and joined onto the checkout it would name the work tree
+        return False
     if len(text) >= 2 and text[0] in "\\/" and text[1] in "\\/?":
         return False
     return not (os.name == "nt" and ntpath.isreserved(text))

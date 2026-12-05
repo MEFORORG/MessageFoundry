@@ -87,7 +87,7 @@ def test_a_remote_or_device_commondir_is_never_opened(
     _never_remote(seen)
 
 
-@pytest.mark.parametrize("value", [*_REFUSED, "  //host/share", "\\\\host"])
+@pytest.mark.parametrize("value", [*_REFUSED, "  //host/share", "\\\\host", "", "   "])
 def test_the_refusal_is_lexical_on_every_platform(value: str) -> None:
     # Review round 1: on POSIX a backslash value is a relative name that resolves to nothing, so
     # the two tests above pass there with the check gone. This one reds wherever it is removed.
