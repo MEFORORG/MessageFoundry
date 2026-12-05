@@ -2481,6 +2481,10 @@ class RegistryRunner:
         # was cut by a cancel (hold e90e52d item 4, hold 2d02bd8): no alert rule restarts one
         # (:meth:`inbound_stop_cut`).
         self._cut_stops: set[str] = set()
+        # The held-out inbounds whose cut stop was recorded at WARNING with no alert, and that have
+        # not alerted since (hold 01505a3 item 1): only these alert once a DR park's mark on them
+        # is cleared or abandoned (:meth:`alert_held_out_park_stops`).
+        self._cut_unalerted: set[str] = set()
         self._destinations: dict[str, DestinationConnector] = {}
         # One delivery worker per outbound connection, addressable by name so a reload can
         # gracefully stop/swap a single connection's worker without touching its siblings.
@@ -4643,9 +4647,11 @@ class RegistryRunner:
         ``connection_stopped`` alert, once a DR park's mark on it is cleared or abandoned. A park
         stop cut by a cancel is logged at WARNING with no alert, since that stop wanted the
         inbound down. Once nothing wants it down, it is an inbound left down that wants to be up,
-        so it alerts like any other (ADR 0157 Amendment E), or nothing would restart it."""
+        so it alerts like any other (ADR 0157 Amendment E), or nothing would restart it. Only a
+        name whose cut stop has not alerted since is recorded again: a stop that failed with an
+        ordinary error, or one an earlier reload alerted for, already raised its alert."""
         for name in sorted(names):
-            if name in self._held_out_sources:
+            if name in self._held_out_sources and name in self._cut_unalerted:
                 self._record_failed(
                     name,
                     RuntimeError(
@@ -6865,6 +6871,7 @@ class RegistryRunner:
                     "be live and it is held out; stop or restart it to retry that stop"
                 )
                 self._failed[("inbound", name)] = FailedLine(reason, False)
+                self._cut_unalerted.add(name)
                 log.warning("%s", reason)
             raise
         except BaseException:
@@ -6872,6 +6879,7 @@ class RegistryRunner:
             raise
         self._held_out_sources.pop(name, None)
         self._cut_stops.discard(name)
+        self._cut_unalerted.discard(name)
         if held:
             self._failed.pop(("inbound", name), None)
 
@@ -6923,6 +6931,8 @@ class RegistryRunner:
             self._anchor_refused.pop((kind, name), None)
         # Stored before the alert fires, so a sink reads it.
         self._failed[(kind, name)] = FailedLine(reason, store_fault)
+        if kind == "inbound":
+            self._cut_unalerted.discard(name)  # this alerts, so a park's clear need not
         if kind == "inbound" and name in self._held_out_sources:
             # A reload does not bind over a held-out source (BACKLOG #4684), so it is no remedy.
             recovery = "stop or restart it, which retries its stop"
@@ -8573,6 +8583,7 @@ class RegistryRunner:
         self._sources.update(self._held_out_sources)
         self._held_out_sources.clear()
         self._cut_stops.clear()
+        self._cut_unalerted.clear()
         self._failed_stop_names = []
         # #122 (ADR 0162): unsubscribe from the log guard FIRST, so a record emitted during teardown
         # cannot schedule a stop against a runner that is already stopping. clear_escalation is a

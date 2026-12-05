@@ -1575,7 +1575,9 @@ and is recorded failed with its alert, as any failed stop is. An alert rule's `r
 is refused for a marked inbound, so the stop that was asked for is not undone; the remedy is an
 operator stop or restart of that inbound. A DR release that fails clears the marks its park set,
 since the box is active again. Its line names the remedy that works, a stop or restart of that
-inbound. The #122 log-write halt, and
+inbound. Once a failed release clears those marks, or a failed activation abandons its park's,
+`alert_held_out_park_stops` records again, with its `connection_stopped` alert, each such inbound
+still held out whose cut stop logged at WARNING and has not alerted since, so it alerts once. The #122 log-write halt, and
 the unbind at a start into an unwritable log, retry the stop of a held-out inbound with the
 rest. A retried stop that succeeds clears the record only on the paths that retry it one
 inbound at a time: a per-connection stop or restart, those two, and the DR park below. A

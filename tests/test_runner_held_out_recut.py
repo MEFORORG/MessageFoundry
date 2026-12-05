@@ -477,6 +477,40 @@ async def test_a_cut_dr_release_stop_alerts_once_its_mark_is_cleared(tmp_path: P
             await real.stop()
 
 
+async def test_a_failed_dr_release_stop_alerts_once_when_its_mark_is_cleared(
+    tmp_path: Path,
+) -> None:
+    """Hold 01505a3 item 1: a release park stop that failed with an ordinary error alerted
+    through its failure, and alerted a second time when the failed release cleared its mark."""
+    cfg = tmp_path / "cfg"
+    _write_config(cfg, tmp_path / "in", tmp_path / "out")
+    sink = _RecordingSink()
+    eng = await Engine.create(
+        tmp_path / "e.db",
+        poll_interval=0.02,
+        egress_settings=EgressSettings(deny_by_default=False),
+        alert_sink=sink,
+    )
+    await eng.start()
+    stuck = _FailingSource()
+    real: Any = None
+    try:
+        await eng.reload(cfg)
+        runner = eng.registry_runner
+        assert runner is not None and runner.inbound_running("IB_T_ADT")
+        real = runner._sources["IB_T_ADT"]
+        runner._sources["IB_T_ADT"] = stuck  # type: ignore[assignment]
+        with pytest.raises(OSError, match="port release failed"):
+            await eng._dr_release_drain()
+        assert not runner.inbound_running("IB_T_ADT")
+        assert [name for name, _detail in sink.stopped].count("IB_T_ADT") == 1
+    finally:
+        stuck.fail = False
+        await eng.stop()
+        if real is not None:
+            await real.stop()
+
+
 async def test_a_retried_stop_that_succeeds_clears_the_held_out_record(
     store: MessageStore, tmp_path: Path
 ) -> None:
