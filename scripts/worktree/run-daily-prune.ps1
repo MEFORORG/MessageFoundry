@@ -84,11 +84,11 @@
     logged as `kill FAILED`, which may still be running.
 
 .PARAMETER KeepLogs
-    How many dated logs to keep, and how many prune-receipt-*.json files a killed run left beside
-    them. Older ones of each are deleted after each run. Each run also deletes the
-    .prune-receipt-*.tmp files written before it started, which a run killed mid-write left behind.
-    At least 1, so the trim can never delete the newest receipt, which may be a concurrent run's live
-    one: -KeepLogs 0 is refused at binding, before anything runs. Use 1 or more.
+    How many dated prune-*.log files to keep; older ones are deleted after each run. It counts only
+    logs. Separately, each run deletes the prune-receipt-*.json and .prune-receipt-*.tmp files a
+    killed run left, once they were last written more than 24 hours before the run started.
+    At least 1, so the trim can never delete this run's own log: -KeepLogs 0 is refused at binding,
+    before anything runs. Use 1 or more.
 
 .NOTES
     A kill from outside (Task Scheduler's time limit, a reboot) writes nothing; -StopAfterMinutes is
@@ -177,8 +177,8 @@ $receiptFile = $null
 # as they arrive. None of them is written to the log.
 $PROGRESS_PREFIX = '[progress] '
 $runClock = [System.Diagnostics.Stopwatch]::StartNew()
-# Exit-Run's trim removes only receipt temp files written before this, so a concurrent run's live one
-# is never touched.
+# Exit-Run's trim removes only receipt and receipt temp files written more than 24 hours before this,
+# so a concurrent run's live one is never touched.
 $runStartUtc = [DateTime]::UtcNow
 # A progress write NEVER throws: under ErrorActionPreference Stop a failed stderr write would reach the
 # trap, which can change the exit code, skip the step, or lose a row's log line. Every failure here is
@@ -202,20 +202,22 @@ function Exit-Run([int]$Code) {
     }
     # After the log's exit line, so the record is written first.
     Write-RunProgress "done, exit $Code ($(($meaning -split ' -- ')[0]))"
-    # Keep the log directory bounded, and the receipts a killed run left beside it. -ErrorAction
-    # SilentlyContinue because a log a human has open must not turn a successful prune into a failed
-    # task run.
-    foreach ($pattern in 'prune-*.log', 'prune-receipt-*.json') {
-        Get-ChildItem -LiteralPath $LogDir -Filter $pattern -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -Skip $KeepLogs |
+    # Keep the log directory bounded. -ErrorAction SilentlyContinue because a log a human has open must
+    # not turn a successful prune into a failed task run.
+    Get-ChildItem -LiteralPath $LogDir -Filter 'prune-*.log' -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -Skip $KeepLogs |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    # The receipts a killed run left, and the temp files (.<receipt leaf>.<guid>.tmp) a run killed
+    # between its receipt write and the rename left. Not counted against -KeepLogs: a count would reach
+    # a concurrent run's live file. Only those written more than 24 hours before this run started go,
+    # far longer than any run lasts, so no live file is touched.
+    $receiptCutoff = $runStartUtc.AddHours(-24)
+    foreach ($pattern in 'prune-receipt-*.json', '.prune-receipt-*.tmp') {
+        Get-ChildItem -LiteralPath $LogDir -Filter $pattern -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTimeUtc -lt $receiptCutoff } |
             Remove-Item -Force -ErrorAction SilentlyContinue
     }
-    # The temp file a prune run writes its receipt to before the rename (.<receipt leaf>.<guid>.tmp).
-    # A run killed between the two leaves it behind; one older than this run's start is such a leftover.
-    Get-ChildItem -LiteralPath $LogDir -Filter '.prune-receipt-*.tmp' -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.LastWriteTimeUtc -lt $runStartUtc } |
-        Remove-Item -Force -ErrorAction SilentlyContinue
     exit $Code
 }
 

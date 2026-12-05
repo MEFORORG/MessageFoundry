@@ -789,11 +789,12 @@ line in at least these cases: the prune run was not started or was killed; the d
 before the step; or the prune run left no readable receipt, because it crashed or its receipt write
 failed. Without a deadline the run is started with `&`, unbounded, as before.
 
-**The receipt files are trimmed with the logs.** `-KeepLogs` (default 30) keeps that many dated logs
-and that many `prune-receipt-*.json` files a killed run left behind, and each run also deletes the
-`.prune-receipt-*.tmp` files written before it started, which a run killed mid-write leaves. **`-KeepLogs
-0` is now refused at binding, before anything runs**, because it would let the trim delete the newest
-receipt, which may be a concurrent run's live one. Use `-KeepLogs 1` or more.
+**The logs and the receipt files are trimmed separately.** `-KeepLogs` (default 30) keeps that many
+dated `prune-*.log` files and counts nothing else. The `prune-receipt-*.json` files a killed run left,
+and the `.prune-receipt-*.tmp` files a run killed mid-write leaves, are deleted once they were last
+written more than 24 hours before a run started, so no run deletes a concurrent run's live one.
+**`-KeepLogs 0` is now refused at binding, before anything runs**, because it would let the trim delete
+the run's own log. Use `-KeepLogs 1` or more.
 
 **Progress goes to the console, on stderr, and not to the log.** Each line starts `[progress] ` and
 ends with the elapsed time: the runner's phase starts and ends, and the lines `prune-merged.ps1` and

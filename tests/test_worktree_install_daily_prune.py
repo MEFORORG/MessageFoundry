@@ -955,7 +955,7 @@ def test_a_progress_write_that_throws_changes_neither_log_nor_exit_code(
 
 @requires_windows
 def test_keep_logs_below_one_is_refused_before_anything_runs(tmp_path: Path) -> None:
-    """-KeepLogs 0 would let the trim delete the newest receipt, a concurrent run's live one."""
+    """-KeepLogs 0 would let the trim delete the run's own log."""
     proc, text = run_copied_runner(tmp_path, "-RepoRoot", str(tmp_path), "-KeepLogs", "0")
     assert proc.returncode != 0, proc.stdout + proc.stderr
     assert "KeepLogs" in proc.stderr, proc.stderr
@@ -977,23 +977,32 @@ LIVE_TMP_PRUNE_STUB = (
 
 
 @requires_windows
-def test_the_trim_removes_receipt_temp_files_a_killed_run_left(tmp_path: Path) -> None:
-    """A run killed between the receipt write and its rename leaves `.prune-receipt-*.tmp`. Each run
-    removes the ones written before it started, and leaves one written during it, which may be a
-    concurrent run's live file, and any other file beside them."""
+def test_the_trim_removes_only_receipt_files_older_than_24_hours(tmp_path: Path) -> None:
+    """A killed run leaves `prune-receipt-*.json`, or `.prune-receipt-*.tmp` if killed between the
+    write and the rename. They are not counted against -KeepLogs, since a count reaches a concurrent
+    run's live file: each run removes only those last written more than 24 hours before it started.
+    Ones from an hour ago, one written during the run, and any other file beside them are kept, even
+    with -KeepLogs 1, which a count would have applied to the two recent receipts."""
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
-    old = log_dir / ".prune-receipt-1-a.json.a.tmp"
-    old.write_text("left", encoding="utf-8")
-    other = log_dir / ".other.tmp"
-    other.write_text("keep", encoding="utf-8")
-    an_hour_ago = time.time() - 3600
-    os.utime(old, (an_hour_ago, an_hour_ago))
-    os.utime(other, (an_hour_ago, an_hour_ago))
+    now = time.time()
+    files = {
+        "old_json": (log_dir / "prune-receipt-1-a.json", now - 25 * 3600),
+        "old_tmp": (log_dir / ".prune-receipt-1-a.json.a.tmp", now - 25 * 3600),
+        "recent_json": (log_dir / "prune-receipt-2-b.json", now - 3600),
+        "recent_json2": (log_dir / "prune-receipt-3-c.json", now - 3600),
+        "recent_tmp": (log_dir / ".prune-receipt-2-b.json.b.tmp", now - 3600),
+        "other": (log_dir / ".other.tmp", now - 25 * 3600),
+    }
+    for path, when in files.values():
+        path.write_text("x", encoding="utf-8")
+        os.utime(path, (when, when))
     proc, text = run_copied_runner(
         tmp_path,
         "-RepoRoot",
         str(tmp_path),
+        "-KeepLogs",
+        "1",
         prune_stub=LIVE_TMP_PRUNE_STUB,
         env_extra={"T_LOGDIR": str(log_dir)},
     )
@@ -1001,8 +1010,10 @@ def test_the_trim_removes_receipt_temp_files_a_killed_run_left(tmp_path: Path) -
     assert text is not None
     live = log_dir / ".prune-receipt-live.json.b.tmp"
     assert live.is_file(), "anti-vacuity: the stub wrote no live temp file"
-    assert not old.exists(), "the killed run's temp file was left"
-    assert other.exists()
+    assert not files["old_json"][0].exists(), "a receipt older than 24 hours was left"
+    assert not files["old_tmp"][0].exists(), "a temp file older than 24 hours was left"
+    for key in ("recent_json", "recent_json2", "recent_tmp", "other"):
+        assert files[key][0].exists(), f"{key} was deleted"
 
 
 def test_the_deadline_is_checked_before_the_console_echo() -> None:
