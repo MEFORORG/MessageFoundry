@@ -17,6 +17,7 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -263,8 +264,8 @@ async def test_a_failed_release_leaves_the_box_active_with_the_profile_parks(
             real_park = rr.park_intake
             parks: list[object] = []
 
-            async def park_then_raise_once_drained(standby: Priority) -> None:
-                await real_park(standby)
+            async def park_then_raise_once_drained(standby: Priority, **kwargs: Any) -> None:
+                await real_park(standby, **kwargs)
                 parks.append(standby)
                 if len(parks) == 2:
                     raise OSError("injected release failure")

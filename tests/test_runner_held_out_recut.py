@@ -410,6 +410,37 @@ async def test_a_failed_operator_stop_is_not_undone_by_an_alert_rule_restart(
         await real.stop()
 
 
+async def test_a_failed_dr_release_clears_the_marks_its_park_set(tmp_path: Path) -> None:
+    """Hold c3099d4 item 1: a release whose park stop failed left the inbound marked once the
+    box was active again, so an alert rule's restart was refused for it."""
+    cfg = tmp_path / "cfg"
+    _write_config(cfg, tmp_path / "in", tmp_path / "out")
+    eng = await Engine.create(
+        tmp_path / "e.db", poll_interval=0.02, egress_settings=EgressSettings(deny_by_default=False)
+    )
+    await eng.start()
+    stuck = _FailingSource()
+    real: Any = None
+    try:
+        await eng.reload(cfg)
+        runner = eng.registry_runner
+        assert runner is not None and runner.inbound_running("IB_T_ADT")
+        real = runner._sources["IB_T_ADT"]
+        runner._sources["IB_T_ADT"] = stuck  # type: ignore[assignment]
+        with pytest.raises(OSError, match="port release failed"):
+            await eng._dr_release_drain()
+        assert not runner.inbound_stop_cut("IB_T_ADT")
+        stuck.fail = False
+        calls = stuck.calls
+        await _alert_control_action(eng, "restart_inbound", "IB_T_ADT", default_target=False)
+        assert stuck.calls == calls + 1  # the rule's restart retried the held-out stop
+    finally:
+        stuck.fail = False
+        await eng.stop()
+        if real is not None:
+            await real.stop()
+
+
 async def test_a_retried_stop_that_succeeds_clears_the_held_out_record(
     store: MessageStore, tmp_path: Path
 ) -> None:

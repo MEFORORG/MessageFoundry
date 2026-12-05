@@ -4618,7 +4618,7 @@ class RegistryRunner:
             self._dr_threshold, self._dr_standby, frozenset(self.filtered_inbound())
         )
 
-    def restore_dr_intake(self, state: DrIntakeState) -> None:
+    def restore_dr_intake(self, state: DrIntakeState, marked: frozenset[str] = frozenset()) -> None:
         """Undo :meth:`park_intake` for a release that failed, so the box is as active as the DR
         coordinator says (vault BACKLOG #3140). The thresholds come back, and the inbound markers
         are written again under them, so the scheduler and an alert rule still leave a feed below
@@ -4626,9 +4626,14 @@ class RegistryRunner:
         parked during it. It errs toward parking: a below-threshold feed an operator started
         before the release is parked too, when the park stopped it and it is still down. Nothing is bound here. The
         listeners at or above the threshold that the park unbound come back on the next reload,
-        except an ``auto_start = false`` one, which the reload skips."""
+        except an ``auto_start = false`` one, which the reload skips.
+
+        ``marked`` names the inbounds the release's park marked (:meth:`park_intake`). Their marks
+        are cleared, since the box is active again and the release no longer wants them down, so
+        an alert rule's restart is not refused for one (:meth:`inbound_stop_cut`)."""
         self._dr_threshold = state.threshold
         self._dr_standby = state.standby
+        self._cut_stops.difference_update(marked)
         self._rewrite_inbound_parks(state.parked)
 
     def listening_inbounds(self) -> frozenset[str]:
@@ -4695,6 +4700,7 @@ class RegistryRunner:
         *,
         keep: frozenset[str] = frozenset(),
         unbind_past_failure: bool = False,
+        marked: set[str] | None = None,
     ) -> None:
         """Make this box a passive standby for intake and unbind every inbound, in one span of the
         reload lock, for ``POST /dr/release`` (vault BACKLOG #3140). The DR threshold is kept, so
@@ -4713,11 +4719,16 @@ class RegistryRunner:
         inbounds stay bound rather than refuse all intake. ``unbind_past_failure`` is for a box
         that is passive again, as after a failed activation, which must answer on nothing: the
         stops go on past a failure, and the first failure is raised once all are tried (BACKLOG
-        #4684)."""
+        #4684).
+
+        ``marked``, when given, collects the inbounds this park marked as stopped on purpose
+        (:meth:`inbound_stop_cut`), even when a stop raises, so a release that fails can clear
+        them in :meth:`restore_dr_intake`."""
         async with self._reload_lock:
             self.set_dr_threshold(self._dr_threshold, standby=standby)
             # A held-out source (BACKLOG #4684) may still be live, so it is stopped and marked too.
             stopping = frozenset(self._sources).union(self._held_out_sources) - keep
+            before = frozenset(self._cut_stops)
             failed: Exception | None = None
             try:
                 for name in list(self.registry.inbound):
@@ -4732,6 +4743,8 @@ class RegistryRunner:
                             failed = exc
             finally:
                 self._rewrite_inbound_parks(stopping)
+                if marked is not None:
+                    marked.update(self._cut_stops - before)
             if failed is not None:
                 raise failed
 
@@ -6805,10 +6818,11 @@ class RegistryRunner:
         clears its failed record.
 
         ``wants_down`` is the caller's intent. ``True`` is a caller that wants the inbound down: an
-        operator stop, a DR park, a log-write halt or unbind. Its stop, failed or cut by a cancel,
-        is marked, so no alert rule's restart undoes it (:meth:`inbound_stop_cut`); and a cut one is
-        not a failure to start, so it is recorded under a reason that says the stop was cut, logged
-        at WARNING, with no ``connection_stopped`` alert. ``False`` is a caller that wants it back
+        operator stop, the scheduler's window close, a DR park, a log-write halt or unbind. Its
+        stop, failed or cut by a cancel, is marked, so no alert rule's restart undoes it
+        (:meth:`inbound_stop_cut`), nor restarts a scheduled inbound outside its window; and a cut
+        one is not a failure to start, so it is recorded under a reason that says the stop was cut,
+        logged at WARNING, with no ``connection_stopped`` alert. ``False`` is a caller that wants it back
         up, :meth:`restart_inbound`'s stop half, and ``None`` a reload's stop: neither marks, and a
         cut stop of either is recorded failed with its alert, as any failed stop is. ``False`` also
         clears an earlier mark, since the latest intent is up; ``None`` leaves it."""

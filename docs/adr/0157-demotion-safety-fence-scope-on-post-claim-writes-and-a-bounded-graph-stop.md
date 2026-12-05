@@ -1567,10 +1567,15 @@ released, and logs it; the start failure is raised.
 per-connection stop or restart whose stop fails holds that inbound out and re-raises the stop's
 own error. It is recorded failed with its `connection_stopped` alert, once while the record
 stands, and a reload, which does not bind over it, keeps that record. A stop cut by a cancel is
-held out too, but it is not a failure to start: it is recorded under a reason that says the stop
-was cut, logged at WARNING, and raises no `connection_stopped` alert, and an alert rule's
-`restart_inbound` does not act on it, so the stop that was asked for is not undone. Its line
-names the remedy that works, a stop or restart of that inbound. The #122 log-write halt, and
+held out too. Only a stop whose caller wants the inbound down, an operator stop, a scheduled
+window close, a DR park or a log-write halt, is marked, whether it failed or was cut. Such a cut
+stop is not a failure to start: it is recorded under a reason that says the stop was cut, logged
+at WARNING, and raises no `connection_stopped` alert. A cut reload or restart stop is not marked,
+and is recorded failed with its alert, as any failed stop is. An alert rule's `restart_inbound`
+is refused for a marked inbound, so the stop that was asked for is not undone; the remedy is an
+operator stop or restart of that inbound. A DR release that fails clears the marks its park set,
+since the box is active again. Its line names the remedy that works, a stop or restart of that
+inbound. The #122 log-write halt, and
 the unbind at a start into an unwritable log, retry the stop of a held-out inbound with the
 rest. A retried stop that succeeds clears the record only on the paths that retry it one
 inbound at a time: a per-connection stop or restart, those two, and the DR park below. A

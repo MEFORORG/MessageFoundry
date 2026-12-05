@@ -1820,17 +1820,19 @@ class Engine:
         # outbounds the profile parks hold their rows through the drain.
         standby = self._dr_settings.priority_threshold
         before = rr.dr_intake_state()
+        marked: set[str] = set()
         try:
-            await rr.park_intake(standby)
+            await rr.park_intake(standby, marked=marked)
             rr.notify_work()  # wake every stage so the workers drain the residual backlog promptly
             depth, held = await self._drain_pipeline()
             # Again, for a listener an operator started during the drain: none is bound on return.
-            await rr.park_intake(standby)
+            await rr.park_intake(standby, marked=marked)
         except BaseException:
             # The coordinator keeps the box active, so the runner leaves the standby with it. The
             # profile's markers are written again from the graph as it is now, so the feeds below
             # the threshold stay parked, and the next reload binds the auto-start ones at or above it.
-            rr.restore_dr_intake(before)
+            # The marks the park's failed stops set are cleared, so an alert rule may restart one.
+            rr.restore_dr_intake(before, frozenset(marked))
             raise
         # No await from here to the return, so nothing can cut in between the latch going off
         # and the coordinator recording the hand-back. The coordinator closes the connectors after
