@@ -133,6 +133,17 @@ def raised_by_the_engine(exc: BaseException) -> bool:
     return bool(entries) and _in_the_engine(entries[-1])
 
 
+def raise_place(exc: BaseException) -> str | None:
+    """``file:line in function`` of the innermost frame of ``exc``'s traceback, the file by its base
+    name, or ``None`` for an exception never raised. Layout, not data: never the exception's text."""
+    entries = _entries(exc)
+    if not entries:
+        return None
+    tb = entries[-1]
+    code = tb.tb_frame.f_code
+    return f"{os.path.basename(code.co_filename)}:{tb.tb_lineno} in {code.co_name}"
+
+
 def raised_through(exc: BaseException, code: CodeType) -> bool:
     """Whether a frame of ``exc``'s traceback runs ``code``, so ``exc`` was raised while that
     function ran (BACKLOG #4883). Read by code object, so a function of the same name elsewhere

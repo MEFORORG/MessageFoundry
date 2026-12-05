@@ -405,11 +405,9 @@ async def test_a_batching_lane_death_is_counted_and_a_pooled_one_pages_and_holds
 
     async def die_once() -> None:
         head = await _claim(store, "OB", Stage.OUTBOUND)
+        extras_out: list[str] | None = [] if claim_mode == "per_lane" else None
         with pytest.raises(_Kill):
-            if claim_mode == "per_lane":
-                await runner._process_delivery_batch("OB", head, cfg, extras_out=[])
-            else:
-                await runner._process_delivery_batch("OB", head, cfg)
+            await runner._process_delivery_batch("OB", head, cfg, extras_out=extras_out)
 
     await die_once()
     assert await _row(store, mid, Stage.OUTBOUND) == ("pending", 1, 0)
@@ -500,7 +498,7 @@ def _assert_type_only(caplog: pytest.LogCaptureFixture, needle: str) -> None:
     assert len(lines) == 1, [r.getMessage() for r in caplog.records]
     record = lines[0]
     assert record.exc_info is None or record.exc_info == (None, None, None)
-    assert _SECRET not in record.getMessage() and "SECRET" not in caplog.text
+    assert "SECRET" not in caplog.text
     assert "RuntimeError" in record.getMessage()
 
 
