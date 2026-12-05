@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+# 7.2: install-daily-prune.ps1 requires it too, so an older pwsh refuses at install, not at parse time each night with no log line.
 #Requires -Version 7.2
 <#
 .SYNOPSIS

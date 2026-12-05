@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-#Requires -Version 7
+# 7.2: the runner this registers requires it, so an older pwsh refuses loudly here, not at parse time each night with no log line.
+#Requires -Version 7.2
 <#
 .SYNOPSIS
     Register a daily Windows scheduled task that runs run-daily-prune.ps1 against the PRIMARY checkout.
