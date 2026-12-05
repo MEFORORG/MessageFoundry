@@ -6,7 +6,8 @@
   network, no side effects). Proves the config loads + routes + transforms cleanly on this host. It
   PASSES only on a **delivering** outcome: a run that routes or transforms the message into nothing
   fails, naming the disposition (BACKLOG #1707) — see :func:`_classify_self_smoke`.
-* ``live``  — MLLP-send a synthetic HL7 to the running engine's inbound and confirm an **AA ACK**.
+* ``live``  — MLLP-send a synthetic HL7 to the running engine's inbound and confirm a positive
+  ACK: original-mode **AA**, or enhanced-mode commit accept **CA**.
   Proves the real listener accepts + acks. (Full disposition is then confirmed in the console — a
   MANUAL row — so the tool stays dependency-light and not brittle to API specifics.)
 * store     — open the *existing* configured store backend and confirm it connects. For SQLite it
@@ -317,6 +318,11 @@ def _recv_mllp(sock: socket.socket, timeout: float) -> bytes:
     return bytes(buf)
 
 
+#: The MSA-1 codes that mean the engine took the message: original-mode AA and enhanced-mode
+#: commit accept CA. Matched exactly, as the container smoke's sender matches them.
+_POSITIVE_ACK_CODES = frozenset({"AA", "CA"})
+
+
 def _ack_code(frame: bytes) -> str | None:
     """Extract MSA-1 (AA/AE/AR) from an MLLP-stripped ACK, reading the field separator from MSH."""
     body = frame.replace(b"\x0b", b"").replace(b"\x1c", b"").replace(b"\x0d", b"\r").strip()
@@ -363,7 +369,9 @@ def smoke_live(
     ssl_context: ssl.SSLContext | None = None,
     server_hostname: str | None = None,
 ) -> CheckResult:
-    """MLLP-send ``message`` to the running engine and confirm an AA ACK.
+    """MLLP-send ``message`` to the running engine and confirm a positive ACK, MSA-1 exactly
+    ``AA`` or, from an inbound in enhanced acknowledgment mode, the commit accept ``CA`` (BACKLOG
+    #8269). The container smoke's sender takes the same two (``docker/smoke/send_adt.py``).
 
     ``ssl_context`` makes the smoke speak the protocol the target inbound speaks (BACKLOG #1178,
     ASVS 12.3.1). Without it this call writes a whole MLLP frame — a synthetic message body, but a
@@ -415,12 +423,12 @@ def smoke_live(
             f"{safe_exc_detail(exc, limit=DRIVER_DETAIL_LIMIT)}",
         )
     code = _ack_code(reply)
-    if code == "AA":
+    if code in _POSITIVE_ACK_CODES:
         return CheckResult(
             "smoke.live",
             "Live smoke (MLLP + ACK)",
             Status.PASS,
-            f"{host}:{port} returned AA in its ACK (confirm disposition in the console)",
+            f"{host}:{port} returned {code} in its ACK (confirm disposition in the console)",
         )
     if code in ("AE", "AR"):
         return CheckResult(

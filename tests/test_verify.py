@@ -983,6 +983,17 @@ def test_live_smoke_passes_on_aa() -> None:
     assert r.status is Status.PASS, r.detail
 
 
+def test_live_smoke_passes_on_an_enhanced_mode_commit_accept() -> None:
+    # BACKLOG #8269: an inbound in enhanced acknowledgment mode answers CA, which is a positive
+    # ACK; the smoke read it as no parseable ACK and failed.
+    port = _serve_one(b"MSH|^~\\&|R|R|S|S|20260101||ACK|1|P|2.5.1\rMSA|CA|1\r")
+    r = smoke.smoke_live(
+        host="127.0.0.1", port=port, message=smoke.synthetic_message(), timeout=5.0
+    )
+    assert r.status is Status.PASS, r.detail
+    assert "returned CA" in r.detail
+
+
 def test_live_smoke_fails_on_nak() -> None:
     port = _serve_one(b"MSH|^~\\&|R|R|S|S|20260101||ACK|1|P|2.5.1\rMSA|AR|1\r")
     r = smoke.smoke_live(

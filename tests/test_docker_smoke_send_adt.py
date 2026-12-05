@@ -51,6 +51,19 @@ def test_every_other_code_fails(code: str) -> None:
     assert send_adt.ack_exit_code(_ack(f"MSA|{code}|SMOKE0001")) == 1
 
 
+@pytest.mark.parametrize("msa", ["MSA|AA|OTHER0002", "MSA|CA|", "MSA|AA", "MSA|AA|smoke0001"])
+def test_a_positive_ack_for_another_message_fails(
+    msa: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # BACKLOG #8269: MSA-2 must echo the sent message's MSH-10 exactly.
+    assert send_adt.ack_exit_code(_ack(msa)) == 1
+    assert "does not echo the control id" in capsys.readouterr().err
+
+
+def test_the_control_id_is_the_messages_own() -> None:
+    assert Peek.parse(send_adt.ADT_A01).field("MSH-10") == send_adt.CONTROL_ID
+
+
 def test_missing_msa_segment_fails(capsys: pytest.CaptureFixture[str]) -> None:
     ack = "MSH|^~\\&|MEFOR|MEFOR|SMOKE_APP|SMOKE_FAC|20260101000000||ACK^A01|A1|P|2.5.1\r"
     assert send_adt.ack_exit_code(ack) == 1
