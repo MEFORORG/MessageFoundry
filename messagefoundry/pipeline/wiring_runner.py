@@ -13054,10 +13054,11 @@ class RegistryRunner:
             # start's recovery, as they did before.
             if extras_out is not None:
                 extras_out.extend(it.id for it in members[1:])
-            # In both modes the head is charged with the death as the single-row body's wrapper
-            # charges it (vault BACKLOG #8208 item 1). Without that charge a per-lane respawn's
+            # In both modes the death goes to _record_worker_death, as the single-row body's
+            # wrapper sends it (vault BACKLOG #8208 item 1). Without it a per-lane respawn's
             # reschedule_claimed undoes the head's attempts and a poison head is re-claimed
-            # forever, and a pooled death counted nothing and paged nothing.
+            # forever; on a pooled lane the head was never dead-lettered at the cap and the
+            # serializer's death paged nothing.
             if _kills_the_worker(exc):
                 await self._record_worker_death("delivery", name, head, exc)
             raise
@@ -15988,7 +15989,8 @@ class RegistryRunner:
         type, never its text, which can carry the message (section 9)."""
         kind = _exc_type_name(exc)
         stage = Stage(item.stage)
-        if self._drained_by_dispatcher(stage, name):
+        pooled = self._drained_by_dispatcher(stage, name)
+        if pooled:
             try:
                 self._alert_sink.connection_stopped(
                     name,
@@ -16022,7 +16024,7 @@ class RegistryRunner:
             if outbound:
                 cap = retry.max_attempts
                 below = cap is None or item.attempts < cap
-                if below and self._drained_by_dispatcher(stage, name):
+                if below and pooled:
                     # A dispatcher task keeps no record of the rows this pass already failed or
                     # handed back, so a failed send here could charge one twice or charge one
                     # nobody sent. The claim's attempts already counts the death.
@@ -16147,8 +16149,13 @@ class RegistryRunner:
             "still in flight is re-pended by the respawned per-lane worker, or on a pooled lane "
             "by at least the next start's recovery"
             if deaths
-            else "the death was not counted: the row was already resolved or gone, or the store's "
-            "leader fence refused the write, which re-pends a row still in flight",
+            else (
+                "nothing written by this call (the claim's attempt still counts the death)"
+                if outbound
+                else "the death was not counted"
+            )
+            + ": the row was already resolved or gone, or the store's leader fence refused the "
+            "write, which re-pends a row still in flight",
         )
 
     def _drained_by_dispatcher(self, stage: Stage, lane: str) -> bool:

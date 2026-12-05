@@ -420,10 +420,13 @@ async def test_a_death_inside_a_batch_hands_the_extras_to_the_respawn(
 ) -> None:
     """A batching outbound coalesces rows past the head inside its body. A death there skips the
     worker's fault arm, so the batch guard must put the extras in the worker's held list for the
-    respawn to re-pend; otherwise they stay in flight while the next batch claims past them. The
-    pooled path (no ``extras_out``) respawns nothing, so its extras stay in flight for the next
-    start; its head is still charged with the death (vault BACKLOG #8208 item 1). On the code
-    before this change the per-lane list stays empty."""
+    respawn to re-pend; otherwise they stay in flight while the next batch claims past them.
+    Without ``extras_out`` (the pooled adapter's call) the guard hands nothing on, so the extras
+    stay in flight for the next start, and the death still reaches ``_record_worker_death`` (vault
+    BACKLOG #8208 item 1). The runner here is per_lane, so ``OB`` is per-lane-drained in both arms
+    and the head goes through ``mark_failed``; what a dispatcher-drained lane writes is pinned in
+    ``tests/test_worker_death_dead_letter.py``. On the code before this change the per-lane list
+    stays empty."""
     runner = RegistryRunner(
         _registry(tmp_path),
         store,
@@ -456,9 +459,9 @@ async def test_a_death_inside_a_batch_hands_the_extras_to_the_respawn(
             extras_out=held if per_lane else None,
         )
     assert held == ([head.id, *extras] if per_lane else [head.id])
-    # The extras are left in flight: for the respawn on the per-lane path, for the next start on
-    # the pooled one. The head is charged with the death on both, a failed send that re-pends it
-    # with its attempts kept, so a poison head reaches the lane's cap.
+    # The extras are left in flight: for the respawn with extras_out, for the next start without.
+    # On this per-lane-drained lane the head is charged with the death in both arms, a failed
+    # send that re-pends it with its attempts kept, so a poison head reaches the lane's cap.
     assert await store.inflight_by_lane(stage=Stage.OUTBOUND.value) == {"OB": (2, 2.0)}
     cur = await store._db.execute("SELECT status, attempts FROM queue WHERE id=?", (head.id,))
     row = await cur.fetchone()
