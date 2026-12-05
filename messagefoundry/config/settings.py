@@ -1860,8 +1860,9 @@ class ApiSettings(_Section):
     # the file.
     tls_key_password: str | None = None
     # Minimum negotiated TLS version floor: "1.3" (the default) or "1.2". BACKLOG #8725: at least
-    # the clients the repo ships reach the API through OpenSSL, Node or a browser's own TLS stack,
-    # all of which speak 1.3. "1.2" stays for a client that cannot, or a site bound to NIST SP
+    # the browsers, apiclient, tray, harness and VS Code extension reach the API through OpenSSL,
+    # Node or a browser's own TLS stack, each of which speaks 1.3; a client on the Windows TLS stack
+    # may not. "1.2" stays for a client that cannot, or a site bound to NIST SP
     # 800-52r2, which asks a server to support 1.2. One such client is a re-encrypting proxy on the
     # Windows TLS stack (SChannel) of Windows Server 2019 or Windows 10. security_loosenings() names
     # "1.2". The floor governs only the hop this listener terminates.
@@ -11931,7 +11932,8 @@ def security_loosenings(
             (
                 "tls_min_version",
                 f"the API listener accepts TLS {api.tls_min_version} handshakes as well as TLS "
-                "1.3. A TLS 1.2 handshake sends the server certificate unencrypted, and on 1.2 it "
+                "1.3. A TLS 1.2 handshake sends the server certificate unencrypted, and the client "
+                "certificate too where [api].tls_client_ca_file asks for one, and on 1.2 it "
                 "is the engine's suite list, not the protocol, that rules out a key exchange "
                 "without forward secrecy. Keep it only for a client that cannot speak TLS 1.3",
             )

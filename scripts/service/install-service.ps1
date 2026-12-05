@@ -4080,10 +4080,18 @@ $GeneratedCert = Join-Path (Split-Path -Parent $DbPath) "api-generated-cert.pem"
 # fail the handshake on a healthy engine there. The engine's own interpreter brings its own TLS
 # library and works on every supported version, so it is the one probe printed. It ignores any
 # system proxy, so a proxy setting cannot send the loopback request off the machine.
+# No client can dial a wildcard bind, so the probe dials its family's loopback, which the generated
+# certificate names for that bind; an IPv6 literal goes in brackets, as a URL needs.
+$ProbeHost = switch ($ListenHost) {
+    "0.0.0.0" { "127.0.0.1" }
+    "::" { "::1" }
+    default { $ListenHost }
+}
+if ($ProbeHost.Contains(":")) { $ProbeHost = "[$ProbeHost]" }
 Write-Host ("  & `"$PythonExe`" -I -c `"import ssl, sys, urllib.request as u; ctx = " +
     "ssl.create_default_context(cafile=sys.argv[2]); print(u.build_opener(u.ProxyHandler({}), " +
     "u.HTTPSHandler(context=ctx)).open(sys.argv[1], timeout=10).read().decode())`" " +
-    "https://${ListenHost}:${Port}/health `"$GeneratedCert`"")
+    "https://${ProbeHost}:${Port}/health `"$GeneratedCert`"")
 Write-Host ("           (that PEM is the placeholder pair the engine mints on first start. With your " +
     "own [api].tls_cert_file configured, verify against THAT chain instead - the generated pair is " +
     "never created.)")

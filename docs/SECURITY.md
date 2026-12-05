@@ -335,7 +335,7 @@ is plaintext or TLS, and `--allow-insecure-bind` covers none of them.
   every enforcement mode: `serve` refuses to start without it. Behind a declared
   terminator the console is served only when `[security].serve_web_console = true` is set.
 
-#### The proxy-to-engine TLS floor
+### The proxy-to-engine TLS floor
 
 Where the engine serves the proxy-to-engine hop over TLS, `[api].tls_min_version` sets that hop's
 floor, and its default is `1.3` (BACKLOG #8725). `[api].proxy_tls_min_version` is a different

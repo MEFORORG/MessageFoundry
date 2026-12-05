@@ -267,15 +267,17 @@ def test_the_default_tls_1_3_floor_still_refuses_a_revoked_chain(two_tier: _TwoT
     """BACKLOG #8725: the tests above run at an explicit 1.2 floor for their 1.2 client. This one
     runs the shipped 1.3 floor, so the CRL check is pinned on the context the engine serves. The
     control: the same floor and client, with a CRL that revokes nothing, completes on TLS 1.3."""
+    shipped = ApiSettings.model_fields["tls_min_version"].default
+    assert shipped == "1.3"
     client = _client(two_tier)
     client.maximum_version = ssl.TLSVersion.TLSv1_3
     revoked = _settings(two_tier, two_tier.revokes_intermediate).model_copy(
-        update={"tls_min_version": "1.3"}
+        update={"tls_min_version": shipped}
     )
     with pytest.raises(ssl.SSLError, match="revoked"):
         _handshake(client, build_api_ssl_context(revoked))
     clean = _settings(two_tier, two_tier.revokes_nothing).model_copy(
-        update={"tls_min_version": "1.3"}
+        update={"tls_min_version": shipped}
     )
     _handshake(client, build_api_ssl_context(clean))
 

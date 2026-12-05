@@ -623,8 +623,9 @@ def _assert_safe_transport(base_url: str, *, allow_insecure: bool) -> bool:
 #: A COPY of ``messagefoundry.config.tls_policy.APPROVED_TLS12_SUITES``, and a copy on purpose: a
 #: client must not import ``config/`` (CLAUDE.md section 4), so it cannot read the engine's tuple.
 #: ``tests/test_tls_default_suites.py`` pins the two equal, order included, so they cannot drift.
-#: The engine's API listener offers exactly these by default, so pinning them here refuses nothing a
-#: stock engine speaks; it stops the client offering the six CBC-SHA2 suites the interpreter enables,
+#: The engine's API listener offers exactly these as its TLS 1.2 suites, which it negotiates only at
+#: ``[api].tls_min_version = "1.2"`` (the default is 1.3, BACKLOG #8725), so pinning them here refuses
+#: nothing an engine speaks; it stops the client offering the six CBC-SHA2 suites the interpreter enables,
 #: and since owner ruling R4 of 2026-09-26 (BACKLOG #2042) the three AES-128-GCM suites.
 _APPROVED_TLS12_SUITES = (
     "ECDHE-ECDSA-AES256-GCM-SHA384",
