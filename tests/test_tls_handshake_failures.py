@@ -484,9 +484,7 @@ def test_no_listener_is_kept_alive_by_its_hook_or_its_counter(tmp_path: Path) ->
     ctx, _cert_path = _server_ctx(tmp_path / "api")
     assert _freed_by_refcount(mllp)
     assert _freed_by_refcount(http)
-    assert _freed_by_refcount(
-        lambda: ApiHandshakeRecord(ctx, tls_min_version="1.3", placeholder=True)
-    )
+    assert _freed_by_refcount(lambda: ApiHandshakeRecord(ctx, p384_placeholder=True))
     # The control: the same probe on an object that IS in a cycle reports it alive.
     assert not _freed_by_refcount(_cyclic)
 
@@ -840,8 +838,8 @@ def test_serve_records_a_failed_api_handshake(
         tls_log.removeHandler(collect)
         tls_log.setLevel(level_before)
 
-    # Serve hands the record the floor and the minted placeholder, which its remedies depend on.
-    assert during["record_kwargs"] == {"tls_min_version": "1.3", "placeholder": True}
+    # Serve tells the record it serves the minted P-384 placeholder, which a remedy depends on.
+    assert during["record_kwargs"] == {"p384_placeholder": True}
     assert during["control_ok"] is True
     assert during["after_control"] == []  # the control: a completed handshake logs nothing
     assert len(during["after_failure"]) == 1
@@ -855,7 +853,7 @@ def test_serve_records_a_failed_api_handshake(
 
 def test_the_api_record_logs_nothing_at_close_when_nothing_is_held(tmp_path: Path) -> None:
     ctx, _cert_path = _server_ctx(tmp_path)
-    record = ApiHandshakeRecord(ctx, tls_min_version="1.3", placeholder=True)
+    record = ApiHandshakeRecord(ctx, p384_placeholder=True)
     collect = _Collect()
     tls_log = logging.getLogger("messagefoundry.api.tls")
     tls_log.addHandler(collect)

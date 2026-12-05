@@ -88,6 +88,7 @@ __all__ = [
     "make_self_signed",
     "read_cert_facts",
     "read_self_signed_facts",
+    "ec_curve_name",
     "SelfSignedFacts",
     "canonical_dn",
     "IssuerIndex",
@@ -2019,6 +2020,14 @@ def read_self_signed_facts(pem: bytes) -> SelfSignedFacts:
         not_after_iso=cert.not_valid_after_utc.isoformat(),
         engine_shaped=engine_shaped,
     )
+
+
+def ec_curve_name(pem: bytes) -> str | None:
+    """The EC curve of the first certificate in ``pem``, such as ``secp384r1``, or ``None`` when its
+    key is not EC. Raises ``ValueError`` when ``pem`` is not a parseable certificate. Reads only
+    the public certificate, never a key."""
+    public = x509.load_pem_x509_certificate(pem).public_key()
+    return public.curve.name if isinstance(public, ec.EllipticCurvePublicKey) else None
 
 
 def _general_names(names: list[str]) -> list[x509.GeneralName]:

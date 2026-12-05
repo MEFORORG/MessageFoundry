@@ -76,6 +76,7 @@ __all__ = [
     "plaintext_upstream_hop_off_loopback_remedy",
     "plaintext_upstream_hop_unacknowledged",
     "record_generated_pair_replacements",
+    "serves_p384_placeholder",
 ]
 
 log = logging.getLogger(__name__)
@@ -186,17 +187,19 @@ class ApiHandshakeRecord:
     refuses by closing the socket with no alert looks like a hang-up and is not counted.
 
     Where the last cause has a remedy the operator can apply, the line names it
-    (:func:`_handshake_remedy`): ``tls_min_version`` is ``[api].tls_min_version``, and
-    ``placeholder`` is true when the listener serves the minted placeholder, not an operator
-    certificate.
+    (:func:`_handshake_remedy`). The floor is read from ``ctx`` itself. ``p384_placeholder`` is
+    true when the listener serves the minted placeholder on P-384
+    (:func:`serves_p384_placeholder`), not an operator certificate or an older P-256 mint.
     """
 
-    def __init__(self, ctx: ssl.SSLContext, *, tls_min_version: str, placeholder: bool) -> None:
+    def __init__(self, ctx: ssl.SSLContext, *, p384_placeholder: bool) -> None:
         # A plain emitter, so a line is logged at once and never waits on a task that uvicorn's
-        # closing loop could cancel before it ran. A partial holds two values and not this object,
+        # closing loop could cancel before it ran. A partial holds two flags and not this object,
         # so the context's hook still makes no cycle through it.
         self._emit = partial(
-            _log_api_handshake_failures, tls_min_version=tls_min_version, placeholder=placeholder
+            _log_api_handshake_failures,
+            floor_tls13=ctx.minimum_version == ssl.TLSVersion.TLSv1_3,
+            p384_placeholder=p384_placeholder,
         )
         self.failures = HandshakeFailures(self._emit)
         self.failures.watch(ctx)
@@ -209,26 +212,49 @@ class ApiHandshakeRecord:
             self._emit(*held)
 
 
-#: The last causes a client below the API's TLS 1.3 floor leaves: a ClientHello offering no version
-#: the floor allows, or the client's own protocol_version alert.
+def serves_p384_placeholder(api: ApiSettings, cert_file: str) -> bool:
+    """True when the API serves the engine's minted placeholder (``api_tls_source`` reads
+    ``generated``) and the certificate at ``cert_file`` is on P-384. A pair minted before BACKLOG
+    #8726 is P-256 and is reused until replaced, and a certificate the engine did not mint may sit
+    at the generated path, so the curve is read rather than assumed. An unreadable or unparseable
+    certificate reads ``False``: the start that serves it fails on its own terms."""
+    from messagefoundry import pki
+
+    source = api_tls_source(
+        cert_file=api.tls_cert_file, tls_terminated_upstream=api.tls_terminated_upstream
+    )
+    if source != "generated":
+        return False
+    try:
+        return pki.ec_curve_name(Path(cert_file).read_bytes()) == "secp384r1"
+    except (OSError, ValueError):
+        return False
+
+
+#: The last causes that may mean a client cannot speak TLS 1.3: OpenSSL's refusal of a ClientHello
+#: offering no version the floor allows, and a protocol_version alert from the client. The hold on
+#: the PQC TLS wave names both. The alert can also come from a client that offered 1.3 and then
+#: refused it, so the remedy says "may".
 _PROTOCOL_VERSION_CAUSES = frozenset({"UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION"})
 
 
-def _handshake_remedy(reason: str, *, tls_min_version: str, placeholder: bool) -> str:
+def _handshake_remedy(reason: str, *, floor_tls13: bool, p384_placeholder: bool) -> str:
     """The remedy to append to an API handshake WARNING whose last cause is in ``reason``, or ``""``.
 
     ``reason`` ends with the cause :func:`messagefoundry.tls_handshake_failures.handshake_cause`
     built, whose last word is OpenSSL's mnemonic when it has one. The 1.2 floor's remedy is named
     only at the 1.3 floor: below a 1.2 floor no setting admits the client. The P-384 note is named
-    only while the minted placeholder is served, since an operator certificate's curve is the
-    operator's. Both are stated beside the floor in ``docs/SERVICE.md``, *Verify it's running*."""
+    only at a 1.2 floor, where a TLS 1.2 client reaches cipher selection at all, and only while
+    the P-384 placeholder is served, since an operator certificate's curve is the operator's. Both
+    are stated beside the floor in ``docs/SERVICE.md``, *Verify it's running*."""
     mnemonic = reason.rsplit(" ", 1)[-1]
-    if mnemonic in _PROTOCOL_VERSION_CAUSES and tls_min_version == "1.3":
+    if mnemonic in _PROTOCOL_VERSION_CAUSES and floor_tls13:
         return (
-            "; the client may not speak TLS 1.3, the API's floor. If it cannot move to a TLS stack "
-            'that does, set [api].tls_min_version = "1.2", a named loosening'
+            "; the client may speak TLS 1.2 but not 1.3, the API's floor. If it does and cannot "
+            'move to a TLS stack that speaks 1.3, set [api].tls_min_version = "1.2", a named '
+            "loosening. A client below TLS 1.2 is refused at any floor"
         )
-    if mnemonic == "NO_SHARED_CIPHER" and placeholder:
+    if mnemonic == "NO_SHARED_CIPHER" and p384_placeholder and not floor_tls13:
         return (
             "; the cause may be the minted placeholder certificate's P-384 curve, which a TLS 1.2 "
             "client that does not offer secp384r1 cannot use. Supply an operator certificate "
@@ -238,9 +264,9 @@ def _handshake_remedy(reason: str, *, tls_min_version: str, placeholder: bool) -
 
 
 def _log_api_handshake_failures(
-    _peer_host: str | None, reason: str, *, tls_min_version: str, placeholder: bool
+    _peer_host: str | None, reason: str, *, floor_tls13: bool, p384_placeholder: bool
 ) -> None:
-    remedy = _handshake_remedy(reason, tls_min_version=tls_min_version, placeholder=placeholder)
+    remedy = _handshake_remedy(reason, floor_tls13=floor_tls13, p384_placeholder=p384_placeholder)
     log.warning("TLS handshake failed on the API listener: %s%s", reason, remedy)
 
 
