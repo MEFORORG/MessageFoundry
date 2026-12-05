@@ -26,6 +26,7 @@ from messagefoundry.config.wiring import (
     InboundConnection,
     OutboundConnection,
     Registry,
+    build_outbound_connection,
 )
 from messagefoundry.pipeline import Engine, wiring_runner
 from messagefoundry.pipeline.wiring_runner import (
@@ -295,21 +296,39 @@ def _slow_start_step(
 
 
 async def test_a_start_in_progress_reports_its_failed_and_filtered_lanes(
-    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """BACKLOG #6778: during a slow start, a lane that already failed reads failed, not stopped."""
+    """BACKLOG #6778: during a slow start, a lane that already failed reads failed, not stopped.
+    ``out`` is one this start records itself: its directory does not exist, so its build fails
+    before the held step. The rest are records written at the held step."""
+    reg = Registry()
+    reg.add_outbound(
+        build_outbound_connection(
+            "out",
+            ConnectionSpec(
+                ConnectorType.FILE,
+                {
+                    "directory": str(tmp_path / "not-there"),
+                    "filename": "{MSH-10}.hl7",
+                    "validate_directory": True,
+                },
+            ),
+        )
+    )
     runner = RegistryRunner(
-        Registry(), store, poll_interval=0.02, egress=EgressSettings(deny_by_default=False)
+        reg, store, poll_interval=0.02, egress=EgressSettings(deny_by_default=False)
     )
     reached, release = _slow_start_step(runner, monkeypatch)
     start = asyncio.create_task(runner.start())
     try:
         await asyncio.wait_for(reached.wait(), 5.0)
         assert not runner.running
+        assert runner.outbound_failed("out") is not None
+        assert "out" in runner.degraded_outbound()
         assert runner.inbound_failed("IB") == "inbound failed"
         assert runner.outbound_failed("OB") == "outbound failed"
         assert runner.degraded_inbound() == {"IB": "inbound failed"}
-        assert runner.degraded_outbound() == {"OB": "outbound failed"}
+        assert runner.degraded_outbound()["OB"] == "outbound failed"
         assert runner.inbound_filtered("IB2") == "parked"
         assert runner.outbound_filtered("OB2") == "parked"
         assert runner.filtered_inbound() == {"IB2": "parked"}

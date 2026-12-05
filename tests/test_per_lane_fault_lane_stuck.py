@@ -15,6 +15,7 @@ forever with nothing paged. These tests pin the page: once per fault run, at the
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 import pytest
@@ -264,41 +265,49 @@ def test_the_page_rearms_when_the_fault_run_closes(monkeypatch: pytest.MonkeyPat
     assert pages == [2, 2]
 
 
-def _broken_sink_log(calls: list[int]) -> Any:
-    """A fault log paging at the first fault through a sink that records the call and raises."""
+def _flaky_sink_log(calls: list[int], *, fails: int) -> Any:
+    """A fault log paging at the first fault through a sink that records each call and raises
+    on the first ``fails`` of them."""
 
-    def broken(count: int) -> None:
+    def flaky(count: int) -> None:
         calls.append(count)
-        raise RuntimeError("sink down")
+        if len(calls) <= fails:
+            raise RuntimeError("sink down")
 
     return wiring_runner._WorkerFaultLog(
-        "delivery", "OB", stuck_after=1, stuck_horizon=0.0, on_stuck=broken
+        "delivery", "OB", stuck_after=1, stuck_horizon=0.0, on_stuck=flaky
     )
 
 
-def test_a_page_that_raises_is_swallowed_and_not_tried_again(
+def _alert_failure_lines(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if "lane_stuck alert failed" in r.getMessage()]
+
+
+def test_a_page_that_raises_is_tried_again_with_its_line_on_a_backoff(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The streak is marked paged before the sink is called, so a sink that raises is not
-    called, and its traceback not logged, again at every later fault of the same streak."""
+    """A sink that stays down is tried at every fault, so a transient failure cannot lose the
+    page, but its traceback is logged only on the 1st, 2nd, 4th and 8th failure."""
     calls: list[int] = []
-    faults = _broken_sink_log(calls)
+    faults = _flaky_sink_log(calls, fails=100)
+    with caplog.at_level("WARNING", logger=wiring_runner.log.name):
+        for _ in range(10):
+            faults.failed(_EXC, _MSG)  # the page raises; it must not escape the fault arm
+    assert len(calls) == 10
+    assert len(_alert_failure_lines(caplog)) == 4
+
+
+def test_a_page_that_raised_once_lands_at_the_next_fault(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[int] = []
+    faults = _flaky_sink_log(calls, fails=1)
     with caplog.at_level("WARNING", logger=wiring_runner.log.name):
         for _ in range(5):
-            faults.failed(_EXC, _MSG)  # the page raises; it must not escape the fault arm
-    assert calls == [1]
-    alert_lines = [r for r in caplog.records if "lane_stuck alert failed" in r.getMessage()]
-    assert len(alert_lines) == 1
-
-
-def test_a_page_that_raised_rearms_after_progress() -> None:
-    """Marking the streak paged early still re-arms the page with the next streak."""
-    calls: list[int] = []
-    faults = _broken_sink_log(calls)
-    faults.failed(_EXC, _MSG)
-    faults.healthy(progressed=True)
-    faults.failed(_EXC, _MSG)
-    assert calls == [1, 1]
+            faults.failed(_EXC, _MSG)
+    assert calls == [1, 2]  # retried once, then paged, and not again in this streak
+    assert len(_alert_failure_lines(caplog)) == 1
+    assert any("lane_stuck alert recovered" in r.getMessage() for r in caplog.records)
 
 
 # --- a pass that resolved a row before its fault made progress ---------------------------------
@@ -350,9 +359,9 @@ _MID_BATCH = [
 async def test_a_fault_after_a_resolved_row_does_not_page(
     worker_attr: str, body_attr: str, stage: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A lane still draining under an intermittent fault is not stuck: each pass resolves its
-    first row and faults on its second, as the pooled ADR 0070 streak resets on a fault with
-    progress before it."""
+    """A pass whose fault follows a resolved row ends the streak, as the pooled ADR 0070 streak
+    resets on a fault with progress before it. The store hands both rows out on every pass, so
+    every pass has that shape; what a real store claims next is not modelled here."""
     raised = {"n": 0}
 
     async def first_resolves(lane: str, item: OutboxItem, *a: Any, **k: Any) -> Any:
@@ -363,6 +372,49 @@ async def test_a_fault_after_a_resolved_row_does_not_page(
 
     sink = await _drive_progressing(
         worker_attr, stage, monkeypatch, {body_attr: first_resolves}, raised
+    )
+    assert sink.stuck == []
+
+
+@pytest.mark.parametrize(("worker_attr", "body_attr", "stage"), _MID_BATCH)
+async def test_the_batch_harness_pages_when_no_row_resolves(
+    worker_attr: str, body_attr: str, stage: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control for the test above, in the same two-row harness: when the first row faults
+    too, no pass made progress, and the lane pages once."""
+    raised = {"n": 0}
+
+    async def every_row_faults(*a: Any, **k: Any) -> Any:
+        raised["n"] += 1
+        raise RuntimeError("simulated fault on the first row")
+
+    sink = await _drive_progressing(
+        worker_attr, stage, monkeypatch, {body_attr: every_row_faults}, raised
+    )
+    assert len(sink.stuck) == 1, sink.stuck
+
+
+@pytest.mark.parametrize(("worker_attr", "body_attr", "stage"), _MID_BATCH[:2])
+async def test_an_overtaken_repend_after_a_resolved_row_ends_the_streak(
+    worker_attr: str, body_attr: str, stage: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Passes alternate: one faults on its first row with no progress, the next resolves its
+    first row and then hands the second back with an overtaken re-pend, which is no fault. The
+    second shape made progress, so the first shape's faults never build a streak to page on."""
+    raised = {"n": 0}
+    passes = {"n": 0}
+
+    async def alternating(lane: str, item: OutboxItem, *a: Any, **k: Any) -> Any:
+        if item.id == "row-1":
+            passes["n"] += 1
+            if passes["n"] % 2:
+                raised["n"] += 1
+                raise RuntimeError("simulated fault with no progress")
+            return wiring_runner._ItemOutcome.PROCESSED, None
+        raise wiring_runner.SandboxRefusalOvertaken("overtaken by a reload")
+
+    sink = await _drive_progressing(
+        worker_attr, stage, monkeypatch, {body_attr: alternating}, raised
     )
     assert sink.stuck == []
 

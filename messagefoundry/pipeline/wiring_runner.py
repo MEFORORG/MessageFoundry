@@ -829,13 +829,15 @@ class _WorkerFaultLog:
     streak rather than adding to it. It pages once that streak reaches ``stuck_after`` AND has
     lasted ``stuck_horizon`` seconds. An empty claim does not reset it, for the reason a run does
     not close on one. The page re-arms on a pass that made progress, or when the run closes. A
-    page that raises is logged and swallowed, since the worker must survive its own alert, and
-    is not tried again until the streak ends and a new one reaches the bound."""
+    page that raises is swallowed, since the worker must survive its own alert, and tried again
+    at the next fault; its failures are logged on the backoff a run uses, the 1st, 2nd, 4th ...
+    with the traceback, and one line once a page lands."""
 
     __slots__ = (
         "_last_fault",
         "_name",
         "_on_stuck",
+        "_page_run",
         "_paged",
         "_repend_run",
         "_run",
@@ -866,6 +868,7 @@ class _WorkerFaultLog:
         self._streak = 0  # faults and failed re-pends since the last pass that made progress
         self._streak_since = 0.0  # time.monotonic() of the streak's first fault
         self._paged = False  # this streak has paged
+        self._page_run = FailureRun()  # the page's own failures, until one lands
 
     def healthy(self, *, progressed: bool = False) -> None:
         """Call on an empty claim and at the end of a pass that raised nothing; ``progressed``
@@ -921,17 +924,28 @@ class _WorkerFaultLog:
             or self._last_fault - self._streak_since < self._stuck_horizon
         ):
             return
-        # Marked before the call, so a sink that raises is not called, and its traceback not
-        # logged, again at every later fault of this streak.
-        self._paged = True
         try:
             self._on_stuck(self._streak)
-        except Exception:  # noqa: BLE001 -- an alert must not kill the worker holding the lane
-            log.warning(
-                "%s worker %r: lane_stuck alert failed; not tried again until the next streak",
+        except Exception as exc:  # noqa: BLE001 -- an alert must not kill the worker holding the lane
+            # Tried again at the next fault, so a sink that fails once still pages; logged on
+            # the backoff a run uses, so a sink that stays down is not a traceback a second.
+            self._page_run = self._page_run.record(
+                log,
+                exc,
+                "%s worker %r: lane_stuck alert failed; trying again at the next fault",
                 self._worker,
                 self._name,
-                exc_info=True,
+                level=logging.WARNING,
+                stacklevel=2,
+            )
+        else:
+            self._paged = True
+            self._page_run = self._page_run.clear(
+                log,
+                "%s worker %r: lane_stuck alert",
+                self._worker,
+                self._name,
+                level=logging.WARNING,
             )
 
     def _close(self) -> None:
@@ -4473,8 +4487,10 @@ class RegistryRunner:
         while a start is in progress (BACKLOG #6778), so a slow start does not show a lane that
         already failed as stopped, and while a teardown that did not finish left a lane behind
         (:attr:`_has_residual_lanes`), when a listener may still be live. A pool or task left with
-        no lane does not count. A stopped runner, or an unwound start once it has unwound, keeps the
-        records for its next start and reload, which read them, but reports none of them, as
+        no lane does not count. A start in progress also reports what an earlier run recorded for a
+        lane it has not yet built or bound again. A stopped runner, or an unwound start once its
+        teardown finished, keeps the records for its next start and reload, which read them, but
+        reports none of them, as
         :meth:`degraded_fhir_lookups` reports none. The runner's own logic reads the records
         directly, through :meth:`_failed_reason`."""
         return self._running or self._starting or self._has_residual_lanes
@@ -7971,7 +7987,9 @@ class RegistryRunner:
                 # A truly fatal startup error (store / DB-lookup executor — NOT a single connection, which
                 # is isolated above) must not leave half the graph wired with _running still False:
                 # unwind everything we started so the listeners are released and a retry can rebind (M-8).
-                self._starting = False  # an unwinding start reports no lane record
+                # Before the teardown: from here only a lane still built reports the records,
+                # through _has_residual_lanes, until the teardown takes it down.
+                self._starting = False
                 log.exception("wiring start failed; unwinding the partial start")
                 for lookup_name, lookup_exc in fhir_lookup_isolated.items():
                     # Vault BACKLOG #3008: logged, so a retry does not hide the refusal, but not
@@ -7987,7 +8005,9 @@ class RegistryRunner:
                 await self._teardown_unsafe(TeardownReason.SHUTDOWN)
                 raise
             finally:
-                self._starting = False  # a cancelled start too
+                # A cancelled start too, which runs no teardown: any lane it built still reports
+                # through _has_residual_lanes until the next start tears it down.
+                self._starting = False
             self._running = True
             # Release the per-lane workers this start spawned (:meth:`_after_start`). After
             # _running, so a worker that dies on its first turn is respawned by its supervisor.
@@ -13770,6 +13790,8 @@ class RegistryRunner:
                 # back off, and keep going (mirrors the delivery worker). #1844: with a backoff.
                 if isinstance(exc, RependWithoutFault):
                     _log_overtaken_repend("router", name)
+                    if progressed:  # no fault, but rows resolved before it: no stuck lane
+                        faults.healthy(progressed=True)
                 else:
                     faults.failed(
                         exc,
@@ -14530,6 +14552,8 @@ class RegistryRunner:
                 # #1844: logged with a backoff, not a traceback per pass (see _WorkerFaultLog).
                 if isinstance(exc, RependWithoutFault):
                     _log_overtaken_repend("transform", name)
+                    if resolved:  # as the router worker's arm
+                        faults.healthy(progressed=True)
                 else:
                     faults.failed(
                         exc,
