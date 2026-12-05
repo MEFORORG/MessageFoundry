@@ -8,8 +8,10 @@ path: the working directory is not on it. A config that loads in the supervisor 
 the working directory fails here, once, before any engine shard is started.
 
 Exit 0 means the config loaded. :data:`EXIT_IMPORT` means an import failed; :data:`EXIT_OTHER`
-means the load failed some other way. Either way one line on stderr says what failed. It names the
-exception and its message and nothing else: no traceback, and no config source. It starts with
+means the load failed some other way, a ``SystemExit`` leaving it included (BACKLOG #6808). Either
+way one line on stderr says what failed. It names the exception and its message and nothing else:
+no traceback, and no config source. For an exception that is not an ``Exception``, it names the
+type alone. A ``KeyboardInterrupt`` is not reported: it stops the child. The line starts with
 :data:`SUMMARY_PREFIX`, and the parent selects the last line that does. It is not always the last
 line: the last-resort unraisable hook can write after it, from an ``atexit`` callback for one
 (BACKLOG #4035).
@@ -39,17 +41,31 @@ def main(argv: list[str]) -> int:
 
     try:
         load_config(argv[1])
+    except KeyboardInterrupt:
+        # An operator stopping the child, not a verdict on the config. It leaves as raised, so the
+        # child ends by the interrupt, a non-zero exit the parent reads as a failed preflight.
+        raise
     except Exception as exc:  # noqa: BLE001 - every failure is reported to the parent, none is raised
         # ONE line, whatever the message holds: the parent selects it by its prefix.
-        summary = f"{type(exc).__name__}: {' '.join(str(exc).split())}"
-        # One write, newline included: print() makes two, and another thread's hook line could
-        # land between them and join the summary.
-        sys.stderr.write(f"{SUMMARY_PREFIX}{summary}\n")
-        sys.stderr.flush()
+        _summarize(f"{type(exc).__name__}: {' '.join(str(exc).split())}")
         # The loader wraps a config module's failure, so the import error is the cause.
         failed_import = isinstance(exc, ImportError) or isinstance(exc.__cause__, ImportError)
         return EXIT_IMPORT if failed_import else EXIT_OTHER
+    except BaseException as exc:  # noqa: BLE001 - fails closed, see below
+        # A SystemExit, or another non-Exception, that left the load (BACKLOG #6808). The loader
+        # refuses a config module's own sys.exit(), but not every read of author code is under that
+        # guard, and SystemExit(0) leaving here would end this child with exit 0: a config that
+        # never finished loading would pass. The type alone, since the argument is the author's.
+        _summarize(type(exc).__name__)
+        return EXIT_OTHER
     return 0
+
+
+def _summarize(summary: str) -> None:
+    # One write, newline included: print() makes two, and another thread's hook line could land
+    # between them and join the summary.
+    sys.stderr.write(f"{SUMMARY_PREFIX}{summary}\n")
+    sys.stderr.flush()
 
 
 if __name__ == "__main__":
