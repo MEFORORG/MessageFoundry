@@ -457,7 +457,7 @@ def test_the_warn_mode_line_names_when_a_class_can_alert(
     with caplog.at_level("WARNING", logger="messagefoundry.pipeline.secret_rotation"):
         _enforce([_AD], {_AD: _stamp(_AD, _OLD)}, enforcement=SecurityEnforcement.WARN)
     assert "does not refuse" in caplog.text
-    assert "not keyless or vault_transit" in caplog.text
+    assert "not keyless, not vault_transit, and keeping rotation stamps" in caplog.text
     assert "warn_days is above 0" in caplog.text
 
 
@@ -488,6 +488,7 @@ async def test_a_store_without_the_rotation_slice_refuses_the_dek(
     # The cause is this store's, not the failed reconcile the shipped backends' path names.
     assert "keeps no rotation stamps" in str(exc.value)
     assert "reconcile failed" not in str(exc.value)
+    assert "rotate-key" not in str(exc.value), "a rotation cannot date the key on this store"
     assert "does not keep [secret_rotation] stamps" in caplog.text
 
 
@@ -507,9 +508,10 @@ async def test_a_store_without_the_rotation_slice_says_an_opted_in_class_cannot_
                 enforce_secret_expiry_classes=[_AD], store_key_last_rotated=today
             ),
         )
-    await engine.stop()
-    assert "does not fingerprint secrets" in caplog.text
-    assert "neither refuse nor alert" in caplog.text
+    try:
+        _assert_the_line_says_nothing_alerts(engine, caplog.text)
+    finally:
+        await engine.stop()
 
 
 async def test_a_store_without_the_rotation_slice_starts_when_the_dek_date_is_given(

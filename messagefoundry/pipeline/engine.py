@@ -18,7 +18,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS
 from messagefoundry.auth.trust_anchors import LaneAnchorCheck
@@ -3084,13 +3084,16 @@ class Engine:
         :meth:`_expiry_enforced_held_ids` says so."""
         if self._secret_rotation_settings is None:
             return
-        if isinstance(self.store, SecretRotationMetaStore):
-            await self._reconcile_rotation_stamps(self.store, self._secret_rotation_settings)
+        keeps_stamps = isinstance(self.store, SecretRotationMetaStore)
+        if keeps_stamps:
+            await self._reconcile_rotation_stamps(
+                cast(SecretRotationMetaStore, self.store), self._secret_rotation_settings
+            )
         else:
             log.warning(
                 "[secret_rotation] is configured but this store does not keep [secret_rotation] "
-                "stamps (it does not implement SecretRotationMetaStore), so no secret's rotation "
-                "age is tracked. Under [security].enforcement=enforce an encrypting store's key "
+                "stamps, so the engine records no rotation date or fingerprint for any secret "
+                "here. Under [security].enforcement=enforce a store key held in this process "
                 "refuses to start unless [secret_rotation].store_key_last_rotated dates it"
             )
         # ASVS 13.3.4 / BACKLOG #1004 — the DEK's CALENDAR expiry refusal, and its placement is
@@ -3112,7 +3115,7 @@ class Engine:
             enforcement=self._security_enforcement,
             dek_key_id=self.store.cipher_info().active_key_id,
             alert_sink=self._alert_sink,
-            stamps_kept=isinstance(self.store, SecretRotationMetaStore),
+            stamps_kept=keeps_stamps,
         )
         # BACKLOG #1932 — the same refusal for the NON-DEK classes the operator opted into
         # [secret_rotation].enforce_secret_expiry_classes, sited here for the same reason. It is a

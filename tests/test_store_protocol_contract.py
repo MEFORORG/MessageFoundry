@@ -38,10 +38,12 @@ _BACKENDS = (MessageStore, SqlServerStore, PostgresStore)
 
 
 def _is_protocol(node: ast.ClassDef) -> bool:
+    """A class with ``Protocol`` among its bases, bare, dotted or subscripted (``Protocol[T]``)."""
+    bases = [b.value if isinstance(b, ast.Subscript) else b for b in node.bases]
     return any(
         (isinstance(b, ast.Name) and b.id == "Protocol")
         or (isinstance(b, ast.Attribute) and b.attr == "Protocol")
-        for b in node.bases
+        for b in bases
     )
 
 
@@ -54,14 +56,18 @@ def _is_docstring(stmt: ast.stmt) -> bool:
 
 
 def _trivial(body: list[ast.stmt]) -> bool:
-    """A docstring, ``...`` or ``pass``, or a docstring then one of the other two: the bodies mypy
-    treats as no implementation."""
+    """A docstring, ``...``, ``pass`` or ``raise NotImplementedError``, or a docstring then one of
+    the others: the bodies mypy treats as no implementation."""
     rest = body[1:] if body and _is_docstring(body[0]) else body
     if not rest:
         return True
     only = rest[0]
     return len(rest) == 1 and (
         isinstance(only, ast.Pass)
+        or (
+            isinstance(only, ast.Raise)
+            and "NotImplementedError" in ast.unparse(only.exc or ast.Constant(None))
+        )
         or (
             isinstance(only, ast.Expr)
             and isinstance(only.value, ast.Constant)
@@ -102,17 +108,17 @@ def test_the_body_check_flags_a_default() -> None:
     assert isinstance(new.body[0], ast.AsyncFunctionDef)
     assert not _trivial(old.body[0].body)
     assert _trivial(new.body[0].body)
-    for stub in ('"""Doc."""', "pass", '"""Doc."""\n    pass'):
+    for stub in ('"""Doc."""', "pass", '"""Doc."""\n    pass', "raise NotImplementedError"):
         tree = ast.parse(f"def f(self) -> None:\n    {stub}\n")
         assert isinstance(tree.body[0], ast.FunctionDef)
         assert _trivial(tree.body[0].body), stub
 
 
-def _parameters(fn: Callable[..., object]) -> list[tuple[str, str, bool]]:
-    """Each parameter's name, kind, and whether it has a default: a keyword a backend requires is
-    one a protocol-typed caller that omits it would fail on."""
+def _parameters(fn: Callable[..., object]) -> list[tuple[str, str, str]]:
+    """Each parameter's name, kind and default: a keyword a backend requires, or defaults to
+    another value, is one a protocol-typed caller that omits it would fail on or misuse."""
     return [
-        (p.name, p.kind.name, p.default is not p.empty)
+        (p.name, p.kind.name, "<required>" if p.default is p.empty else repr(p.default))
         for p in inspect.signature(fn).parameters.values()
     ]
 
@@ -122,7 +128,7 @@ def test_audit_store_methods_take_what_each_backend_takes(backend: type) -> None
     methods = [n for n, f in vars(AuditStore).items() if callable(f) and not n.startswith("_")]
     assert len(methods) >= 1
     assert "record_audit" in methods, "premise: the scan reads AuditStore's methods"
-    drift: dict[str, tuple[list[tuple[str, str, bool]], ...]] = {}
+    drift: dict[str, tuple[list[tuple[str, str, str]], ...]] = {}
     for name in methods:
         declared = _parameters(getattr(AuditStore, name))
         implemented = _parameters(getattr(backend, name))

@@ -881,10 +881,24 @@ class StoreKeyRotationOverdueError(RuntimeError):
     refusal and keeps the alert. It is a LOOSENING and ``security_loosenings()`` names it on every
     boot."""
 
-    def __init__(self, detail: str, *, last_rotated: str, days_overdue: int | None) -> None:
+    def __init__(
+        self,
+        detail: str,
+        *,
+        last_rotated: str,
+        days_overdue: int | None,
+        rotation_dates_it: bool = True,
+    ) -> None:
+        # ``rotation_dates_it`` is False where a rotation records no date the next start can read,
+        # a store without the rotation-meta slice (BACKLOG #6690), so rotating is not offered there.
+        rotate = (
+            "Rotate the key (`messagefoundry rotate-key`), or record"
+            if rotation_dates_it
+            else "Record"
+        )
         super().__init__(
             f"{_DEK_LABEL} ({_DEK_CLASS_ID}): {detail}. The engine REFUSES to start under "
-            "[security].enforcement=enforce. Rotate the key (`messagefoundry rotate-key`), or record "
+            f"[security].enforcement=enforce. {rotate} "
             "the real rotation date in [secret_rotation].store_key_last_rotated, or set "
             "[secret_rotation].enforce_store_key_expiry = false to run on a calendar-expired key "
             "(a LOOSENING — it is named in the boot posture read-out)."
@@ -980,8 +994,7 @@ def enforce_store_key_expiry(
         cause = (
             "the rotation-meta reconcile failed"
             if stamps_kept
-            else "this store keeps no rotation stamps, since it does not implement "
-            "SecretRotationMetaStore, so rotate-key cannot date the key here either"
+            else "this store keeps no rotation stamps, so a rotation records no date here"
         )
         raise StoreKeyRotationOverdueError(
             f"its rotation age could not be determined ({cause}, and no "
@@ -989,6 +1002,7 @@ def enforce_store_key_expiry(
             "young one",
             last_rotated="unknown",
             days_overdue=None,
+            rotation_dates_it=stamps_kept,
         )
 
     days_overdue = (today - eff_last).days - settings.store_key_max_age_days
@@ -1099,7 +1113,8 @@ def enforce_secret_expiry(
     (``[security].enforcement=ENFORCE``), the same grace, and an undetermined age refuses.
 
     ``held`` is the set of class ids the engine holds AND fingerprints right now. The caller passes an
-    empty set when the store cannot fingerprint (keyless), because no class there can carry a stamp and
+    empty set when the store cannot fingerprint (keyless, ``vault_transit``, or a store that keeps no
+    rotation stamps), because no class there can carry a stamp and
     a missing one is the ordinary state, not a swallowed failure. A class the engine does not hold has
     nothing to expire and is skipped.
 
@@ -1118,7 +1133,8 @@ def enforce_secret_expiry(
         log.warning(
             "[secret_rotation].enforce_secret_expiry_classes is set but [security].enforcement is not "
             "enforce, so an expired secret in those classes does not refuse. It alerts only while "
-            "the store fingerprints secrets (not keyless or vault_transit) and "
+            "the store fingerprints secrets (not keyless, not vault_transit, and keeping rotation "
+            "stamps) and "
             "[secret_rotation].warn_days is above 0"
         )
         return
