@@ -204,6 +204,24 @@ takes it only before a numeric IPv6 zone, such as `fe80::1%12`. nssm and the ser
 expand `%NAME%` when the service starts, so the service would read something other than what the
 installer checked.
 
+**The installer refuses a `-DataDir` its lockdown could carry past the data directory** (vault
+BACKLOG #6309, #4594), before it acts. It refuses at least a volume root, a path that is, is
+inside or holds the engine install root, a path that is a junction, a link or a mounted volume or
+has one above it, and, inside an existing directory, a junction or link, a file with a second name
+(a hard link), or a file whose name count it cannot read. Each refusal names its own remedy. Remove
+a link itself, not what it points to, with `cmd /c rmdir <path>`, never `Remove-Item -Recurse`,
+which in Windows PowerShell 5.1 deletes the contents of the folder a junction points to. The
+install-root test reads an 8.3 short name, a `\\?\` prefix and a trailing dot as the folder they
+name, and refuses a path it cannot read in one spelling. It does not catch every spelling of the
+same folder: at least a substituted or mapped drive, a UNC path to this machine, and a junction
+spelling of the install root each pass it.
+
+After the lockdown of the data directory itself, the installer resets the log directory and
+everything in it to inherit from the data directory, and removes the well-known broad entries from
+every other item already there, such as the store's database, which keeps the rest of its own
+list. It names, and leaves alone, a link, a hard-linked file and a file whose name count it cannot
+read.
+
 Override any of them, e.g.:
 
 ```powershell

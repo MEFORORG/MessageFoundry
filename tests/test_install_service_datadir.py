@@ -1,0 +1,567 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""The data directory install-service.ps1 locks down, and the path compares its guards make
+(BACKLOG #6309, #4594).
+
+#6309: Get-BroadAclResidue read an ACL it could not read as a clean one; the data directory's
+setup took a -DataDir under a junction, and locked only the directory itself, so a log directory
+or a file already there with its own access list kept it.
+
+#4594: the guards that keep one path out of another compared path text, so a short name, a
+``\\\\?\\`` prefix or a trailing dot passed them; -DataDir was not compared with the install root;
+and the at-or-inside test was written out at each caller.
+
+The functions are lifted out of the script by AST and run through pwsh; nothing installs.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+import pytest
+
+import messagefoundry.service as svc
+from tests.test_service_install_manifest import _extract, _ok, _psq
+
+_SCRIPT = svc.install_script_path()
+
+pytestmark = [
+    pytest.mark.skipif(
+        _SCRIPT is None,
+        reason="install-service.ps1 not locatable (off-repo / non-editable install)",
+    ),
+    pytest.mark.skipif(sys.platform != "win32", reason="Windows paths, links and DACLs"),
+]
+
+_PATH_FNS = [
+    "ConvertTo-NormalPath",
+    "ConvertTo-ComparablePath",
+    "Get-LongPathName",
+    "Get-PathContainment",
+]
+_DATA_FNS = [
+    *_PATH_FNS,
+    "Get-ReparsePointAncestor",
+    "Get-FileLinkState",
+    "Get-DataDirProblem",
+]
+_TREE_FNS = [
+    "Get-WellKnownBroadSids",
+    "Get-BroadAclResidue",
+    "Get-DaclEntry",
+    "Get-FileLinkState",
+    "Set-SecureDataDirAcl",
+    "Set-DataDirTreeAcl",
+]
+
+
+def _text() -> str:
+    assert _SCRIPT is not None
+    return _SCRIPT.read_text(encoding="utf-8")
+
+
+def _json(names: list[str], body: str, tmp_path: Path, host: str = "pwsh") -> dict[str, object]:
+    assert _SCRIPT is not None
+    out = _ok(_extract(_SCRIPT, names, body), tmp_path, host)
+    result: dict[str, object] = json.loads(out.strip().splitlines()[-1])
+    return result
+
+
+def _cases(
+    names: list[str], cases: dict[str, str], tmp_path: Path, setup: str = "", host: str = "pwsh"
+) -> dict:
+    body = (
+        setup
+        + "  $res = [ordered]@{}\n"
+        + "".join(f"  $res[{_psq(k)}] = [string]({v})\n" for k, v in cases.items())
+        + "  $res | ConvertTo-Json -Compress\n"
+    )
+    return _json(names, body, tmp_path, host)
+
+
+def _junction(link: Path, target: Path) -> None:
+    subprocess.run(
+        ["cmd.exe", "/c", "mklink", "/J", str(link), str(target)],
+        check=True,
+        capture_output=True,
+    )
+
+
+def _short_name(path: Path) -> str:
+    # One string, not a list: a list's quoting escapes the inner quotes, which cmd then misreads.
+    out = subprocess.run(
+        f'cmd.exe /c for %I in ("{path}") do @echo %~sI',
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return out
+
+
+# --- one spelling for a path (BACKLOG #4594 item 1) --------------------------------------------------
+
+
+def test_comparable_path_reads_each_spelling_of_one_folder(tmp_path: Path) -> None:
+    base = tmp_path / "Program Files Long Name" / "engine"
+    base.mkdir(parents=True)
+    b = str(base)
+    cases = {
+        "plain": f"ConvertTo-ComparablePath {_psq(b)}",
+        "slash": f"ConvertTo-ComparablePath {_psq(b + chr(92))}",
+        "dot": f"ConvertTo-ComparablePath {_psq(b + '.')}",
+        "dotted_parent": f"ConvertTo-ComparablePath {_psq(str(base.parent) + '.' + chr(92) + 'engine')}",
+        "prefix": f"ConvertTo-ComparablePath {_psq(chr(92) * 2 + '?' + chr(92) + b)}",
+        "device": f"ConvertTo-ComparablePath {_psq(chr(92) * 2 + '.' + chr(92) + b)}",
+        "dotdot": f"ConvertTo-ComparablePath {_psq(b + chr(92) + 'x' + chr(92) + '..')}",
+    }
+    got = _cases(_PATH_FNS, cases, tmp_path)
+    for case, value in got.items():
+        assert str(value).lower() == b.lower(), (case, value, b)
+
+
+def test_a_trailing_dot_under_a_long_path_prefix_is_unread_not_trimmed(tmp_path: Path) -> None:
+    """Under \\\\?\\ a trailing dot is part of the name, so trimming it would compare another folder
+    as this one. Such a path is unread, and an unread path is never counted inside."""
+    base = tmp_path / "root"
+    base.mkdir()
+    long_dot = "\\\\?\\" + str(base) + "."
+    cases = {
+        "dotted": f"ConvertTo-ComparablePath {_psq(long_dot)}",
+        "containment": f"Get-PathContainment -Path {_psq(long_dot + chr(92) + 'x')} -Root {_psq(str(base))}",
+        "pipe": f"ConvertTo-ComparablePath {_psq(chr(92) * 2 + '.' + chr(92) + 'pipe' + chr(92) + 'x')}",
+    }
+    got = _cases(_PATH_FNS, cases, tmp_path)
+    assert got["dotted"] == "", got
+    assert got["containment"] == "unread", got
+    assert got["pipe"] == "", got
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_a_short_name_reads_as_its_long_name(tmp_path: Path, host: str) -> None:
+    """On both hosts: Windows PowerShell 5.1's GetFullPath leaves a short name as written when the
+    path goes on past what exists, as the -NssmDir below the root does."""
+    long = tmp_path / "AVeryLongFolderNameForShortNames" / "inner"
+    long.mkdir(parents=True)
+    short = _short_name(long)
+    if short.lower() == str(long).lower() or "~" not in short:
+        pytest.skip("SKIP (nothing run): this volume makes no 8.3 short names")
+    got = _cases(
+        _PATH_FNS,
+        {
+            "long": f"ConvertTo-ComparablePath {_psq(short)}",
+            "inside": f"Get-PathContainment -Path {_psq(short + chr(92) + 'nssm')} -Root {_psq(str(long))}",
+        },
+        tmp_path,
+        host=host,
+    )
+    assert str(got["long"]).lower() == str(long).lower(), (got, short)
+    assert got["inside"] == "inside", (got, short)
+
+
+def test_containment_is_at_or_inside_and_nothing_else(tmp_path: Path) -> None:
+    root = tmp_path / "pf" / "engine"
+    root.mkdir(parents=True)
+    r = str(root)
+    cases = {
+        "equal": f"Get-PathContainment -Path {_psq(r)} -Root {_psq(r)}",
+        "below": f"Get-PathContainment -Path {_psq(r + chr(92) + 'nssm')} -Root {_psq(r)}",
+        "dotted": f"Get-PathContainment -Path {_psq(r + '.' + chr(92) + 'nssm')} -Root {_psq(r)}",
+        "prefixed": f"Get-PathContainment -Path {_psq(chr(92) * 2 + '?' + chr(92) + r + chr(92) + 'nssm')} -Root {_psq(r)}",
+        "sibling": f"Get-PathContainment -Path {_psq(r + '2')} -Root {_psq(r)}",
+        "above": f"Get-PathContainment -Path {_psq(str(root.parent))} -Root {_psq(r)}",
+    }
+    got = _cases(_PATH_FNS, cases, tmp_path)
+    assert got == {
+        "equal": "inside",
+        "below": "inside",
+        "dotted": "inside",
+        "prefixed": "inside",
+        "sibling": "outside",
+        "above": "outside",
+    }, got
+
+
+def test_the_lock_rule_sees_another_spelling_of_a_folder_it_holds(tmp_path: Path) -> None:
+    """Get-LockPathProblem's holds and not-within rules go through the one helper, so a \\\\?\\
+    spelling or a trailing dot of a folder it must keep out no longer passes them."""
+    folder = tmp_path / "cfg"
+    (folder / "data").mkdir(parents=True)
+    f = str(folder)
+    held = "\\\\?\\" + f + "\\data"
+    outer = f + "."
+    inner = folder / "data"
+    cases = {
+        "holds": f"Get-LockPathProblem -Path {_psq(f)} -Holds @({_psq(held)})",
+        "within": f"Get-LockPathProblem -Path {_psq(str(inner))} -NotWithin @({_psq(outer)})",
+        "clean": f"Get-LockPathProblem -Path {_psq(f)} -Holds @({_psq(str(tmp_path / 'other'))})",
+    }
+    got = _cases([*_PATH_FNS, "Get-LockPathProblem"], cases, tmp_path)
+    assert "it holds" in str(got["holds"]), got
+    assert "it is inside" in str(got["within"]), got
+    assert got["clean"] == "", got
+
+
+# --- the data directory's own rules (BACKLOG #6309, #4594 item 2) ------------------------------------
+
+
+def _problem(
+    tmp_path: Path, data: str, roots: list[str], setup: str = "", host: str = "pwsh"
+) -> str:
+    logs = data.rstrip("\\") + "\\logs"
+    call = (
+        f"Get-DataDirProblem -Path {_psq(data)} -LogDir {_psq(logs)} "
+        f"-InstallRoot @({', '.join(_psq(r) for r in roots)})"
+    )
+    got = _cases(_DATA_FNS, {"p": call}, tmp_path, setup=setup, host=host)
+    return str(got["p"])
+
+
+def _remedy(problem: str) -> str:
+    """The sentence after the problem, which tells the operator what to do."""
+    return problem.split(". ", 1)[1] if ". " in problem else ""
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_a_clean_data_directory_has_no_problem(tmp_path: Path, host: str) -> None:
+    """The control for every refusal below, on both hosts. A folder named like a log file is a
+    folder like any other, and a plain file in it is fine."""
+    root = str(tmp_path / "pf" / "engine")
+    assert _problem(tmp_path, str(tmp_path / "new" / "MessageFoundry"), [root], host=host) == ""
+    data = tmp_path / "Data.log"
+    (data / "logs").mkdir(parents=True)
+    (data / "logs" / "service.out.log").write_text("x", encoding="utf-8")
+    (data / "messagefoundry.db").write_bytes(b"")
+    assert _problem(tmp_path, str(data), [root], host=host) == ""
+
+
+def test_a_hard_link_is_refused_on_windows_powershell_too(tmp_path: Path) -> None:
+    data = tmp_path / "MessageFoundry"
+    data.mkdir()
+    (tmp_path / "outside.txt").write_text("x", encoding="utf-8")
+    (data / "store.db").hardlink_to(tmp_path / "outside.txt")
+    got = _problem(tmp_path, str(data), [str(tmp_path / "pf")], host="powershell")
+    assert "hard link" in got and "store.db" in got, got
+
+
+@pytest.mark.parametrize("spelling", ["root", "dotdot"])
+def test_a_volume_root_is_refused_in_any_spelling(tmp_path: Path, spelling: str) -> None:
+    drive = str(tmp_path)[:3]
+    data = drive if spelling == "root" else drive + "Windows\\.."
+    got = _problem(tmp_path, data, [str(tmp_path / "pf")])
+    assert "root of a volume" in got, got
+    assert "below the volume root" in _remedy(got), got
+
+
+@pytest.mark.parametrize("where", ["equal", "inside", "above"])
+def test_the_data_directory_stays_apart_from_the_install_root(tmp_path: Path, where: str) -> None:
+    root = tmp_path / "pf" / "MessageFoundry" / "engine"
+    data = {
+        "equal": str(root),
+        "inside": str(root) + ".\\data",
+        "above": str(root.parent),
+    }[where]
+    got = _problem(tmp_path, data, [str(root)])
+    assert "engine install" in got, got
+    assert str(root) in got, got
+    assert "outside" in _remedy(got), got
+
+
+def test_a_junction_above_the_data_directory_is_refused(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    _junction(link, real)
+    got = _problem(tmp_path, str(link / "MessageFoundry"), [str(tmp_path / "pf")])
+    assert str(link) in got and "junction" in got, got
+    assert "no junction" in _remedy(got), got
+
+
+def test_a_data_directory_that_is_a_junction_is_refused(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "MessageFoundry"
+    _junction(link, real)
+    got = _problem(tmp_path, str(link), [str(tmp_path / "pf")])
+    assert "is a junction" in got, got
+    assert "points to" in _remedy(got), got
+
+
+def test_a_junction_under_logs_is_refused_with_a_removal_that_keeps_its_target(
+    tmp_path: Path,
+) -> None:
+    data = tmp_path / "MessageFoundry"
+    (data / "logs").mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "keep.txt").write_text("x", encoding="utf-8")
+    _junction(data / "logs" / "old", elsewhere)
+    got = _problem(tmp_path, str(data), [str(tmp_path / "pf")])
+    assert str(data / "logs" / "old") in got, got
+    remedy = _remedy(got)
+    assert "rmdir" in remedy, got
+    assert "never Remove-Item -Recurse" in remedy, got
+    assert (elsewhere / "keep.txt").exists()
+
+
+def test_a_logs_path_that_is_a_link_is_refused(tmp_path: Path) -> None:
+    data = tmp_path / "MessageFoundry"
+    data.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _junction(data / "logs", elsewhere)
+    got = _problem(tmp_path, str(data), [str(tmp_path / "pf")])
+    assert str(data / "logs") in got and "the logs directory" in got, got
+    assert "rmdir" in _remedy(got), got
+
+
+def test_a_hard_linked_file_in_the_data_directory_is_refused(tmp_path: Path) -> None:
+    data = tmp_path / "MessageFoundry"
+    (data / "logs").mkdir(parents=True)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x", encoding="utf-8")
+    (data / "logs" / "service.out.log").hardlink_to(outside)
+    got = _problem(tmp_path, str(data), [str(tmp_path / "pf")])
+    assert "hard link" in got and "service.out.log" in got, got
+    assert "Remove-Item -LiteralPath" in _remedy(got), got
+
+
+def test_a_file_whose_link_count_cannot_be_read_is_refused(tmp_path: Path) -> None:
+    """An empty link type is what a single-named file and an unread one both show, so the count is
+    read on its own, and a file whose count cannot be read is refused as unread."""
+    data = tmp_path / "MessageFoundry"
+    data.mkdir()
+    (data / "store.db").write_bytes(b"")
+    stub = "  function Get-FileLinkState { param($Path) 'unread' }\n"
+    assert _SCRIPT is not None
+    body = (
+        stub
+        + f"  $res = [ordered]@{{ p = [string](Get-DataDirProblem -Path {_psq(str(data))} "
+        + f"-LogDir {_psq(str(data / 'logs'))} -InstallRoot @({_psq(str(tmp_path / 'pf'))})) }}\n"
+        + "  $res | ConvertTo-Json -Compress\n"
+    )
+    got = _json(_DATA_FNS, body, tmp_path)
+    assert "could not be read" in str(got["p"]) and "store.db" in str(got["p"]), got
+
+
+def test_link_state_reads_single_hard_and_unread(tmp_path: Path) -> None:
+    one = tmp_path / "one.txt"
+    one.write_text("x", encoding="utf-8")
+    two = tmp_path / "two.txt"
+    two.write_text("x", encoding="utf-8")
+    (tmp_path / "two-again.txt").hardlink_to(two)
+    got = _cases(
+        ["Get-FileLinkState"],
+        {
+            "single": f"Get-FileLinkState -Path {_psq(str(one))}",
+            "hard": f"Get-FileLinkState -Path {_psq(str(two))}",
+            "missing": f"Get-FileLinkState -Path {_psq(str(tmp_path / 'none.txt'))}",
+        },
+        tmp_path,
+    )
+    assert got == {"single": "single", "hard": "hardlink", "missing": "unread"}, got
+
+
+def test_each_refusal_carries_its_own_remedy(tmp_path: Path) -> None:
+    """A shared 'pass -DataDir with a folder of its own' would tell an operator to strand a
+    reinstall's queued messages for a fault that a removal fixes."""
+    real = tmp_path / "real"
+    real.mkdir()
+    _junction(tmp_path / "link", real)
+    junction_logs = tmp_path / "j"
+    (junction_logs / "logs").mkdir(parents=True)
+    _junction(junction_logs / "logs" / "old", real)
+    linked = tmp_path / "h"
+    linked.mkdir()
+    (tmp_path / "o.txt").write_text("x", encoding="utf-8")
+    (linked / "x.log").hardlink_to(tmp_path / "o.txt")
+    root = tmp_path / "pf" / "engine"
+    problems = [
+        _problem(tmp_path, str(tmp_path)[:3], [str(root)]),
+        _problem(tmp_path, str(root / "data"), [str(root)]),
+        _problem(tmp_path, str(tmp_path / "link" / "MessageFoundry"), [str(root)]),
+        _problem(tmp_path, str(junction_logs), [str(root)]),
+        _problem(tmp_path, str(linked), [str(root)]),
+    ]
+    remedies = [_remedy(p) for p in problems]
+    assert all(remedies), problems
+    assert len(set(remedies)) == len(remedies), remedies
+    for p in problems:
+        assert "folder of its own" not in p, p
+
+
+# --- Get-BroadAclResidue reads an unread ACL as unread (BACKLOG #6309) --------------------------------
+
+
+def test_an_acl_that_cannot_be_read_is_not_a_clean_one(tmp_path: Path) -> None:
+    missing = str(tmp_path / "gone[1]")
+    body = (
+        f"  $res = [ordered]@{{ names = @(Get-BroadAclResidue -Path {_psq(missing)}); "
+        f"sids = @(Get-BroadAclResidue -Path {_psq(missing)} -Sid) }}\n"
+        "  $res | ConvertTo-Json -Compress\n"
+    )
+    got = _json(["Get-BroadAclResidue", "Get-DaclEntry"], body, tmp_path)
+    names = got["names"]
+    assert isinstance(names, list) and len(names) == 1, got
+    assert "could not be read" in str(names[0]) and missing in str(names[0]), got
+    # Nothing to remove by SID; every -Sid caller reads the list back without -Sid after.
+    assert got["sids"] == [], got
+
+
+# --- the lockdown reaches the log directory and the files already there (BACKLOG #6309) -------------
+
+
+def _tree_lockdown(tmp_path: Path) -> dict[str, object]:
+    data = tmp_path / f"dd-{uuid.uuid4().hex[:8]}" / "MessageFoundry"
+    logs = data / "logs"
+    logs.mkdir(parents=True)
+    (logs / "service.out.log").write_text("x", encoding="utf-8")
+    (data / "messagefoundry.db").write_bytes(b"")
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $data = {_psq(str(data))}
+  $logs = {_psq(str(logs))}
+  $log = Join-Path $logs 'service.out.log'
+  $db = Join-Path $data 'messagefoundry.db'
+  $users = 'S-1-5-32-545'
+  $sids = {{ param($p) @((Get-Acl -LiteralPath $p).Access | ForEach-Object {{
+      try {{ $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }}
+      catch {{ "$($_.IdentityReference)" }} }}) }}
+  try {{
+    # Each item already there carries its own list: inheritance off, and Users granted read.
+    foreach ($p in @($logs, $log, $db)) {{
+      & icacls $p /inheritance:r /grant:r "${{me}}:F" "*${{users}}:R" | Out-Null
+    }}
+    $before = [ordered]@{{ logs = @(& $sids $logs); log = @(& $sids $log); db = @(& $sids $db) }}
+    $null = & {{ Set-SecureDataDirAcl -Path $data -Account $me }} 3>&1
+    $problems = @(Set-DataDirTreeAcl -Path $data -LogDir $logs -Account $me)
+    $res = [ordered]@{{
+      before = $before
+      logs = @(& $sids $logs); log = @(& $sids $log); db = @(& $sids $db)
+      logsProtected = (Get-Acl -LiteralPath $logs).AreAccessRulesProtected
+      logProtected = (Get-Acl -LiteralPath $log).AreAccessRulesProtected
+      dbProtected = (Get-Acl -LiteralPath $db).AreAccessRulesProtected
+      problems = @($problems)
+    }}
+    $res | ConvertTo-Json -Depth 4 -Compress
+  }} finally {{
+    & icacls (Split-Path -Parent $data) /inheritance:e /grant "${{me}}:(OI)(CI)F" /T /C | Out-Null
+  }}
+"""
+    return _json(_TREE_FNS, body, tmp_path)
+
+
+def test_the_log_directory_and_the_files_already_there_lose_a_broad_grant(
+    tmp_path: Path,
+) -> None:
+    got = _tree_lockdown(tmp_path)
+    before = got["before"]
+    assert isinstance(before, dict)
+    for item in ("logs", "log", "db"):
+        assert "S-1-5-32-545" in before[item], f"CONTROL FAILED: Users was not on {item}: {got}"
+        assert "S-1-5-32-545" not in got[item], f"Users still reaches {item} (BACKLOG #6309): {got}"
+    # The installer's own log directory and log files go back to what the data directory gives.
+    assert got["logsProtected"] is False and got["logProtected"] is False, got
+    # Any other file keeps its own list, less the broad entries: the engine may have made it tighter.
+    assert got["dbProtected"] is True, got
+    assert got["problems"] == [], got
+
+
+def test_the_tree_is_left_alone_when_the_data_directory_is_not_locked(tmp_path: Path) -> None:
+    """Each reset item inherits from the data directory, so an unlocked one would pass its own
+    access down to a log file that was tighter."""
+    data = tmp_path / "MessageFoundry"
+    (data / "logs").mkdir(parents=True)
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $problems = @(Set-DataDirTreeAcl -Path {_psq(str(data))} -LogDir {_psq(str(data / "logs"))} -Account $me)
+  [ordered]@{{ problems = $problems }} | ConvertTo-Json -Compress
+"""
+    got = _json(_TREE_FNS, body, tmp_path)
+    problems = got["problems"]
+    assert isinstance(problems, list) and len(problems) == 1, got
+    assert "itself is not locked" in str(problems[0]), got
+
+
+def test_the_lockdown_names_a_link_and_does_not_follow_it(tmp_path: Path) -> None:
+    data = tmp_path / "MessageFoundry"
+    logs = data / "logs"
+    logs.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _junction(logs / "old", elsewhere)
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $data = {_psq(str(data))}
+  try {{
+    $before = (Get-Acl -LiteralPath {_psq(str(elsewhere))}).Sddl
+    $null = & {{ Set-SecureDataDirAcl -Path $data -Account $me }} 3>&1
+    $problems = @(Set-DataDirTreeAcl -Path $data -LogDir {_psq(str(logs))} -Account $me)
+    $after = (Get-Acl -LiteralPath {_psq(str(elsewhere))}).Sddl
+    [ordered]@{{ problems = $problems; same = ($before -eq $after) }} | ConvertTo-Json -Compress
+  }} finally {{
+    & icacls $data /inheritance:e /grant "${{me}}:(OI)(CI)F" | Out-Null
+  }}
+"""
+    got = _json(_TREE_FNS, body, tmp_path)
+    assert got["same"] is True, got
+    problems = got["problems"]
+    assert isinstance(problems, list) and any(str(logs / "old") in str(p) for p in problems), got
+
+
+# --- the installer's own lines (BACKLOG #4594, #6309) --------------------------------------------------
+
+
+def test_the_installer_judges_the_data_directory_before_anything_acts() -> None:
+    text = _text()
+    call = text.index("$dataProblem = Get-DataDirProblem -Path $DataDir -LogDir $LogDir")
+    assert "throw" in text[call : call + 400]
+    assert call < text.index("    $NssmPath = Resolve-Nssm -Provided $NssmPath -NssmDir $NssmDir\n")
+    assert call < text.index("New-Item -ItemType Directory -Force -Path $DataDir")
+    lock = text.index("Set-SecureDataDirAcl -Path $DataDir -Account $ServiceAccount")
+    tree = text.index("Set-DataDirTreeAcl -Path $DataDir -LogDir $LogDir -Account $ServiceAccount")
+    assert lock < tree
+
+
+def test_every_at_or_inside_test_goes_through_the_one_helper() -> None:
+    text = _text()
+    # The -NssmDir guard: an unread path is refused, never taken as outside.
+    assert (
+        "if ($BuildsInstall -and ((Get-PathContainment -Path $NssmDir -Root $DefaultInstallRoot) -ne 'outside')) {"
+        in text
+    )
+    # The store directory: an unread path is not inside, so the write-grant read-back still runs.
+    assert "$underData = (Get-PathContainment -Path $storeDir -Root $DataDir) -eq 'inside'" in text
+    # No caller writes the prefix test out again: the helper holds the one copy.
+    prefix_test = re.compile(r"TrimEnd\('\\'\)\s*\+\s*'\\'\)\.StartsWith\(")
+    assert len(prefix_test.findall(text)) == 1, "a caller still writes out the at-or-inside test"
+    start = text.index("function Get-PathContainment {")
+    helper = text[start : text.index("\n}\n", start)]
+    assert prefix_test.search(helper), "CONTROL FAILED: the pattern does not see the helper's copy"
+    sharer = text.index("function Get-OtherServiceNamingPath {")
+    sharer_body = text[sharer : text.index("\n}\n", sharer)]
+    assert "Get-PathContainment" in sharer_body and ".StartsWith(" not in sharer_body
+
+
+def test_the_repo_root_is_a_provider_path() -> None:
+    assert '$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\\..")).ProviderPath' in _text()
+
+
+def test_the_exit_code_handling_is_kept_apart_in_one_written_line() -> None:
+    text = _text()
+    start = text.index("function Invoke-EngineBuildStep {")
+    doc = text[start : text.index("#>", start)]
+    assert "KEPT APART FROM Invoke-Nssm" in doc, doc
+
+
+def test_the_service_doc_says_at_least_and_names_the_spellings_it_misses() -> None:
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "SERVICE.md").read_text(encoding="utf-8")
+    start = doc.index("**The installer refuses a `-DataDir`")
+    para = doc[start : doc.index("\n\n", start)]
+    assert "at least" in para, para
+    for missed in ("substituted", "mapped", "UNC path to this machine", "junction"):
+        assert missed in para, (missed, para)
