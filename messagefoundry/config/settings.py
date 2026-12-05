@@ -1859,8 +1859,14 @@ class ApiSettings(_Section):
     # Passphrase for an encrypted private key. Secret — supply via MEFOR_API_TLS_KEY_PASSWORD, never
     # the file.
     tls_key_password: str | None = None
-    # Minimum negotiated TLS version floor (NIST SP 800-52r2: 1.2+). "1.2" or "1.3".
-    tls_min_version: str = "1.2"
+    # Minimum negotiated TLS version floor: "1.3" (the default) or "1.2". BACKLOG #8725: at least
+    # the browsers, apiclient, tray, harness and VS Code extension reach the API through OpenSSL,
+    # Node or a browser's own TLS stack, each of which speaks 1.3; a client on the Windows TLS stack
+    # may not. "1.2" stays for a client that cannot, or a site bound to NIST SP
+    # 800-52r2, which asks a server to support 1.2. One such client is a re-encrypting proxy on the
+    # Windows TLS stack (SChannel) of Windows Server 2019 or Windows 10. security_loosenings() names
+    # "1.2". The floor governs only the hop this listener terminates.
+    tls_min_version: str = "1.3"
     # Optional OpenSSL cipher string (default = the approved AEAD suites, BACKLOG #300).
     tls_ciphers: str | None = None
     # Optional CA bundle to verify CLIENT certs (in-process mTLS; opt-in, requires tls_cert_file).
@@ -11367,6 +11373,7 @@ def security_loosenings(
     wording where the entries together cover every peer of a family (#1131),
     ``[api].plaintext_upstream_hop_acknowledged`` (#1179), ``[api].expose_docs`` (vault BACKLOG
     #2385, which also put the ``[api]`` bools under a floor of their own in the same test file),
+    ``[api].tls_min_version`` below its shipped ``"1.3"`` where the engine serves TLS (#8725),
     ``[backup].allow_unencrypted`` (vault BACKLOG #2302),
     ``[store].vault_revocation_attested`` and ``[secrets].vault_revocation_attested`` (vault BACKLOG
     #2983), ``[alerts].email_tls_revocation_attested`` and
@@ -11912,6 +11919,23 @@ def security_loosenings(
                 "/openapi.json) with NO sign-in -- anyone who can reach the API socket reads "
                 "every route, parameter and response shape the engine has (the schema, not "
                 "message data)",
+            )
+        )
+    # BACKLOG #8725: the API's TLS floor below its shipped 1.3. Conditional on the engine serving TLS
+    # on that bind at all: behind a declared terminator with no operator certificate the hop is
+    # plaintext, the floor governs nothing, and the acknowledgement below names that hop instead.
+    if (
+        api.tls_min_version != ApiSettings.model_fields["tls_min_version"].default
+        and not api.serves_plaintext_upstream_hop
+    ):
+        out.append(
+            (
+                "tls_min_version",
+                f"the API listener accepts TLS {api.tls_min_version} handshakes as well as TLS "
+                "1.3. A TLS 1.2 handshake sends the server certificate unencrypted, and the client "
+                "certificate too where [api].tls_client_ca_file asks for one, and on 1.2 it "
+                "is the engine's suite list, not the protocol, that rules out a key exchange "
+                "without forward secrecy. Keep it only for a client that cannot speak TLS 1.3",
             )
         )
     # BACKLOG #1179, owner ruling 2026-09-27 (#2006 question (a)): a silent weakening keeps ASVS

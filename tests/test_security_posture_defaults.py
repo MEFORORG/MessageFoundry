@@ -4404,6 +4404,28 @@ def test_no_api_exemption_outlives_its_field() -> None:
     assert set(_API_BOOLS_EXEMPT) <= bools
 
 
+def test_an_api_tls_floor_below_1_3_is_a_named_loosening() -> None:
+    """BACKLOG #8725: the shipped floor is 1.3, so an operator's 1.2 is named, with what a 1.2
+    handshake gives up. The default names nothing."""
+    assert ApiSettings().tls_min_version == "1.3"
+    assert "tls_min_version" not in _names()
+    risk = dict(_pairs(api=ApiSettings(tls_min_version="1.2")))["tls_min_version"]
+    assert "TLS 1.2" in risk
+    assert "server certificate unencrypted" in risk
+    assert "cannot speak TLS 1.3" in risk
+
+
+def test_an_api_tls_floor_is_not_named_where_the_engine_serves_no_tls() -> None:
+    """Behind a declared terminator with no operator certificate the engine serves plaintext, so
+    the floor governs no hop and the acknowledgement names that hop instead. The control: the same
+    terminator with an operator certificate serves TLS, and the floor is named again."""
+    plaintext = _terminated(ack=True).model_copy(update={"tls_min_version": "1.2"})
+    assert plaintext.serves_plaintext_upstream_hop
+    assert "tls_min_version" not in _names(api=plaintext)
+    served = _terminated(ack=False, cert=True).model_copy(update={"tls_min_version": "1.2"})
+    assert "tls_min_version" in _names(api=served)
+
+
 def test_exposed_api_docs_are_a_named_loosening() -> None:
     """``[api].expose_docs`` was the one ``[api]`` bool the new floor found unnamed. The text says
     what is served and that it asks for no sign-in, and the default names nothing."""

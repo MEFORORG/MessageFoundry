@@ -486,6 +486,9 @@ Restart-Service MessageFoundry
 curl.exe --cacert C:\ProgramData\MessageFoundry\api-generated-cert.pem https://127.0.0.1:8765/health
 ```
 
+On Windows Server 2019 or Windows 10 that `curl.exe` line fails the TLS 1.3 handshake the API
+requires by default; [Verify it's running](#verify-its-running) gives a probe that works there.
+
 Install the release's `requirements.lock` first when its dependencies changed, then reset the
 owner as
 [Install the engine where only administrators can write](#install-the-engine-where-only-administrators-can-write)
@@ -1327,6 +1330,25 @@ curl.exe --cacert <DataDir>\api-generated-cert.pem https://127.0.0.1:8765/health
 ```
 
 `--cacert` names the certificate the engine minted on first start. If you set `[api].tls_cert_file`, pass your own certificate or CA bundle instead.
+
+**`curl.exe` needs TLS 1.3 from the Windows TLS stack.** The API's default floor is TLS 1.3
+(`[api].tls_min_version`, BACKLOG #8725). `curl.exe`, and `Invoke-WebRequest` in both Windows
+PowerShell and PowerShell 7, use the Windows TLS stack (SChannel), which has no TLS 1.3 on at least
+Windows Server 2019 and Windows 10, so there the line above fails the handshake. Probe with the
+engine's own interpreter instead, which brings its own TLS library and works on every supported
+version. The path is the default install root; the last argument is the same certificate as
+`--cacert` above. The probe ignores any system proxy, so a proxy setting cannot send a loopback
+request off the machine:
+
+```powershell
+& "$env:ProgramFiles\MessageFoundry\engine\Scripts\python.exe" -I -c "import ssl, sys, urllib.request as u; ctx = ssl.create_default_context(cafile=sys.argv[2]); print(u.build_opener(u.ProxyHandler({}), u.HTTPSHandler(context=ctx)).open(sys.argv[1], timeout=10).read().decode())" https://127.0.0.1:8765/health <DataDir>\api-generated-cert.pem
+```
+
+Browsers, the tray, the harness and the VS Code extension bring their own TLS libraries and speak
+TLS 1.3 on every supported Windows version. Lower the floor with `[api].tls_min_version = "1.2"`
+only for a client that cannot speak 1.3, such as a re-encrypting proxy that uses SChannel on one of
+those versions; it is then a named loosening
+([SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#apitls_min_version--12--the-api-also-accepts-tls-12)).
 
 Send a test message and confirm it flows through:
 
