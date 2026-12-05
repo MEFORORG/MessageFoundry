@@ -84,6 +84,33 @@ def test_refusal_log_bounds_pairs_that_wrote_a_line_then_held_a_row(
     assert reported + held_in_table + refusals._overflow == 1000
 
 
+def test_a_pair_writing_its_next_line_through_a_full_prune_reports_its_rows_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A pair whose own line triggers the prune of a full table reports its held rows as its
+    own, never again inside the shared count."""
+    now = [0.0]
+    refusals = _RefusalLog(window=60.0, clock=lambda: now[0], max_lines=100, max_pairs=2)
+    for code in ("A", "B"):
+        refusals.warning("OB", _refusal(code), 1, "refused")
+        refusals.warning("OB", _refusal(code), 1, "refused")  # held: 1 row each
+    now[0] = 61.0
+    with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
+        refusals.warning("OB", _refusal("A"), 1, "refused")
+    reported = sum(int(n) for n in re.findall(r"\((\d+) more row\(s\)", caplog.text))
+    held_in_table = sum(held for _last, held in refusals._state.values())
+    assert reported + held_in_table + refusals._overflow == 2
+
+
+def test_a_stopped_runner_left_only_a_task_reports_no_stale_lane_records() -> None:
+    """A task or pool a cut teardown left is no live listener, so the records stay unreported."""
+    runner = _with_records(_bare_runner(_inflight_watch=object()))
+    assert runner.has_residual_state
+    assert runner.inbound_failed("IB") is None
+    assert runner.degraded_outbound() == {}
+    assert runner.filtered_inbound() == {}
+
+
 def test_a_stop_door_refuses_a_stopped_runner_left_only_a_pool() -> None:
     """Only a lane left behind lets a stop through on a stopped runner: a pool or a task a cut
     teardown left has no lane for the stop to take down."""

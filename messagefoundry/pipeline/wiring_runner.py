@@ -1168,6 +1168,9 @@ class _RefusalLog:
             self._state[key] = (last, held + rows)
             return
         if len(self._state) >= self._prune_at:
+            # This line reports the pair's own held rows, so the prune must not move them to the
+            # shared count as well; the pair is written back just below.
+            self._state.pop(key, None)
             self._prune(now)
         self._lines += 1
         self._state[key] = (now, 0)
@@ -2890,7 +2893,8 @@ class RegistryRunner:
     def _has_residual_lanes(self) -> bool:
         """The lane half of :attr:`has_residual_state`: a listener, worker, destination or
         dispatcher a teardown that did not complete left built. What a stop on a stopped runner
-        may still take down (:class:`RunnerNotRunningError`)."""
+        may still take down (:class:`RunnerNotRunningError`), and what keeps the failed and
+        filtered reads reporting (:attr:`_reports_lanes`)."""
         return bool(self._sources or self._workers or self._destinations or self._dispatchers)
 
     @property
@@ -2911,8 +2915,9 @@ class RegistryRunner:
         executor and a detached close still pending. A close a demotion abandoned is not counted:
         the teardown holds it on purpose and never waits on it again.
 
-        A stop door reads only the lanes (:attr:`_has_residual_lanes`): the rest holds no lane
-        for a stop to take down.
+        A stop door and the failed and filtered reads use only the lanes
+        (:attr:`_has_residual_lanes`): the rest holds no lane for a stop to take down, and no
+        listener whose record is still current.
         """
         return bool(
             self._has_residual_lanes
@@ -4310,12 +4315,12 @@ class RegistryRunner:
     @property
     def _reports_lanes(self) -> bool:
         """Whether the failed and filtered reads below report this runner's records: while it runs,
-        and while a teardown that did not finish left state behind (:attr:`has_residual_state`),
-        when a listener may still be live. A stopped runner, or an unwound start, keeps the records
+        and while a teardown that did not finish left a lane behind (:attr:`_has_residual_lanes`),
+        when a listener may still be live. A pool or task left with no lane does not count. A stopped runner, or an unwound start, keeps the records
         for its next start and reload, which read them, but reports none of them, as
         :meth:`degraded_fhir_lookups` reports none. The runner's own logic reads the records
         directly, through :meth:`_failed_reason`, so a start in progress still sees them."""
-        return self._running or self.has_residual_state
+        return self._running or self._has_residual_lanes
 
     def _failed_reason(self, kind: Direction, name: str) -> str | None:
         line = self._failed.get((kind, name))
