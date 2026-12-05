@@ -28,8 +28,8 @@ from PySide6.QtWidgets import QInputDialog  # noqa: E402
 
 from harness._console_widgets import (  # noqa: E402
     MessageDetailPanel,
+    StepUpRefusal,
     _BodySnapshot,
-    _StepUpRefusal,
 )
 from harness.monitor import MonitorPanel  # noqa: E402
 from messagefoundry.apiclient import (  # noqa: E402
@@ -412,6 +412,42 @@ def test_a_landed_open_clears_the_session_refusal_mark(qapp: Any) -> None:
         panel.stop()
 
 
+class _BodyReplacedElsewhereClient(_Client):
+    """Refuses the first body read for its session as a re-proof made elsewhere replaces the
+    token, as _ProvedElsewhereClient does for the open."""
+
+    def get_message_body(self, message_id: str, *, surface: str) -> Any:
+        if self.bodies == 0:
+            self.token_generation += 1
+        return super().get_message_body(message_id, surface=surface)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [StepUpRequired("step-up required", status=403, action="act"), ApiError("gone", status=401)],
+    ids=["step-up", "rotation-race-401"],
+)
+def test_a_body_read_refused_under_a_token_replaced_elsewhere_is_sent_again_unprompted(
+    qapp: Any, error: ApiError
+) -> None:
+    """RED when: only the open checks the token generation, so a body read refused for a session
+    another path re-proved meanwhile prompts again, or reports a 401 (BACKLOG #8525)."""
+    client = _BodyReplacedElsewhereClient(body_refusals=1, error=error)
+    step_up = _StepUp(True)
+    panel, errors = _panel(client, step_up)
+    try:
+        panel.load("m1")
+        _settle(qapp, lambda: _opened(panel))
+        panel._on_show_body()
+        _settle(qapp, lambda: bool(panel._raw.toPlainText()) or bool(errors))
+        assert step_up.actions == []
+        assert client.bodies == 2
+        assert errors == []
+        assert panel._show_body.isEnabled()
+    finally:
+        panel.stop()
+
+
 class _Interrupt(BaseException):
     pass
 
@@ -429,7 +465,7 @@ def test_a_body_prompt_raising_a_base_exception_offers_show_body_again(qapp: Any
         panel.load("m1")
         _settle(qapp, lambda: _opened(panel))
         panel._show_body.setEnabled(False)  # as _on_show_body leaves it while the read is out
-        refused = _BodySnapshot("m1", panel._open_seq, None, "refused", _StepUpRefusal("act"))
+        refused = _BodySnapshot("m1", panel._open_seq, None, "refused", StepUpRefusal("act"))
         with pytest.raises(_Interrupt):
             panel._apply_body(refused)
         assert panel._show_body.isEnabled()
@@ -755,7 +791,9 @@ def test_a_body_prompt_that_raises_something_else_is_reported_and_logged_without
         assert panel._show_body.isEnabled()
         assert panel._raw.toPlainText() == ""
         warnings = _panel_warnings(caplog)
-        assert [r.getMessage() for r in warnings] == ["step-up prompt raised RuntimeError"]
+        assert [r.getMessage() for r in warnings] == [
+            "step-up prompt for the body read of m1 raised RuntimeError"
+        ]
         assert _FAULT_TEXT not in caplog.text
     finally:
         panel.stop()
@@ -781,7 +819,9 @@ def test_a_superseded_body_prompt_fault_is_still_logged(
         assert client.bodies == 1
         assert panel._raw.toPlainText() == ""
         warnings = _panel_warnings(caplog)
-        assert [r.getMessage() for r in warnings] == ["step-up prompt raised RuntimeError"]
+        assert [r.getMessage() for r in warnings] == [
+            "step-up prompt for the body read of m1 raised RuntimeError"
+        ]
         assert _FAULT_TEXT not in caplog.text
     finally:
         panel.stop()

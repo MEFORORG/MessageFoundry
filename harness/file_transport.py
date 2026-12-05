@@ -86,6 +86,10 @@ class FileDropWorker(QObject):
             # only to be refused (BACKLOG #8525).
             log.warning("harness file drop batch could not create its directory: %s", exc)
             self.failure = f"the drop directory could not be created: {exc}"
+            # Closed as paced closes the items of a batch that ends early.
+            close = getattr(self._items, "close", None)
+            if close is not None:
+                close()
             return
         for item in paced(self._items, self._stop, self._rate):
             self.result.emit(self._write_one(item))

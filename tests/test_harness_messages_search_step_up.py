@@ -22,8 +22,8 @@ pytest.importorskip("PySide6")
 
 from harness._console_widgets import (  # noqa: E402
     MessagesPanel,
+    StepUpRefusal,
     _MessagesSnapshot,
-    _StepUpRefusal,
 )
 from messagefoundry.apiclient import ApiError, IdpStepUpRequired, StepUpRequired  # noqa: E402
 
@@ -58,12 +58,18 @@ class _SearchClient:
         self.searches = 0
         # The shared token cell's counter: a test's prompt moves it to stand for a re-proof.
         self.token_generation = 0
+        self.lists = 0
+        # Moves the generation as the search is refused, as a re-proof made elsewhere would.
+        self.replaced_while_out = False
 
     def list_messages(self, **_kw: Any) -> Any:
+        self.lists += 1
         return SimpleNamespace(messages=[], total=0)
 
     def search_messages(self, **_kw: Any) -> Any:
         self.searches += 1
+        if self.replaced_while_out and self.searches == 1:
+            self.token_generation += 1
         if self.searches <= self._refusals:
             raise self._error
         return SimpleNamespace(messages=[_msg("m1")], matched=1, scanned=1, truncated=False)
@@ -223,7 +229,7 @@ def test_a_prompt_fault_before_a_proof_is_reported_by_type_and_a_latched_refresh
             for r in caplog.records
             if r.name == "harness._console_widgets" and r.levelno == logging.WARNING
         ]
-        assert logged == ["step-up prompt raised RuntimeError"]
+        assert logged == ["step-up prompt for the message search raised RuntimeError"]
         assert _FAULT_TEXT not in caplog.text
     finally:
         panel.stop()
@@ -251,7 +257,7 @@ def test_a_prompt_fault_after_its_proof_repeats_the_search_once(
         assert client.searches == 2
         assert panel._table.rowCount() == 1
         assert [r.getMessage() for r in caplog.records if r.name == "harness._console_widgets"] == [
-            "step-up prompt raised RuntimeError"
+            "step-up prompt for the message search raised RuntimeError"
         ]
     finally:
         panel.stop()
@@ -270,7 +276,7 @@ def test_a_prompt_that_raises_a_base_exception_still_clears_the_in_flight_guard(
     panel = MessagesPanel(_SearchClient(refusals=0), step_up=interrupted)  # type: ignore[arg-type]
     try:
         panel._loading = True
-        refused = _MessagesSnapshot(None, "", False, "refused", refusal=_StepUpRefusal(None))
+        refused = _MessagesSnapshot(None, "", False, "refused", refusal=StepUpRefusal(None))
         with pytest.raises(_Interrupt):
             panel._apply(refused)
         assert not panel._loading
@@ -318,3 +324,52 @@ def test_a_refused_re_proof_reports_its_own_cause(qapp: Any) -> None:
         assert not panel._loading
     finally:
         panel.stop()
+
+
+def test_a_search_refused_under_a_token_replaced_elsewhere_runs_again_unprompted(
+    qapp: Any,
+) -> None:
+    """RED when: only the detail open checks the token generation, so a search refused while
+    another prompt re-proved prompts for the password just typed (BACKLOG #8525)."""
+    client = _SearchClient(refusals=1)
+    client.replaced_while_out = True
+    step_up = _StepUp(True)
+    panel, errors = _search(qapp, client, step_up)
+    try:
+        _settle(qapp, panel, client, 2)
+        assert step_up.calls == 0
+        assert client.searches == 2
+        assert panel._table.rowCount() == 1
+        assert errors == []
+    finally:
+        panel.stop()
+
+
+def test_a_refresh_latched_after_a_filter_change_still_runs_after_a_decline(qapp: Any) -> None:
+    """RED when: a declined prompt drops every latched refresh, so a filter change made while the
+    refused search was out never runs and the list stays out of step with the filter boxes
+    (BACKLOG #17, #8525). A latch for the same filters is still dropped, as the test above pins."""
+    client = _SearchClient(refusals=5)
+    panel_box: list[MessagesPanel] = []
+
+    def clear_the_needle_then_decline(_action: str | None) -> bool:
+        panel = panel_box[0]
+        panel._content_filter.clear()
+        panel.refresh(autosize=True)  # latched: the refused search is still in flight
+        return False
+
+    panel, errors = _search(qapp, client, None)
+    panel_box.append(panel)
+    panel._step_up = clear_the_needle_then_decline
+    try:
+        _settle(qapp, panel, client, 1)
+        deadline = time.time() + 10
+        while client.lists == 0 and time.time() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert client.searches == 1
+        assert client.lists == 1  # the plain list the new filters ask for
+        assert errors == ["step-up required"]
+    finally:
+        panel.stop()
+        panel_box.clear()

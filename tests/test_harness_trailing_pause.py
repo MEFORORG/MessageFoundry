@@ -15,9 +15,11 @@ test_harness_file_batch.py.
 
 from __future__ import annotations
 
+import inspect
 import sys
 import threading
 import time
+import types
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -313,6 +315,9 @@ def test_a_drop_directory_that_cannot_be_made_ends_the_batch_with_one_failure(
     assert results == []
     assert drawn == []
     assert worker.failure.startswith("the drop directory could not be created: ")
+    items = worker._items
+    assert isinstance(items, types.GeneratorType)
+    assert inspect.getgeneratorstate(items) == inspect.GEN_CLOSED  # closed as paced would
 
 
 def test_a_send_batch_still_paces_between_messages(monkeypatch: pytest.MonkeyPatch) -> None:

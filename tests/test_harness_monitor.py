@@ -274,30 +274,38 @@ def test_a_dead_letter_step_up_refusal_is_handed_to_the_gui_thread_once(qapp: An
 
 
 @pytest.mark.parametrize(
-    ("answer", "status"),
+    ("answer", "note"),
     [
-        (True, "connected"),  # re-proved: _step_up restarts the poller, nothing to report
-        (False, "dead letters not refreshed: the engine wants your password again"),
-        (ApiError("re-verification failed", status=403), "dead letters not refreshed: "),
+        (True, None),  # re-proved: _step_up restarts the poller, nothing to note
+        (False, "Dead letters are not being refreshed: the engine wants your password again."),
+        (
+            ApiError("re-verification failed", status=403),
+            "Dead letters are not being refreshed: re-verification failed.",
+        ),
     ],
     ids=["re-proved", "declined", "refused"],
 )
 def test_the_panel_answers_the_pollers_dead_letter_step_up(
-    qapp: Any, monkeypatch: pytest.MonkeyPatch, answer: bool | ApiError, status: str
+    qapp: Any, monkeypatch: pytest.MonkeyPatch, answer: bool | ApiError, note: str | None
 ) -> None:
+    """The prompt says what it is for, since no act of the operator's opened it, and a refresh
+    nobody re-proved for is noted above the table, not in a status line the next act overwrites."""
+    from PySide6.QtWidgets import QLabel
+
     from harness.monitor import MonitorPoller
 
-    asked: list[str | None] = []
+    asked: list[tuple[str | None, str]] = []
 
-    def step_up(self: MonitorPanel, action: str | None = None) -> bool:
-        asked.append(action)
+    def step_up(self: MonitorPanel, action: str | None = None, *, asks: str = "") -> bool:
+        asked.append((action, asks))
         if isinstance(answer, ApiError):
             raise answer
         return answer
 
     monkeypatch.setattr(MonitorPanel, "_step_up", step_up)
     panel = MonitorPanel()
-    panel._set_status("connected")
+    panel._dead_note = QLabel()
+    panel._dead_note.setVisible(False)
     panel._client = SimpleNamespace(token_generation=0)  # type: ignore[assignment]
     poller = MonitorPoller("http://127.0.0.1:1", None)
     stale = MonitorPoller("http://127.0.0.1:1", None)  # one stopped since, as on a reconnect
@@ -308,10 +316,40 @@ def test_the_panel_answers_the_pollers_dead_letter_step_up(
         stale.step_up_required.emit("message_open")
         assert asked == []
         poller.step_up_required.emit("message_open")
-        assert asked == ["message_open"]
-        assert panel._status.text().startswith(status)
+        assert asked == [("message_open", "Reading the dead letters")]
+        if note is None:
+            assert panel._dead_note.isHidden()
+        else:
+            assert not panel._dead_note.isHidden()
+            assert panel._dead_note.text().startswith(note)
     finally:
         panel._poller = None
+        panel._client = None
+        panel._dead_note = None
+        panel.shutdown()
+
+
+def test_a_poller_restart_fault_after_a_re_proof_still_answers_true(
+    qapp: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RED when: a poller restart that raises after reauth() rotated the session escapes the step-up
+    handler, so the main client's refused action is never repeated though the proof was made, and
+    the stopped poll goes unreported (BACKLOG #8525)."""
+    panel = MonitorPanel()
+    client = _ReauthClient()
+    panel._client = client  # type: ignore[assignment]
+
+    def broken_start(self: MonitorPanel) -> None:
+        raise RuntimeError("no thread")
+
+    monkeypatch.setattr(MonitorPanel, "_stop_poller", lambda self: None)
+    monkeypatch.setattr(MonitorPanel, "_start_poller", broken_start)
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("typed-pw", True))
+    try:
+        assert panel._step_up() is True
+        assert client.passwords == ["typed-pw"]
+        assert panel._status.text().startswith("re-verified, but polling stopped (RuntimeError)")
+    finally:
         panel._client = None
         panel.shutdown()
 
@@ -322,7 +360,7 @@ def test_the_pollers_step_up_signal_reaches_the_panel(
     """``_start_poller`` wires the signal, so the refusal reaches the GUI-thread re-proof."""
     asked: list[str | None] = []
 
-    def step_up(self: MonitorPanel, action: str | None = None) -> bool:
+    def step_up(self: MonitorPanel, action: str | None = None, **_kw: Any) -> bool:
         asked.append(action)
         return False
 

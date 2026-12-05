@@ -233,9 +233,11 @@ def test_a_second_attempt_after_a_mistyped_password_is_bound_to_the_action() -> 
     ]
 
 
-def test_a_re_proof_with_no_reply_spends_the_stash() -> None:
-    """The engine may have minted the grant before the reply was lost, so a second re-proof in
-    the same handler is not bound to the action again: one refusal binds one grant at most."""
+@pytest.mark.parametrize("status", [None, 504], ids=["no-reply", "proxy-504"])
+def test_a_re_proof_that_may_have_minted_spends_the_stash(status: int | None) -> None:
+    """The engine may have minted the grant before the reply was lost, or before a proxy in front
+    of it answered 504, so a second re-proof in the same handler is not bound to the action
+    again: one refusal binds one grant at most. RED (proxy-504) when only a lost reply spends it."""
     bodies: list[dict[str, object]] = []
     client = _granting(bodies)
     real_send: Callable[..., httpx.Response] = client._http.send
@@ -245,7 +247,9 @@ def test_a_re_proof_with_no_reply_spends_the_stash() -> None:
         if request.url.path == "/me/reauth" and lost[0]:
             lost[0] = False
             bodies.append(json.loads(request.content))
-            raise httpx.ReadTimeout("the reply was lost", request=request)
+            if status is None:
+                raise httpx.ReadTimeout("the reply was lost", request=request)
+            return httpx.Response(status, json={"detail": "gateway timeout"}, request=request)
         return real_send(request, *args, **kwargs)
 
     client._http.send = _send  # type: ignore[method-assign]
@@ -253,7 +257,7 @@ def test_a_re_proof_with_no_reply_spends_the_stash() -> None:
     def prompt() -> bool:
         with pytest.raises(ApiError) as unanswered:
             client.reauth("pw")
-        assert unanswered.value.status is None
+        assert unanswered.value.status == status
         client.reauth("pw")
         return True
 

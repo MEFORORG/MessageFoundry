@@ -58,6 +58,8 @@ class _FakeClient:
     """Only the surface MessagesPanel._fetch touches. ``delay`` makes the read slower than the caller's
     refresh cadence, which is precisely the condition that used to wedge the panel."""
 
+    token_generation = 0  # the shared token cell's counter, which every read records
+
     def __init__(self, *, delay: float = 0.0) -> None:
         self._delay = delay
         self.calls = 0

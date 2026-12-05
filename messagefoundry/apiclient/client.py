@@ -1427,10 +1427,11 @@ class EngineClient:
         :meth:`_request` stashes only while that handler runs), so the engine mints a grant BOUND
         to it. With neither, it posts ``{"password": …}`` alone, as for a session-window step-up.
 
-        A re-proof the engine may have accepted spends the stash, so the stash binds one grant at
-        most: a 2xx reply, or a call that got no reply at all. One the engine answered with an
-        error status minted nothing and leaves it, so a handler that asks again after a mistyped
-        password binds its second attempt to the same action (BACKLOG #8525).
+        A re-proof that may have minted a grant spends the stash, so the stash binds one grant at
+        most: a 2xx reply, a 5xx (which a proxy in front of the engine can send after the engine
+        answered), or no reply at all. A 4xx, such as the 403 for a wrong password, minted nothing
+        and leaves the stash, so a handler that asks again after a mistyped password binds its
+        second attempt to the same action (BACKLOG #8525).
 
         At least two callers pass ``purpose``: one that proves BEFORE the call it is about to
         make, so the refusal and the retry never happen (vault BACKLOG #2625: a timed reload must
@@ -1459,7 +1460,7 @@ class EngineClient:
                 timeout=self._sign_in_timeout(),
             )
         except ApiError as exc:
-            if exc.status is None:  # no reply: the engine may have minted the grant
+            if exc.status is None or exc.status >= 500:  # the grant may have been minted
                 self._pending_step_up_action = None
             raise
         self._pending_step_up_action = None

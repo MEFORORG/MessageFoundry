@@ -77,6 +77,9 @@ __all__ = [
     "ERROR_COLOR",
     "fmt_ts",
     "fill_table",
+    "StepUpPrompt",
+    "StepUpRefusal",
+    "ask_step_up",
 ]
 
 
@@ -198,7 +201,7 @@ class ParseTreeView(QTreeWidget):
 
 
 @dataclass(frozen=True)
-class _StepUpRefusal:
+class StepUpRefusal:
     """A worker read's ``StepUpRequired``, reduced to what the GUI-thread re-proof needs. Not the
     exception itself: its traceback holds the worker frame, and through it the panel."""
 
@@ -220,8 +223,8 @@ def _log_fault(what: str, exc: BaseException) -> None:
         )
 
 
-def _ask_step_up(
-    step_up: StepUpPrompt, refusal: _StepUpRefusal, client: EngineClient
+def ask_step_up(
+    step_up: StepUpPrompt, refusal: StepUpRefusal, client: EngineClient, *, what: str
 ) -> bool | str:
     """Run the GUI-thread step-up for a worker read's refusal. True: re-proved, so the caller
     repeats the read once. False: declined, and the caller reports the refusal. A string: what
@@ -231,14 +234,15 @@ def _ask_step_up(
     A fault raised after the re-proof went through, such as the poller failing to restart, is
     logged and answered True. The proof is made and the session rotated, so the refused read is
     repeated under it rather than reported, and nothing is asked again; ``client``'s token
-    generation tells the two kinds of fault apart. Anything that is not an Exception propagates."""
+    generation tells the two kinds of fault apart. ``what`` names the refused read in the log
+    line. Anything that is not an Exception propagates."""
     before = client.token_generation
     try:
         return step_up(refusal.action)
     except ApiError as exc:
         return str(exc)
     except Exception as exc:  # noqa: BLE001 -- as the runner's on_error: report, never wedge
-        _log_fault("step-up prompt", exc)
+        _log_fault(f"step-up prompt for {what}", exc)
         if client.token_generation != before:
             return True
         return f"the step-up prompt failed: {type(exc).__name__}"
@@ -258,7 +262,7 @@ class _DetailSnapshot:
     error: str | None
     # The open was refused for want of a fresh step-up, which the handler-less polling client
     # cannot prompt for; the panel answers it on the GUI thread (BACKLOG #5945).
-    refusal: _StepUpRefusal | None = None
+    refusal: StepUpRefusal | None = None
     status: int | None = None  # the failed read's HTTP status, where it had one
 
     @property
@@ -278,7 +282,13 @@ class _BodySnapshot:
     open_seq: int
     raw: str | None
     error: str | None
-    refusal: _StepUpRefusal | None = None  # as on _DetailSnapshot
+    refusal: StepUpRefusal | None = None  # as on _DetailSnapshot
+    status: int | None = None  # as on _DetailSnapshot
+
+    @property
+    def session_refused(self) -> bool:
+        """As on :class:`_DetailSnapshot`."""
+        return self.refusal is not None or self.status == 401
 
 
 #: What the Raw tab says until the operator asks for the body (BACKLOG #2346, ASVS 14.2.6).
@@ -436,18 +446,20 @@ class MessageDetailPanel(QWidget):
         except StepUpRequired as exc:
             # Not IdpStepUpRequired, which only the web console can answer, and not a role, scope
             # or second-factor refusal, which a password would not clear.
-            return _DetailSnapshot(message_id, open_seq, None, str(exc), _StepUpRefusal(exc.action))
+            return _DetailSnapshot(message_id, open_seq, None, str(exc), StepUpRefusal(exc.action))
         except ApiError as exc:
             return _DetailSnapshot(message_id, open_seq, None, str(exc), status=exc.status)
         return _DetailSnapshot(message_id, open_seq, detail, None)
 
-    def _answer_step_up(self, refusal: _StepUpRefusal | None, retried: bool) -> bool | str:
+    def _answer_step_up(
+        self, refusal: StepUpRefusal | None, retried: bool, *, what: str
+    ) -> bool | str:
         """Answer a worker read's step-up refusal: False when there is none to answer, because the
         read was not refused, is already the repeat, or no step-up was given; otherwise
-        :func:`_ask_step_up`'s answer."""
+        :func:`ask_step_up`'s answer."""
         if refusal is None or retried or self._step_up is None:
             return False
-        return _ask_step_up(self._step_up, refusal, self._poll)
+        return ask_step_up(self._step_up, refusal, self._poll, what=what)
 
     def _after_superseded_prompt(self, answer: bool | str) -> None:
         """A read's prompt answered after a newer open or a clear() superseded the read, which is
@@ -478,7 +490,7 @@ class MessageDetailPanel(QWidget):
             # Bounded: the resend carries the current generation.
             self._submit_open(snap.message_id, snap.open_seq, retried=False)
             return
-        answer = self._answer_step_up(snap.refusal, retried)
+        answer = self._answer_step_up(snap.refusal, retried, what=f"the open of {snap.message_id}")
         if snap.open_seq != self._open_seq or snap.message_id != self._pending_id:
             # The prompt's nested event loop ran a newer load() or a clear(). That one wins, so
             # this one is dropped whatever the prompt answered.
@@ -551,9 +563,10 @@ class MessageDetailPanel(QWidget):
         self._submit_body(message_id, self._open_seq, retried=False)
 
     def _submit_body(self, message_id: str, open_seq: int, *, retried: bool) -> None:
+        sent_under = self._poll.token_generation  # as in _submit_open
         self._runner.submit(
             lambda: self._fetch_body(message_id, open_seq),
-            on_done=lambda snap: self._apply_body(snap, retried=retried),
+            on_done=lambda snap: self._apply_body(snap, retried=retried, sent_under=sent_under),
             on_error=lambda exc: self._body_failed(message_id, open_seq, exc),
         )
 
@@ -573,23 +586,35 @@ class MessageDetailPanel(QWidget):
             body = self._poll.get_message_body(message_id, surface="harness")
         except StepUpRequired as exc:
             # As in _fetch: only a password step-up is answered on the GUI thread.
-            return _BodySnapshot(message_id, open_seq, None, str(exc), _StepUpRefusal(exc.action))
+            return _BodySnapshot(message_id, open_seq, None, str(exc), StepUpRefusal(exc.action))
         except ApiError as exc:
             # A 429 from the PHI-read budget, say. The open stays on screen; only the body failed.
-            return _BodySnapshot(message_id, open_seq, None, str(exc))
+            return _BodySnapshot(message_id, open_seq, None, str(exc), status=exc.status)
         return _BodySnapshot(message_id, open_seq, body.raw, None)
 
-    def _apply_body(self, snap: _BodySnapshot, *, retried: bool = False) -> None:
+    def _apply_body(
+        self, snap: _BodySnapshot, *, retried: bool = False, sent_under: int | None = None
+    ) -> None:
         """Runs on the main thread (result slot). Drops a body asked for under an earlier open, so a
         slow fetch never paints onto another message, nor onto a later open of the same message
-        (a re-selection, or the reload after Replay) that nobody asked to see. ``retried`` is as
-        on :meth:`_apply`."""
+        (a re-selection, or the reload after Replay) that nobody asked to see. ``retried`` and
+        ``sent_under`` are as on :meth:`_apply`."""
         if snap.open_seq != self._open_seq or snap.message_id != self._message_id:
+            return
+        if (
+            snap.session_refused
+            and sent_under is not None
+            and sent_under != self._poll.token_generation
+        ):
+            # As in _apply: refused for a token replaced since, so sent again, not prompted for.
+            self._submit_body(snap.message_id, snap.open_seq, retried=False)
             return
         # Show body stays disabled while the prompt is up, so a press in its nested event loop
         # cannot start a second read and a second prompt.
         try:
-            answer = self._answer_step_up(snap.refusal, retried)
+            answer = self._answer_step_up(
+                snap.refusal, retried, what=f"the body read of {snap.message_id}"
+            )
         except BaseException:
             # Not an Exception, so it is not reported and it propagates, but Show body must not
             # stay disabled under an open message (BACKLOG #8525).
@@ -642,7 +667,7 @@ class _MessagesSnapshot:
     # A content search refused for want of a fresh step-up. The polling client has no step-up
     # handler, so the refusal surfaces here instead of prompting; the panel answers it on the GUI
     # thread, re-proving for the action the refusal named.
-    refusal: _StepUpRefusal | None = None
+    refusal: StepUpRefusal | None = None
 
 
 class MessagesPanel(QWidget):
@@ -755,15 +780,25 @@ class MessagesPanel(QWidget):
             self._pending = autosize if self._pending is None else (self._pending or autosize)
             return
         self._pending = None
-        channel = self._channel_filter.text().strip() or None
-        status = self._status_filter.text().strip() or None
-        content = self._content_filter.text().strip() or None
-        field_path = self._field_path_filter.text().strip() or None
+        query = self._query()
+        # As in MessageDetailPanel._submit_open: the token generation the read goes out under.
+        sent_under = self._poll.token_generation
         self._loading = True
         self._runner.submit(
-            lambda: self._fetch(channel, status, content, field_path),
-            on_done=lambda snap: self._apply(snap, autosize=autosize),
+            lambda: self._fetch(*query),
+            on_done=lambda snap: self._apply(
+                snap, autosize=autosize, query=query, sent_under=sent_under
+            ),
             on_error=self._on_error,
+        )
+
+    def _query(self) -> tuple[str | None, str | None, str | None, str | None]:
+        """The filter boxes as a read's arguments: channel, status, content, field path."""
+        return (
+            self._channel_filter.text().strip() or None,
+            self._status_filter.text().strip() or None,
+            self._content_filter.text().strip() or None,
+            self._field_path_filter.text().strip() or None,
         )
 
     def stop(self) -> None:
@@ -824,19 +859,43 @@ class MessagesPanel(QWidget):
         except StepUpRequired as exc:
             # Not IdpStepUpRequired, which only the web console can answer, and not a role, scope
             # or second-factor refusal, which a password would not clear.
-            return _MessagesSnapshot(None, "", False, str(exc), refusal=_StepUpRefusal(exc.action))
+            return _MessagesSnapshot(None, "", False, str(exc), refusal=StepUpRefusal(exc.action))
         except ApiError as exc:
             return _MessagesSnapshot(None, "", False, str(exc))
 
-    def _apply(self, snap: _MessagesSnapshot, *, autosize: bool = False) -> None:
-        """Runs on the main thread (result slot) — safe to touch widgets."""
+    def _apply(
+        self,
+        snap: _MessagesSnapshot,
+        *,
+        autosize: bool = False,
+        query: tuple[str | None, str | None, str | None, str | None] | None = None,
+        sent_under: int | None = None,
+    ) -> None:
+        """Runs on the main thread (result slot) — safe to touch widgets. ``query`` is the filters
+        the read ran with, and ``sent_under`` the token generation it went out under; None where
+        not known."""
         retried, self._stepped_up = self._stepped_up, False
+        if (
+            snap.refusal is not None
+            and not retried
+            and sent_under is not None
+            and sent_under != self._poll.token_generation
+        ):
+            # As in MessageDetailPanel._apply: refused for a token a re-proof has replaced since,
+            # so run again under the new one, unprompted; not as the repeat, so a refusal of it
+            # still prompts (BACKLOG #8525). The rerun re-reads the filters, so it also covers a
+            # refresh latched meanwhile.
+            self._loading = False
+            self.refresh(autosize=autosize or bool(self._pending))
+            return
         if snap.refusal is not None and not retried and self._step_up is not None:
             # _loading stays set while the prompt is up: its nested event loop may deliver a
             # refresh, which must latch rather than start a second search and a second prompt.
             # The finally clears it for a BaseException too, or every later refresh would latch.
             try:
-                answer = _ask_step_up(self._step_up, snap.refusal, self._poll)
+                answer = ask_step_up(
+                    self._step_up, snap.refusal, self._poll, what="the message search"
+                )
             finally:
                 self._loading = False
             if answer is True:
@@ -852,10 +911,12 @@ class MessagesPanel(QWidget):
                 # A refused re-proof, or a prompt that failed before it re-proved: report that,
                 # not the original 403.
                 snap = replace(snap, error=answer)
-            # Declined, refused or failed: no proof was made, so a refresh latched while the
-            # prompt was up would run the same refused search and prompt again at once. It is
-            # dropped (BACKLOG #8525).
-            self._pending = None
+            # Declined, refused or failed: no proof was made, so a refresh latched for the same
+            # filters would run the same refused search and prompt again at once. It is dropped
+            # (BACKLOG #8525). One latched after a filter change still runs, or the list would
+            # stay out of step with the filter boxes (BACKLOG #17).
+            if query is None or query == self._query():
+                self._pending = None
         self._loading = False
         if snap.error is not None:
             self.error.emit(snap.error)
