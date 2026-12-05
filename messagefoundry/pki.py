@@ -2081,19 +2081,31 @@ def san_names(pem: bytes, name: str, *, ignore_trailing_dot: bool = False) -> bo
 
 
 def make_self_signed(cn: str, sans: list[str], days: int) -> tuple[bytes, bytes]:
-    """Mint a self-signed EC P-256 cert + key, a TLS PLACEHOLDER. Returns ``(cert_pem, key_pem)``.
+    """Mint a self-signed EC P-384 cert + key, a TLS PLACEHOLDER. Returns ``(cert_pem, key_pem)``.
 
-    Self-issued (subject == issuer), SHA-256, basic-constraints CA=false, and a SubjectAlternativeName
-    covering ``cn`` plus every name in ``sans`` (``cn`` first, de-duplicated, order-stable). Valid
-    from one minute ago (clock-skew slack) for ``days`` days. The returned key PEM is unencrypted
-    PKCS#8 — the caller MUST persist it through the CLI's ``_write_private_key``.
+    Self-issued (subject == issuer), signed ECDSA with SHA-384, basic-constraints CA=false, and a
+    SubjectAlternativeName covering ``cn`` plus every name in ``sans`` (``cn`` first, de-duplicated,
+    order-stable). Valid from one minute ago (clock-skew slack) for ``days`` days. The returned key
+    PEM is unencrypted PKCS#8 — the caller MUST persist it through the CLI's ``_write_private_key``.
+
+    **P-384, and SHA-384 for the certificate's own signature (BACKLOG #8726).** P-256 with SHA-256
+    is not broken; P-384 with SHA-384 is the ECDSA pairing the CNSA 1.0 suite allows. This sets
+    the certificate only. At least these are NOT set here and did not change with it: the key
+    exchange groups, the cipher suites, the hash a TLS 1.2 handshake signature uses (the peer's
+    offer picks it, so a default TLS 1.2 peer still gets ``ecdsa_secp256r1_sha256``), and any
+    certificate the engine verifies rather than mints. Two costs came with the curve, measured on
+    this listener: a TLS 1.2 client whose supported groups name secp256r1 but not secp384r1 is now
+    refused (RFC 8422 section 5.1), and each full handshake's ECDSA sign costs more than twenty
+    times the CPU of P-256's. A pair minted before the change stays P-256: ``api/tls.py`` reuses a
+    generated pair whatever its curve, so it turns P-384 at its next renewal or re-mint.
 
     **The pair is a PLACEHOLDER TO BE REPLACED, not an endorsed production terminator.** A
     self-signed certificate has no chain of trust: strictly better than cleartext, strictly worse
     than an operator-supplied chain. Its callers include the engine's own API listener, which
     serves one on first run when no ``[api].tls_cert_file`` is set and no upstream terminator is
-    declared (``messagefoundry.api.tls``, ADR 0172), and the ``cert self-signed`` CLI verb. The
-    load-test harness (``harness/load/tlsmat.py``) also calls it and writes its per-run pair with a
+    declared (``messagefoundry.api.tls``, ADR 0172), the ``cert self-signed`` CLI verb, and the
+    e2e smoke harness (``harness/e2e_smoke.py``). The load-test harness
+    (``harness/load/tlsmat.py``) also calls it and writes its per-run pair with a
     plain write and ``chmod``, not through ``_write_private_key``.
 
     **An IP literal becomes an** ``iPAddress`` **entry, not a** ``DNSName``. Hostname verification for
@@ -2104,7 +2116,7 @@ def make_self_signed(cn: str, sans: list[str], days: int) -> tuple[bytes, bytes]
     scheme those clients default to is a separate question that is still moving -- the VS Code
     extension went to ``https://`` under BACKLOG #1695 -- and naming it here would go stale; the HOST
     is what this paragraph rests on."""
-    key = ec.generate_private_key(ec.SECP256R1())
+    key = ec.generate_private_key(ec.SECP384R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     names = list(dict.fromkeys([cn, *sans]))  # CN first, de-duped, order preserved
     now = datetime.datetime.now(datetime.UTC)
@@ -2118,7 +2130,7 @@ def make_self_signed(cn: str, sans: list[str], days: int) -> tuple[bytes, bytes]
         .not_valid_after(now + datetime.timedelta(days=days))
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(x509.SubjectAlternativeName(_general_names(names)), critical=False)
-        .sign(key, hashes.SHA256())
+        .sign(key, hashes.SHA384())
     )
     return cert_to_pem(cert), key_to_pem(key)
 

@@ -739,7 +739,7 @@ def _build_parser() -> tuple[argparse.ArgumentParser, Dispatch]:
 
     cert_self_signed = cert_sub.add_parser(
         "self-signed",
-        help="mint a self-signed EC P-256 cert+key (cert.pem / key.pem) as a TLS PLACEHOLDER (no "
+        help="mint a self-signed EC P-384 cert+key (cert.pem / key.pem) as a TLS PLACEHOLDER (no "
         "chain of trust: better than cleartext, worse than an operator-supplied chain, so replace "
         "it); key.pem is written owner-only (mode 0600 on POSIX, a restrictive access list on "
         "Windows). It refuses to overwrite an existing cert.pem or key.pem, refuses a directory "
@@ -7415,7 +7415,7 @@ def _san_labels(names: list[str]) -> str:
 
 
 def _cert_self_signed(args: argparse.Namespace) -> int:
-    """`cert self-signed` — mint a self-signed EC P-256 cert+key, a TLS PLACEHOLDER.
+    """`cert self-signed` — mint a self-signed EC P-384 cert+key, a TLS PLACEHOLDER.
 
     Writes cert.pem + key.pem to ``--out-dir``. It refuses an existing cert.pem, key.pem or
     ca-chain.pem before it mints, and both writes are exclusive, so a file that appears meanwhile
