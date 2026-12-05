@@ -48,7 +48,11 @@ ServiceState = str
 # applied with `fullmatch` and ends in `\z`, never `$`, which also matches before a trailing line
 # feed. `\z` also lets the text be pinned verbatim into the net-helper scripts' ValidatePattern
 # (tests/test_net_helper_install_scripts.py), because .NET reads it as the absolute end too.
-_SAFE_SERVICE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*\z")
+#
+# AT MOST 255 CHARACTERS (BACKLOG #5997). The SCM keeps each service under a registry key named for
+# it, and a key name holds at most 255; install-service.ps1 also builds that key's path and the
+# NT SERVICE\<name> principal from it. A longer name would pass here and fail in those steps.
+_SAFE_SERVICE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,254}\z")
 
 
 # ``ctypes.windll`` is Windows-only; probed by getattr so this module still imports and type-checks
@@ -100,7 +104,7 @@ _NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 def is_safe_service_name(name: str) -> bool:
     """True iff ``name`` is a non-empty, plain Windows service name: no shell metacharacters, an
-    alphanumeric first character, and no trailing line feed."""
+    alphanumeric first character, no trailing line feed, and at most 255 characters."""
     # The isinstance keeps the documented never-raises contract of query_service_state for an
     # untyped caller: fullmatch raises TypeError on None.
     return isinstance(name, str) and _SAFE_SERVICE_NAME.fullmatch(name) is not None

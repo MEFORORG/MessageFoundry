@@ -517,6 +517,8 @@ def test_the_custody_directory_check_accepts_a_named_one_and_never_says_remove(
         "Get-CustodyDirProblem",
         "Remove-CustodyDirMadeHere",
         "Get-LockPathProblem",
+        "ConvertTo-ComparablePath",
+        "Test-PathAtOrInside",
         "Get-ReparsePointAncestor",
         "Get-OtherServiceNamingPath",
         "ConvertTo-NormalPath",

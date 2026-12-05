@@ -44,6 +44,7 @@ _FNS = [
     "Set-SecretsDirAcl",
     "Set-CustodyDirAcl",
     "Set-SecureDataDirAcl",
+    "Lock-LogDirTree",
     "Set-SecureConfigAcl",
     "Reset-ConfigTreeAcl",
     "Get-CustodyGrantProblem",

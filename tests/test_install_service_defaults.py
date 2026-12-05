@@ -366,7 +366,19 @@ def _lock_problems(tmp_path: Path, cases: dict[str, str]) -> dict[str, str]:
         + "".join(f"    {key} = ({call})\n" for key, call in cases.items())
         + "  } | ConvertTo-Json -Compress\n"
     )
-    out = _ok(_extract(_SCRIPT, ["Get-LockPathProblem"], body), tmp_path)
+    out = _ok(
+        _extract(
+            _SCRIPT,
+            [
+                "ConvertTo-NormalPath",
+                "ConvertTo-ComparablePath",
+                "Test-PathAtOrInside",
+                "Get-LockPathProblem",
+            ],
+            body,
+        ),
+        tmp_path,
+    )
     got: dict[str, str] = json.loads(out.strip().splitlines()[-1])
     return got
 
@@ -747,8 +759,8 @@ def test_building_the_install_root_is_opt_in_and_never_editable() -> None:
     assert "$BuildsInstall = [bool]$EngineWheel" in text
     assert 'throw ("-EngineWheel builds the default install root' in text
     assert (
-        'throw ("-EngineWheelSha256, -RequirementsLock, -RequirementsLockSha256 and -BasePython '
-        'go only " +'
+        'throw ("-EngineWheelSha256, -RequirementsLock, -RequirementsLockSha256, -BasePython and '
+        '-Wheelhouse go only " +'  # -Wheelhouse: BACKLOG #4597
     ) in text
     preflight = text.index(
         "$buildProblem = Get-EngineBuildProblem -InstallRoot $DefaultInstallRoot"

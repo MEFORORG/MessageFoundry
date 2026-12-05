@@ -115,7 +115,9 @@ foreach ($name in @({_SCRIPTS_PS})) {{
         @{{ key = 'trailing_lf'; value = "MessageFoundry`n" }},
         @{{ key = 'kelvin'; value = "MessageFoundr$([char]0x212A)" }},
         @{{ key = 'wildcard'; value = 'Message*' }},
-        @{{ key = 'bracket'; value = 'MessageFoundr[a-z]' }})) {{
+        @{{ key = 'bracket'; value = 'MessageFoundr[a-z]' }},
+        @{{ key = 'longest'; value = ('A' * 255) }},
+        @{{ key = 'too_long'; value = ('A' * 256) }})) {{
       $sb = [scriptblock]::Create("param($($p.Extent.Text))`n`$$pname")
       $splat = @{{ $pname = $probe.value }}
       try {{ $null = & $sb @splat; $row[$probe.key] = $true }}
@@ -324,6 +326,10 @@ def test_every_script_takes_the_same_service_names(ast_report: dict[str, object]
         assert row["wildcard"] is False and row["bracket"] is False, (
             f"{key} accepts a PowerShell wildcard. Get-Service expands one in -Name, so the "
             "exact-name filter would be the only guard left against another service (BACKLOG #5402)."
+        )
+        assert row["longest"] is True and row["too_long"] is False, (
+            f"{key} does not bound the name at 255 characters. The service's registry key is "
+            "named for it, and a key name holds at most 255 (BACKLOG #5997)."
         )
 
 

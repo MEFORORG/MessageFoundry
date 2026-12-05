@@ -2639,7 +2639,7 @@ def test_the_fallback_re_run_never_points_back_at_the_old_store(
         "service is reinstalled with install-service.ps1 on Windows, now and on every later "
         "reinstall, repeating its other install parameters but leaving out -EngineWheel and each "
         "parameter that goes only with it, at least -EngineWheelSha256, -RequirementsLock, "
-        "-RequirementsLockSha256 and -BasePython, as for any re-run over the install root it "
+        "-RequirementsLockSha256, -BasePython and -Wheelhouse, as for any re-run over the install root it "
         "built (`messagefoundry service install` cannot pass -DbPath, so never reinstall with "
         "it), and supervise --db wherever a supervise command line passes one (without one, "
         "supervise takes [store].path, as serve does)"

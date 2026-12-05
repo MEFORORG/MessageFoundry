@@ -1144,6 +1144,7 @@ _PATH_PARAMS = [
     "EngineWheel",
     "RequirementsLock",
     "BasePython",
+    "Wheelhouse",  # BACKLOG #4597
 ]
 
 
@@ -1380,6 +1381,7 @@ _BROAD = {
 
 _ACL_FNS = [
     "Set-SecureDataDirAcl",
+    "Lock-LogDirTree",
     "Get-WellKnownBroadSids",
     "Get-BroadAclResidue",
     "Get-DaclEntry",
@@ -4114,7 +4116,21 @@ def test_the_secrets_directory_path_rule(tmp_path: Path) -> None:
   }} | ConvertTo-Json -Compress
 """
     got = json.loads(
-        _ok(_extract(_SCRIPT, ["Get-LockPathProblem"], body), tmp_path).strip().splitlines()[-1]
+        _ok(
+            _extract(
+                _SCRIPT,
+                [
+                    "ConvertTo-NormalPath",
+                    "ConvertTo-ComparablePath",
+                    "Test-PathAtOrInside",
+                    "Get-LockPathProblem",
+                ],
+                body,
+            ),
+            tmp_path,
+        )
+        .strip()
+        .splitlines()[-1]
     )
     assert got["absent"] == "", got
     assert got["absentStrict"], "CONTROL FAILED: without -AllowMissing an absent path passed"

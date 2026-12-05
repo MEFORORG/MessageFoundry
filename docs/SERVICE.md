@@ -77,8 +77,15 @@ an editable install. It makes the root administrator-only before pip runs, and r
 nothing, when the copy of the wheel or the lock pip would read misses its pin. It installs the lock
 with `--require-hashes` and binary wheels only, and the engine wheel with `--no-deps`, with pip
 reading no configuration file or `PIP_` variable. So pip needs `pypi.org` for the dependencies:
-it reads no mirror or proxy a `pip.ini` names. `Build-EngineInstall` in the script is the source
-of record for the steps and their order.
+it reads no mirror or proxy a `pip.ini` names. On a host that cannot reach it, pass `-Wheelhouse`
+with a folder of the lock's wheels: the installer copies them into the root and installs only from
+that copy, with no index, and the lock's hashes still judge each wheel. `Build-EngineInstall` in
+the script is the source of record for the steps and their order.
+
+**The default lock installs every extra.** `requirements.lock` is exported with all extras, so a
+root built from it also holds the development tools and PySide6, which the service never runs and
+the release SBOM does not list. The installer keeps that default until a runtime-only lock ships
+with each release; the gap is recorded here and in the vault ledger row BACKLOG #4597.
 
 It refuses to build into a root that already exists, so it never upgrades in place; see
 [Update to a new build](#update-to-a-new-build-restart-vs-reinstall). An unfinished build deletes
@@ -492,6 +499,14 @@ owner as
 shows. The installer refuses an editable install, so a restart never runs whatever branch a
 checkout has.
 
+**This recipe skips the controls a build with `-EngineWheel` applies.** At least: nothing checks
+the new wheel or lock against a SHA-256 you took from the release; pip reads the wheel where it
+lies, not a copy only administrators can change; it reads your `pip.ini`, your `PIP_` variables and
+your temp folder; the lock is not installed with `--require-hashes` or binary wheels only unless
+you pass those yourself; nothing runs `pip check`; and the owner is not reset unless you run the
+reset above. To keep those controls, stop the service, delete the root, and build it again with
+`-EngineWheel`.
+
 **Reinstall** instead when paths or flags change (port, config dir, data dir) or the service
 definition drifted — the install script is idempotent (it stops and reconfigures in place):
 
@@ -499,6 +514,21 @@ definition drifted — the install script is idempotent (it stops and reconfigur
 .\scripts\service\install-service.ps1 -Environment prod -Config D:\hl7\config -ServiceConfig D:\hl7\messagefoundry.toml   # elevated; re-points the exe + AppParameters
 Start-Service MessageFoundry
 ```
+
+A reinstall rewrites the service's command line and leaves its environment as it was:
+`AppEnvironment` and `AppEnvironmentExtra` under `Parameters`, and the service's own `Environment`
+value. It names each variable it kept there, never its value, apart from the
+`AppEnvironmentExtra` entries that run writes itself: `MEFOR_SECRETS_DIRECTORY`, and
+`MEFOR_CUSTODY_DIRECTORY` under `key_provider = "host"`. Remove any you did not mean to keep as
+[Start / stop / status](#start--stop--status) shows.
+
+The installer refuses a `-DataDir` that is a volume root, that is, holds or sits inside the
+engine install root or `-NssmDir`, or that, or whose `logs` folder, is reached through a junction,
+a link or a mounted volume: the service account gets modify rights on the data directory and
+everything below it. It reads this at preflight and again just before the lockdown, and refuses
+there after disabling the service. The lockdown also removes the well-known broad principals'
+entries from the `logs` folder and every log file already in it, and names what it could not
+remove, a junction or a hard-linked file there among them.
 
 > **WARNING: Upgrading from ≤ 0.2.5 → ≥ 0.2.6: tighten the config-dir ACLs first.** The config-directory
 > permission guard (SEC-003 / ADR 0036) did **not** exist in 0.2.5. From 0.2.6 on, `serve` refuses to

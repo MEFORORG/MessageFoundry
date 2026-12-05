@@ -527,7 +527,7 @@ help. Each rule is in the script's `param()` block or its body.
 
 | Script | Parameter | Rule |
 |---|---|---|
-| `install-service.ps1` | `-ServiceName` | A letter or digit, then letters, digits, spaces, `.`, `_` and `-` |
+| `install-service.ps1` | `-ServiceName` | A letter or digit, then letters, digits, spaces, `.`, `_` and `-`, at most 255 characters in all |
 | | `-Environment` | Required. Letters, digits, `.`, `_` and `-` |
 | | `-Config` | Required. An existing directory |
 | | `-ListenHost` | An IP address, or a host name whose last label is not all digits |
@@ -542,9 +542,11 @@ help. Each rule is in the script's `param()` block or its body.
 | `import-db-ca.ps1` | `-CaPath` | Required. A certificate file. The shapes it reads and what it refuses are stated once, in the help block at the top of the script, which `Get-Help` does not print, as the paragraph above says |
 
 `install-service.ps1` also relates parameters to each other. `-EngineWheel` refuses `-AppExe` and
-`-PythonExe`. `-EngineWheelSha256`, `-RequirementsLock`, `-RequirementsLockSha256` and
-`-BasePython` are refused without `-EngineWheel`. An `-NssmDir` inside the install root
-`-EngineWheel` builds is refused. A rule in the `param()` block refuses the run before any line of
+`-PythonExe`. `-EngineWheelSha256`, `-RequirementsLock`, `-RequirementsLockSha256`,
+`-BasePython` and `-Wheelhouse` are refused without `-EngineWheel`; a `-Wheelhouse` must be a
+folder holding at least one `.whl` file. An `-NssmDir` inside the install root `-EngineWheel`
+builds is refused, as is a `-DataDir` that is, holds or sits inside the install root or
+`-NssmDir`, along with the other `-DataDir` refusals [`SERVICE.md`](SERVICE.md) lists. A rule in the `param()` block refuses the run before any line of
 the script runs.
 
 ---
