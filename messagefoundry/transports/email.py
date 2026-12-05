@@ -102,6 +102,7 @@ __all__ = [
     "envelope_address_problem",
     "envelope_recipients",
     "envelope_refusal_under",
+    "is_envelope_refusal",
     "refuse_unsafe_subject",
 ]
 

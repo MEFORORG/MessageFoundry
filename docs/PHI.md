@@ -1301,7 +1301,7 @@ per tier which of those its code provides, and an operator carries the rest
   archive a pass finds redundant is first renamed to a claim file, `<archive>.<pid>-<ns>.mfclaim`,
   which holds the whole compressed log, so it can hold what the log holds. At least a failed
   removal leaves one in place, and `app_log_days` sweeps it only while `app_log_compress_days` is above 0, on the
-  mtime it keeps from the archive (BACKLOG #6805). The
+  mtime it keeps from the archive (vault BACKLOG #6805). The
   off-box forwarder spool is bounded by **size**, `[logging].forward_spool_max_bytes`, and a segment
   is deleted once every entry in it has been sent (BACKLOG #1966, ADR 0200).
   Full per-backend detail: [§8](#8-retention--purge).
@@ -2359,7 +2359,10 @@ budget before a smaller one is read.
   partner-chosen passes it to `safe_exc(exc, file_name=...)`, which swaps the name for its
   `safe_name()` label and keeps the directory. A caller that wants neither in its text prints the
   label and the error's `strerror` alone, as the dry-run's unreadable-fixture refusal does
-  (`read_fixture`, BACKLOG #3340).
+  (`read_fixture`, vault BACKLOG #3340). The label is a digest of the name: it identifies the file
+  and does not de-identify it. That refusal is the only text `check` treats so, at least: its
+  over-cap refusal prints the fixture's path, and each failure it reports for a fixture's run or
+  its `.expect` sidecar starts with the fixture's own name.
 
 The source scan in `tests/test_unicode_error_log_paths.py` reads every `except` arm that names a
 Unicode error type. It also reads an arm that catches `ValueError`, `Exception` or everything,

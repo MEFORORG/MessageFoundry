@@ -47,7 +47,11 @@ from messagefoundry.pipeline.security_notify import (
     _subject,
     security_notifier_from_settings,
 )
-from messagefoundry.transports.email import _total_refusal
+from messagefoundry.transports.email import (
+    PARTIAL_REFUSAL_CODE,
+    _permanent_refusal,
+    _total_refusal,
+)
 from tests._log_absence import assert_capture_sees
 
 # The module's own logger, named once so the capture filter and the module cannot drift apart.
@@ -159,6 +163,12 @@ async def test_notify_send_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch)
         (OSError("connect to bob@example.org relay refused"), "OSError"),
         # What CheckedEnvelope.send raises for a refusal of every recipient: counts and codes only.
         (_total_refusal("alerts.smtp", 1, 1, [553]), "all 1 recipients refused (553)"),
+        # A temporary one is another class, and a partial one another code.
+        (_total_refusal("alerts.smtp", 1, 1, [450]), "all 1 recipients refused (450)"),
+        (
+            _permanent_refusal("alerts.smtp: 1 of 2 recipients refused", PARTIAL_REFUSAL_CODE),
+            "1 of 2 recipients refused",
+        ),
     ],
 )
 async def test_a_failed_send_logs_no_reply_text_and_no_traceback(
