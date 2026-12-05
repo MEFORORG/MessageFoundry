@@ -288,7 +288,9 @@ would refuse two of the three approved groups. It is a costed hardening option, 
 > list itself, and points to PHI.md section 4 for it. The one that begins "Fixed alongside this
 > amendment" no longer says the suite turns red on Python 3.15, and now says when a failed pin
 > returns `None`. The receipt's assertion is still unconditional; on Python 3.15 a strict
-> expected-failure mark masks only its outcome. The "Do not re-assert" line gained its last clause.
+> expected-failure mark masks every AssertionError the test raises, the failed-pin assertion
+> included, so on that interpreter the test checks nothing (`tests/_py315_tripwires.py` says so).
+> The "Do not re-assert" line gained its last clause.
 > The 2026-12-01 note now gives a reason for each removal. For "not *weak*", the reason it gives is
 > not the one the claim rested on: `be2fc08c354`, which wrote it, rested it on item 3's claim that
 > `secp224r1` and `sect571r1` are refused, the claim the same note removed. No earlier note says any
