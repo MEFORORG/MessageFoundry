@@ -53,6 +53,8 @@ identity, because a TLS 1.2 handshake signature can only be PKCS#1 v1.5 or PSS u
 The API listener's MINTED default identity (ADR 0172, ``ensure_api_tls_material``) is EC P-256, and
 with it the listener signs with ECDSA and refuses a PKCS#1-only peer; the ECDSA arm below pins that.
 The MLLP and DICOM listeners mint nothing, so their key type is whatever the operator supplies.
+The API listener's default floor is TLS 1.3 (BACKLOG #8725), which refuses every TLS 1.2 hello, so
+its arms here set ``tls_min_version = "1.2"`` and measure the listener of an operator who lowers it.
 
 WHAT THE ASSERTIONS PIN, AND WHAT THEY DO NOT. On the client side the rsa_pkcs1 schemes offered must
 include the three SHA-2 ones (0x0401, 0x0501, 0x0601) and must stay within those plus
@@ -432,7 +434,9 @@ _LDAPS_SITE = (
 #: measured is the one that builder handed to ``harden_cipher_suites``, captured by a spy.
 _SITES: dict[str, Callable[[Kit], object]] = {
     "messagefoundry/api/tls.py::build_api_ssl_context::'API/UI listener'": lambda k: (
-        api_tls.build_api_ssl_context(ApiSettings(tls_cert_file=k.cert, tls_key_file=k.key))
+        api_tls.build_api_ssl_context(
+            ApiSettings(tls_cert_file=k.cert, tls_key_file=k.key, tls_min_version="1.2")
+        )
     ),
     "messagefoundry/transports/mllp.py::_mllp_ssl_context::listener": _mllp_listener,
     "messagefoundry/transports/dicom.py::_server_ssl_context::'DICOM listener'": _dicom_listener,
@@ -774,19 +778,19 @@ def test_listener_prefers_rsae_pss_when_the_peer_offers_both(
 
 
 def test_the_api_tls13_floor_refuses_the_tls12_hello(rsa_identity: tuple[str, str]) -> None:
-    """One of at least three refusals available on 3.14 today: ``[api].tls_min_version = "1.3"``
-    refuses the TLS 1.2 ClientHello outright, and no other listener exposes that knob. The others
-    are an EC identity on any listener (the next test) and the process-wide ``OPENSSL_CONF`` route
-    (the module docstring). This test raises no floor; it reads the operator setting that already
-    exists, against the same hello the other arms accept."""
+    """One of at least three refusals available on 3.14 today: the API's ``[api].tls_min_version``
+    floor, ``"1.3"`` by default since BACKLOG #8725, refuses the TLS 1.2 ClientHello outright, and
+    no other listener exposes that knob. The others are an EC identity on any listener (the next
+    test) and the process-wide ``OPENSSL_CONF`` route (the module docstring). The control is an
+    operator's ``"1.2"``, against the same hello the other arms accept."""
     cert, key = rsa_identity
-    floored = api_tls.build_api_ssl_context(
-        ApiSettings(tls_cert_file=cert, tls_key_file=key, tls_min_version="1.3")
-    )
+    floored = api_tls.build_api_ssl_context(ApiSettings(tls_cert_file=cert, tls_key_file=key))
     reading = server_choice(floored, [RSA_PKCS1_SHA256])
     assert reading.chosen is None and reading.refusal is not None, reading
-    stock = api_tls.build_api_ssl_context(ApiSettings(tls_cert_file=cert, tls_key_file=key))
-    assert server_choice(stock, [RSA_PKCS1_SHA256]).chosen == RSA_PKCS1_SHA256
+    lowered = api_tls.build_api_ssl_context(
+        ApiSettings(tls_cert_file=cert, tls_key_file=key, tls_min_version="1.2")
+    )
+    assert server_choice(lowered, [RSA_PKCS1_SHA256]).chosen == RSA_PKCS1_SHA256
 
 
 def test_the_minted_ec_api_identity_never_signs_with_pkcs1(tmp_path: Path) -> None:
@@ -799,7 +803,10 @@ def test_the_minted_ec_api_identity_never_signs_with_pkcs1(tmp_path: Path) -> No
     assert material is not None, "no operator certificate, so the engine must mint one"
     cert, key = material
     assert Path(cert).parent == tmp_path, "the pair came from somewhere other than the mint"
-    serving = api.model_copy(update={"tls_cert_file": cert, "tls_key_file": key})
+    # A 1.2 floor, since the hellos below are TLS 1.2 and the default floor refuses them all.
+    serving = api.model_copy(
+        update={"tls_cert_file": cert, "tls_key_file": key, "tls_min_version": "1.2"}
+    )
     ctx = api_tls.build_api_ssl_context(serving)
     ecdsa = server_choice(ctx, [ECDSA_SECP256R1_SHA256], ECDHE_ECDSA_AEAD)
     assert ecdsa.chosen == ECDSA_SECP256R1_SHA256, ecdsa

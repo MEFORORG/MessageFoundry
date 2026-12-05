@@ -107,7 +107,7 @@ flowchart TB
 | At rest in the message store | Not a hop | A store key seals the PHI columns with AES-256-GCM, and each sealed value is bound to its own table, column and row. By default `serve` refuses to start without a store key. [PHI.md section 2](PHI.md#2-where-phi-lives--data-at-rest-inventory) lists each at-rest location. |
 | Outbound Connection to receiving system | MLLP | TLS when the Connection sets `tls=true`. By default the engine refuses an outbound MLLP hop that would leave the host in cleartext. The destination must be on an egress allow-list. |
 | Handler to lookup source | A database connection for `db_lookup`, HTTPS for `fhir_lookup` | The server must be on `[egress].allowed_db` or `[egress].allowed_http`. By default the engine refuses a `fhir_lookup` over cleartext HTTP to another host. |
-| Browser or API client to the API | HTTPS, TLS 1.2 or later | The API binds 127.0.0.1 by default. The engine serves TLS with the operator's certificate, or with a self-signed pair it creates on first run. The console session cookie is HttpOnly, SameSite=Strict and Secure. An API client sends a bearer session token. |
+| Browser or API client to the API | HTTPS, TLS 1.3 by default; TLS 1.2 only where `[api].tls_min_version = "1.2"` | The API binds 127.0.0.1 by default. The engine serves TLS with the operator's certificate, or with a self-signed pair it creates on first run. The console session cookie is HttpOnly, SameSite=Strict and Secure. An API client sends a bearer session token. |
 | API to audit trail | Rows in the message store | Each row's hash covers the row before it, so an edited or reordered row fails verification. Sign-ins and permission refusals write rows, and opening a message writes a row that names the acting user. See [Audit](#audit-1). |
 | Engine log to log collector | Syslog over TLS | The engine verifies the collector's certificate. Records from the API, the Connections and the workers pass the same handlers. A filter on each handler redacts HL7-shaped text and scrubs credentials before a record is written or forwarded. |
 | Engine to mail relay | SMTP with STARTTLS | The engine verifies the server certificate by default. The default posture requires the relay for account-security notices. It also carries at least operator alert email. Neither holds message bodies. |
@@ -334,6 +334,20 @@ is plaintext or TLS, and `--allow-insecure-bind` covers none of them.
 - **The web console behind a declared terminator** needs `[security].web_console_public_address` in
   every enforcement mode: `serve` refuses to start without it. Behind a declared
   terminator the console is served only when `[security].serve_web_console = true` is set.
+
+#### The proxy-to-engine TLS floor
+
+Where the engine serves the proxy-to-engine hop over TLS, `[api].tls_min_version` sets that hop's
+floor, and its default is `1.3` (BACKLOG #8725). `[api].proxy_tls_min_version` is a different
+setting: it declares the browser-facing floor of the proxy, which the engine does not terminate.
+A proxy that reaches the engine through a TLS stack without TLS 1.3 fails every handshake under
+the default. At least one such stack is the Windows TLS stack (SChannel) on Windows Server 2019 and
+Windows 10, which IIS with ARR uses there; Windows Server 2019 is a supported platform
+([SYSTEM-REQUIREMENTS.md](SYSTEM-REQUIREMENTS.md#operating-systems)). For such a proxy, either run
+it where its TLS stack offers 1.3, or set `[api].tls_min_version = "1.2"`, which `serve` reports as
+a [named loosening](SECURITY-LOOSENING.md#apitls_min_version--12--the-api-also-accepts-tls-12).
+A TLS 1.2 floor alone does not exclude a key exchange without forward secrecy: on 1.2 the engine's
+approved suite list does that, and `[api].tls_ciphers` may narrow it further but never widen it.
 
 ### API revocation gate
 

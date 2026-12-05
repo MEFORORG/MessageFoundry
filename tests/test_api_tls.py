@@ -144,20 +144,21 @@ def _self_signed_combined(tmp_path: Path) -> Path:
 # --- build_api_ssl_context ---------------------------------------------------
 
 
-def test_context_defaults_to_tls_1_2_server(tmp_path: Path) -> None:
+def test_context_defaults_to_tls_1_3_server(tmp_path: Path) -> None:
+    """BACKLOG #8725: the shipped floor is 1.3."""
     cert, key = _self_signed(tmp_path)
     ctx = build_api_ssl_context(ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key)))
     assert isinstance(ctx, ssl.SSLContext)
-    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2  # NIST 800-52r2 floor
+    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_3
     assert ctx.verify_mode == ssl.CERT_NONE  # no client auth unless a client CA is set
 
 
-def test_context_enforces_tls_1_3_floor(tmp_path: Path) -> None:
+def test_context_keeps_tls_1_2_as_an_operator_choice(tmp_path: Path) -> None:
     cert, key = _self_signed(tmp_path)
     ctx = build_api_ssl_context(
-        ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key), tls_min_version="1.3")
+        ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key), tls_min_version="1.2")
     )
-    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_3
+    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2
 
 
 def test_context_requires_cert() -> None:
@@ -3832,6 +3833,53 @@ def _verifying_client_ctx(ca: Path) -> ssl.SSLContext:
     return ctx
 
 
+# --- BACKLOG #8725: the API's TLS 1.3 default floor, in a real handshake ------------------------
+
+
+def _client_capped_at(ca: Path, maximum: ssl.TLSVersion) -> ssl.SSLContext:
+    """A verifying client that offers no version above ``maximum``."""
+    ctx = _verifying_client_ctx(ca)
+    ctx.maximum_version = maximum
+    return ctx
+
+
+def _api_server(leaf: Path, key: Path, **update: Any) -> ssl.SSLContext:
+    return build_api_ssl_context(
+        ApiSettings(tls_cert_file=str(leaf), tls_key_file=str(key), **update)
+    )
+
+
+def _negotiated_tls_1_3(cipher: str | None) -> bool:
+    """OpenSSL names every TLS 1.3 suite ``TLS_...`` and no TLS 1.2 suite that way."""
+    return cipher is not None and cipher.startswith("TLS_")
+
+
+def test_a_default_api_context_refuses_a_client_offering_only_tls_1_2(tmp_path: Path) -> None:
+    """The default-built context refuses a client capped at TLS 1.2, and the server is the side
+    that refuses, on the protocol version. The control: the same client allowed 1.3 negotiates it."""
+    ca, leaf, key = _strict_ca_and_leaf(tmp_path)
+    _refused_handshake(
+        _api_server(leaf, key),
+        _client_capped_at(ca, ssl.TLSVersion.TLSv1_2),
+        client_cert=None,
+        expect=(ssl.SSLError, "UNSUPPORTED_PROTOCOL"),
+    )
+    control = _handshake(
+        _api_server(leaf, key), _client_capped_at(ca, ssl.TLSVersion.TLSv1_3), client_cert=None
+    )
+    assert _negotiated_tls_1_3(control), control
+
+
+def test_an_explicit_tls_1_2_floor_admits_a_client_offering_only_tls_1_2(tmp_path: Path) -> None:
+    ca, leaf, key = _strict_ca_and_leaf(tmp_path)
+    cipher = _handshake(
+        _api_server(leaf, key, tls_min_version="1.2"),
+        _client_capped_at(ca, ssl.TLSVersion.TLSv1_2),
+        client_cert=None,
+    )
+    assert cipher is not None and not _negotiated_tls_1_3(cipher), cipher
+
+
 #: Key-exchange groups OUTSIDE `APPROVED_KEX_GROUPS` that a client can pin via `set_ecdh_curve`.
 #: `x448` and `X25519MLKEM768` are deliberately absent — they are TLS groups but not EC curve NAMES, so
 #: `set_ecdh_curve` raises on them and this technique cannot measure them.
@@ -4479,7 +4527,7 @@ def test_an_operator_combined_cert_pem_still_builds_a_serving_context(tmp_path: 
     assert cert == str(combined)
     serving = api.model_copy(update={"tls_cert_file": cert, "tls_key_file": key})
     ctx = build_api_ssl_context(serving)  # the regression raised OSError [Errno 22] right here
-    assert ctx.minimum_version is ssl.TLSVersion.TLSv1_2
+    assert ctx.minimum_version is ssl.TLSVersion.TLSv1_3
     # Pin the contract the line above depends on, so a future "or ''" cannot creep back silently.
     assert key is None
     assert serving.tls_key_file is None
@@ -5671,7 +5719,7 @@ def test_the_minted_pair_builds_a_serving_context(tmp_path: Path) -> None:
     cert, key = ensure_api_tls_material(api, state_dir=tmp_path)
     serving = api.model_copy(update={"tls_cert_file": cert, "tls_key_file": key})
     ctx = build_api_ssl_context(serving)
-    assert ctx.minimum_version is ssl.TLSVersion.TLSv1_2
+    assert ctx.minimum_version is ssl.TLSVersion.TLSv1_3
 
 
 # --- BACKLOG #1118 / ASVS 3.3.3: what always-serve-TLS did to the `__Host-` cookie prefix ---------

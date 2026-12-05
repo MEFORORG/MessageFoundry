@@ -4075,7 +4075,15 @@ Write-Host "  Start-Service '$ServiceName'"
 # probe is https, and it must trust that certificate - printing the old plaintext `curl http://...`
 # line told an operator to do the exact thing that no longer answers.
 $GeneratedCert = Join-Path (Split-Path -Parent $DbPath) "api-generated-cert.pem"
-Write-Host "  curl.exe --cacert `"$GeneratedCert`" https://${ListenHost}:${Port}/health"
+# BACKLOG #8725: the API's default floor is TLS 1.3. curl.exe and Invoke-WebRequest use the Windows
+# TLS stack, which has none on at least Windows Server 2019 and Windows 10, so a curl.exe line would
+# fail the handshake on a healthy engine there. The engine's own interpreter brings its own TLS
+# library and works on every supported version, so it is the one probe printed. It ignores any
+# system proxy, so a proxy setting cannot send the loopback request off the machine.
+Write-Host ("  & `"$PythonExe`" -I -c `"import ssl, sys, urllib.request as u; ctx = " +
+    "ssl.create_default_context(cafile=sys.argv[2]); print(u.build_opener(u.ProxyHandler({}), " +
+    "u.HTTPSHandler(context=ctx)).open(sys.argv[1], timeout=10).read().decode())`" " +
+    "https://${ListenHost}:${Port}/health `"$GeneratedCert`"")
 Write-Host ("           (that PEM is the placeholder pair the engine mints on first start. With your " +
     "own [api].tls_cert_file configured, verify against THAT chain instead - the generated pair is " +
     "never created.)")

@@ -137,6 +137,8 @@ Confirm it's up:
 curl.exe --cacert .\api-generated-cert.pem https://127.0.0.1:8765/health
 ```
 
+On Windows Server 2019 or Windows 10, `curl.exe` cannot speak TLS 1.3, the API's default floor (`[api].tls_min_version`), so that line fails the handshake there. [SERVICE.md, Verify it's running](SERVICE.md#verify-its-running) gives a probe that works; from a checkout, run it with `.venv\Scripts\python.exe` in place of the installed interpreter, and `.\api-generated-cert.pem` in place of the `<DataDir>` path.
+
 ### 4. Scaffold your own config repo
 
 When you're ready to author real interfaces, scaffold a standalone, `check`-green config repo instead of editing the samples:
