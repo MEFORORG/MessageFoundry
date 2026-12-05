@@ -1563,6 +1563,38 @@ class StorePrivilegeView(BaseModel):
     detail: str = ""
 
 
+class VaultPrivilegeHopView(BaseModel):
+    """One Vault token as the startup preflight judged it (vault BACKLOG #4851, ADR 0216).
+
+    ``state`` is a :class:`~messagefoundry.privilege_check.HopState` value. ``refusing`` holds the
+    reasons in the class that refuses an enforcing start, ``unexcused`` each probe failure that
+    left the token unjudged, and ``partial`` says part of the token could not be read. ``detail``
+    names policy names, paths and capabilities, never a token, an accessor or a digest of either."""
+
+    hop: str
+    state: str
+    refusing: list[str] = Field(default_factory=list)
+    refusing_count: int = 0
+    unexcused: list[str] = Field(default_factory=list)
+    partial: bool = False
+    detail: str = ""
+
+
+class VaultPrivilegeView(BaseModel):
+    """What the startup preflight read of each Vault token the engine uses (vault BACKLOG #4851).
+
+    ``status`` is ``probed`` (the preflight ran; ``hops`` holds one entry per token, and is empty
+    when no Vault consumer is configured) or ``not_probed`` (no preflight ran in this process: an
+    embedding, or an app built without the service settings that name the tokens). ``not_probed``
+    is never a pass. ``scope`` is ``None`` for a whole reading; for a channel-scoped reader
+    (BACKLOG #3189) it says the reading is narrowed, and each hop's ``detail`` and ``refusing`` are
+    withheld, since they name KV paths that can name a connection. ``refusing_count`` stays."""
+
+    status: str
+    scope: str | None = None
+    hops: list[VaultPrivilegeHopView] = Field(default_factory=list)
+
+
 class StartupCodeItemView(BaseModel):
     """One file that runs when the engine's interpreter starts (vault BACKLOG #2701): a ``.pth``
     file with an ``import`` line, or a ``sitecustomize`` / ``usercustomize`` module.
@@ -1721,6 +1753,11 @@ class SecurityPosture(BaseModel):
     store_privilege: StorePrivilegeView = Field(
         default_factory=lambda: StorePrivilegeView(status=STORE_PRIVILEGE_NOT_PROBED)
     )
+    # Vault BACKLOG #4851 (ADR 0216): each Vault token as the startup preflight judged it. The
+    # default is the explicit ``not_probed`` status, as for ``store_privilege`` above.
+    vault_privilege: VaultPrivilegeView = Field(
+        default_factory=lambda: VaultPrivilegeView(status=STORE_PRIVILEGE_NOT_PROBED)
+    )
     # BACKLOG #1182 (ASVS 13.2.1): every backend hop that presents an unchanging credential or none.
     # This is the INVENTORY, reported whether or not the opt-in refusal
     # ([security].require_nonstatic_credentials, echoed in `security` above) is on. The scope is always
@@ -1746,9 +1783,10 @@ class SecurityPosture(BaseModel):
     fips_mode: bool | None = None
     openssl_version: str | None = None
     # TLS key-exchange groups read-out (report-only, #338 / ASVS 11.6.2). A read of whether the approved
-    # KEX groups are PINNED on built contexts or INHERITED from OpenSSL's default group list — today
-    # always inherited, because ``SSLContext.set_groups`` is a Python 3.15 API. Report-only: it reflects,
-    # and changes, NO live TLS behaviour (the TLS 1.2+ floor is the enforced control; see docs/PHI.md §4).
+    # KEX groups are PINNED on built contexts or INHERITED from OpenSSL's default group list: inherited
+    # on Python 3.14, which has no ``SSLContext.set_groups``; ``kex_groups_report`` says what it reads
+    # on 3.15. Report-only: it reflects, and changes, NO live TLS behaviour. What each list
+    # negotiates is in docs/PHI.md section 4.
     kex_groups: str | None = None
     # Platform memory-encryption READ-OUT (report-only, ADR 0152 Phase 1 / ASVS 11.7.1) + the operator
     # declaration (Phase 2). Named "self_reported" on purpose: these are values the host OS emits

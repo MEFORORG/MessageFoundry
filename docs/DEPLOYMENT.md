@@ -270,7 +270,7 @@ address.
 certificate (`[api].tls_cert_file`), and a certificate alone does not start one;
 [SECURITY.md, Enforcement model](SECURITY.md#enforcement-model) states the rule. Every inbound
 **listen** type — MLLP, HTTP, DICOM C-STORE SCP, raw TCP/X12 — is refused off-loopback in cleartext
-(raw TCP/X12 have no TLS option); [Bind-guard behavior](#bind-guard-behavior-summary) says what the
+(raw TCP/X12 listeners have no TLS option; only their outbounds do); [Bind-guard behavior](#bind-guard-behavior-summary) says what the
 refusal stops.
 
 **The API refusal is not about cleartext.** With no certificate configured, the engine still serves
@@ -328,7 +328,7 @@ Container-specific essentials, for that unsupported image (all detailed in [`../
   operator certificate, the engine speaks plain HTTP to the proxy, so point the proxy at `http`.
   Reaching a published port means binding off-loopback in the container, so the bind guard requires an
   operator certificate, exactly as on bare metal. Every listen type is guarded (MLLP, HTTP, the DICOM SCP, raw TCP/X12); raw
-  TCP/X12 have no TLS to enable, so publishing those ports means firewalling/segmenting them instead.
+  TCP/X12 listeners have no TLS to enable, so publishing those ports means firewalling/segmenting them instead.
 - **Signals:** PID 1 is `tini`; `SIGTERM` → graceful `engine.stop()`. Allow a stop grace of ≥30s.
 
 ---
@@ -347,7 +347,7 @@ engine binds. Three planes sit at different exposure levels:
 | Plane | What it is | Where it binds | Posture |
 |---|---|---|---|
 | **Management** | web console (`/ui`) / IDE → engine API | loopback by default (or a restricted management subnet) | auth + RBAC + full audit, **always on**: sign-in is required on any bind, loopback included, and no setting turns it off (vault BACKLOG #2719); smallest surface — keep it off general-user VLANs |
-| **Data** | inbound feeds you *receive* (MLLP, TCP/X12, DB-poll) | the **internal network interface** — feeds come from other systems on your LAN, not `127.0.0.1` | **TLS on the wire where the channel has it** (enable MLLP-over-TLS; **TCP/X12 have none** — segment them) + the `[egress]`/ingress allow-lists + your network segmentation. PHI must not cross the LAN in cleartext |
+| **Data** | inbound feeds you *receive* (MLLP, TCP/X12, DB-poll) | the **internal network interface** — feeds come from other systems on your LAN, not `127.0.0.1` | **TLS on the wire where the channel has it** (enable MLLP-over-TLS; **TCP/X12 listeners have none** — segment them) + the `[egress]`/ingress allow-lists + your network segmentation. PHI must not cross the LAN in cleartext |
 | **Inbound web service** | a partner *calls into* MEFOR (`Http()` source) | its own connector-owned socket | built (ADR 0023) — per-connection TLS + opt-in mTLS + IP allow-list, and partner authentication by `intake_auth` (`api_key`, `bearer` or `mtls_subject`; there is no HTTP Basic mode). An off-loopback listener with no effective peer control is **refused** under the default `[security].enforcement = enforce`, and only warned under `warn`; see the caveat below |
 
 The **management plane** is what you keep most contained; the **data plane is network-bound in any real
@@ -355,7 +355,8 @@ install** (an EHR's MLLP feed is not on localhost) — which is exactly why MLLP
 fail-closed bind-guard exist. Enabling MLLP-over-TLS keeps **MLLP** feeds off the LAN in cleartext.
 
 **"TLS on the data plane" is not a state every data-plane channel can reach**, so do not read that as a
-whole-plane property: **TCP/X12 have no `tls` option at all** (`check_tcp_tls_exposure` refuses the
+whole-plane property: **TCP/X12 listeners have no `tls` option at all**, though since BACKLOG #311
+their outbounds do (`check_tcp_tls_exposure` refuses the
 non-loopback bind and says so — they must be firewall-segmented or proxy-terminated); a
 `dialect='generic'` DATABASE hop's TLS is the ODBC **driver's** own keyword, which the engine never
 verifies and, once a mode outside the no-TLS deny-list is set, does not enforce; and a **Direct** destination with `use_tls=false` submits over cleartext SMTP.
@@ -437,7 +438,9 @@ the management API, and it does not inherit the API's auth: harden it deliberate
   [CONNECTIONS.md](CONNECTIONS.md#http-web-service-listener--http-inbound-only-adr-0023).
 - **Off loopback, a peer control is required, and TLS alone is not one.** `check_http_tls_exposure`
   checks only that **TLS is on**. `check_http_intake_auth` runs beside it each time the engine starts
-  the connection, and again at `messagefoundry check`. Under the default `[security].enforcement =
+  the connection, and again at `messagefoundry check`, a reload and a connection edit, on every
+  deployed listener, an `auto_start = false` one included; a `deployed = false` listener is skipped
+  there and meets it when it is deployed and started. Under the default `[security].enforcement =
   enforce` it refuses to start an off-loopback `Http()` that has no effective peer control. Under
   `warn` it only logs a warning. The listener then accepts a POST from any peer that can reach it, so
   configure a control anyway. What counts depends on `intake_auth`. With `api_key` or `bearer` it is
@@ -603,7 +606,7 @@ Two other shapes were weighed and not built:
 3. **MLLP inbound** — set `tls = true` + `tls_cert_file`/`tls_key_file` per connection. A non-loopback
    MLLP bind without `tls` is refused (`check_mllp_tls_exposure`). The DICOM SCP and inbound HTTP
    listeners have the same shape (`check_dimse_tls_exposure` / `check_http_tls_exposure`).
-4. **Raw TCP / X12 inbound** — **no transport TLS exists** (these connectors are plaintext-only). They
+4. **Raw TCP / X12 inbound** — **no transport TLS exists** (these listeners are plaintext-only). They
    are, however, **exposed-gated** (since PR #558): a non-loopback raw-TCP/X12 bind is **refused at
    startup** (`check_tcp_tls_exposure`), parity with the MLLP/DICOM/HTTP guards. Because there is no TLS
    to enable, the only ways past the gate are a loopback bind or OS-level firewall/segmentation — on the
@@ -612,8 +615,8 @@ Two other shapes were weighed and not built:
 5. **Outbound connectors** — **defaults split by family, and the split matters.** The HTTP family
    (REST / SOAP / FHIR / DICOMweb) defaults to verified HTTPS (`verify_tls = true`), SMTP/Direct default
    to STARTTLS, and the SQL Server DB hop to `Encrypt=yes` — but **MLLP, raw TCP, X12 and DICOM
-   C-STORE SCU default to plaintext** and need `tls = true` per connection (raw TCP and X12 have no
-   `tls` to set at all), and RemoteFile `protocol=ftp` is cleartext. Either way, a
+   C-STORE SCU default to plaintext** and need `tls = true` per connection, and RemoteFile
+   `protocol=ftp` is cleartext. Either way, a
    **cleartext off-loopback hop is refused** on any `enforcement = enforce` instance — the hop authority
    no longer reads the instance's data label, so a *synthetic* box is refused too, and for the HTTP family
    the dial does not soften it either (see the authority note under the
@@ -669,7 +672,7 @@ self-signed placeholder).
 
 | Channel | Bind default | TLS support | Auth | Ingress/egress gate | Off-loopback guarded? |
 |---|---|---|---|---|---|
-| **Engine API** (FastAPI/uvicorn) | `[security].local_access_only` = true → `127.0.0.1` | **Yes** — in-process via `tls_cert_file`/`tls_key_file`, *or* upstream via `tls_terminated_upstream` + `trusted_proxies`; `tls_min_version` (≥1.2); opt-in mTLS via `tls_client_ca_file`; HSTS over https | Bearer token + session RBAC — **always required**; no setting turns it off, and `serve` refuses to start without it on any bind (vault BACKLOG #2719) | — (auth-gated) | **Yes** — refused without an operator certificate; [SECURITY.md, Enforcement model](SECURITY.md#enforcement-model) states the rule and its one dev escape |
+| **Engine API** (FastAPI/uvicorn) | `[security].local_access_only` = true → `127.0.0.1` | **Yes** — in-process via `tls_cert_file`/`tls_key_file`, *or* upstream via `tls_terminated_upstream` + `trusted_proxies`; `tls_min_version` (`1.3` by default, `1.2` by choice); opt-in mTLS via `tls_client_ca_file`; HSTS over https | Bearer token + session RBAC — **always required**; no setting turns it off, and `serve` refuses to start without it on any bind (vault BACKLOG #2719) | — (auth-gated) | **Yes** — refused without an operator certificate; [SECURITY.md, Enforcement model](SECURITY.md#enforcement-model) states the rule and its one dev escape |
 | **MLLP source** | `[inbound].bind_host` = `127.0.0.1` | **Yes** — per-connection opt-in `tls=true` + `tls_cert_file`/`tls_key_file`; opt-in mTLS via `tls_ca_file`; ≥TLS 1.2. **Plaintext by default** | None (MLLP has no app auth) | — | **Yes** — non-loopback plaintext refused (`check_mllp_tls_exposure`) |
 | **HTTP source** (`Http()`, ADR 0023) | `[inbound].bind_host` = `127.0.0.1` | **Yes** — per-connection opt-in `tls=true` + `tls_cert_file`/`tls_key_file`; opt-in mTLS via `tls_ca_file`. **Plaintext by default** | `intake_auth`: `api_key`, `bearer` or `mtls_subject` (no HTTP Basic mode). Default `none` | per-connection `source_ip_allowlist` — defaults to no restriction | **Yes** — non-loopback plaintext refused (`check_http_tls_exposure`), **and** `check_http_intake_auth` refuses a non-loopback listener with *no* effective peer control under `enforce`, and warns under `warn`. The caveat above lists what counts |
 | **DICOM C-STORE SCP** (`DICOM()`, ADR 0025) | `[inbound].bind_host` = `127.0.0.1` | **Yes** — per-connection opt-in `tls=true` + cert/key; opt-in mTLS via `tls_ca_file`. **Plaintext by default** | `calling_ae_allowlist` / `require_called_ae_title` / mTLS (DIMSE has no transport auth of its own) | per-connection `source_ip_allowlist` | **Yes** — non-loopback plaintext refused (`check_dimse_tls_exposure`), **and** a non-loopback SCP with *no* verifiable peer control is refused at construction, on every instance. An IP allow-list counts only when it meets the allow-list rule, stated once as `ALLOWLIST_RULE_TEXT` in [netaddr.py](../messagefoundry/netaddr.py): per-entry prefix floors and a cap on the IPv4 addresses the entries together count (vault BACKLOG #2622, #5393); mTLS counts. A calling-AE allow-list alone does not count (BACKLOG #316) |
@@ -683,8 +686,8 @@ self-signed placeholder).
 | Channel | Connect | TLS support | Auth | Egress gate |
 |---|---|---|---|---|
 | **MLLP destination** | dials host:port | **Yes** — per-connection `tls=true`; `tls_verify=true` **default**; client-cert mTLS via `tls_cert_file`/`tls_key_file` + `tls_ca_file`; ≥TLS 1.2 | peer HL7 ACK | `[egress].allowed_mllp` |
-| **Raw TCP destination** | dials host:port | **No** — plaintext only | None | `[egress].allowed_tcp` |
-| **X12 destination** | dials host:port | **No** — plaintext only | None (optional TA1) | `[egress].allowed_tcp` |
+| **Raw TCP destination** | dials host:port | **Yes** — per-connection `tls=true`, with MLLP's client settings (`tls_verify=true` default, client-cert mTLS via `tls_cert_file`/`tls_key_file`). **Plaintext by default** | optional client-cert mTLS | `[egress].allowed_tcp` |
+| **X12 destination** | dials host:port | **Yes** — per-connection `tls=true`, with MLLP's client settings, as raw TCP. **Plaintext by default** | optional client-cert mTLS (optional TA1) | `[egress].allowed_tcp` |
 | **REST destination** | dials URL | **HTTPS by default** — `verify_tls=true` default (downgrade refused without the escape); cleartext-credential `http` refused; 3xx redirects refused | optional `Authorization` (Basic/Bearer), refused over plaintext | `[egress].allowed_http` |
 | **SOAP destination** | dials URL | **HTTPS by default** — reuses the REST client + no-redirect opener; per-connection client-cert mTLS; ≥TLS 1.2 in the mTLS context | optional WS-Security `UsernameToken` (Nonce + Timestamp) | `[egress].allowed_http` |
 | **FHIR destination** (ADR 0024/0043) | dials URL | **HTTPS by default** — `verify_tls=true` default (downgrade refused without the escape); reuses the REST client | SMART Backend Services bearer (signed `client_assertion`), or static bearer / basic — refused over plaintext | `[egress].allowed_http` — **and the SMART token endpoint host is checked against the same list** |
@@ -813,8 +816,8 @@ engine will keep the list of *which connections* have it, but it has no notion o
 These channels have **no transport encryption at all** — there is no per-connection `tls` option as
 there is for MLLP:
 
-- **Raw TCP source/destination** — plaintext, arbitrary framing.
-- **X12 source/destination** — plaintext ISA/IEA-framed EDI interchanges.
+- **Raw TCP source** — plaintext, arbitrary framing.
+- **X12 source** — plaintext ISA/IEA-framed EDI interchanges.
 - **Plain FTP** (RemoteFile `protocol=ftp`, as opposed to SFTP/FTPS) — cleartext protocol; file
   contents cross the wire in the clear. A credential is refused (see the rule linked above the
   table); an anonymous hop is governed below.
@@ -849,14 +852,13 @@ is exposed in cleartext. A Direct outbound connection with `use_tls = false` is 
 network arrangement admits it under `enforce`, loopback included, so keep `use_tls = true`, the
 default. It runs only on an instance at `warn` with the escape set, and there it still belongs on
 loopback, behind a TLS-terminating proxy or on a trusted, isolated segment. A non-loopback raw-TCP/X12 **bind** is refused at startup (`check_tcp_tls_exposure`,
-PR #558) — but because these connectors have no TLS to enable, the gate's only passes are a loopback bind
+PR #558) — but because these listeners have no TLS to enable, the gate's only passes are a loopback bind
 or OS-level firewall/segmentation (`serve --allow-insecure-bind` is clamped inert on the default
 enforcing-PHI posture); choosing one (and keeping PHI off the cleartext wire) is the **operator
-responsibility**. On the **outbound** side these are cleartext *hops*, so they are governed by the hop
-authority instead: off-loopback they **refuse** on an enforcing instance unless the connection declares
-`cleartext_accepted` + `cleartext_reason`. For raw TCP and X12 that declaration is **permanent, not
-transitional** — there is no `tls = true` for them to migrate to ([ADR 0153](adr/0153-collapse-the-posture-gradient-no-data-label-may-allow-a-cleartext-hop.md)
-decision 4; TLS support for them is BACKLOG #311).
+responsibility**. On the **outbound** side a raw-TCP or X12 destination with `tls` off is a cleartext
+*hop*, so it is governed by the hop authority instead: off-loopback it **refuses** on an enforcing
+instance unless the connection declares `cleartext_accepted` + `cleartext_reason`. Set `tls = true`
+instead where the peer speaks TLS; the declaration is transitional, as on MLLP.
 
 ---
 
@@ -1083,11 +1085,13 @@ a PHI instance with **no** allow-list populated, and `block_unlisted_outbound` n
   `check_dimse_tls_exposure`, `check_http_tls_exposure`, and `check_tcp_tls_exposure` (raw-TCP **and** X12,
   shipped in PR #558) — each refuses a non-loopback bind without TLS, on the same paths and with the
   same effect as the MLLP guard: all four run through one function, `check_inbound_tls_exposure`.
-  All four treat a bind host as loopback by matching it, as written, against the literal set
-  `_LOOPBACK_HOSTS` in that module, not against an address range. So, for example, an MLLP or HTTP
-  bind on `127.0.0.2` is judged off loopback, and a bind on `localhost`, which the set holds, passes
-  whatever that name resolves to. HTTP's separate peer-control gate, `check_http_intake_auth`, uses
-  the CIDR-aware `is_loopback_hop_host` instead. raw-TCP/X12 are
+  All four, HTTP's separate peer-control gate `check_http_intake_auth`, and the DICOM SCP's own
+  peer-control check judge a bind host by one predicate, `is_loopback_hop_host` in
+  `config/tls_policy.py`, so one spelling cannot pass one gate and be refused by another (BACKLOG
+  #6027). It reads all of `127.0.0.0/8` and its IPv4-mapped form (`::ffff:127.0.0.0/104`), `::1`,
+  and the name `localhost` in any case as loopback, whatever that name resolves to; it never resolves DNS, so any other name,
+  and a spelling such as `localhost.`, `[::1]` or one with surrounding space, is judged off loopback.
+  An unset or blank host is judged as the `127.0.0.1` each listener then binds. raw-TCP/X12 are
   plaintext-only, so for them the supported passes include loopback and `--allow-insecure-bind` (or its
   config twin `[security].require_encryption_for_remote = false`) under the clamp below. OS
   firewall/segmentation is still worth doing, but it clears none of these gates. So every inbound
@@ -1158,7 +1162,8 @@ bind-guard ladder above:
   `[logging]` TLS syslog forwarder**. Since BACKLOG #2193 five more are refused the same way:
   **an https `FhirLookup` read, the DICOM C-STORE SCU with `tls = true`, an FTPS upload, the
   inbound FTPS poll, and a Direct destination that sets a `username`** (a Direct hop with no
-  SMTP credential is not gated: its body is S/MIME-protected and it sends no login). The poll
+  SMTP credential is not gated: its body is S/MIME-protected and it sends no login). Since BACKLOG
+  #311 **a raw-TCP or X12 destination with `tls = true`** is refused the same way. The poll
   is an inbound connection that dials out, so its lever is the inbound's own
   `tls_revocation_attested` pair, or a `[tls].crl_file` that reaches it. At start a refused
   outbound or FTPS poll is recorded failed and the rest of the graph starts. A refused `FhirLookup` is isolated the same

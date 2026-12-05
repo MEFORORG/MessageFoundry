@@ -29,6 +29,7 @@ from messagefoundry.store.base import (
 from messagefoundry.store.document_strip import StripResult
 from messagefoundry.store.schema_verify import SchemaMismatchError
 from messagefoundry.store.store import (
+    AttachmentDamagedError,
     ClaimAbortPhase,
     ClaimedHeads,
     ClaimLockTimeout,
@@ -48,6 +49,7 @@ from messagefoundry.store.store import (
 
 __all__ = [
     "AdminStore",
+    "AttachmentDamagedError",
     "AuditStore",
     "AuthStore",
     "ClaimAbortPhase",

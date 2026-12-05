@@ -956,6 +956,11 @@ class DicomWebDestination(DestinationConnector):
             return DeliveryResponse(body="", outcome="no_reply", detail=f"HTTP {status}")
         return DeliveryResponse(body=body, outcome="accepted", detail=f"HTTP {status}")
 
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The payload refusal :meth:`send` makes before it posts: a body that is not a carried
+        DICOM object (vault BACKLOG #2829)."""
+        recover_dicom_object_bytes(payload, label="DICOMweb STOW-RS")
+
     async def test_connection(self) -> None:
         await asyncio.to_thread(self._probe)
 

@@ -5,7 +5,10 @@
   The storage choice, the schema and the enforcement split below are this build's design inside
   that approval; the owner may overrule them at review. **Amended 2026-10-22:** the `-Banner`
   hook also tells non-Special sessions to load driver and empower while the switch reads OFF
-  (owner approval 2026-10-22); the ON banner carries no such instruction.
+  (owner approval 2026-10-22); the ON banner carries no such instruction. **Amended 2026-12-01:**
+  the hook reads some forms of two more tripwires, and of a third that nothing feeds yet. It records
+  by default and denies only a repeated denial, so AUTONOMY-PLAN 4.4 is not met by this change
+  (BACKLOG #4408; the amendment at the end).
 - **Date:** 2026-10-21
 - **Related:** docs/AUTONOMY-PLAN.md sections 3, 4 and 10 (wave 1); CLAUDE.md section 5 (the cloud
   session rule) and section 11 (SDS-3.6, SDS-3.7); SAIDS section 9 (a rule is not a control until
@@ -121,12 +124,14 @@ start"* is wave 2's driver rule, which calls `-Status`.
 ### 4. Tripwires: what a hook enforces, and what is a rule only
 
 `scripts/hooks/afk-tripwire.ps1` runs under `shell-guard-dispatch.ps1` on every Bash and PowerShell
-tool call. **It does not block, so this slice does not meet plan section 4.4, which says each
-tripwire "stops the act".** The brief for this slice left blocking out. Most of these acts are not
+tool call. **In this slice it did not block, so the slice did not meet plan section 4.4, which says
+each tripwire "stops the act".** The brief for this slice left blocking out. The amendment of
+2026-12-01 below makes the hook deny a repeated denial, and record some forms of two other
+tripwires, with the gaps it names; the acts this section's table lists as *Hook, not blocked* are still not blocked. Most of these acts are not
 denied by anything else either: the deny rules in `.claude/settings.json` match a few command
 prefixes only, and the hook's header names forms they miss. The context reaches the session
 with the call, so by the time it reads "stop" the act has run. What the hook gives is the record
-and the reminder. Making it block is the change that would meet section 4.4; it is not built.
+and the reminder. Making it block these acts is the change that would meet section 4.4 for them; it is not built.
 
 On a hit it spools a `tripwire` record through `decision.ps1 -NoPost` and returns
 `additionalContext` telling the session the act is Class C. It makes no network call. A record
@@ -146,10 +151,10 @@ Its timeout rises from 60 to 75 seconds, the tripwire's 15-second share.
 | `reset --hard` | **Hook**, not blocked. Some plain forms are also refused by the settings deny rules. |
 | `-Force` on `remove.ps1` or `claim.ps1`; `-AllowOrphanedAllocations` | **Hook**, not blocked. |
 | A write to `MEFOR_AFK_KILL` (not in section 4.4; added because any seat can write it) | **Hook**, not blocked. |
-| A diff touching Class C paths | **Rule only.** No hook reads a diff. |
-| The same permission denial twice | **Rule only.** No hook sees a denial. |
-| `main` red for more than two hours | **Rule only.** |
-| Two seats on one item | **Reported, not enforced**: the digest lists items with decisions from two sessions. |
+| A diff touching Class C paths | **Rule only** in this slice. Since the amendment of 2026-12-01, **recorded, not blocked** for some forms of `git commit` (denied only in that amendment's deny mode); it names the forms it misses. |
+| The same permission denial twice | **Rule only** in this slice. **Stopped** from the next attempt on, for a shell call, since the amendment of 2026-12-01, with the limits it names. |
+| `main` red for more than two hours | **Rule only** in this slice. Since the amendment of 2026-12-01 the hook would record a merge when the PR-state cache says so (deny it only in the deny mode), but **nothing writes that field yet**. |
+| Two seats on one item | **Reported, not enforced**: the digest lists items with decisions from two sessions. Still so after the amendment of 2026-12-01. |
 
 What the hook does not see, at least: a script file that runs one of these acts, an alias or a
 variable that spells the command, git plumbing that moves or deletes a ref (`update-ref -d`,
@@ -260,7 +265,8 @@ trips nothing, because it runs inside the dispatcher's process.
   and class, older ratings fall out of it.
 - Spend is not in the digest; it says so.
 - No tripwire blocks, so section 4.4's "stops the act" is not met. Tripwires for Class C paths,
-  repeated denials and a red `main` are rules only (section 4).
+  repeated denials and a red `main` are rules only (section 4). The amendment of 2026-12-01 changes
+  this in part: it denies a repeated denial, records the other two, and says what is still not met.
 - Rating authorship and kill-switch authorship are rules only: every seat holds the same identity.
 - A cloud session reads the kill switch only if its GitHub proxy grants the variables read. If
   not, it reads ON, which is the safe side.
@@ -630,3 +636,94 @@ with its age, as a Class C prune question (plan 6.3). The digest deletes nothing
 A gate that reaches the log reads about one REST request per UTC day in the 60-day window that
 has an issue, plus the listing: the digest's read, once per unreviewed Class B record. It is not
 cached; the cache that Consequences names for the digest would cut both.
+
+## Amendment 2026-12-01: the hook records more tripwire acts and denies a repeated denial (BACKLOG #4408)
+
+**It records by default, and AUTONOMY-PLAN 4.4 is not met by this change.** A second file,
+`scripts/hooks/afk-tripwire-stops.ps1`, the **stop pass**, reads some forms of two more plan section
+4.4 tripwires, and of a third that nothing yet feeds. **The one call it denies by default is a
+repeated denial**, so that command does not run. A commit touching a Class C path, a commit in a
+moved repository and a merge onto a red `main` are recorded with outcome `detected` and not blocked.
+
+**The deny mode.** Those three are denied too only when the hook's own process environment holds
+`MEFOR_AFK_TRIPWIRE_STOPS` with the exact value `deny`. Missing, any other value or an error means
+record-only. The hook reads the value from no file, and the judged command, which runs after the
+hook in another process, cannot set it for its own call. Turning it on is the owner's: the Lander
+decided record-only under the owner's delegation of 2026-11-29, because section 4.4's stop, live,
+would leave a subagent's stopped commit with no approval path. The rest of this amendment says what
+the deny mode does with those three; where it says one is stopped, over-stopped or approved,
+record-only mode records it and asks for no approval.
+
+**The stop pass may only add.** The detector's own code is unchanged and runs first, record
+included; the stop pass then runs from the end of `afk-tripwire.ps1`. It writes its own records
+beside the detector's and keeps the detector's message in its answer. When it throws, fails or runs
+out of time, the detector's record and message stand, and the session is told, at least when the
+judge did not finish. The acts are judged in a child process killed at a deadline inside the hook's
+15-second share and the dispatcher's 75 seconds; the file's header states the deadlines and what
+bounds each scan. It widens nothing the detector records.
+
+**The deny mode would not meet section 4.4's "stops the act" for any of the four either:** each stop below has known gaps, and the fourth tripwire is not built.
+**The hook is a speed bump, not a gate:** it stops the command shapes it reads, and an act written
+in a shape it does not read runs. Every list here of what it misses, over-stops or fails to approve
+is an "at least" list. The stop pass's header is the record of what each one reads and of the gaps
+known when it was written; it numbers some of them, at least bypasses 1 to 10 and over-stops 11
+to 14, names others without a number, and a test in `tests/test_afk_tripwire_stops.py` pins each
+numbered gap as it stands, so closing one
+fails its pinning test, and the change that closes it updates that test and the header's entry
+together. This section names the gaps that decide what the stops are worth; where it and the
+header differ, the header is the record.
+
+| Section 4.4 tripwire | Since this amendment |
+|---|---|
+| A diff touching Class C paths | **Recorded, and in the deny mode stopped, for a `git commit` the hook can read, with known gaps.** In the deny mode the hook stops a `git commit` whose diff, as the index and work tree stand BEFORE the call runs, includes a Class C path. During a merge, a cherry-pick or a revert, the diff is taken against the tree git produces by itself (`git merge-tree`), so what git merged cleanly is not the commit's own change, and a resolution or an added edit is. A file that an earlier `git add`, `git rm` or `git mv` in the same call names as a literal path is judged by its name too (in any case on Windows), where the commit may record it: in its repository and within its own paths. A file as HEAD has it is judged as well, because the same call may write it before the add, which the hook cannot see: an over-stop where it does not. A root CLAUDE.md added that way is judged by the sections its work-tree diff changes when the hook runs, so a write to it earlier in the same call is not seen. Where a `#` may or may not open a comment, the hook reads the text under up to three comment rules (the most text, as bash, as PowerShell with block comments as white space) and keeps a stop any of them finds, because each alone can hide a command. These rules are not every way a shell reads a `#`: at least the header's bypasses 1, 3 and 4 are places where the shell that runs the text reads a `#` as none of them does, and each hides a commit. **`git add <paths> && git commit` is the commonest way a session here commits, and only that literal-path form is covered.** A commit in a repository, work tree or index the call moves (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or GIT_COMMON_DIR given a value or `--git-dir`, `--work-tree` or `--bare`) is stopped whatever it touches in the forms the hook reads, unless it is a dry run, with an approval code taken from the command's text; a mention that sets no value (`export GIT_DIR`, `declare -p`, a read, `= $null`) leaves the commit judged. It does not stop at least: a commit or move written in a shape the splitter reads otherwise than the shell, such as an assignment or option value holding an unquoted `$(`, `${`, backtick substitution or `<(` (the header's WHAT IT CAN MISS); a Class C change staged by a broad form earlier in the same call (`git add -A`, `git add .`, a directory, a glob, a variable) or written and committed with `-a`, which a check at the pre-commit stage would see, but `--no-verify` skips that stage, and the check is owed, not built; a commit made any other way (an alias, `commit-tree`, a rebase, merge, cherry-pick, revert or `am` that commits itself, a script, or `git commit` run through `xargs`, `timeout`, `eval`, `Invoke-Expression` and the like); a commit whose directory the text does not tell (a variable), and a repository or index moved in a way the hook does not read (a variable sourced from a file, an inherited environment); paths outside plan section 3's text as a path can say it, such as `.github/actions/` and plugin hook files (review finding 7); and, in a clone whose origin URL is not in a GitHub form, the engine-only and korus-only paths (finding 5, not confirmed for the cloud proxy); the header's other numbered bypasses (2, 5 and 7 to 10); and a commit whose diff git cannot give an answer for, which is let through with nothing on stderr. A stopped rebase is judged against HEAD, so a replayed change is stopped again (finding 10 of an earlier round). Text inside a PowerShell block comment is also read as code by the other readings, so a commit inside one can be stopped though PowerShell never runs it: a false stop. So can a commit limited to a path the text does not expand: a path word holding `$`, `%` or a backtick has every tracked change judged, index and work tree, an over-stop where that path is outside Class C. The header numbers at least four more over-stops (11 to 14). |
+| The same permission denial twice | **Stopped from the next attempt on, in either mode**, for a Bash or PowerShell call whose exact text the session's transcript shows denied twice in a row since the last owner turn. The two denials are not stopped; nothing sees a denial before it happens. The stop takes no approval code: an owner turn already starts the count again. Not stopped, at least: a denial of another tool, a denial by a hook, a retry with different text, and some repeats where a `# MEFOR-CLASS-C-OWNER-OK` marker stands anywhere but the end of the command, which can also make two texts count as one (the header's WHAT IT CAN MISS). |
+| `main` red for more than two hours | **Inert: records and stops nothing until a writer for `data.mainRedSince` exists.** The hook would record, or in the deny mode stop, `gh pr merge` and a REST merge when the PR-state cache's `data.mainRedSince` is over two hours old, but `scripts/coord/pr_state.py` does not write that field, and no writer is built. |
+| Two seats on one item | **Not built.** Claiming an item another worktree holds is already refused by `claim.ps1`, and a code commit citing it by `claim_check.py`; the takeover, `claim.ps1 -Release -Force`, is BACKLOG #3998's act; unclaimed work leaves nothing local to read. |
+
+**A stopped act is recorded and sent to the Class C bundle in words, not in the log's bundle.** The
+hook spools a `tripwire` record with outcome `stopped`, which the digest lists under *Reversals and
+tripwire hits*. The digest's *Class C questions for you, bundled* lists `decision` records only, so
+the deny reason tells the session to take the act to the owner itself.
+
+**The owner's own turn approves a stopped commit or merge.** Each gets an approval code, a hash of
+the act: for a commit, the repository, HEAD, the full diff of its Class C paths, the content of
+each Class C file an earlier add in the call named, every word of the commit's own command in
+order, and the whole command text less a marker comment that ends it, so `--no-verify`,
+`--amend`, another message on the command line, or a write in front of the add is another act
+(a message read from a file is in the code only as its flag and file name); for a commit in a
+moved repository, the command text alone. The act runs only when the session's
+most recent owner turn in its transcript names that code after `MEFOR-CLASS-C-OWNER-OK`, and a call
+with several stopped acts needs every code. The hook reads owner turns as the same-denial tripwire
+does, so at least a peer's message, a subagent's brief, a meta or injected entry, an
+AskUserQuestion answer and anything the session writes, its command included, approve nothing.
+**One code may cover more than one run, and more than one act, and more than the owner's own most
+recent turn can approve.** The hook's header names at least the cases, in its approval paragraph
+and its bypasses 6 and 10, and is their record. **Nothing approves a subagent's stopped act, at least when the payload
+carries `agent_id`:** the approval then reads no transcript at all, never the session's own, which
+holds the parent's turns. So a subagent's stopped act has no approval path: a Builder subagent
+whose commit touches a Class C path stays stopped, and the work waits until its Manager makes the
+commit in its own session, where the owner's turn there must approve it. Whether a subagent's
+payload always carries `agent_id` is not measured. An approved run is recorded with outcome
+`owner-approved`.
+
+**The remedy for an over-stop is the owner's:** the approval code in the owner's own most recent
+turn, where the stop gives one and the call is not a subagent's (a repeated denial takes no code,
+and any owner turn with text starts its count again); otherwise the owner turns the deny mode off,
+which releases every stop but a repeated denial's, or removes
+`afk-tripwire.ps1` from the shell-guard dispatcher's list in `.claude/settings.json`. A session has no sanctioned way to
+release a stop: routing around one, through a known bypass or otherwise, is the act it is for.
+
+**Class B tightenings under a Class C path are stopped too.** Plan section 3 keeps "the tightening and
+follow-on edits that Class B names" out of Class C. A path cannot say whether an edit tightens, so
+every commit touching one is stopped, and goes to the owner.
+
+**Unreadable input fails open**, as the rest of the hook does, **except, at least in part, for the
+approval**: a transcript that is missing or cannot be read at all approves nothing, so a stop
+decided from git or the cache stays, and the hook says so on stderr. A transcript line that does
+not parse is passed over (the header says what that lets approve). An unexpected error in the stop pass
+stops nothing more; the detector's answer stands. Generic read failures and dialect
+disagreement can let a stoppable act run, at least: a git call that fails or runs past its time
+budget, a transcript the same-denial stop cannot read or a cache that cannot be read, a stop that
+only a reading other than the running shell's own would see, and an unexpected error. The
+transcript tail is read on every shell call. A call naming `git` with `commit` or `gh` with `merge`,
+or one whose text the tail holds twice beside two denials, also starts the judge's process.

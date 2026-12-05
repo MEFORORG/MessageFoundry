@@ -260,6 +260,7 @@ def _api_listener(pki: _Pki, crl_file: Path) -> ssl.SSLContext:
         tls_client_ca_file=str(pki.pinned_ca_file),
         tls_client_ca_pin=hashlib.sha256(pki.pinned.pem).hexdigest(),
         tls_client_crl_file=str(crl_file),
+        tls_min_version="1.2",  # the client is TLS 1.2 (see _client); the default is 1.3
     )
     return build_api_ssl_context(api, enforcing=True)
 

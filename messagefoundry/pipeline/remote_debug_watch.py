@@ -183,7 +183,7 @@ class RemoteDebugRefusalWatch:
         if task is None:
             return
         # ``wait``, not ``wait_for``: a loop task that something else cancelled must not make
-        # this call look cancelled, which would end the engine's stop before it closed the store.
+        # this call look cancelled, which the engine's stop would hold as a failed step.
         try:
             wait = _bound(STOP_FLOOR_SECONDS)
             done, _pending = await asyncio.wait({task}, timeout=wait)

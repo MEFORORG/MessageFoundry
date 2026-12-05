@@ -29,11 +29,20 @@ if TYPE_CHECKING:
 
 
 # Bound on every wait for a worker thread. Generous, since these steps take milliseconds, but finite
-# so a wedged case fails as a timeout instead of hanging the suite.
+# so a wedged case fails as a timeout instead of hanging the suite. A held call waits this long too,
+# unless its connection says ``hold_timeout=None`` (see :meth:`RawConn.hold`).
 WAIT = 5.0
 USE_AFTER_FREE = "USE-AFTER-FREE"
 # Logged when AioConn.__del__ closes a raw handle the connection still held.
 DEL_CLOSE = "del:raw-close"
+
+
+def _on_a_loop_thread() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def always(sql: str) -> bool:
@@ -125,7 +134,9 @@ class RawConn:
     cursor close wait too, a place for a cancellation to land during cleanup, and
     ``block_conn_close`` does the same for the first connection close. ``block_cursor`` makes the
     first ``cursor()`` call wait, a place for a cancellation to land while a cursor is made.
-    ``honours_cancel`` and ``cancel_lingers`` shape a cursor's ``cancel`` (:meth:`RawCursor.cancel`)."""
+    ``honours_cancel`` and ``cancel_lingers`` shape a cursor's ``cancel`` (:meth:`RawCursor.cancel`).
+    ``hold_timeout`` bounds each wait for ``release``; ``None`` waits until the test sets it, except
+    on an event-loop thread (:meth:`hold`)."""
 
     def __init__(
         self,
@@ -143,6 +154,7 @@ class RawConn:
         block_cursor: bool = False,
         honours_cancel: bool = True,
         cancel_lingers: float = 0.0,
+        hold_timeout: float | None = WAIT,
     ) -> None:
         self.log = log
         self.release = release
@@ -156,6 +168,7 @@ class RawConn:
         self.block_cursor = block_cursor
         self.honours_cancel = honours_cancel
         self.cancel_lingers = cancel_lingers
+        self.hold_timeout = hold_timeout
         self._prefix = f"{name}:" if name else ""
         self.cursors: list[RawCursor] = []
         self.closed = False
@@ -166,9 +179,18 @@ class RawConn:
         self.log.append(self._prefix + entry)
 
     def hold(self) -> None:
-        """Say the blocking call has started, then wait for the test to release it."""
+        """Say the blocking call has started, then wait for the test to release it.
+
+        With ``hold_timeout=None`` a call on an executor thread waits for ``release`` however long
+        the test takes to set it. A call on the event-loop thread, such as a close run by
+        ``AioConn.__del__`` under ``gc.collect()``, keeps the ``WAIT`` bound: while it waits, the
+        loop is parked, so the test cannot set ``release``. Only a cancel a connection honours
+        could, from the gate's cancel thread."""
         self.started.set()
-        self.release.wait(WAIT)
+        timeout = self.hold_timeout
+        if timeout is None and _on_a_loop_thread():
+            timeout = WAIT
+        self.release.wait(timeout)
 
     def cursor(self) -> RawCursor:
         if self.block_cursor:

@@ -55,6 +55,11 @@ are those refusals, faults and failures, at least one such refusal and no referr
 ``directory_misconfigured``, which judges no account it asked about, alerts, and still strikes an
 UNKEYED row.
 
+A service-account bind the directory refused (:attr:`Probe.refused_bind`) keeps the reading its
+code gives it, an outage for invalidCredentials and misconfigured for a configuration code, and
+the pass also says it saw one (:attr:`ReconcilePlan.refused_bind`), which pages on every such pass
+in addition (BACKLOG #8161).
+
 The pass also re-diffs channel scope (ADR 0198, BACKLOG #1957). It revokes when the directory would
 withdraw or narrow a principal's scope, and it never writes the scope: the next login does, through
 the same :func:`~messagefoundry.auth.channel_scope.decide_ad_channel_scope` this module plans with.
@@ -102,7 +107,8 @@ class ProbeOutcome(Enum):
     #: The directory could not be consulted (``LdapError`` — connectivity/bind/config — other than a
     #: referral, a configuration code or a response ldap3 could not decode), or a network-class
     #: ``OSError`` escaped the directory layer (BACKLOG #3100). Contributes nothing: no strike, no
-    #: revocation, no strike reset.
+    #: revocation, no strike reset. A service-account bind refused with invalidCredentials is this
+    #: outcome, with :attr:`Probe.refused_bind` set (BACKLOG #8161).
     UNAVAILABLE = "unavailable"
     #: The directory answered with a referral, which the engine never follows (``LdapReferralError``,
     #: BACKLOG #2538). Contributes nothing for this account, like :attr:`UNAVAILABLE`: no strike,
@@ -132,7 +138,8 @@ class ProbeOutcome(Enum):
     #: outcome, and it never moves the ADR 0195 hold. Unlike it, it alerts, because it recurs on
     #: every pass until the configuration is fixed: read as unavailable, it would stop revocation
     #: without a page. Before BACKLOG #3010 such a search read as "not found", so a deleted base
-    #: struck every account and could trip the breaker.
+    #: struck every account and could trip the breaker. A service-account bind refused with one of
+    #: those codes is this outcome too, with :attr:`Probe.refused_bind` set.
     MISCONFIGURED = "misconfigured"
     #: The row carries no ``directory_object_id``, so it was NOT probed (BACKLOG #2434). A name
     #: probe could read another account's entry. No sign-in or step-up admits such a row, so a
@@ -166,6 +173,11 @@ class Probe:
     #: group search was refused for its bounds rather than unanswered (vault BACKLOG #3696), else
     #: None. None for every other outcome.
     detail: str | None = None
+    #: True when the directory refused the service-account bind (``LdapUnansweredError.refused_bind``,
+    #: BACKLOG #8161), whatever outcome the code gave: :attr:`ProbeOutcome.UNAVAILABLE` for
+    #: invalidCredentials, :attr:`ProbeOutcome.MISCONFIGURED` for a configuration code. The pass
+    #: pages it under its own source in addition to what that outcome raises. False otherwise.
+    refused_bind: bool = False
 
 
 @dataclass(frozen=True)
@@ -315,6 +327,10 @@ class ReconcilePlan:
     #: (:attr:`ProbeOutcome.MISCONFIGURED`, BACKLOG #3010). Any one alerts, and none of them stops
     #: the rest of the pass being judged.
     misconfigured: tuple[str, ...] = ()
+    #: Whether any probe of the pass met a refused service-account bind (:attr:`Probe.refused_bind`,
+    #: BACKLOG #8161), whatever outcome it read as. The API pages it under its own source on every
+    #: such pass, in addition to the outage, unreached or misconfigured page that outcome raises.
+    refused_bind: bool = False
     #: Non-None when the pass ABORTED and must apply nothing: the breaker tripped, every probe the
     #: pass asked failed (a whole-directory outage), or every probe it asked went unjudged with at
     #: least one of them referred, refused for its configuration or faulted, which take the slug in
@@ -389,10 +405,18 @@ class ReconcilePlan:
     #: Whether this pass reached the directory after a run that paged, in this process (BACKLOG
     #: #3709). Read like the other ``*_clear`` flags: the caller resolves the outage's instance on it.
     outage_clear: bool = False
+    #: Whether this pass shows a refused service-account bind this process paged has ended. Set
+    #: by the auth service, which states the test (``AuthService._note_service_bind``). Read like
+    #: ``outage_clear``: the caller resolves the refused bind's instance on it.
+    service_bind_clear: bool = False
     #: Set by the auth service after the pass, never by :func:`plan_pass` (BACKLOG #3018 step 2):
-    #: the audit action of each row the pass could not write, one entry per refused write. The
-    #: lifespan task pages ``audit_write_failed`` once per action. Set on every plan the pass
-    #: returns, an aborted or outage-shaped one included.
+    #: the audit action of each row the pass could not write through
+    #: ``AuthService._audit_reconciler_row`` or ``AuthService._write_with_row``, or of a rename's
+    #: row, one entry per refused write. Not every row the pass could not write: at least the
+    #: ``auth.no_enabled_administrator`` row of a directory demotion is written fail-soft elsewhere and
+    #: is not counted here, so its loss has only its ERROR line. The lifespan task
+    #: pages ``audit_write_failed`` once per action. Set on every plan the pass returns, an
+    #: aborted or outage-shaped one included.
     audit_refused: tuple[str, ...] = ()
 
     @property
@@ -589,6 +613,8 @@ def plan_pass(
     referred = [p for p in probes if p.outcome is ProbeOutcome.REFERRED]
     faulted = [p for p in probes if p.outcome is ProbeOutcome.FAULT]
     misconfigured = [p for p in probes if p.outcome is ProbeOutcome.MISCONFIGURED]
+    # BACKLOG #8161. Over every probe: an outage-shaped pass of refused binds pages it too.
+    refused_bind = any(p.refused_bind for p in probes)
     # BACKLOG #2434. The caller reads a row it may not ask about as UNKEYED, so that outcome is
     # the one mark of "never asked": it says nothing about whether the directory answered.
     asked = sum(1 for p in probes if p.outcome is not ProbeOutcome.UNKEYED)
@@ -616,6 +642,7 @@ def plan_pass(
             referred=tuple(p.user_id for p in referred),
             faulted=tuple(p.user_id for p in faulted),
             misconfigured=tuple(p.user_id for p in misconfigured),
+            refused_bind=refused_bind,
             aborted=aborted,
             latched=latched,
         )
@@ -631,6 +658,7 @@ def plan_pass(
             probed=len(probes),
             asked=asked,
             unavailable=len(unavailable),
+            refused_bind=refused_bind,
             aborted=OUTAGE_ABORT,
             latched=latched,
         )
@@ -726,6 +754,7 @@ def plan_pass(
         referred=tuple(p.user_id for p in referred),
         faulted=tuple(p.user_id for p in faulted),
         misconfigured=tuple(p.user_id for p in misconfigured),
+        refused_bind=refused_bind,
         outcomes=outcomes,
         hold=hold,
         latched=hold_latches(undetermined=undetermined, latched=latched),

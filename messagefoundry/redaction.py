@@ -3629,11 +3629,15 @@ def _a_driver_class(kind: type) -> bool:
     )
 
 
-#: Driver packages whose error holds its MESSAGE in ``args[0]``, never a SQLSTATE: at least
-#: asyncpg, which names its state in a ``sqlstate`` attribute when it names one. Not a complete
-#: list of such drivers; SQLite is tested apart (:func:`is_a_sqlite_error`). What each reader does
-#: with such an error is in :func:`args_hold_a_message`.
-_MESSAGE_IN_ARGS_DRIVERS = frozenset({"asyncpg"})
+#: Driver packages whose error holds its MESSAGE in ``args[0]``, never a SQLSTATE: asyncpg and
+#: psycopg (3), which name their state in a ``sqlstate`` attribute when they name one, psycopg2,
+#: which names it in ``pgcode``, and DuckDB, which has none (``_duckdb`` too, the extension module a
+#: DuckDB build may define its error classes in). A message of five digits or
+#: uppercase letters, such as an identifier the statement carried, would otherwise read as a
+#: SQLSTATE and print (vault BACKLOG #1661). Not a complete list of such drivers; SQLite is tested
+#: apart (:func:`is_a_sqlite_error`). What each reader does with such an error is in
+#: :func:`args_hold_a_message`.
+_MESSAGE_IN_ARGS_DRIVERS = frozenset({"_duckdb", "asyncpg", "duckdb", "psycopg", "psycopg2"})
 
 
 def args_hold_a_message(exc: BaseException) -> bool:

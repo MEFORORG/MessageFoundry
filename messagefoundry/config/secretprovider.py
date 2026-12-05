@@ -68,6 +68,23 @@ class SecretProviderError(RuntimeError):
     store KeyProvider's :class:`~messagefoundry.store.keyprovider.KeyProviderError`."""
 
 
+class SecretProviderBuildError(SecretProviderError):
+    """A provider's client could not be built (BACKLOG #4881). Its text is fixed text, the failure's
+    type and, for exactly a ``ValueError`` raised in engine code, that error's own text, as
+    :func:`~messagefoundry.config.tls_policy.vault_client_build_name` words it. That function
+    states its limit: engine-raised text can still carry a value or a library's text. A caller
+    that prints it whole, such as ``check-privileges``, prints that much. ``detail`` is the failure as
+    :func:`~messagefoundry.redaction.safe_exc` renders it, redacted and bounded, for a caller that
+    names the cause to the operator: ``provision-admin`` printed that rendering before the failure
+    was converted. ``missing_file`` says the failure was a ``FileNotFoundError``, for which
+    ``provision-admin`` keeps its fixed text, which prints no path."""
+
+    def __init__(self, message: str, *, detail: str, missing_file: bool = False) -> None:
+        super().__init__(message)
+        self.detail = detail
+        self.missing_file = missing_file
+
+
 class _UnnamedReferenceError(SecretProviderError):
     """A refusal that leaves the reference out of its text (BACKLOG #5326), so it does not say which
     credential failed. :func:`resolve_connector_secret` re-raises it with the credential's ``label``

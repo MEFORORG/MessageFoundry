@@ -22,6 +22,7 @@ Pure stdlib + the ``_pools`` seam — byte-identical with ``tee/anon/surrogates.
 from __future__ import annotations
 
 import functools
+import itertools
 import os
 import random
 import re
@@ -279,9 +280,10 @@ def _components(rep: str, seps: Seps) -> list[str]:
 class SurrogateSeparatorRefused(AnonError):
     """A rule's surrogate would hold a character that splits or ends a field, so writing it would
     add a field, a line or a component, or start an escape sequence, and move what follows past
-    its rule (BACKLOG #5540), or a C0 control character the message does not declare as its
-    field separator, an MSH-2 separator or its escape character (:func:`_no_control`, BACKLOG
-    #5533 item 14). What a surrogate writes itself is judged here, the same on both adapters
+    its rule (BACKLOG #5540), or a C0 control character, written as one that is not an MSH-2
+    separator the message declares, or decoded from an escape sequence
+    (:func:`_holds_control`, :func:`_no_control`, BACKLOG #5533 item 14, #5540). What a surrogate
+    writes itself is judged here, the same on both adapters
     (:func:`_written`). The whole written field is checked by each adapter as it writes it: the
     tee raises this class, while the engine adapter's ``Message.set`` refusal comes out as a plain
     :class:`AnonError` with no address. Of the C0 bytes, those whole-field checks refuse NUL and a
@@ -691,22 +693,72 @@ def surrogate_field_recorded(
 
 
 def _no_control(value: str, seps: Seps) -> None:
-    """Refuse (:class:`_HeldDelimiter`) a whole field a rule wrote that holds a C0 control
-    character, 0x00 to 0x1F, TAB included, unless the message declares that character as its
-    field separator, an MSH-2 separator or its escape character (:func:`_reserved`, BACKLOG #5533
-    item 14). A declared escape character is exempt too, so a sender that declares a C0 byte as
-    its escape character gets that byte past this check in text a surrogate copies. Unlike
-    :func:`_written`, this judges the written value itself, so sender text a surrogate copies,
-    such as an identifier's punctuation or a kept CX.4, is checked with the rest. Both adapters
-    reach it through :func:`surrogate_field_recorded`, so where they read the same value they
-    refuse the same undeclared bytes with the same cause. A declared C0 character is passed on
-    to each adapter's own whole-field guard, which refuses it only when it is NUL or the field
-    separator, so a declared TAB, US, RS or C0 escape character is emitted by both. Not checked,
-    at least: DEL (0x7F), a C1 control, an escape sequence such as ``\\X09\\``, and a field no rule
-    writes, such as one a keep leaves or an OBX-5 value the free-text rule preserves."""
-    reserved = _reserved(seps)
-    if any(char < " " and char not in reserved for char in value):
+    """Refuse (:class:`_HeldDelimiter`) a whole field a rule wrote that :func:`_holds_control`
+    finds a C0 control character in (BACKLOG #5533 item 14, #5540). Unlike :func:`_written`, this
+    judges the written value itself, so sender text a surrogate copies, such as an identifier's
+    punctuation or a kept CX.4, is checked with the rest. Both adapters reach it through
+    :func:`surrogate_field_recorded`, so where they read the same value they refuse the same
+    bytes with the same cause. A C0 separator the message declares is passed on to each adapter's
+    own whole-field guard, which refuses it only when it is NUL or the field separator, so a
+    declared TAB, US or RS separator is emitted by both. Not checked, at least: DEL (0x7F), a C1
+    control, and a field no rule writes, such as one a keep leaves. An OBX-5 value the free-text
+    rule would keep is redacted instead when it holds one (:func:`preserve_obx5_value`)."""
+    if _holds_control(value, seps):
         raise _HeldDelimiter("a C0 control character")
+
+
+def _holds_control(value: str, seps: Seps) -> bool:
+    """True if ``value`` holds a C0 control character, 0x00 to 0x1F, TAB included, as written,
+    unless it is an MSH-2 separator the message declares, which is the field's structure, or if
+    an escape sequence in it decodes to one (:func:`_escape_writes_control`). A C0 escape
+    character is not exempt: it is never needed outside an escape sequence, and the sequences it
+    opens carry no structure a rule must write (BACKLOG #5540). The field separator is not exempt
+    either: no field holds it, and each adapter refuses one a rule would write."""
+    allowed = seps.component + seps.repetition + seps.subcomponent
+    if any(char < " " and char not in allowed for char in value):
+        return True
+    return _escape_writes_control(value, seps)
+
+
+#: The dotted formatting commands the engine's parser decodes to a line break, CR, rather than to
+#: spaces (``_builtin_hl7._RICH_TEXT_MAP``, which the tee cannot import).
+_BREAK_FORMAT_COMMANDS = frozenset({".br", ".sp", ".ce"})
+
+
+def _escape_writes_control(value: str, seps: Seps) -> bool:
+    """True if an escape sequence in ``value`` decodes to a C0 control character for a receiver:
+    a hex escape such as ``\\X07\\``, a delimiter escape such as ``\\S\\`` whose delimiter is a C0
+    byte, or a line-break command such as ``\\.br\\``, which the engine's parser writes as CR.
+    Each sequence is paired as the engine's reader pairs it, in both readings :func:`unescape`
+    names, a subcomponent at a time and a component at a time, so one that spans a subcomponent
+    separator, such as ``\\X07&\\``, is judged as the engine's component read decodes it
+    (BACKLOG #5540). One that spans a component or repetition separator is not judged: the
+    engine's reader never pairs across those, though a reader that decodes a whole field would.
+    A decoded byte is data, so a declared separator it decodes to is not exempt."""
+    escape = seps.escape
+    if not escape or escape not in value:
+        return False
+    letters = _escape_letters(seps, seps.field)
+    # A component with no subcomponent separator reads the same both ways, so it is walked once.
+    spanning = (
+        comp
+        for rep in value.split(seps.repetition)
+        for comp in _components(rep, seps)
+        if seps.subcomponent in comp
+    )
+    for part in itertools.chain(_subcomponents(value, seps), spanning):
+        at = 0
+        while (start := part.find(escape, at)) != -1:
+            end = part.find(escape, start + 1)
+            if end == -1:
+                break
+            body = part[start + 1 : end]
+            at = end + 1
+            if body[:3] in _BREAK_FORMAT_COMMANDS and _spacing_command(body):
+                return True
+            if any(char < " " for char in _decode_escape(body, letters)):
+                return True
+    return False
 
 
 def _reads_as_site_code(part: str, seps: Seps, field_sep: str) -> bool:
@@ -974,6 +1026,20 @@ def _decode_escape(body: str, letters: dict[str, str]) -> str:
     return " " if _spacing_command(body) else ""
 
 
+def _escape_letters(seps: Seps, field_sep: str) -> dict[str, str]:
+    """The single-letter escapes: F field, S component, T subcomponent, R repetition, E the escape
+    character itself, and H and N, highlighting on and off, which the engine writes as ``_``."""
+    return {
+        "F": field_sep,
+        "S": seps.component,
+        "T": seps.subcomponent,
+        "R": seps.repetition,
+        "E": seps.escape,
+        "H": "_",
+        "N": "_",
+    }
+
+
 def unescape(value: str, seps: Seps, field_sep: str) -> str:
     """``value`` with every HL7 escape sequence decoded, by the message's own escape character and
     separators (BACKLOG #5532), as :func:`_decode_escape` reads each one. The tee cannot import the
@@ -986,17 +1052,7 @@ def unescape(value: str, seps: Seps, field_sep: str) -> str:
     escape = seps.escape
     if not escape or escape not in value:
         return value
-    # The single-letter escapes: F field, S component, T subcomponent, R repetition, E the escape
-    # character itself, and H and N, highlighting on and off, which the engine writes as ``_``.
-    letters = {
-        "F": field_sep,
-        "S": seps.component,
-        "T": seps.subcomponent,
-        "R": seps.repetition,
-        "E": escape,
-        "H": "_",
-        "N": "_",
-    }
+    letters = _escape_letters(seps, field_sep)
     out: list[str] = []
     at = 0
     while (start := value.find(escape, at)) != -1:
@@ -1388,8 +1444,8 @@ _NUMERIC_OBX_GRAMMAR: dict[str, tuple[re.Pattern[str], ...]] = {
 }
 
 
-def _obx5_parts(value: str, seps: Seps) -> Iterator[str]:
-    """Every subcomponent of every component of every repetition of an OBX-5 value, split on the
+def _subcomponents(value: str, seps: Seps) -> Iterator[str]:
+    """Every subcomponent of every component of every repetition of a field value, split on the
     message's own separators (never a hardcoded ``|^~\\&``). Lazy, so a caller's ``all()`` stops at
     the first part that fails — a narrative or base64 value is rejected without decomposing it."""
     return (
@@ -1456,6 +1512,11 @@ def preserve_obx5_value(value_type: str | None, value: str | None, seps: Seps) -
     A grammar cannot tell a number from an identifier written as a number: an undashed nine or ten
     digit run is a valid ``NM`` and is kept. ``docs/PHI.md`` section 9 names that gap.
 
+    A value holding a C0 control character, as written or as an escape sequence decodes it
+    (:func:`_holds_control`), is not kept whatever its type: a grammar's ``strip`` and the
+    bare-token split would pass a TAB or a US, and a coded value passes a BEL or ``\\X07\\``, so
+    the byte would reach the output where no rule-written field's refusal sees it (BACKLOG #5540).
+
     A date type (``DT``, ``TS``) is never preserved. :func:`obx5_kind` says what it gets instead.
     """
     declared = (value_type or "").strip().upper()
@@ -1467,12 +1528,15 @@ def preserve_obx5_value(value_type: str | None, value: str | None, seps: Seps) -
     if any(mark.isspace() for mark in (seps.component, seps.repetition, seps.subcomponent)):
         return False
     if (grammar := _NUMERIC_OBX_GRAMMAR.get(declared)) is not None:
-        return _fits_numeric_grammar(grammar, text, seps)
-    if declared in _CODED_OBX_TYPES:
-        return all(_is_bare_token(part) for part in _obx5_parts(text, seps))
-    if declared in _CODED_ELEMENT_OBX_TYPES:
-        return _coded_element_is_bare(text, seps)
-    return False
+        fits = _fits_numeric_grammar(grammar, text, seps)
+    elif declared in _CODED_OBX_TYPES:
+        fits = all(_is_bare_token(part) for part in _subcomponents(text, seps))
+    elif declared in _CODED_ELEMENT_OBX_TYPES:
+        fits = _coded_element_is_bare(text, seps)
+    else:
+        return False
+    # Judged last, so a narrative or base64 value that no type keeps is never scanned for it.
+    return fits and not _holds_control(text, seps)
 
 
 def obx5_kind(value_type: str | None) -> SurrogateKind:

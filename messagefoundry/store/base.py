@@ -807,7 +807,12 @@ class QueueStore(StoreLifecycle, Protocol):
         ...
 
     async def reschedule_claimed(
-        self, ids: Sequence[str], next_attempt_at: float, now: float | None = None
+        self,
+        ids: Sequence[str],
+        next_attempt_at: float,
+        now: float | None = None,
+        *,
+        error: str | None = None,
     ) -> None:
         """Re-pend never-dispatched INFLIGHT rows to ``pending`` with a **durable backoff** — the
         pooled T17 machinery-fault head path (ADR 0070 fix A). Identical to :meth:`release_claimed`'s
@@ -824,7 +829,12 @@ class QueueStore(StoreLifecycle, Protocol):
         G6 poison ceiling is unaffected (a T17 fault is *not* the message's fault). Chunked <=500 ids
         per statement, one commit for the call. The per-lane claims also call it, to set aside a row
         they could not open for a reason that is not the row (BACKLOG #5735; see
-        :meth:`claim_next_fifo`)."""
+        :meth:`claim_next_fifo`).
+
+        ``error``, when given, is recorded on each row this call re-pends, in the same transaction:
+        ``last_error`` and a ``failed`` event, as :meth:`mark_failed` writes them, but with the
+        claim's attempt still undone. The outbound store-fault hold passes it, so a held row's
+        history still shows each hold (vault BACKLOG #5147)."""
         ...
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:
@@ -1251,7 +1261,10 @@ class QueueStore(StoreLifecycle, Protocol):
     def read_attachment(self, ref: str) -> AsyncIterator[str]:
         """Yield the detached document's chunks back as decrypted plaintext in ``seq`` order — the exact
         verbatim slices that were put (Approach B: concatenating them reconstructs the OBX-5.5 value
-        byte-for-byte). Raises :class:`KeyError` if the attachment does not exist."""
+        byte-for-byte). Raises :class:`KeyError` if the attachment does not exist. A backend that
+        reads in pages may also raise it after yielding chunks, when the attachment is collected
+        mid-read or its chunks do not add up to it (SQL Server, BACKLOG #5728), so a caller that
+        sends chunks on as they arrive must treat that as a failed read."""
         ...
 
     async def attachments_for(

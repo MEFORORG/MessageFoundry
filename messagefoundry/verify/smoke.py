@@ -175,6 +175,7 @@ def smoke_self(
     inbound: str | None = None,
     snapshot_on_send: bool = True,
     graph: Callable[[], Registry] | None = None,
+    simulate_all_egress: bool = False,
 ) -> CheckResult:
     """Route a synthetic message through the box's config with no side effects (``dry_run``).
 
@@ -186,7 +187,11 @@ def smoke_self(
     the live engine's ``[pipeline].snapshot_on_send``. It defaults ``True``, as the engine and
     ``[pipeline]`` do (BACKLOG #5794), so a caller that resolves no service settings previews what a
     default engine delivers; the verify runner passes the resolved setting so the smoke mirrors what
-    the site configured — see :func:`messagefoundry.verify.runner.run_verify`."""
+    the site configured — see :func:`messagefoundry.verify.runner.run_verify`.
+
+    ``simulate_all_egress`` is the site's ``[shadow].simulate_all_egress``, passed to ``dry_run``,
+    whose frame check reads it as live does (vault BACKLOG #2824); it defaults to the
+    ``ShadowSettings`` default, ``False``."""
     from pathlib import Path
 
     # One source for the pair, as the classifiers below already do. The id is the grouping and
@@ -242,7 +247,13 @@ def smoke_self(
         )
     msg = synthetic_message()  # a module constant since #1192 — cannot fail
     try:
-        result = dry_run(reg, msg, inbound=inbound, snapshot_on_send=snapshot_on_send)
+        result = dry_run(
+            reg,
+            msg,
+            inbound=inbound,
+            snapshot_on_send=snapshot_on_send,
+            simulate_all_egress=simulate_all_egress,
+        )
     except AmbiguousInboundError:
         # The only selection failure that SKIPs: nothing is wrong, the operator has a choice to make.
         # An unknown `--inbound` name or a config with no inbound is a defect, so it FAILs below.
@@ -336,7 +347,7 @@ def live_smoke_ssl_context(*, ca_file: str | None = None) -> ssl.SSLContext:
     ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca_file)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = True
-    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+    harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
     narrow_to_approved_suites(ctx)  # offer what the engine listener serves (BACKLOG #300)
     harden_cipher_suites(ctx, connector="verify live smoke")  # forward secrecy (ASVS 12.1.2)
     harden_verify_flags(ctx)  # strict RFC 5280 validation of the engine cert (ASVS 12.1.4)

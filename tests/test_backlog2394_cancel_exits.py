@@ -27,8 +27,8 @@ import asyncio
 import gc
 import threading
 import time
-from collections.abc import AsyncIterator
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import AsyncIterator, Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -55,21 +55,43 @@ from tests._odbc_cancel_fakes import (
 _CLAIM = "SELECT 1 AS claim"
 
 
+class _Executor(ThreadPoolExecutor):
+    """A thread pool that counts the calls it is handed and keeps the newest one's future, so an
+    arm can tell when a worker has started that call, past the point where a cancel makes the pool
+    skip it. Only the newest is kept, so no finished call's result or traceback outlives it."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.submitted = 0
+        self.newest: Future[Any] | None = None
+
+    def submit[**P, T](self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Future[T]:
+        future = super().submit(fn, *args, **kwargs)
+        self.submitted += 1
+        self.newest = future
+        return future
+
+
 @dataclass
 class _Rig:
-    executor: ThreadPoolExecutor
+    executor: _Executor
     log: list[str] = field(default_factory=list)
     release: threading.Event = field(default_factory=threading.Event)
     started: threading.Event = field(default_factory=threading.Event)
 
     def conn(self, **kw: Any) -> AioConn:
+        # A held call on an executor thread returns only when the test sets ``release``, as in the
+        # SQL Server gate-coverage rig: with the shared fakes' 5 s bound, a runner slower than that
+        # before the cancel let the statement return first. The fixture sets ``release`` before it
+        # shuts the executor down. A held call on the loop thread keeps the bound (``RawConn.hold``).
+        kw.setdefault("hold_timeout", None)
         return AioConn(RawConn(self.log, self.release, self.started, **kw), self.executor)
 
 
 @pytest.fixture
 async def rig() -> AsyncIterator[_Rig]:
     # More than one worker, so a close submitted during a call CAN run beside it.
-    executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="test-2394c")
+    executor = _Executor(max_workers=4, thread_name_prefix="test-2394c")
     r = _Rig(executor)
     try:
         yield r
@@ -82,11 +104,26 @@ async def rig() -> AsyncIterator[_Rig]:
 
 
 async def _waiting_on_the_gate(rig: _Rig) -> None:
-    """Wait until a worker has taken the call just submitted, so it waits on the gate's lock behind
-    the running statement. While it is still queued, the executor skips it on a cancel by itself,
-    and an arm built on that window would pass without the gate."""
-    assert await wait_until(rig.executor._work_queue.empty), "no worker took the call"
-    await asyncio.sleep(0.05)  # the worker's few bytecodes between the queue and the lock
+    """Wait until a worker has started the call scheduled just before this, beside the held
+    statement, so it waits on the gate's lock behind it. Call it before the arm yields to the loop
+    again, so the call is the next one the executor is handed. Until a worker marks its future
+    running, the executor skips it on a cancel by itself, and an arm built on that window would
+    pass or fail without the gate. Waiting only for the queue to empty, then 50 ms, left that window
+    open on a slow runner: a cancelled close never ran at all (the windows-2025 test shard). A call
+    that has already finished counts as started too, so a gate that let it run beside the
+    statement is reported by the arm's own assertion rather than as a rig fault."""
+    before = rig.executor.submitted
+
+    def started() -> bool:
+        newest = rig.executor.newest
+        return (
+            rig.executor.submitted > before
+            and newest is not None
+            and (newest.running() or newest.done())
+        )
+
+    assert await wait_until(started), "no worker started the call beside the statement"
+    await asyncio.sleep(0.05)  # the worker's few bytecodes between starting the call and the lock
 
 
 async def test_a_call_cancelled_before_it_entered_the_gate_never_runs(rig: _Rig) -> None:

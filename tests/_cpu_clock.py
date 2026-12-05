@@ -115,7 +115,7 @@ def lockstep_thread_cpu(
     min_passes: int = 1,
     max_passes: int = 100_000,
     clock: Callable[[], float] = time.thread_time,
-    least: dict[str, float] | None = None,
+    runs: dict[str, list[float]] | None = None,
 ) -> dict[str, float]:
     """CPU seconds per call of each arm on the CALLING thread, every arm sampled in every pass.
 
@@ -124,7 +124,7 @@ def lockstep_thread_cpu(
     ``clock``. Passes go on until every arm has spent ``floor`` and ``min_passes`` passes have run.
     The result is each arm's time over its calls. Past ``max_passes`` passes it raises rather than
     spin, for an arm that accrues no thread CPU. ``clock`` is a parameter so a test can pin the
-    pass arithmetic; every caller times on the default.
+    pass arithmetic; a caller times on the default, or passes a test's stand-in through.
 
     **Every arm in every pass, where :func:`interleaved_thread_cpu` drops an arm once it is done
     (BACKLOG #4899).** There, a dear arm met its floor in a few calls and the cheap arm then ran
@@ -138,11 +138,12 @@ def lockstep_thread_cpu(
     in 15.625 ms ticks. A run is timed whole, so its charge is off by about a tick, or a few where
     the thread is preempted, however many calls it holds.
 
-    ``least``, where a caller passes a dict, is filled with each arm's cheapest run over its span:
-    the least seconds per call any one pass read. It changes nothing in the result. Tick errors do
-    not average out of it as they do out of the result, and a minimum favours a run that read low:
-    by about a tick, or by more where the thread was preempted (a code review read one call 2.31
-    ticks low). A run shorter than a tick can read 0."""
+    ``runs``, where a caller passes a dict, is filled with each arm's seconds per call in every
+    pass, in pass order: its run over its span. It changes nothing in the result. A caller can pair
+    the arms pass by pass, or take an arm's cheapest run. Tick errors do not average out of one run
+    as they do out of the result, and a minimum favours a run that read low: by about a tick, or by
+    more where the thread was preempted (a code review read one call 2.31 ticks low). A run shorter
+    than a tick can read 0."""
     if floor <= 0 or min_passes < 1 or max_passes < min_passes:
         raise ValueError(
             f"floor {floor} and min_passes {min_passes} must be positive, and max_passes "
@@ -155,7 +156,7 @@ def lockstep_thread_cpu(
     if any(count < 1 for count in span.values()):
         raise ValueError(f"every span must be at least 1, not {span}")
     spent = dict.fromkeys(arms, 0.0)
-    cheapest = dict.fromkeys(arms, float("inf"))
+    per_pass: dict[str, list[float]] = {name: [] for name in arms}
     order = random.Random()
     passes = 0
     while passes < min_passes or any(spent[name] < floor for name in arms):
@@ -173,7 +174,7 @@ def lockstep_thread_cpu(
                 work()
             run = clock() - start
             spent[name] += run
-            cheapest[name] = min(cheapest[name], run)
-    if least is not None:
-        least.update({name: cheapest[name] / span[name] for name in arms})
+            per_pass[name].append(run / span[name])
+    if runs is not None:
+        runs.update(per_pass)
     return {name: spent[name] / (passes * span[name]) for name in arms}

@@ -580,8 +580,9 @@ def _private_pwsh_startup_cache(tmp_path_factory: pytest.TempPathFactory) -> Ite
     folder instead, which is just as private to the test.
 
     The cost: every pwsh in the suite now starts with no startup profile and no module analysis
-    cache, so each start is slower. That is unmeasured on Linux. The duration of the ubuntu leg of
-    ``repo harness tests`` will show it. The pytest process and every other child that reads
+    cache, so each start is slower. That is unmeasured on Linux. The summed durations of
+    the ubuntu test shards of ``repo harness tests`` are not comparable with those of the old
+    single ubuntu leg. The pytest process and every other child that reads
     ``XDG_CACHE_HOME`` (at least pip, uv and pre-commit) also start each test with an empty cache.
     A test that runs a real installer would fetch afresh.
 

@@ -86,9 +86,9 @@ Two things undo this, and the engine refuses or reports each:
   reports `startup_directory_writable` when its account can write there.
 
 `GET /security/posture` carries the reading in its `interpreter` block. The `docker-smoke` CI leg
-is written to read it off a running container and try the write, but until the follow-up in
-[the overlay note under Residuals / gotchas](#residuals--gotchas) lands its engine would refuse at
-start, so no CI job makes either check, and no CI job exercises an enforcing container start. What each entry means is in
+reads it off a running container, started at `enforce`, and tries the write (the *CI* section
+below says how that start passes the overlay note under
+[Residuals / gotchas](#residuals--gotchas)). What each entry means is in
 [`docs/SECURITY-LOOSENING.md`](../docs/SECURITY-LOOSENING.md#interpreter_not_isolated-startup_code_unexpected-and-startup_directory_writable-what-runs-in-the-interpreter-before-the-engine-does).
 
 ## Configuration — bake it in (recommended) or mount it carefully
@@ -154,7 +154,8 @@ against one case that matters, described under
   Kubernetes manifests, the `engine` and both `ha` engines carry a block *what an enforcing start
   needs* of commented entries (the alert channel, verified-TLS log forwarding and the retention
   bounds, and for the `ha` engines the store CRL); as shipped `serve --env prod` refuses to start,
-  so uncomment each with your value and put the trust files it names under `./config/pki/`, then
+  so uncomment each with your value and put the trust files it names under `./config/pki/`, which
+  reaches the container through the `./config` bind mount, then
   read [the overlay note under Residuals / gotchas](#residuals--gotchas). Each
   `ha` engine also mounts its own named log-spool volume, live as shipped.
 - **Kubernetes (single-node):** [`k8s/statefulset.yaml`](k8s/statefulset.yaml) + [`k8s/secret.example.yaml`](k8s/secret.example.yaml)
@@ -162,8 +163,9 @@ against one case that matters, described under
   `engine`) to your config-baked image.
   An enforcing start needs more than the bind, and the manifest's block *what an enforcing start
   needs* names at least the alert channel, verified-TLS log forwarding and the retention bounds as
-  commented entries. As shipped the engine refuses to start; uncomment each entry with your value. Bake the syslog CA and CRL it names under `/config/pki/`
-  (then read [the overlay note under Residuals / gotchas](#residuals--gotchas)), and
+  commented entries. As shipped the engine refuses to start; uncomment each entry with your value. Mount the syslog CA and CRL it names from a Secret or
+  ConfigMap volume at `/config/pki/`, never baked into the image, as the manifest's commented
+  entries show (then read [the overlay note under Residuals / gotchas](#residuals--gotchas)), and
   add the Secret's `tls-revocation-attested` key, without which the pod does not start: the kubelet
   refuses the pod with `CreateContainerConfigError`, at the first container that reads it. The HA manifest below,
   `k8s/ha-postgres.yaml`, requires the same key. Set it only
@@ -307,34 +309,34 @@ certificate (A) and its revocation attestation, or it **refuses to start** — b
 - **Never bake `MEFOR_ALLOW_INSECURE_TLS`.** It is a dev / trusted-lab switch;
   [the escape hatch](../docs/DEPLOYMENT.md#the-mefor_allow_insecure_tls-escape-hatch) says what it
   means.
-- **An enforcing PHI start would refuse on first deployment where `/` is
-  an overlay mount** (vault BACKLOG #8390 item 31), as it is in nearly every Docker or Kubernetes
-  container, and on any other host whose `/` mounts as overlay. That holds until a follow-up
-  lands: a follow-up ledger row for judging overlay only above a mount boundary when the anchor's
-  own mount is trusted, not yet numbered. At `[security].enforcement = warn` the engine starts, but that
-  dial is not scoped to this check: it downgrades the serve-gate refusals to warnings, at least
-  the cleartext off-box bind, open-egress and single-factor-at-exposure ones, and honours
-  `--allow-insecure-bind` and `MEFOR_ALLOW_INSECURE_TLS` again (`security_loosenings()`, and
-  `enforcement = warn` in [SECURITY-LOOSENING.md](../docs/SECURITY-LOOSENING.md)), so it is no
-  substitute for the follow-up. The rest of this bullet is why. The Linux path check reads the file system type of every
-  directory from `/` down, and does not vouch for overlay (the `POSIX_TRUSTED_FS` comment in
-  `messagefoundry/auth/anchor_path.py` says why). So no anchor there can pass. A file the
-  engine cannot read is refused first, in either mode. Of the files it reads, at least these have
-  a definite finding: one where another account owns the file or a folder on its path, one whose
-  path others can write, an entry missing from a shared sticky folder such as `/tmp`, and a type
-  or write-bit finding on a file the path continues past. At `enforce` each of those is refused
-  whatever the pin; at `warn` each only warns.
-  [How the trust-anchor path check judges a POSIX path](../docs/CONNECTIONS.md#how-the-trust-anchor-path-check-judges-a-posix-path)
-  states the last two, with the fix for each and where no location passes. A file it reads with
-  no definite finding still answers *could not settle*, even one on a bind-mounted ext4 volume,
-  and moving the file does not clear it. For that uncertain result only, `enforce`
-  refuses it, unless the refusal offers a pin, naming the setting and the file's digest, and you
-  set that pin; check the digest against the CA first. An anchor the engine reads again by path
-  (`loads_verified_bytes=False` in `messagefoundry/auth/trust_anchors.py`) takes no pin escape, so
-  at `enforce` it cannot be used there. That includes `[logging].forward_tls_ca_file`, and an
-  enforcing PHI start needs verified-TLS log forwarding, which needs that file. The deployment
-  steps above that put trust files under `/config/pki/` meet this refusal. Derived from the code,
-  not measured on a running container.
+- **Mount every trust file into the container; do not bake it into the image** (BACKLOG #8509).
+  In nearly every Docker or Kubernetes container `/` is an overlay mount, and the Linux path check
+  does not vouch for overlay (vault BACKLOG #8390 item 31; the `POSIX_TRUSTED_FS` comment in
+  `messagefoundry/auth/anchor_path.py` says why). It passes a trust anchor below an overlay `/`
+  only where the overlay-root rule holds. That rule is stated once, in `posix_path_verdict` in
+  the same file. In short, the anchor must be a regular file on a mount of its own whose type the
+  check trusts (ext2, ext3, ext4, xfs, btrfs or tmpfs), such as a volume, a Kubernetes Secret or
+  ConfigMap volume, or a file mounted read-only, with nothing but folders on the overlay along its
+  path, and the kernel's own reads of the open file must agree with the mount table. A file baked
+  into the image sits on the overlay itself, and so does a link on the overlay, so neither
+  passes. Every folder on the path must still pass the owner and write-bit checks, overlay
+  folders included.
+  - **Where the rule does not hold**, an anchor answers *could not settle*, and at `enforce` it is
+    refused unless the refusal offers a pin, naming the setting and the file's digest, and you set
+    that pin; check the digest against the CA first. An anchor the engine reads again by path
+    (`loads_verified_bytes=False` in `messagefoundry/auth/trust_anchors.py`) takes no pin escape.
+    That includes `[logging].forward_tls_ca_file`, which an enforcing PHI start needs. A
+    definite finding, such as a folder another account owns or can write, is refused at `enforce`
+    whatever the pin;
+    [How the trust-anchor path check judges a POSIX path](../docs/CONNECTIONS.md#how-the-trust-anchor-path-check-judges-a-posix-path)
+    gives the fix for each.
+  - **`[security].enforcement = warn` is no substitute.** It downgrades the serve-gate refusals
+    to warnings, at least the cleartext off-box bind, open-egress and single-factor-at-exposure
+    ones, and honours `--allow-insecure-bind` and `MEFOR_ALLOW_INSECURE_TLS` again
+    (`security_loosenings()`, and `enforcement = warn` in
+    [SECURITY-LOOSENING.md](../docs/SECURITY-LOOSENING.md)).
+  - **What the rule does not cover** is stated with it, in `posix_path_verdict`: at least whom it
+    trusts, which lower layers it does not judge, and what is not measured.
 - **Cert-expiry monitor skips `env()`-referenced cert paths.** Use literal paths for any cert you want the
   built-in expiry alert to watch (the `[api]` cert is always literal and covered).
 - **In-engine TLS revocation is delegated** (ADR 0002). For enforced revocation use Topology B with an
@@ -346,6 +348,8 @@ The `docker-smoke` job in [`.github/workflows/ci.yml`](../.github/workflows/ci.y
 and a baked test image ([`smoke/`](smoke/)), serves it loopback + signed in, sends one synthetic ADT^A01
 over MLLP, asserts it finalizes to **PROCESSED** (not merely RECEIVED), and verifies a graceful
 `docker stop`. It is the engine's first non-Windows runtime gate. Its container's `/` is an
-overlay mount and it starts at `enforce`, so it would read red at the start until the follow-up
-in [the overlay note under Residuals / gotchas](#residuals--gotchas) lands, and its later steps
-check nothing until then.
+overlay mount and it starts at `enforce`, with the syslog CA on a read-only mount of its own, so
+it starts under the overlay-root rule in
+[the overlay note under Residuals / gotchas](#residuals--gotchas) (BACKLOG #8509). It prints the
+mount facts for `/` and the CA's folder and fails unless `/` is overlay, and it starts the image
+once more with the CA copied onto the overlay, which must refuse with the overlay finding.

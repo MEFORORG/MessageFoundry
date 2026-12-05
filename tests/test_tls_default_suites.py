@@ -372,8 +372,10 @@ def _http_listener(p: _Pki) -> ssl.SSLContext:
 
 #: Server-side hops: each builder returns the context the listener would serve with.
 SERVER_HOPS: dict[str, Callable[[_Pki], ssl.SSLContext]] = {
+    # A 1.2 floor set explicitly: these peers are TLS 1.2 clients, and the API's default floor is 1.3
+    # (BACKLOG #8725).
     "API / UI listener": lambda p: build_api_ssl_context(
-        ApiSettings(tls_cert_file=p.cert, tls_key_file=p.key)
+        ApiSettings(tls_cert_file=p.cert, tls_key_file=p.key, tls_min_version="1.2")
     ),
     "MLLP listener": lambda p: _built(mllp._mllp_ssl_context(_listener_settings(p), server=True)),
     "DICOM listener": lambda p: _built(dicom._server_ssl_context(_listener_settings(p))),

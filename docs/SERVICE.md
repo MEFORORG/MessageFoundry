@@ -287,13 +287,17 @@ the service account itself, such as the write the Vault Agent sink route
 Of the entries the script does not set itself, at least an explicit grant to the service
 account, an explicit Deny entry, and an explicit SYSTEM or Administrators entry with other
 inheritance flags survive: the script turns inheritance off (`/inheritance:r`), which
-drops every inherited entry, and tries to remove every other account's Allow entry that Get-Acl
-lists, a group's included; the read-back, which reads the same list, refuses the install when a
-listed one survives. At least a conditional (callback) Allow entry, and a plain one for an
-APPLICATION PACKAGE AUTHORITY principal (the script passes its name, which icacls refuses),
-survive that removal and are refused. An object Allow entry is not in that list, so it is neither
-removed nor refused. The read-back does not check a surviving Deny entry, so one that names
-the service account, or a group it belongs to, can leave the service unable to read its secrets.
+drops every inherited entry, and tries to remove, by SID, every other account's plain Allow
+entry, a group's and an APPLICATION PACKAGE AUTHORITY principal's included. The read-back reads
+the list from the security descriptor's binary form, which holds the object entries Get-Acl's
+list of rules leaves out, and refuses the install when another account's plain Allow entry
+survives, when any object, conditional (callback) or other entry that is not a plain allow or
+deny is there, whoever it names, the service account's own included, and when a plain Deny entry
+on the directory takes a right a read of it, or of a file made in it, needs, whoever it names; a
+file's own list is not read. **CORRECTED 2026-12-03
+(vault BACKLOG #8387):** this said a plain APPLICATION PACKAGE AUTHORITY entry survives because
+the script passes its name, that an object Allow entry is neither removed nor refused, and that
+the read-back does not check a surviving Deny entry.
 So when the install script reads
 `[store].key_provider = 'host'` it also makes a **custody directory** of its own for those two
 files, `-CustodyDir`, else the one the service already names, else `<DataDir>-custody`, and names
@@ -304,15 +308,18 @@ directory's rules, made restricted in one step, and then given this list:
 - SYSTEM and Administrators: full control, inherited by the files in it;
 - the service account: read and add-file on the directory itself, inherited by nothing.
 
-The script tries to replace any other plain grant the service account holds there, and to remove
-every other account's allow entry and every deny entry that Get-Acl lists, whoever it names. At
-least a conditional entry, the service account's own included, and an entry for an APPLICATION
-PACKAGE AUTHORITY principal survive that removal, and an object entry is not listed at all. It
-then reads the list back, and refuses, disabling the service, at least when its owner is neither
-Administrators nor SYSTEM, still inherits, still has a listed allow entry for another account or a
-listed deny entry that applies to the directory itself, or gives the service account more or less
-than that grant. At least a surviving inherit-only deny entry, and every object entry, are not
-refused. When the script does not read that provider, it refuses
+The script tries to replace any other plain grant the service account holds there, and to remove,
+by SID, every other account's plain allow entry and every explicit plain deny entry, whoever it
+names. At least a conditional entry and an object entry survive that removal. It then reads the
+list back from the security descriptor's binary form, and refuses, disabling the service, at least when its
+owner is neither Administrators nor SYSTEM, still inherits, still has an allow entry for another
+account, any object, conditional or other entry that is not a plain allow or deny (the service
+account's own included), or a deny entry that applies to the directory itself, or gives the
+service account more or less than that grant. At least a surviving inherit-only plain deny entry
+is not refused. **CORRECTED 2026-12-03 (vault BACKLOG #8387):** this said an APPLICATION PACKAGE
+AUTHORITY entry survives the removal, that an object entry is not listed at all, and that every
+object entry is not refused; the script passed names, and read back only what Get-Acl lists.
+When the script does not read that provider, it refuses
 `-CustodyDir`.
 
 **The engine.** When `MEFOR_CUSTODY_DIRECTORY` is set, the host provider reads and writes the two
@@ -479,6 +486,9 @@ Restart-Service MessageFoundry
 curl.exe --cacert C:\ProgramData\MessageFoundry\api-generated-cert.pem https://127.0.0.1:8765/health
 ```
 
+On Windows Server 2019 or Windows 10 that `curl.exe` line fails the TLS 1.3 handshake the API
+requires by default; [Verify it's running](#verify-its-running) gives a probe that works there.
+
 Install the release's `requirements.lock` first when its dependencies changed, then reset the
 owner as
 [Install the engine where only administrators can write](#install-the-engine-where-only-administrators-can-write)
@@ -550,9 +560,14 @@ can be lost:
   would write for the phases it finished can be lost. The stop that ran out logs an ERROR saying
   so; a second stop call that joined it and ran out of its own time, cancelled or not, logs a
   WARNING. A cancel of the engine's stop during this wait is held and raised once the store has
-  closed, except at least when a stop step that runs before the store's guarded teardown fails
-  first: the stop then ends on that failure without closing the store, as it does when no cancel
-  came.
+  closed, and the message graph's stop still runs first. The engine's other stop steps are
+  guarded the same way. With a message graph, at least these leave the store open: a cancel,
+  `KeyboardInterrupt` or `SystemExit` that leaves a step before the graph's stop, except a cancel
+  during this wait; a cancel requested before the stop, unless this wait is the first step; a
+  failed or cancelled graph stop, when a listener may still be live. The first two never begin the
+  graph's stop, but the remaining earlier steps run and can hold the stop. After a swallowed cancel
+  the graph's stop and the close run, unless a later step also ends cancelled. An inbound that will
+  not stop holds the graph's stop.
 - **A CRL reload pass in flight** gets at most about 1.8 s at the 3 s minimum, or about 0.8 s
   while a config write is still running, and less when an earlier stop step was slow, down to the
   same 0.1 s. When the budget cuts the pass, it is abandoned with a WARNING; a cancel of the stop
@@ -1315,6 +1330,43 @@ curl.exe --cacert <DataDir>\api-generated-cert.pem https://127.0.0.1:8765/health
 ```
 
 `--cacert` names the certificate the engine minted on first start. If you set `[api].tls_cert_file`, pass your own certificate or CA bundle instead.
+
+**`curl.exe` needs TLS 1.3 from the Windows TLS stack.** The API's default floor is TLS 1.3
+(`[api].tls_min_version`, BACKLOG #8725). `curl.exe`, and `Invoke-WebRequest` in both Windows
+PowerShell and PowerShell 7, use the Windows TLS stack (SChannel), which has no TLS 1.3 on at least
+Windows Server 2019 and Windows 10, so there the line above fails the handshake. Probe with the
+engine's own interpreter instead, which brings its own TLS library and works on every supported
+version. The path is the default install root; the last argument is the same certificate as
+`--cacert` above. The probe ignores any system proxy, so a proxy setting cannot send a loopback
+request off the machine:
+
+```powershell
+& "$env:ProgramFiles\MessageFoundry\engine\Scripts\python.exe" -I -c "import ssl, sys, urllib.request as u; ctx = ssl.create_default_context(cafile=sys.argv[2]); print(u.build_opener(u.ProxyHandler({}), u.HTTPSHandler(context=ctx)).open(sys.argv[1], timeout=10).read().decode())" https://127.0.0.1:8765/health <DataDir>\api-generated-cert.pem
+```
+
+The tray, the harness, the VS Code extension and current Chromium and Firefox browsers bring their
+own TLS libraries and speak TLS 1.3. A client on SChannel does not where SChannel lacks 1.3, at
+least Internet Explorer 11 on Windows Server 2019. Lower the floor with `[api].tls_min_version = "1.2"`
+only for a client that cannot speak 1.3, such as a re-encrypting proxy that uses SChannel on one of
+those versions; it is then a named loosening
+([SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#apitls_min_version--12--the-api-also-accepts-tls-12)).
+
+The log's `TLS handshake failed on the API listener` WARNING names these remedies itself:
+
+- **`UNSUPPORTED_PROTOCOL`** at the 1.3 floor, the engine's own protocol-version alert: the client
+  may speak TLS 1.2 but not 1.3. The line names `[api].tls_min_version = "1.2"`, the loosening
+  above. It does not help a client below TLS 1.2, which every floor refuses, and a TLS scanner
+  probing old versions raises the same cause, so lower the floor only for a client you know of.
+- **`NO_SHARED_CIPHER`** at the 1.2 floor while the engine serves its minted P-384 placeholder: the
+  cause may be the curve. At TLS 1.2 a client that does not offer the `secp384r1` group cannot use
+  a P-384 certificate. Supply an operator certificate (`[api].tls_cert_file`), or have the client
+  offer `secp384r1`. A suite the client and engine do not share raises the same cause. A
+  placeholder an earlier version minted on P-256 gets no such line.
+
+At least one P-384 refusal gets no remedy line: a TLS 1.3 client whose signature schemes omit
+`ecdsa_secp384r1_sha384` is refused (the `make_self_signed` docstring in `messagefoundry/pki.py`
+records the measurement), under a cause the line does not map. Supply an operator certificate, or
+have the client offer the `ecdsa_secp384r1_sha384` signature scheme.
 
 Send a test message and confirm it flows through:
 

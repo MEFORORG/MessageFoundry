@@ -89,6 +89,57 @@ DEFAULT_TIMEOUT_S = 2.0
 #: which is the same layering reason ``apiclient`` duplicates its own bounds.
 MAX_PROBE_RESPONSE_BYTES = 1024 * 1024
 
+#: BACKLOG #1577, the residual: the only content coding a probe asks for, and the only one it reads,
+#: so :data:`MAX_PROBE_RESPONSE_BYTES` counts what arrived. A COPY of
+#: ``messagefoundry.apiclient.client._ACCEPT_ENCODING``, whose comment says why, for the layering
+#: reason the bound above gives; ``tests/test_b1577_reply_content_coding.py`` pins the two checks
+#: equal.
+_ACCEPT_ENCODING = "identity"
+
+
+def _is_content_coded(response: httpx.Response) -> bool:
+    """Whether ``response`` names any content coding but ``identity``, across every field. Never
+    for a ``1xx``, ``204`` or ``304``, which has no body to inflate, and keyed on the status alone;
+    the ``apiclient``'s copy says why."""
+    if response.status_code < 200 or response.status_code in (204, 304):
+        return False
+    codings = {
+        coding.strip(" \t").lower()
+        for field in response.headers.get_list("content-encoding")
+        for coding in field.split(",")
+    }
+    return bool(codings - {"", "identity"})
+
+
+#: The tray log's line for a content-coded reply, naming the cause and the remedy (BACKLOG #1577).
+#: Fixed text: the header's value is the answering server's to choose, so it is not quoted. The
+#: middle clause is the path's own: a coded /health reads FOREIGN, and a coded /ui is still
+#: decided by its status alone.
+CODED_REPLY_WARNING = (
+    "the reply to GET %s came in a content coding this tray did not ask for, so it was not read; "
+    "%s. A proxy between the tray and the engine is compressing replies: have it pass "
+    "Accept-Encoding: identity through, or re-encode its replies as identity"
+)
+_CODED_REPLY_EFFECT = {
+    "/health": "the icon then shows another program on the port",
+    "/ui": "the console link is still decided by the reply's status alone",
+}
+
+# The paths the line above was logged for since their last reply that was not coded, so a poll
+# every few seconds logs it once per spell rather than once per poll.
+_coded_paths: set[str] = set()
+
+
+def _note_coding(path: str, coded: bool) -> None:
+    """Log :data:`CODED_REPLY_WARNING` once per spell of coded replies to ``path``."""
+    if not coded:
+        _coded_paths.discard(path)
+    elif path not in _coded_paths:
+        _coded_paths.add(path)
+        log.warning(
+            CODED_REPLY_WARNING, path, _CODED_REPLY_EFFECT.get(path, "its body is not used")
+        )
+
 
 #: Every key the engine's tokenless ``GET /health`` carries (BACKLOG #1715).
 #:
@@ -188,10 +239,21 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
     ``follow_redirects`` is passed explicitly rather than left to the client default. ``/ui`` answers
     ``303``; a followed redirect would turn it into the ``200`` login page and destroy the only
     signal :func:`classify_ui` reads.
+
+    The request asks for :data:`_ACCEPT_ENCODING` whatever ``client`` was built with, and a reply in
+    any other content coding comes back ``None`` with its status, unread, as an oversized one does,
+    so ``/health`` reads it as not the engine's and ``/ui`` is decided by its status alone. So the
+    bytes counted are the bytes that arrived (BACKLOG #1577). That connection is closed rather than
+    drained, so the next probe connects afresh. The tray log names the cause and the remedy
+    (:data:`CODED_REPLY_WARNING`), once per spell of such replies.
     """
-    request = client.build_request("GET", path)
+    request = client.build_request("GET", path, headers={"Accept-Encoding": _ACCEPT_ENCODING})
     response = client.send(request, stream=True, follow_redirects=False)
     try:
+        coded = _is_content_coded(response)
+        _note_coding(path, coded)
+        if coded:
+            return response.status_code, None
         chunks: list[bytes] = []
         total = 0
         for chunk in response.iter_bytes():
@@ -393,6 +455,9 @@ def make_probe_client(
         base_url=engine_url.rstrip("/"),
         timeout=timeout,
         follow_redirects=False,
+        # BACKLOG #1577. :func:`_get_bounded` sets it on each request too; this keeps it on a read
+        # a future probe makes some other way.
+        headers={"Accept-Encoding": _ACCEPT_ENCODING},
         verify=pinned if pinned is not None else build_verify(engine_url, cacert),
         # BACKLOG #300: never through a web proxy. httpx would read HTTPS_PROXY, ALL_PROXY and the
         # Windows system proxy, without that proxy's local-address bypass, and would run the TLS

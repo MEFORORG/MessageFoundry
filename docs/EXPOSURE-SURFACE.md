@@ -108,7 +108,7 @@ later in startup.
 
 A listener guard is different. At startup it fails one Connection, and `serve` keeps going. By
 default, a non-loopback MLLP, HTTP, DICOM, raw TCP or X12 listener that has no TLS does not bind,
-and its Connection shows as failed. Raw TCP and X12 have no TLS to turn on. A Connection that sets
+and its Connection shows as failed. Raw TCP and X12 listeners have no TLS to turn on. A Connection that sets
 `tls_hop_attested` with a reason crosses this guard, and the engine reports it as a loosening.
 `_inbound_insecure_bind_permitted` in `messagefoundry/pipeline/wiring_runner.py` holds the rule.
 
@@ -117,8 +117,12 @@ neither. `check_inbound_revocation` covers a mutual-TLS listener, and `tls_crl_f
 `tls_revocation_attested` clears it. `check_http_intake_auth` covers a non-loopback HTTP listener,
 which [CONNECTIONS.md](CONNECTIONS.md#http-web-service-listener--http-inbound-only-adr-0023)
 describes. Both checks are in `messagefoundry/pipeline/wiring_runner.py`. They run when each inbound
-Connection starts. So a running engine does not prove that every listener passed. On a config reload
-the same refusal fails the whole reload.
+Connection starts. So a running engine does not prove that every listener passed. They also run at
+`messagefoundry check`, a config reload and a connection edit, where the same refusal fails the whole
+check, reload or edit. There `check_http_intake_auth` runs on every deployed listener, and
+`check_inbound_revocation` only on one that would be bound (BACKLOG #6026). A `deployed = false`
+listener meets both when it is started, and an `auto_start = false` one meets the revocation check
+then, so a green `check` does not prove that such a listener passed.
 
 **The operator socket serves TLS in every topology but one.** With no operator certificate, the
 engine mints a self-signed pair on first run and serves TLS with it. The exception is

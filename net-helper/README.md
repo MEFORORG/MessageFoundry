@@ -97,12 +97,18 @@ It does three things the manual steps leave to you.
   refuses a request that does not match its file exactly.
 - **It writes `client_account` as a SID**, resolved from the engine service's run-as account. A SID
   survives a rename, and it skips the name translation that fails outright on a LocalSystem engine.
-- **It reads `-InstallDir`'s owner and its access list** and refuses to install when anyone outside
-  SYSTEM, Administrators, TrustedInstaller, CREATOR OWNER and OWNER RIGHTS can write there or owns
-  it. That is what it checks, and it is narrower than
+- **It reads the owner and access list of `-InstallDir`, of each folder named in that path above
+  it, and of each item a listing of the folder returns**, and refuses to install when anyone
+  outside SYSTEM, Administrators, TrustedInstaller, CREATOR OWNER and OWNER RIGHTS can write one of
+  them or owns it, or when the folder's contents cannot be listed. The folders above are found
+  from the path's text, stopping below the drive root (a drive root is read only when it is
+  `-InstallDir` itself). The listing does not follow a junction or symbolic link inside the
+  folder. **A junction is not followed by either check:** where `-InstallDir`, a folder above it,
+  or a folder inside it is a junction, the folders above its target and the files under its
+  target are not read, so check those yourself. That is what it checks, and it is narrower than
   [Keep the helper's files where only administrators can write](#keep-the-helpers-files-where-only-administrators-can-write)
-  asks of you: it says nothing about the files already in the folder, or about the parent it
-  inherits from. Pass `-AllowBroadAcl` to install anyway.
+  asks of you: it also does not read the files it creates after it copies them. Pass
+  `-AllowBroadAcl` to install anyway.
 
 It does not download NSSM. The pinned archive and its SHA-256 live in `install-service.ps1`, so
 steps 1 to 4 of [Prepare the files once](#prepare-the-files-once-on-any-machine) are still yours to

@@ -122,6 +122,7 @@ from messagefoundry.config.models import (
     check_attested_and_accepted,
     check_db_connect_timeout,
     flag_from_settings,
+    refuse_listener_tls,
     remote_file_protocol,
     require_flag,
     require_hop_reason,
@@ -215,6 +216,7 @@ __all__ = [
     "ReferenceSpec",
     "ReferenceSourceSpec",
     "resolve_env_settings",
+    "unprovisioned_env_settings",
     "guarding_with_env_values",
     "guarded_env_values",
     "referenced_env_keys",
@@ -1088,7 +1090,13 @@ def refuse_unresolved_hop_flags(settings: Mapping[str, Any], where: str) -> bool
 #: The connection types whose ``tls`` off builds no TLS context in either direction, so a
 #: ``tls_ca_file`` beside it is never read, by the factory name a refusal gives.
 _UNREAD_CA_ON_TLS_OFF: Final = MappingProxyType(
-    {ConnectorType.MLLP: "MLLP", ConnectorType.HTTP: "Http", ConnectorType.DIMSE: "DICOM"}
+    {
+        ConnectorType.MLLP: "MLLP",
+        ConnectorType.HTTP: "Http",
+        ConnectorType.DIMSE: "DICOM",
+        ConnectorType.TCP: "Tcp",  # outbound only (BACKLOG #311)
+        ConnectorType.X12: "X12",  # outbound only (BACKLOG #311)
+    }
 )
 
 
@@ -2250,6 +2258,19 @@ def resolve_env_settings(
     if parts:
         raise WiringError("; ".join(parts))
     return resolved
+
+
+def unprovisioned_env_settings(
+    settings: Mapping[str, Any], values: Mapping[str, Any]
+) -> frozenset[str]:
+    """The names of the settings whose ``env()`` reference :func:`resolve_env_settings` would
+    report *missing*: a key ``values`` does not hold, with no ``default``. A value that fails its
+    cast, a blank pin and an unusable default are not missing, so they are not named here."""
+    return frozenset(
+        name
+        for name, value in settings.items()
+        if isinstance(value, EnvRef) and value.key not in values and value.default is _UNSET
+    )
 
 
 #: What :func:`_resolved_setting` returns for an ``env()`` reference it cannot resolve.
@@ -3454,6 +3475,20 @@ def Tcp(
     capture_response: bool = False,  # outbound: capture the framed reply (requires expect_reply, ADR 0013)
     reingress_to: str
     | None = None,  # route the captured reply into this Loopback inbound (implies capture; ADR 0013)
+    # --- OUTBOUND TLS (BACKLOG #311): MLLP's client settings; an inbound refuses every one ---
+    tls: bool = False,  # outbound: TLS to the peer, verifying its cert (an inbound has no TLS listener)
+    tls_cert_file: str | None = None,  # outbound: CLIENT cert presented for mTLS
+    tls_key_file: str | None = None,  # outbound: private key for tls_cert_file
+    tls_key_password: str
+    | EnvRef
+    | None = None,  # outbound: passphrase for an ENCRYPTED tls_key_file (put the secret in env())
+    tls_ca_file: str | None = None,  # outbound: trust anchor that verifies the peer's cert
+    tls_ca_pin: str | EnvRef | None = None,  # outbound: SHA-256 of tls_ca_file; a mismatch refuses
+    tls_verify: bool = True,  # outbound: verify the peer cert (false is MITM-able and refused while enforcing)
+    tls_check_hostname: bool = True,  # outbound: require the peer cert to match `host`
+    tls_allow_expired: bool = False,  # outbound: honour an EXPIRED peer cert, chain still verified (#129)
+    tls_ciphers: str
+    | None = None,  # outbound: opt-in OpenSSL cipher string for THIS hop (ADR 0188)
 ) -> ConnectionSpec:
     """A raw-TCP endpoint with **configurable delimiter framing**, relaying the payload **opaquely**
     (no structured parse) — built for X12-over-TCP feeds. Set ``framing`` to a preset
@@ -3486,7 +3521,17 @@ def Tcp(
     ``persistent=true`` (ADR 0067 §9 / BACKLOG #97) reuses one lazily-established connection across
     deliveries (default ``false`` = connect-per-send, byte-identical); a stale socket is redialed once
     **before any byte is written** (uncharged), and any post-write failure is charged + retried.
-    ``idle_timeout_seconds``/``max_connection_age_seconds`` bound reuse (``None``/``0`` = off)."""
+    ``idle_timeout_seconds``/``max_connection_age_seconds`` bound reuse (``None``/``0`` = off).
+
+    **Outbound TLS (BACKLOG #311).** ``tls=True`` wraps the outbound connection as ``MLLP()``'s
+    outbound is wrapped, with the same settings and the same rules: the peer's certificate is
+    verified against ``tls_ca_file`` (or the system trust store) with its hostname, and
+    ``tls_cert_file`` presents a client certificate. A verified hop is no cleartext hop, so it needs
+    no ``cleartext_accepted``; off-loopback under ``[security].enforcement = enforce`` it owes what
+    every verifying outbound owes: a CRL reaching its context (``[tls].crl_file`` through the resolved
+    anchor) or ``tls_revocation_attested`` with its reason. **An inbound has no TLS listener**, and
+    a TLS setting on one is refused: terminate TLS in front of it and declare ``tls_hop_attested``."""
+    _check_listener_ca(ConnectorType.TCP, tls, tls_ca_file, tls_ca_pin)
     return ConnectionSpec(
         ConnectorType.TCP,
         {
@@ -3512,6 +3557,18 @@ def Tcp(
             "expect_reply": expect_reply,
             "capture_response": capture_response,
             "reingress_to": reingress_to,
+            # BACKLOG #311: RAW_CLIENT_TLS_DEFAULTS's keys, which the inbound refusal reads;
+            # tests/test_rawtcp_tls_outbound.py holds the two sets equal.
+            "tls": tls,
+            "tls_cert_file": tls_cert_file,
+            "tls_key_file": tls_key_file,
+            "tls_key_password": tls_key_password,
+            "tls_ca_file": tls_ca_file,
+            "tls_ca_pin": tls_ca_pin,
+            "tls_verify": tls_verify,
+            "tls_check_hostname": tls_check_hostname,
+            "tls_allow_expired": tls_allow_expired,
+            "tls_ciphers": tls_ciphers,
         },
     )
 
@@ -3550,6 +3607,20 @@ def X12(
     reingress_to: str
     | None = None,  # route the captured reply into this Loopback inbound (implies capture; ADR 0013)
     ta1_required: bool = False,  # outbound: a delivery that reads no TA1/business reply is a retry
+    # --- OUTBOUND TLS (BACKLOG #311): MLLP's client settings; an inbound refuses every one ---
+    tls: bool = False,  # outbound: TLS to the peer, verifying its cert (an inbound has no TLS listener)
+    tls_cert_file: str | None = None,  # outbound: CLIENT cert presented for mTLS
+    tls_key_file: str | None = None,  # outbound: private key for tls_cert_file
+    tls_key_password: str
+    | EnvRef
+    | None = None,  # outbound: passphrase for an ENCRYPTED tls_key_file (put the secret in env())
+    tls_ca_file: str | None = None,  # outbound: trust anchor that verifies the peer's cert
+    tls_ca_pin: str | EnvRef | None = None,  # outbound: SHA-256 of tls_ca_file; a mismatch refuses
+    tls_verify: bool = True,  # outbound: verify the peer cert (false is MITM-able and refused while enforcing)
+    tls_check_hostname: bool = True,  # outbound: require the peer cert to match `host`
+    tls_allow_expired: bool = False,  # outbound: honour an EXPIRED peer cert, chain still verified (#129)
+    tls_ciphers: str
+    | None = None,  # outbound: opt-in OpenSSL cipher string for THIS hop (ADR 0188)
 ) -> ConnectionSpec:
     """A raw-TCP **ASC X12 EDI** endpoint (ADR 0012), framed by the interchange itself (``ISA…IEA``) —
     there are **no delimiter-framing knobs**: the segment terminator is discovered from each ISA header.
@@ -3586,7 +3657,12 @@ def X12(
     deliveries (default ``false`` = connect-per-send, byte-identical); a stale socket is redialed once
     **before any byte is written** (uncharged). A returned TA1/business interchange is a complete
     transaction on a healthy transport, so the connection **stays cached** across a captured reply (and a
-    TA1*R reject); ``idle_timeout_seconds``/``max_connection_age_seconds`` bound reuse (``None``/``0`` = off)."""
+    TA1*R reject); ``idle_timeout_seconds``/``max_connection_age_seconds`` bound reuse (``None``/``0`` = off).
+
+    **Outbound TLS (BACKLOG #311)** is ``Tcp()``'s: ``tls=True`` and the same settings as
+    ``MLLP()``'s outbound, a verified hop needing no ``cleartext_accepted``. An inbound has no TLS
+    listener and refuses every TLS setting."""
+    _check_listener_ca(ConnectorType.X12, tls, tls_ca_file, tls_ca_pin)
     return ConnectionSpec(
         ConnectorType.X12,
         {
@@ -3609,6 +3685,17 @@ def X12(
             "capture_response": capture_response,
             "reingress_to": reingress_to,
             "ta1_required": ta1_required,
+            # BACKLOG #311: as Tcp()'s, RAW_CLIENT_TLS_DEFAULTS's keys.
+            "tls": tls,
+            "tls_cert_file": tls_cert_file,
+            "tls_key_file": tls_key_file,
+            "tls_key_password": tls_key_password,
+            "tls_ca_file": tls_ca_file,
+            "tls_ca_pin": tls_ca_pin,
+            "tls_verify": tls_verify,
+            "tls_check_hostname": tls_check_hostname,
+            "tls_allow_expired": tls_allow_expired,
+            "tls_ciphers": tls_ciphers,
         },
     )
 
@@ -5995,6 +6082,119 @@ STATE_KEY_MAX_UNITS: Final = 256
 #: clustered primary key, whose key is capped at 900 bytes, two per code unit. Two full-width
 #: ``NVARCHAR(256)`` columns would be 1024 bytes, so this pair cap, not the column width, binds.
 STATE_KEY_MAX_PAIR_UNITS: Final = 450
+#: The deepest a :class:`SetState` value may nest, counted in containers (``dict``, ``list``,
+#: ``tuple``): a bare scalar is depth 0, ``[1]`` is depth 1. A fixed number, so whether a value is
+#: accepted no longer depends on the interpreter or the stack, as ``json.dumps``' own
+#: ``RecursionError`` did. The store's readers refuse JSON nested past their parser's depth, and the
+#: sandbox codec refuses a value past its own cap, which must stay at or above this one.
+STATE_VALUE_MAX_DEPTH: Final = 256
+_STATE_CONTAINERS: Final = (dict, list, tuple)
+
+
+def _is_state_container(node: object) -> bool:
+    # type(), never isinstance(): isinstance reads a spoofable __class__, which is user code, and
+    # json and the sandbox codec decide on the real type too.
+    return issubclass(type(node), _STATE_CONTAINERS)
+
+
+def _state_value_too_deep(value: object) -> bool:
+    """Whether ``value`` nests more than :data:`STATE_VALUE_MAX_DEPTH` containers deep.
+
+    Iterative, with an explicit stack, so the check itself cannot raise ``RecursionError``. It reads
+    each container the way ``json.dumps`` encodes it (:func:`_state_children`), so the depth it
+    measures is the depth stored, a container subclass's ``__iter__`` or ``items()`` included. That
+    is user code, which ``json.dumps`` and the sandbox codec run too; :func:`validate_state_value`
+    converts a ``TypeError`` or ``ValueError`` it raises, as it converts json's. A container already
+    on the current path is skipped, so a cycle ends the walk and is left for ``json.dumps`` to
+    refuse as a circular reference. A container shared at several places is walked at each one, as
+    ``json.dumps`` encodes it at each one.
+
+    Cost: one step per element of every container on every path, the same order of work as the
+    ``json.dumps`` that follows, a value that shares one subtree at many places included. It stops
+    at the first path past the cap and builds no output: a stack at most
+    :data:`STATE_VALUE_MAX_DEPTH` deep and a set of the ids on that path."""
+    if not _is_state_container(value):
+        return False
+    on_path = {id(value)}
+    frames: list[tuple[object, Iterator[object]]] = [(value, _state_children(value))]
+    while frames:
+        node, children = frames[-1]
+        for child in children:
+            if _is_state_container(child) and id(child) not in on_path:
+                # The child sits one level below the deepest frame.
+                if len(frames) >= STATE_VALUE_MAX_DEPTH:
+                    return True
+                on_path.add(id(child))
+                frames.append((child, _state_children(child)))
+                break
+        else:
+            frames.pop()
+            on_path.discard(id(node))
+    return False
+
+
+def _state_children(node: object) -> Iterator[object]:
+    """The children ``json.dumps`` encodes for one container, measured on Python 3.14: a ``list`` or
+    ``tuple``, subclasses included, through ``iter()``; a ``dict`` with no stored entries as ``{}``,
+    without calling ``items()``; any other ``dict`` through its storage when exact, else through its
+    ``items()``, whose entries json takes when each is a ``tuple``, subclasses included, of length 2
+    by the tuple's own storage."""
+    if issubclass(type(node), dict):
+        mapping = cast("dict[object, object]", node)
+        if not dict.__len__(mapping):
+            return iter(())
+        if type(node) is dict:
+            return iter(dict.values(mapping))
+        return (
+            tuple.__getitem__(pair, 1)
+            for pair in mapping.items()
+            if issubclass(type(pair), tuple) and tuple.__len__(pair) == 2
+        )
+    return iter(cast("Iterable[object]", node))
+
+
+def validate_state_value(value: object) -> None:
+    """Raise :class:`WiringError` unless ``value`` is a storable :class:`SetState` value: nested at
+    most :data:`STATE_VALUE_MAX_DEPTH` containers deep, and accepted by ``json.dumps``.
+
+    :class:`SetState` runs it at construction, and :func:`recheck_state_value` runs it again at the
+    transform seam.
+
+    Every message names the rule and, for a ``json.dumps`` refusal, json's reason, never the value:
+    it may be PHI. The cost is :func:`_state_value_too_deep`'s walk plus one ``json.dumps``."""
+    try:
+        too_deep = _state_value_too_deep(value)
+        if not too_deep:
+            json.dumps(value)
+    except (TypeError, ValueError, RecursionError) as exc:
+        # From json, or from a container subclass's own __iter__ or items() run by the walk.
+        # RecursionError: kept as a backstop. The depth cap should keep json well clear of the
+        # interpreter's limit, but a refusal here must still be the documented WiringError.
+        reason = str(exc)
+    else:
+        if not too_deep:
+            return
+        raise WiringError(
+            f"SetState value is nested more than {STATE_VALUE_MAX_DEPTH} containers deep "
+            "(dict/list/tuple); flatten the state, for example by splitting it across several keys"
+        )
+    # Raised outside the handler, so no __context__ is chained: on 3.14 json adds __notes__ such
+    # as "when serializing dict item '<key>'", and a traceback would print the value's own keys.
+    # ASCII only: this text reaches an operator's log, and a cp1252 console cannot encode a dash.
+    raise WiringError(
+        f"SetState value must be JSON-serializable (str/int/float/bool/None/list/dict): {reason}"
+    )
+
+
+def recheck_state_value(value: object) -> None:
+    """:func:`validate_state_value` again, at the transform seam, for a value that may have changed.
+
+    A Handler can still change a ``list`` or ``dict`` value after building the :class:`SetState`
+    that holds it, so ``transform_one`` (in process) and the sandbox worker (before the codec
+    describes the result) run this on each returned ``SetState``. A value that is not a container
+    is not checked again: a ``SetState`` is frozen, so it still holds the scalar it was built with."""
+    if _is_state_container(value):
+        validate_state_value(value)
 
 
 @dataclass(frozen=True)
@@ -6068,21 +6268,7 @@ class SetState:
                 f"SetState namespace and key together are {units} UTF-16 code units; the limit is "
                 f"{STATE_KEY_MAX_PAIR_UNITS}"
             )
-        import json
-
-        try:
-            json.dumps(self.value)
-        except (TypeError, ValueError, RecursionError) as exc:
-            # RecursionError: a value nested past the interpreter's depth. Converted like the others
-            # so the Handler sees the documented WiringError, not a bare interpreter fault.
-            reason = str(exc)
-        else:
-            return
-        # Raised outside the handler, so no __context__ is chained: on 3.14 json adds __notes__ such
-        # as "when serializing dict item '<key>'", and a traceback would print the value's own keys.
-        raise WiringError(
-            f"SetState value must be JSON-serializable (str/int/float/bool/None/list/dict) — {reason}"
-        )
+        validate_state_value(self.value)
 
 
 #: Per-message metadata cap (BACKLOG #150, ADR 0081): a handler's `SetMeta` contribution is bounded so
@@ -8412,8 +8598,8 @@ def expiry_relaxed_hops(registry: Registry) -> list[tuple[str, str]]:
     ``messagefoundry check``, ``security_loosenings()`` and ``GET /security/posture`` can never report
     different sets. Sorted by connection name for a stable, diffable list.
 
-    The flag lands in the connection's ``spec.settings`` dict (the six outbound factories that take it
-    — ``MLLP``/``Rest``/``FHIR``/``DICOM``/``Soap``/``Ftp``) rather than in a typed
+    The flag lands in the connection's ``spec.settings`` dict (the outbound factories that take it
+    include ``MLLP``/``Rest``/``FHIR``/``DICOM``/``Soap``/``Ftp``/``Tcp``/``X12``) rather than in a typed
     ``OutboundConnection`` field like ``cleartext_accepted``, so this reads the dict.
 
     **Inbound too.** ``Ftp()`` is a source factory as well, and a REMOTEFILE poller dials out over
@@ -8466,8 +8652,9 @@ def hostname_unchecked_hops(registry: Registry) -> list[tuple[str, str]]:
     different sets. Sorted by name.
 
     The flag keeps the chain check and drops the name check, so any certificate that chains to the
-    hop's trust anchor is accepted whatever host it names. The ``MLLP``, ``Email`` and ``Direct``
-    factories take it, and the ``MLLP`` one is also a ``connections.toml`` ``[settings]`` key.
+    hop's trust anchor is accepted whatever host it names. At least the ``MLLP``, ``Tcp``, ``X12``,
+    ``Email`` and ``Direct`` factories take it, and it can also be a ``connections.toml``
+    ``[settings]`` key.
     ``Ftp()`` does not take it, but the FTPS context honours it from a hand-built ``ConnectionSpec``,
     and that is why this reads the settings dict of EVERY connection rather than a factory list. Inbound is walked too, because a REMOTEFILE
     poller dials out over FTPS; inbound names are prefixed ``inbound:``, as
@@ -9713,6 +9900,14 @@ def build_inbound_connection(
             f"inbound connection {name!r}: {kind} inbound takes no host; the bind interface is a "
             f"service setting ([inbound].bind_host). Declare it as {factory}(port=...)."
         )
+    if spec.type in (ConnectorType.TCP, ConnectorType.X12):
+        # BACKLOG #311: only the destination takes TLS. A listener would never read these, and
+        # would accept cleartext while the config reads as TLS.
+        try:
+            refuse_listener_tls(spec.settings, transport=spec.type.value.upper())
+        except ValueError as exc:
+            # The ValueError names setting keys only, never a value, so chaining it hides nothing.
+            raise WiringError(f"inbound connection {name!r}: {exc}.") from exc
     if ack_after == AckAfter.DELIVERED:
         # Deferred-until-delivered ACK needs the listener to hold/replay the ACK from the delivery
         # worker (sender socket details, held connection) — not built in Step A. Fail loud at wiring
@@ -10374,9 +10569,9 @@ def outbound(
     It yields a loud WARN at every construction (never a silent ALLOW) and lets the hop cross even under
     ``[security].enforcement = enforce``. It is the opposite claim to a connection's ``tls_hop_attested``
     ("this hop *is* secure by means the engine cannot see", which ALLOWs), and the two are deliberately
-    separate so the audit trail can tell a proxy-terminated hop from plaintext on a flat network. For
-    ``Tcp()``/``X12()``, which have no TLS support at all, it is a **permanent, structural** declaration
-    — there is no ``tls = true`` for them to migrate to (BACKLOG #311). Also a ``connections.toml`` key.
+    separate so the audit trail can tell a proxy-terminated hop from plaintext on a flat network. It
+    is transitional on every connector that has ``tls = true`` to migrate to, ``Tcp()`` and ``X12()``
+    included since BACKLOG #311 gave their outbounds TLS. Also a ``connections.toml`` key.
 
     ``tls_hop_attested`` (ADR 0092, owner ruling 2026-09-24) is that opposite claim: this hop is secure
     by means the engine cannot see, so an enforcing cleartext or verify-off refusal ALLOWs it. It needs

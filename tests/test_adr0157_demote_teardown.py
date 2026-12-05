@@ -109,6 +109,7 @@ def _bare_runner(**attrs: object) -> RegistryRunner:
     """
     runner = object.__new__(RegistryRunner)
     runner._sources = {}
+    runner._held_out_sources = {}  # BACKLOG #4684
     runner._workers = {}
     runner._router_workers = {}
     runner._transform_workers = {}

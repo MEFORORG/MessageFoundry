@@ -158,6 +158,7 @@ __all__ = [
     "EncodingCharacters",
     "parse_encoding_characters",
     "reencode_delimiters",
+    "check_mllp_frame",
     "MLLPDestination",
     "MLLPSource",
     "InsecureHopGuard",
@@ -421,8 +422,8 @@ def _outgoing_control_id(payload: str) -> str | None:
 
 # --- posture-keyed cleartext-hop refusal (#200, ADR 0092) --------------------------------------
 #
-# The raw-TCP / DIMSE / plain-FTP outbound transports carry PHI over a hop with NO TLS (mllp/dicom when
-# tls is off) or no TLS option at all (tcp/x12/anonymous-ftp). Off-loopback that is cleartext PHI on the
+# The raw-TCP / DIMSE / plain-FTP outbound transports carry PHI over a hop with NO TLS (mllp/dicom/tcp/x12
+# when tls is off) or no TLS option at all (anonymous-ftp). Off-loopback that is cleartext PHI on the
 # wire, and it was UNGUARDED before #200. `InsecureHopGuard` consumes the ONE pure authority
 # (`config.tls_policy.insecure_hop_disposition`) so every raw transport decides identically — refuse a
 # production-PHI cleartext hop, warn on a non-production PHI hop, allow a loopback / synthetic /
@@ -712,6 +713,7 @@ def _mllp_ssl_context(
     trust_anchor_policy: TrustAnchorPolicy | None = None,
     name: str = "",
     listener_family: str = "MLLP listener",
+    destination_family: str = "MLLP destination",
     on_client_ca: Callable[[str], None] | None = None,
 ) -> ssl.SSLContext | None:
     """Build the per-connection MLLP ``SSLContext`` (WP-13b, ADR 0002), or ``None`` when ``tls`` is off.
@@ -742,7 +744,8 @@ def _mllp_ssl_context(
     refusal does. Not every refusal names it yet: at least a certificate or key load failure here,
     the DICOM listener's labels and the DICOM destination's pin refusal do not.
     ``listener_family`` names the listener in those labels: the inbound HTTP listener builds its
-    context here too, and passes its own.
+    context here too, and passes its own. ``destination_family`` names the outbound the same way:
+    the raw-TCP and X12 destinations build their client context here too (BACKLOG #311).
 
     ``on_client_ca`` (inbound mTLS only) is called once with the exact ``cadata`` text the context
     loaded as its client trust store. The inbound HTTP listener passes it to index which loaded CA
@@ -759,7 +762,7 @@ def _mllp_ssl_context(
     refuse_an_unread_ca_pin(
         s,
         inbound=server,
-        connector=_tls_label(listener_family if server else "MLLP destination", name),
+        connector=_tls_label(listener_family if server else destination_family, name),
     )
     if not tls:
         return None
@@ -801,7 +804,7 @@ def _mllp_ssl_context(
                 harden_crl_check(
                     ctx, str(crl), setting=f"inbound connection '{name}' tls_crl_file", chain=True
                 )
-        harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+        harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
         # Narrow first, assert last, both spelled here -- do NOT fold them into one call; see
         # apply_connection_tls_ciphers. Unset (the default) narrows to the approved AEAD suites
         # (BACKLOG #300, the ADR 0188 amendment); set, to the operator's validated string.
@@ -818,7 +821,7 @@ def _mllp_ssl_context(
     verify = bool_setting(s, "tls_verify", default=True)
     if not verify and not weakened_tls_escape_permitted_here():
         raise ValueError(
-            f"{_tls_label('MLLP destination', name)}: tls_verify=false disables server-certificate "
+            f"{_tls_label(destination_family, name)}: tls_verify=false disables server-certificate "
             "verification (MITM risk). Use a trusted CA (tls_ca_file), or set "
             f"{INSECURE_TLS_ESCAPE_ENV}=1 on an instance at "
             "[security].enforcement = warn to allow it on a trusted-network bind (the escape has no "
@@ -842,23 +845,24 @@ def _mllp_ssl_context(
         ctx.check_hostname = bool_setting(s, "tls_check_hostname", default=True)
         if not ctx.check_hostname:  # ASVS 12.3.2: a recorded loosening, never a silent one
             warn_hostname_check_off(
-                connector="MLLP destination", name=name, host=str(s.get("host", "127.0.0.1"))
+                connector=destination_family, name=name, host=str(s.get("host", "127.0.0.1"))
             )
     else:
         logger.warning(
-            "MLLP-over-TLS certificate verification is DISABLED (tls_verify=false, permitted by %s "
+            "%s TLS certificate verification is DISABLED (tls_verify=false, permitted by %s "
             "at [security].enforcement = warn).",
+            destination_family,
             INSECURE_TLS_ESCAPE_ENV,
         )
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     if cert:  # optional client identity for mTLS
         load_connection_cert_chain(ctx, cert, key, key_password)
-    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+    harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
     # See the listener above: narrow first (ADR 0188), assert second, both visible here. The pair runs
     # on the tls_verify=false path too -- a hop that skips certificate verification still negotiates a
     # suite, and an operator who narrowed this connection meant that hop as much as any other.
-    destination = _tls_label("MLLP destination", name)
+    destination = _tls_label(destination_family, name)
     apply_connection_tls_ciphers(ctx, s, connector=destination)  # opt-in per-hop suite list
     harden_cipher_suites(ctx, connector=destination)  # assert forward secrecy (ASVS 12.1.2)
     if verify:  # skip the tls_verify=false / CERT_NONE path — nothing to validate (ASVS 12.1.4)
@@ -873,6 +877,86 @@ def _mllp_ssl_context(
         if allow_expired:
             relax_verify_expiry(ctx, host=str(s.get("host", "127.0.0.1")))
     return ctx
+
+
+def _rewrite_for_wire(
+    payload: str, encoding_characters: EncodingCharacters | None, hl7_raw_separators: bool
+) -> str:
+    """``payload`` after an MLLP destination's delimiter rewrites, as its send frames it. The one
+    definition for :meth:`MLLPDestination._rewrite_for_wire` and :func:`check_mllp_frame`, so a
+    preview refuses what a live send refuses."""
+    if encoding_characters is not None:
+        # Re-encode the body with this destination's delimiters before framing. A non-HL7/
+        # garbled payload can't be rewritten, nor can a value the target delimiters cannot
+        # carry as data (ADR 0206 rule 4). Either is a property of the payload, so a retry
+        # re-derives the same failure: it is permanent, and the worker dead-letters the row
+        # at once (ADR 0204) rather than hold the lane for the retry budget. The message
+        # reached neither the wire nor the peer.
+        try:
+            payload = reencode_delimiters(payload, encoding_characters)
+        except ValueError as exc:
+            raise NegativeAckError(
+                f"MLLP encoding-character override failed: {exc}",
+                code="reencode",
+                permanent=True,
+            ) from exc
+    if hl7_raw_separators:
+        # BACKLOG #107: re-serialize emitting the reserved structural separators as raw bytes
+        # (composes after any delimiter rewrite above). A non-HL7 / unparseable payload can't be
+        # rewritten; like the override above that is a property of the payload, so it is a
+        # permanent failure (ADR 0204, ADR 0206) and the message reached neither wire nor peer.
+        try:
+            payload = emit_raw_separators(payload)
+        except (ValueError, IndexError) as exc:
+            # ValueError includes HL7PeekError (no leading MSH, or an over-budget escape
+            # expansion). IndexError: the same truncated-header shapes that
+            # reencode_delimiters maps to ValueError above (BACKLOG #1601).
+            raise NegativeAckError(
+                f"MLLP hl7_raw_separators emit failed (payload not parseable HL7): {safe_exc(exc)}",
+                code="reencode",
+                permanent=True,
+            ) from exc
+    return payload
+
+
+def check_mllp_frame(settings: Mapping[str, Any], payload: str, *, rewrite: bool = True) -> None:
+    """:meth:`MLLPDestination.check_frame` for an outbound no connector was built for, read from
+    its resolved ``settings``: the dry run, which ``messagefoundry check`` and the Test Bench
+    preview through, builds none (vault BACKLOG #2824). It reads the settings the destination's
+    constructor reads for the check, ``encoding``, ``encoding_characters`` and
+    ``hl7_raw_separators`` (as ``_dest_config`` types the last), and raises the same permanent
+    :class:`NegativeAckError`. A malformed ``encoding_characters`` raises the ``ValueError`` the
+    constructor would."""
+    chars = settings.get("encoding_characters")
+    encoding_characters = parse_encoding_characters(chars) if chars is not None else None
+    raw_separators = bool(settings.get("hl7_raw_separators", False))
+    body = _rewrite_for_wire(payload, encoding_characters, raw_separators) if rewrite else payload
+    check_frame_bytes(MLLP_CODEC, body, settings.get("encoding", "utf-8"), transport="MLLP")
+
+
+def raw_cleartext_guard(
+    config: Destination, *, host: str, port: int, transport: str, description: str
+) -> InsecureHopGuard:
+    """The cleartext guard of a raw-TCP or X12 destination with ``tls`` off (BACKLOG #311), its
+    construction gate run: it refuses the hop off-loopback unless the connection is attested or
+    declares ``cleartext_accepted``, as :class:`MLLPDestination`'s does. ``transport`` names the
+    guard's cell, such as ``"TCP"``. With ``tls`` on the destination builds its context with
+    :func:`_mllp_ssl_context` and captures the revocation guard in its own ``__init__``, where
+    ``tests/test_revocation_guard_census.py`` reads it."""
+    cleartext = InsecureHopGuard.capture(
+        host=host,
+        port=port,
+        cell=f"{transport} outbound",
+        description=description,
+        attested=config.tls_hop_attested,
+        attested_reason=config.tls_hop_attested_reason,
+        # ADR 0153: TRANSITIONAL since BACKLOG #311 gave this connector tls=true, as on MLLP.
+        cleartext_accepted=config.cleartext_accepted,
+        cleartext_reason=config.cleartext_reason,
+        connection=config.name,
+    )
+    cleartext.enforce_construction()
+    return cleartext
 
 
 class MLLPDestination(DestinationConnector):
@@ -1106,39 +1190,7 @@ class MLLPDestination(DestinationConnector):
         payload the rewrites refuse is a permanent :class:`NegativeAckError` with code
         ``reencode``; :meth:`send` and :meth:`check_frame` share this, so a shadow outbound refuses
         what a live send refuses."""
-        if self.encoding_characters is not None:
-            # Re-encode the body with this destination's delimiters before framing. A non-HL7/
-            # garbled payload can't be rewritten, nor can a value the target delimiters cannot
-            # carry as data (ADR 0206 rule 4). Either is a property of the payload, so a retry
-            # re-derives the same failure: it is permanent, and the worker dead-letters the row
-            # at once (ADR 0204) rather than hold the lane for the retry budget. The message
-            # reached neither the wire nor the peer.
-            try:
-                payload = reencode_delimiters(payload, self.encoding_characters)
-            except ValueError as exc:
-                raise NegativeAckError(
-                    f"MLLP encoding-character override failed: {exc}",
-                    code="reencode",
-                    permanent=True,
-                ) from exc
-        if self.hl7_raw_separators:
-            # BACKLOG #107: re-serialize emitting the reserved structural separators as raw bytes
-            # (composes after any delimiter rewrite above). A non-HL7 / unparseable payload can't be
-            # rewritten; like the override above that is a property of the payload, so it is a
-            # permanent failure (ADR 0204, ADR 0206) and the message reached neither wire nor peer.
-            try:
-                payload = emit_raw_separators(payload)
-            except (ValueError, IndexError) as exc:
-                # ValueError includes HL7PeekError (no leading MSH, or an over-budget escape
-                # expansion). IndexError: the same truncated-header shapes that
-                # reencode_delimiters maps to ValueError above (BACKLOG #1601).
-                raise NegativeAckError(
-                    "MLLP hl7_raw_separators emit failed (payload not parseable HL7): "
-                    f"{safe_exc(exc)}",
-                    code="reencode",
-                    permanent=True,
-                ) from exc
-        return payload
+        return _rewrite_for_wire(payload, self.encoding_characters, self.hl7_raw_separators)
 
     def waiting_for_reply(self, now: float) -> bool:
         """#136 (ADR 0065 amendment): whether this outbound is currently AWAITING an MLLP ACK and at
@@ -1628,8 +1680,8 @@ class MLLPDestination(DestinationConnector):
         # Without it the engine fell back to an unencrypted protocol on a hop its own configuration
         # says is encrypted (ASVS 12.3.1), and — the half an operator feels — a broken certificate,
         # CA or hostname passed a green connection test and then failed every delivery. The DICOM
-        # SCU already works this way, associating its C-ECHO through the same tls_args as a C-STORE;
-        # TCP and X12 pass nothing because neither can speak TLS in any configuration.
+        # SCU already works this way, associating its C-ECHO through the same tls_args as a C-STORE,
+        # and so do the TCP and X12 destinations since they speak TLS (BACKLOG #311).
         await probe_tcp_reachable(
             self.host, self.port, self.connect_timeout, "MLLP", ssl_context=self._ssl
         )
@@ -2829,7 +2881,11 @@ class MLLPSource(SourceConnector):
         ssl_object = writer.get_extra_info("ssl_object")
         try:
             peercert = ssl_object.getpeercert() if ssl_object is not None else None
-        except ValueError:  # ssl's "handshake not done": nothing verified, so refuse
+        except (ssl.SSLError, ValueError):
+            # ValueError is ssl's "handshake not done": nothing verified. SSLError is a verified
+            # certificate ssl cannot render, such as one with a long Registered ID OID (BACKLOG
+            # #6627 item 2). Either way it is refused through the charged, audited refusal, never
+            # left to escape into the per-connection handler, which neither charges nor audits.
             return False
         if not peercert:
             return False
@@ -2889,9 +2945,9 @@ class MLLPSource(SourceConnector):
         each one still writes an audit row and an event, and only its log line is throttled, so a
         peer that keeps reconnecting on a spent budget drives one audit write per completed
         handshake. A refused sender is charged one failed attempt. A listed one is not noted as
-        authenticated, as HTTP notes its partners: here the note would gate nothing for the listed
-        sender and would only exempt an unlisted certificate from the same address from the global
-        arm. Each refusal writes the connection event and the audit row the HTTP listener
+        authenticated, nor is one on the HTTP ``mtls_subject`` arm, which reads its arms the same
+        way (BACKLOG #6627 item 3): the note would gate nothing for the listed sender and would only
+        exempt an unlisted certificate from the same address from the global arm. Each refusal writes the connection event and the audit row the HTTP listener
         writes for the same decision. The log line, the event and the audit row name the peer
         address only, never the certificate: a subject can name a person."""
         assert self._handler is not None
@@ -2917,7 +2973,8 @@ class MLLPSource(SourceConnector):
         if count := self._unlisted_log.note(peer):
             logger.warning(
                 "MLLP listener %s: the verified certificate of the sender at %s is not on "
-                "tls_client_subjects under its issuing CA; %s (%d refused so far)",
+                "tls_client_subjects under its issuing CA, or its names could not be read; %s "
+                "(%d refused so far)",
                 self._pacing_name,
                 peer,
                 "messages completed by its first read are recorded as ERROR, then the "

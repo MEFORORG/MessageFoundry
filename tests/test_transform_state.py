@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
+import types
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from messagefoundry.config import wiring as wiring_module
 from messagefoundry.config.models import ConnectorType, Validation
 from messagefoundry.config.settings import RetentionSettings
 from messagefoundry.config.state import activated as state_activated
@@ -25,6 +28,7 @@ from messagefoundry.config.state import reset, set_active, state_get
 from messagefoundry.config.wiring import (
     STATE_KEY_MAX_PAIR_UNITS,
     STATE_KEY_MAX_UNITS,
+    STATE_VALUE_MAX_DEPTH,
     ConnectionSpec,
     InboundConnection,
     OutboundConnection,
@@ -173,19 +177,363 @@ def test_setstate_bounds_each_field_and_the_pair_in_utf16_units() -> None:
         SetState("ns", "\u00e9" * 300, 1)
 
 
-def test_setstate_converts_a_too_deep_value_to_a_wiring_error() -> None:
+def test_setstate_converts_a_too_deep_value_to_a_wiring_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """BACKLOG #4917: ``json.dumps`` raises ``RecursionError`` on a value nested past the
-    interpreter's depth. The Handler sees the documented ``WiringError``, with nothing chained."""
-    deep: list[object] = []
-    node = deep
-    for _ in range(100_000):
-        child: list[object] = []
-        node.append(child)
-        node = child
-    with pytest.raises(WiringError, match="JSON-serializable") as exc:
-        SetState("ns", "k", deep)
+    interpreter's depth. The Handler sees the documented ``WiringError``, with nothing chained and
+    none of json's notes, which can name the value's own keys.
+
+    The serializer raises it here on purpose. Which depth trips it belongs to the interpreter, the
+    platform and the stack, not to this contract: a 100,000-deep list tripped it on 3.14 and did not
+    on the ubuntu 3.15.2 canary, which failed this arm with DID NOT RAISE. The stand-in module is
+    in place only for the SetState call, both as wiring's ``json`` and for an ``import json``."""
+    # The text 3.14.7's json raises, measured; its notes name each container on the way down, and
+    # a dict's name its keys.
+    refusal = RecursionError("Stack overflow (used 2912 kB) while encoding a JSON object")
+    refusal.add_note("when serializing dict item 'MRN-4917'")
+
+    def _too_deep(value: object, *args: object, **kwargs: object) -> str:
+        raise refusal
+
+    stand_in = types.ModuleType("json")
+    stand_in.dumps = _too_deep  # type: ignore[attr-defined]
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "json", stand_in)
+        patch.setattr(wiring_module, "json", stand_in)
+        with pytest.raises(WiringError, match="JSON-serializable .* while encoding a JSON") as exc:
+            SetState("ns", "k", {"MRN-4917": [[]]})
     assert not isinstance(exc.value, StateKeyError)  # a value fault, not a key fault
     assert exc.value.__cause__ is None and exc.value.__context__ is None
+    assert "MRN-4917" not in str(exc.value), exc.value
+    assert not getattr(exc.value, "__notes__", None), exc.value.__notes__
+
+
+# --- a fixed nesting cap on the value ------------------------------------------
+
+_NESTED_TEXT = ("MRN-4917", "DOE^JANE")
+
+
+def _nest(kind: str, depth: int) -> Any:
+    """``depth`` containers of ``kind`` around a PHI-shaped leaf, each dict keyed by a PHI-shaped key."""
+    value: Any = _NESTED_TEXT[1]
+    for _ in range(depth):
+        if kind == "list":
+            value = [value]
+        elif kind == "tuple":
+            value = (value,)
+        elif kind == "dict":
+            value = {_NESTED_TEXT[0]: value}
+        else:  # alternating, so a walk that only follows one container type is caught
+            value = [value] if isinstance(value, dict) else {_NESTED_TEXT[0]: value}
+    return value
+
+
+def _wrap(value: Any, depth: int) -> Any:
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+_KINDS = ("list", "tuple", "dict", "mixed")
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_setstate_accepts_a_value_nested_exactly_to_the_cap(kind: str) -> None:
+    value = _nest(kind, STATE_VALUE_MAX_DEPTH)
+    assert SetState("ns", "k", value).value is value
+
+
+def test_an_empty_innermost_container_counts_as_a_level() -> None:
+    assert SetState("ns", "k", _wrap([], STATE_VALUE_MAX_DEPTH - 1)).value
+    with pytest.raises(WiringError, match="nested more than 256"):
+        SetState("ns", "k", _wrap([], STATE_VALUE_MAX_DEPTH))
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_setstate_refuses_a_value_nested_one_past_the_cap(kind: str) -> None:
+    with pytest.raises(WiringError, match=r"nested more than 256 containers deep") as exc:
+        SetState("ns", "k", _nest(kind, STATE_VALUE_MAX_DEPTH + 1))
+    assert not isinstance(exc.value, StateKeyError)
+    assert "flatten the state" in str(exc.value)
+    for text in _NESTED_TEXT:
+        assert text not in str(exc.value), exc.value
+    assert exc.value.__cause__ is None and exc.value.__context__ is None
+
+
+def test_the_state_depth_cap_is_256_and_fixed() -> None:
+    """The cap is a number in the code, not the interpreter's stack: a value far past it is refused
+    by the cap, with the cap's own message, rather than by json's RecursionError."""
+    assert STATE_VALUE_MAX_DEPTH == 256
+    with pytest.raises(WiringError, match="nested more than 256 containers deep"):
+        SetState("ns", "k", _nest("list", 100_000))
+
+
+def test_setstate_depth_walk_counts_a_shared_container_at_its_deepest_place() -> None:
+    """A container reached twice is walked at each place, as json encodes it at each place, so a
+    shallow first sighting does not hide a deeper second one."""
+    shared = _nest("list", 200)
+    # The outer list, 55 wrappers, then the 200-deep shared value: 256.
+    assert SetState("ns", "k", [shared, _wrap(shared, 55)]).value
+    with pytest.raises(WiringError, match="nested more than 256"):
+        SetState("ns", "k", [shared, _wrap(shared, 56)])  # 257
+
+
+def test_setstate_depth_walk_leaves_a_cycle_to_json() -> None:
+    """A cycle ends the walk, so json's own circular-reference refusal is what the author sees."""
+    loop: list[Any] = []
+    loop.append(loop)
+    with pytest.raises(WiringError, match="Circular reference"):
+        SetState("ns", "k", loop)
+    looped: dict[str, Any] = {}
+    looped["MRN-4917"] = [looped]
+    with pytest.raises(WiringError, match="Circular reference") as exc:
+        SetState("ns", "k", looped)
+    assert "MRN-4917" not in str(exc.value)
+
+
+class _HiddenList(list[Any]):
+    """Stores ``[1]`` but iterates as ``self.shown``, which is what json encodes."""
+
+    def __init__(self, shown: Any) -> None:
+        super().__init__([1])
+        self.shown = shown
+
+    def __iter__(self) -> Any:
+        return iter([self.shown])
+
+
+class _HiddenDict(dict[str, Any]):
+    """Stores ``{"a": 1}`` but lists ``self.shown`` from ``items()``, which is what json encodes."""
+
+    def __init__(self, shown: Any) -> None:
+        super().__init__(a=1)
+        self.shown = shown
+
+    def items(self) -> Any:
+        return [("MRN-4917", self.shown)]
+
+
+@pytest.mark.parametrize("kind", [_HiddenList, _HiddenDict])
+def test_setstate_depth_walk_measures_a_subclass_as_json_encodes_it(kind: type) -> None:
+    """The walk agrees with ``json.dumps`` on a container subclass: what its ``__iter__`` or
+    ``items()`` yields is what is stored, so that is what is measured, not its storage."""
+    at_cap = kind(_wrap("leaf", STATE_VALUE_MAX_DEPTH - 1))
+    assert json.dumps(at_cap).count("[") + json.dumps(at_cap).count("{") == STATE_VALUE_MAX_DEPTH
+    assert SetState("ns", "k", at_cap).value is at_cap
+    past = kind(_wrap("leaf", STATE_VALUE_MAX_DEPTH))
+    with pytest.raises(WiringError, match="nested more than 256") as exc:
+        SetState("ns", "k", past)
+    assert "MRN-4917" not in str(exc.value)
+
+
+def test_setstate_depth_walk_reads_the_real_type_not_a_spoofed_class() -> None:
+    """A non-container claiming ``__class__ = list`` is not walked as a list, so json's own
+    not-serializable refusal is what the author sees, as the documented WiringError."""
+
+    class _Spoof:
+        @property  # type: ignore[misc]
+        def __class__(self) -> type:  # noqa: PLE0237
+            return list
+
+    with pytest.raises(WiringError, match="JSON-serializable"):
+        SetState("ns", "k", [_Spoof()])
+
+
+def test_setstate_depth_walk_stops_at_the_first_path_past_the_cap() -> None:
+    """A value sharing one subtree at every level has 2**depth paths; past the cap the walk returns
+    at the first path that crosses it, rather than walking them all."""
+    value: Any = 1
+    for _ in range(STATE_VALUE_MAX_DEPTH + 1):
+        value = [value, value]
+    with pytest.raises(WiringError, match="nested more than 256"):
+        SetState("ns", "k", value)
+
+
+def test_setstate_depth_walk_reads_tuple_subclass_pairs_as_json_does() -> None:
+    """json takes a dict subclass's ``items()`` entry when it is a tuple of any subclass, so the
+    walk measures that entry too."""
+
+    class _Pair(tuple[Any, ...]):
+        pass
+
+    class _PairDict(dict[str, Any]):
+        def __init__(self, shown: Any) -> None:
+            super().__init__(a=1)
+            self.shown = shown
+
+        def items(self) -> Any:
+            return [_Pair(("MRN-4917", self.shown))]
+
+    with pytest.raises(WiringError, match="nested more than 256"):
+        SetState("ns", "k", _PairDict(_wrap("leaf", STATE_VALUE_MAX_DEPTH)))
+    assert SetState("ns", "k", _PairDict(_wrap("leaf", STATE_VALUE_MAX_DEPTH - 1))).value
+
+
+def test_setstate_depth_walk_reads_a_list_spoofing_dict_as_a_list() -> None:
+    """A list subclass whose ``__class__`` claims ``dict`` is a list to json, and to the walk."""
+
+    class _SpoofList(list[Any]):
+        @property  # type: ignore[misc]
+        def __class__(self) -> type:  # noqa: PLE0237
+            return dict
+
+    value = [_SpoofList([1, 2])]
+    assert SetState("ns", "k", value).value is value
+
+
+def test_a_raise_from_a_subclass_iter_is_the_documented_wiring_error() -> None:
+    """The walk runs a subclass's ``__iter__`` before json does; a ``TypeError`` it raises is
+    converted as json's own would be, with nothing chained."""
+
+    class _Bad(list[Any]):
+        def __iter__(self) -> Any:
+            raise TypeError("iteration refused")
+
+    with pytest.raises(WiringError, match="JSON-serializable .*: iteration refused") as exc:
+        SetState("ns", "k", [_Bad([1])])
+    assert exc.value.__cause__ is None and exc.value.__context__ is None
+
+
+def test_sandbox_codec_depth_cap_clears_the_setstate_cap() -> None:
+    """A value at the SetState cap must cross the sandbox codec, or ``mode=subprocess`` would refuse
+    what ``mode=off`` stores. Pinned on the numbers and on a real round trip of each kind at the cap."""
+    from messagefoundry.pipeline import _sandbox_codec as codec
+
+    assert codec._MAX_DEPTH >= STATE_VALUE_MAX_DEPTH
+    for kind in _KINDS:
+        value = _nest(kind, STATE_VALUE_MAX_DEPTH)
+        blobs = codec._Blobs()
+        node = codec.enc_value(value, blobs)
+        # Through the real frame encoder, so the header's JSON depth is exercised too.
+        header, segments = codec.decode_frame(codec.encode_frame({"v": node}, blobs.items))
+        reader = codec._Reader(segments)
+        assert codec.dec_value(header["v"], reader) == value
+        reader.finish()
+
+
+_DEEPEN_GRAPH = """
+from messagefoundry import inbound, outbound, router, handler, File, Send, SetState
+
+inbound("IB_DEEP", File(directory={inbox!r}, poll_seconds=0.05), router="r")
+outbound("OB", File(directory={outbox!r}))
+
+
+def _chain(head, depth):
+    inner = head
+    for _ in range(depth):
+        nxt = ["MRN-4917"]
+        inner.append(nxt)
+        inner = nxt
+
+
+@router("r")
+def r(msg):
+    return "h_deepen"
+
+
+@handler("h_deepen")
+def h_deepen(msg):
+    # Built shallow, so the constructor passes; deepened after, before the Handler returns it.
+    value = []
+    op = SetState("ns", "k", value)
+    _chain(value, {past_cap})
+    return [Send("OB", "DELIVERED"), op]
+
+
+@handler("h_deepen_dict")
+def h_deepen_dict(msg):
+    value = {{"MRN-4917": []}}
+    op = SetState("ns", "k", value)
+    _chain(value["MRN-4917"], {past_cap})
+    return [Send("OB", "DELIVERED"), op]
+
+
+@handler("h_at_cap")
+def h_at_cap(msg):
+    value = []
+    op = SetState("ns", "k", value)
+    _chain(value, {at_cap})
+    return [Send("OB", "DELIVERED"), op]
+
+
+@handler("h_poisoned")
+def h_poisoned(msg):
+    value = []
+    op = SetState("ns", "k", value)
+    value.append(object())
+    return [Send("OB", "DELIVERED"), op]
+"""
+
+
+@pytest.fixture
+def deepen_graph(tmp_path: Path) -> tuple[Registry, str]:
+    dirs = {key: tmp_path / key for key in ("inbox", "outbox", "cfg")}
+    for path in dirs.values():
+        path.mkdir()
+    # The head list is depth 1 and _chain adds one level per step.
+    source = _DEEPEN_GRAPH.format(
+        inbox=str(dirs["inbox"]),
+        outbox=str(dirs["outbox"]),
+        past_cap=STATE_VALUE_MAX_DEPTH,
+        at_cap=STATE_VALUE_MAX_DEPTH - 1,
+    )
+    (dirs["cfg"] / "graph.py").write_text(source, encoding="utf-8")
+    return wiring_module.load_config(str(dirs["cfg"])), str(dirs["cfg"])
+
+
+def _depth(value: Any) -> int:
+    depth = 0
+    while isinstance(value, list):
+        depth += 1
+        value = value[-1] if value else None
+    return depth
+
+
+def test_a_value_deepened_after_construction_is_refused_at_mode_off(
+    deepen_graph: tuple[Registry, str],
+) -> None:
+    registry, _ = deepen_graph
+    for name in ("h_deepen", "h_deepen_dict"):
+        with pytest.raises(WiringError, match="nested more than 256 containers deep") as exc:
+            transform_one(registry, name, RAW)
+        assert "MRN-4917" not in str(exc.value)
+    with pytest.raises(WiringError, match="JSON-serializable"):
+        transform_one(registry, "h_poisoned", RAW)
+    _, ops, _, _ = transform_one(registry, "h_at_cap", RAW)
+    assert [_depth(op.value) for op in ops] == [STATE_VALUE_MAX_DEPTH]
+
+
+def test_a_value_deepened_after_construction_is_refused_at_mode_subprocess(
+    deepen_graph: tuple[Registry, str],
+) -> None:
+    """The worker re-checks before the codec describes the value, so the refusal is the Handler's
+    WiringError, in mode=off's words, never a codec refusal of an unmarshallable result."""
+    from messagefoundry.config.run_context import RunContext
+    from messagefoundry.pipeline.sandbox import SandboxError, SandboxMode, SandboxPolicy
+    from tests.test_sandbox import _session
+
+    registry, cfg = deepen_graph
+    session = _session(
+        cfg, "IB_DEEP", SandboxPolicy(mode=SandboxMode.SUBPROCESS, wall_seconds=30.0)
+    )
+    try:
+        for name in ("h_deepen", "h_deepen_dict"):
+            with pytest.raises(SandboxError, match=f"sandbox failed transform '{name}'") as exc:
+                transform_one(registry, name, RAW, sandbox=session, run_context=RunContext())
+            text = str(exc.value)
+            assert "WiringError: SetState value is nested more than 256 containers deep" in text
+            for codec_words in ("unmarshallable", "could not be rebuilt", "sandbox value nesting"):
+                assert codec_words not in text, text
+            assert "MRN-4917" not in text
+        with pytest.raises(SandboxError, match="WiringError: SetState value must be JSON"):
+            transform_one(registry, "h_poisoned", RAW, sandbox=session, run_context=RunContext())
+        _, ops, _, _ = transform_one(
+            registry, "h_at_cap", RAW, sandbox=session, run_context=RunContext()
+        )
+        assert [_depth(op.value) for op in ops] == [STATE_VALUE_MAX_DEPTH]
+    finally:
+        session.close()
 
 
 # --- write side: applied in the handoff transaction --------------------------

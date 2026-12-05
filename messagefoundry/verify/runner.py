@@ -11,7 +11,12 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from messagefoundry.config.settings import PipelineSettings, ServiceSettings, StoreBackend
+from messagefoundry.config.settings import (
+    PipelineSettings,
+    ServiceSettings,
+    ShadowSettings,
+    StoreBackend,
+)
 from messagefoundry.redaction import codec_safe_str
 from messagefoundry.transports.db_endpoint import (
     SQLSERVER_DEFAULT_DRIVER,
@@ -560,9 +565,20 @@ def run_verify(
                 if settings is not None
                 else PipelineSettings().snapshot_on_send
             )
+            # The frame check reads [shadow].simulate_all_egress as live does (vault BACKLOG #2824);
+            # with no service settings, the ShadowSettings default.
+            simulate_all_egress = (
+                settings.shadow.simulate_all_egress
+                if settings is not None
+                else ShadowSettings().simulate_all_egress
+            )
             results.append(
                 smoke_self(
-                    config_dir, inbound=inbound, snapshot_on_send=snapshot_on_send, graph=graph
+                    config_dir,
+                    inbound=inbound,
+                    snapshot_on_send=snapshot_on_send,
+                    graph=graph,
+                    simulate_all_egress=simulate_all_egress,
                 )
             )
         elif smoke_mode == "live":

@@ -18,7 +18,7 @@ import logging
 import os
 import time
 from collections.abc import Collection, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol, cast
 
@@ -29,6 +29,7 @@ from messagefoundry.config.run_context import RunContext, run_contexts
 from messagefoundry.config.wiring import (
     META_MAX_BYTES,
     META_MAX_KEYS,
+    EnvRef,
     HandlerAccepts,
     HandlerFn,
     HandlerResult,
@@ -39,12 +40,14 @@ from messagefoundry.config.wiring import (
     SetMeta,
     SetState,
     StateValue,
+    WiringError,
     accepts_verdict,
     check_router_names,
     exact_send,
     exact_set_meta,
     handler_item_fault,
     handler_result_items,
+    recheck_state_value,
     send_text,
 )
 from messagefoundry.parsing import (
@@ -317,6 +320,9 @@ class DeliveryPreview:
     to: str
     payload: str
     is_passthrough: bool = False
+    # True when a live MLLP or TCP send would refuse this payload before any dial and dead-letter
+    # the row (vault BACKLOG #2824); the refusal itself is in the result's ``error``.
+    refused: bool = False
 
 
 @dataclass(frozen=True)
@@ -587,7 +593,9 @@ def transform_one(
     split out (``state_ops``) and applied exactly-once by the store inside the transform handoff (the
     live transform worker passes them to ``transform_handoff(state_ops=...)``). The caller guarantees
     ``hname`` is registered (:func:`route_only` validated it); the live engine's transform worker calls
-    this per routed-stage row.
+    this per routed-stage row. Run in process, each returned ``SetState`` value is checked again
+    (:func:`~messagefoundry.config.wiring.recheck_state_value`), and a value the Handler made too deep
+    or unserializable after building it raises ``WiringError`` naming the Handler.
 
     ``payload`` is an optional pre-built Handler input; ``None`` (the default) self-parses ``raw``, so
     every existing call site is byte-identical. **Only pass a payload that is safe for this handler to
@@ -610,7 +618,8 @@ def transform_one(
         raw = _handler_body(raw, content_type)  # also the body the sandbox child rebuilds from
         payload = _payload(raw, content_type)
     raw_result: HandlerResult
-    if sandbox is not None and sandbox.mode is not SandboxMode.OFF:
+    in_process = sandbox is None or sandbox.mode is SandboxMode.OFF
+    if not in_process:
         raw_result = cast(
             "HandlerResult",
             run_sandboxed(
@@ -631,6 +640,23 @@ def transform_one(
     # Every Send encoded first, whatever its target, as the sandbox worker does (wiring.send_text).
     # Only a Send and a SetMeta are made exact text here; a SetState keeps a str subclass.
     sends = [exact_send(send) for send in sends]
+    if in_process:
+        # Each SetState value again, after the Send encodes, in the sandbox worker's order: the
+        # Handler can have deepened or changed a list or dict value after building the SetState.
+        # This is the last check, not the last chance to change it: the outcome still holds the
+        # live value, which the store encodes at the handoff, so code that changes it later still
+        # reaches the store. Under a sandbox the worker ran the same check, and the SetState here
+        # was rebuilt from the frame and validated by its own constructor, so it is not repeated.
+        for op in ops:
+            try:
+                recheck_state_value(op.value)
+            except WiringError as exc:
+                refusal = str(exc)
+            else:
+                continue
+            # Raised outside the handler, so nothing is chained; named like this function's other
+            # refusals, as the sandbox's SandboxError names the Handler.
+            raise WiringError(f"handler {hname!r} {refusal}")
     meta = [exact_set_meta(m) for m in meta]
     # Cap the handler's metadata contribution (ADR 0081): a runaway bag would bloat the encrypted
     # column. Over-cap is a transform-time code error → the transform worker dead-letters the row.
@@ -991,6 +1017,127 @@ def disposition_for(outcome: RouteOutcome) -> MessageStatus:
     return MessageStatus.NOT_DEPLOYED if outcome.declined else MessageStatus.FILTERED
 
 
+#: The settings each framing outbound's delivery check reads (vault BACKLOG #2824). A pure preview
+#: has no environment values, so where one of them is an ``env()`` reference only the check that
+#: reads none of them runs: the codec, charset or rewrite the rest would use is unknown here, and
+#: a guess could refuse a payload the live send delivers.
+_FRAME_CHECK_SETTINGS: dict[ConnectorType, tuple[str, ...]] = {
+    ConnectorType.MLLP: ("encoding", "encoding_characters", "hl7_raw_separators"),
+    ConnectorType.TCP: ("encoding", "framing", "start", "end", "trailer"),
+}
+
+
+def _frame_refusal(
+    registry: Registry, delivery: DeliveryPreview, *, simulate_all_egress: bool = False
+) -> str | None:
+    """The refusal a live MLLP or TCP send would raise for ``delivery`` before any dial, or ``None``
+    (vault BACKLOG #2824): a payload holding its frame's own start or end byte (ADR 0205 rule 1),
+    more than one ``MSH`` segment (ADR 0209), a character its charset cannot encode, or, on MLLP, a
+    payload its delimiter rewrite refuses (ADR 0206). The live destination raises each as a
+    permanent :class:`~messagefoundry.transports.base.NegativeAckError`, and the delivery worker
+    dead-letters the row.
+
+    No connector is built: the check reads the outbound's settings as its constructor does
+    (:func:`~messagefoundry.transports.mllp.check_mllp_frame`,
+    :func:`~messagefoundry.transports.tcp.check_tcp_frame`). A batched MLLP outbound checks the
+    member twice, as the live batch path refuses it: as it sits in the envelope, with no rewrite,
+    then after the delimiter rewrite the send applies to the whole envelope. A shadow batch skips
+    the second check, since live it never rewrites the envelope. A batch is shadow, as live
+    resolves it, when the outbound's own ``simulate`` is set or ``simulate_all_egress``, the
+    service's ``[shadow].simulate_all_egress``, is. Where a framing setting
+    is an ``env()`` reference, only the more-than-one-``MSH`` refusal runs, since it reads no
+    setting. A pass-through target, a non-framing outbound and a setting the constructor would
+    refuse are not checked; the last fails ``check``'s connector build instead, so it is logged
+    here at DEBUG, by class only. The refusal's text names the byte, its position or the rule,
+    never the content, except a rewrite refusal, which can quote the payload as the live one does;
+    :attr:`DryRunResult.error` is PHI for that reason."""
+    if delivery.is_passthrough:
+        return None
+    oc = registry.outbound.get(delivery.to)
+    if oc is None:
+        return None
+    keys = _FRAME_CHECK_SETTINGS.get(oc.spec.type)
+    if keys is None:
+        return None
+    settings = oc.spec.settings
+    # Imported here: the transports pull in the listener stack, which a preview of a graph with no
+    # framing outbound never needs. In a try of their own, so an import fault falls back as any
+    # other unexpected fault below does, while the except clauses below can still name
+    # NegativeAckError.
+    try:
+        from messagefoundry.transports.base import NegativeAckError
+        from messagefoundry.transports.framing import _refuse_more_than_one_message
+        from messagefoundry.transports.mllp import check_mllp_frame
+        from messagefoundry.transports.tcp import check_tcp_frame
+    except Exception as exc:  # noqa: BLE001 - any fault falls back to no check
+        log.warning(
+            "dry-run: frame check of outbound %r raised %s; previewing the delivery unchecked",
+            delivery.to,
+            type(exc).__name__,
+        )
+        return None
+
+    try:
+        if any(isinstance(settings.get(key), EnvRef) for key in keys):
+            _refuse_more_than_one_message(delivery.payload, oc.spec.type.value.upper())
+        elif oc.spec.type is ConnectorType.MLLP:
+            rewrites = settings.get("encoding_characters") is not None or bool(
+                settings.get("hl7_raw_separators", False)
+            )
+            if oc.batch is not None:
+                check_mllp_frame(settings, delivery.payload, rewrite=False)
+            # A shadow (simulate) batch never rewrites the envelope, so live refuses no member for
+            # the rewrite there, and neither does the preview. Shadow as live resolves it: the
+            # outbound's own flag or the service-wide one (_resolve_simulate).
+            shadow = bool(oc.simulate) or simulate_all_egress
+            if oc.batch is None or (rewrites and not shadow):
+                check_mllp_frame(settings, delivery.payload, rewrite=True)
+        else:
+            check_tcp_frame(settings, delivery.payload)
+    except NegativeAckError as exc:
+        return f"delivery to {delivery.to!r} refused: {exc}"
+    except (ValueError, LookupError, TypeError) as exc:
+        # LookupError and TypeError: an unusable `encoding` in a registry no load validated.
+        log.debug(
+            "dry-run: frame check of outbound %r skipped, its settings did not read (%s)",
+            delivery.to,
+            type(exc).__name__,
+        )
+    except Exception as exc:  # noqa: BLE001 - any other fault falls back to no check
+        # A fault the frame check does not expect must not escape the preview and end a `check`
+        # run; the delivery is previewed as it was before the check existed. The type only, since
+        # the text can quote the payload.
+        log.warning(
+            "dry-run: frame check of outbound %r raised %s; previewing the delivery unchecked",
+            delivery.to,
+            type(exc).__name__,
+        )
+    return None
+
+
+def _apply_frame_checks(
+    registry: Registry, outcome: RouteOutcome, *, simulate_all_egress: bool = False
+) -> tuple[RouteOutcome, MessageStatus, str | None]:
+    """``outcome`` with each delivery a live MLLP or TCP send would refuse (:func:`_frame_refusal`)
+    marked :attr:`DeliveryPreview.refused`, its preview disposition, and the refusals joined, or
+    ``None`` when there are none (vault BACKLOG #2824). Live, a refused row dead-letters while its
+    siblings still deliver, and the message ends ``ERROR``; so the siblings stay in the preview, and
+    a refusal makes the disposition ``ERROR`` with this text as the result's ``error``. The refused
+    delivery stays in the preview too, so its transformed payload can still be shown."""
+    marked: list[DeliveryPreview] = []
+    refusals: list[str] = []
+    for delivery in outcome.deliveries:
+        refusal = _frame_refusal(registry, delivery, simulate_all_egress=simulate_all_egress)
+        if refusal is None:
+            marked.append(delivery)
+        else:
+            marked.append(replace(delivery, refused=True))
+            refusals.append(refusal)
+    if not refusals:
+        return outcome, disposition_for(outcome), None
+    return replace(outcome, deliveries=marked), MessageStatus.ERROR, "; ".join(refusals)
+
+
 @dataclass(frozen=True)
 class DryRunResult:
     """Outcome of dry-running one message against an inbound connection."""
@@ -1014,9 +1161,11 @@ class DryRunResult:
     # `messagefoundry.redaction.safe_error` first** (BACKLOG #1668). It is built unredacted on purpose:
     # a consumer that holds a `--show-phi` opt-in has to still have the raw text to honor it, so
     # scrubbing here would close the leak by deleting the feature. Producers below include
-    # `exc.reason`, `parse error:`, the joined strict-validation errors, the strict-validation timeout
-    # and `router/handler error:`, and at least the last quotes a Router/Handler's own `raise` — `raise ValueError(f"bad MRN
-    # {msg['PID-3']}")` is the commonest debugging idiom. The obligation lives here rather than in each
+    # `exc.reason`, `parse error:`, the joined strict-validation errors, the strict-validation timeout,
+    # `router/handler error:` and `delivery to ... refused:` (vault BACKLOG #2824). `router/handler
+    # error:` quotes a Router/Handler's own `raise` — `raise ValueError(f"bad MRN
+    # {msg['PID-3']}")` is the commonest debugging idiom — and an MLLP rewrite refusal in the last
+    # can quote the payload. The obligation lives here rather than in each
     # consumer's comment because a consumer added later reads the field, not the other consumers.
     error: str | None = None
     # True only when ``error`` is the strict-validation timeout, so a caller can tell that refusal
@@ -1092,6 +1241,7 @@ def _dry_run_raw(
     tracer: TraceHook | None = None,
     snapshot_on_send: bool = True,
     reference_view: Mapping[str, Mapping[str, Any]] | None = None,
+    simulate_all_egress: bool = False,
 ) -> DryRunResult:
     """Dry-run a non-HL7 inbound (ADR 0004): no HL7 peek/validate; route the body as a RawMessage.
 
@@ -1130,9 +1280,12 @@ def _dry_run_raw(
             message_type=ct,
             error=f"router/handler error: {exc}",
         )
+    outcome, disposition, frame_refused = _apply_frame_checks(
+        registry, outcome, simulate_all_egress=simulate_all_egress
+    )
     return DryRunResult(
         inbound=ic.name,
-        disposition=disposition_for(outcome),
+        disposition=disposition,
         raw=body,
         message_type=ct,
         handlers=outcome.handlers,
@@ -1140,6 +1293,7 @@ def _dry_run_raw(
         state_ops=outcome.state_ops,
         meta_ops=outcome.meta_ops,
         declined=outcome.declined,
+        error=frame_refused,
     )
 
 
@@ -1232,6 +1386,7 @@ def dry_run(
     tracer: TraceHook | None = None,
     snapshot_on_send: bool = True,
     reference_view: Mapping[str, Mapping[str, Any]] | None = None,
+    simulate_all_egress: bool = False,
 ) -> DryRunResult:
     """Decode → guard → parse → (strict-validate) → route one message; return disposition + payloads.
 
@@ -1251,6 +1406,13 @@ def dry_run(
     **document detach** (``async`` and side-effecting, so there is no honest pure mirror) and the
     **declared-type magic-byte sniff** on a non-HL7 body (``check`` sends each fixture to every
     inbound); the rationale for both is in :mod:`messagefoundry.pipeline.ingress_guards`.
+
+    The delivery checks a live MLLP or TCP send runs before any dial are mirrored (vault BACKLOG
+    #2824, :func:`_frame_refusal`): a payload one would refuse is ``ERROR``, its refusal in
+    ``error``, and it stays in ``deliveries`` beside its siblings, marked
+    :attr:`DeliveryPreview.refused`. ``simulate_all_egress`` is the service's
+    ``[shadow].simulate_all_egress``, which with an outbound's own ``simulate`` decides, as live,
+    whether a batch is shadow and so skips the envelope rewrite.
 
     ``tracer`` (ADR 0072) is an optional observer threaded to the routing core so the traced dry-run
     (:func:`messagefoundry.pipeline.dryrun_trace.trace_dry_run`) can capture the Router/Handler execution;
@@ -1286,6 +1448,7 @@ def dry_run(
             tracer=tracer,
             snapshot_on_send=snapshot_on_send,
             reference_view=reference_view,
+            simulate_all_egress=simulate_all_egress,
         )
 
     try:
@@ -1364,9 +1527,14 @@ def dry_run(
             error=f"router/handler error: {exc}",
         )
 
+    # The live MLLP and TCP delivery checks (vault BACKLOG #2824): a payload a live send would
+    # dead-letter reports ERROR here, rather than previewing as delivered.
+    outcome, disposition, frame_refused = _apply_frame_checks(
+        registry, outcome, simulate_all_egress=simulate_all_egress
+    )
     return DryRunResult(
         inbound=ic.name,
-        disposition=disposition_for(outcome),
+        disposition=disposition,
         raw=text,
         message_type=mt,
         control_id=cid,
@@ -1376,6 +1544,7 @@ def dry_run(
         state_ops=outcome.state_ops,
         meta_ops=outcome.meta_ops,
         declined=outcome.declined,
+        error=frame_refused,
     )
 
 

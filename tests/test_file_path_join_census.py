@@ -539,6 +539,9 @@ SITES: dict[str, Site] = {
         "Walks the operator's configured path component by component to judge it; names come from "
         "that path and its own reparse targets.",
     ),
+    "messagefoundry/auth/anchor_path.py::_read_anchor_mount": Site(
+        1, INTERNAL, "A /proc fdinfo path for an integer fd this function opened itself."
+    ),
     "messagefoundry/auth/policy.py::_common_passwords": Site(
         1, INTERNAL, "Package resource literal."
     ),

@@ -197,8 +197,9 @@ def test_the_census_is_exact(graph_hops: dict[str, StaticCredentialHop]) -> None
         ("OB_SOAP_WS", "static", True),
         ("OB_SOAP_BODY", "static", True),
         ("OB_DICOMWEB", "static", False),
-        ("OB_TCP", "none", False),
-        ("OB_X12", "none", False),
+        # A client certificate over tls is the compliant kind since BACKLOG #311, as on MLLP.
+        ("OB_TCP", "none", True),
+        ("OB_X12", "none", True),
         ("OB_FILE_SHARE", "static", False),
         ("proxy:OB_REST_PROXY", "static", False),
         ("OB_MLLP_PLAIN", "none", True),

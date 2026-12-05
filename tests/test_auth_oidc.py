@@ -989,6 +989,23 @@ def test_a_consumed_flows_age_stops_at_its_consumption() -> None:
     assert cache.age(got) == 0.5
 
 
+def test_staging_a_consumed_flow_again_clears_its_consume_stamp() -> None:
+    """RED when: ``FlowCache.put`` keeps the ``redeemed`` stamp of a flow consumed earlier (vault
+    BACKLOG #8161 item 42). The staged copy is a new flow on this cache's clock, so its age must
+    run from the new staging, not end at an instant before it."""
+    clock = [0.0]
+    cache = oidc.FlowCache(clock=lambda: clock[0])
+    flow_id, flow = oidc.start_flow(cache, return_to="/ui", client_ip="10.0.0.1")
+    clock[0] = 0.5
+    got, consumed = cache.pop_if_state_matches(flow_id, flow.state)
+    assert consumed and got is not None and got.redeemed == 0.5
+    clock[0] = 10.0
+    staged = cache.put(flow_id, got)
+    assert staged.redeemed is None and staged.started == 10.0
+    clock[0] = 12.0
+    assert cache.age(staged) == 2.0, "a re-staged flow ages from its new staging"
+
+
 def test_a_flow_is_consumed_only_by_its_own_state() -> None:
     """BACKLOG #3198. A missing or wrong ``state`` leaves the flow staged, so a forged callback
     cannot spend the one the real IdP return needs. The matching state consumes it once."""

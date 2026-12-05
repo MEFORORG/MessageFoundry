@@ -38,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import textwrap
@@ -4223,3 +4224,327 @@ def test_venv_reap_is_null_when_it_was_not_asked_for(fx: Fixture, sleeper: int) 
     live_record(fx, sleeper, fx.primary)
     plant_control(fx)
     assert run(fx)["venvReap"] is None
+
+
+# --- One scan, and console progress (2026-12-04) ---------------------------------------------------
+# run-daily-prune.ps1 -RemoveFinishedClaudeWorktrees used to run this script a second time with -Json
+# for its list. It now passes -ReceiptPath to the one run and reads the list from there, so the file
+# must hold the receipt -Json prints. The run prints `[progress] ` lines on stderr only, so -Json's
+# stdout stays one parseable receipt.
+
+
+def _run_raw(fx: Fixture, *extra: str, as_json: bool) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        _argv(fx, extra, config_root=fx.cfg, skip_gh=True, skip_fetch=True, as_json=as_json),
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+
+
+def test_the_receipt_file_holds_the_receipt_json_prints(fx: Fixture, sleeper: int) -> None:
+    """-ReceiptPath writes the -Json receipt to the file, with -Json and without it, reportOnly rows
+    included, and the human report on stdout still prints."""
+    live_record(fx, sleeper, fx.primary)
+    _backdate(fx.primary, fx.primary / ".claude" / "worktrees" / "nested", hours=100)
+    with_json = fx.root / "receipt-json.json"
+    proc = _run_raw(fx, "-ReceiptPath", str(with_json), as_json=True)
+    printed = json.loads(proc.stdout)
+    written = json.loads(with_json.read_text(encoding="utf-8-sig"))
+    assert written == printed
+    assert "nested" in {r["leaf"] for r in written["reportOnly"]}, written["reportOnly"]
+
+    human = fx.root / "receipt-human.json"
+    text = _run_raw(fx, "-ReceiptPath", str(human), as_json=False)
+    assert "REPORT-ONLY" in text.stdout, text.stdout
+    from_human = json.loads(human.read_text(encoding="utf-8-sig"))
+    # Two runs, so the activity ages differ; what was decided and listed must not.
+    assert [r["path"] for r in from_human["reportOnly"]] == [
+        r["path"] for r in printed["reportOnly"]
+    ]
+    assert [(c["Leaf"], c["Decision"]) for c in from_human["candidates"]] == [
+        (c["Leaf"], c["Decision"]) for c in printed["candidates"]
+    ]
+    assert from_human["counts"] == printed["counts"]
+    assert from_human["fence"]["idleHours"] == printed["fence"]["idleHours"]
+    assert from_human["exitCode"] == text.returncode
+
+
+def test_a_preamble_refusal_writes_its_receipt_too(fx: Fixture) -> None:
+    """A refusal before any scan leaves a receipt with no fence, which the runner reads as no list."""
+    receipt = fx.root / "refused.json"
+    proc = _run_raw(fx, "-IdleHours", "-1", "-ReceiptPath", str(receipt), as_json=False)
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    written = json.loads(receipt.read_text(encoding="utf-8-sig"))
+    assert written["exitCode"] == 2
+    assert "fence" not in written
+
+
+def test_progress_goes_to_stderr_and_json_stays_parseable(fx: Fixture, sleeper: int) -> None:
+    """Each phase says when it starts and ends with the elapsed time, and the report-only pass ends
+    with its count; none of it reaches stdout, so -Json still prints one receipt."""
+    live_record(fx, sleeper, fx.primary)
+    proc = _run_raw(fx, as_json=True)
+    receipt = json.loads(proc.stdout)
+    progress = [line for line in proc.stderr.splitlines() if line.startswith("[progress] ")]
+    assert progress, proc.stderr
+    assert all(re.search(r" \(\+\d+\.\d s\)$", line) for line in progress), progress
+    joined = "\n".join(progress)
+    total = len(_git(fx.primary, "worktree", "list", "--porcelain").split("\nworktree "))
+    for needle in (
+        "[progress] prune-merged: started (mode DRYRUN",
+        "[progress] prune-merged: decision pass: started, ",
+        f"[progress] prune-merged: decision pass: done, checked {receipt['counts']['candidates']} "
+        f"of {receipt['counts']['candidates']}",
+        "[progress] prune-merged: report-only pass: started, ",
+        f"[progress] prune-merged: report-only pass: done, checked {total} of {total} ",
+        f"[progress] prune-merged: done, exit {proc.returncode}",
+    ):
+        assert needle in joined, f"{needle!r} not in:\n{joined}"
+    assert "[progress]" not in proc.stdout
+
+
+def test_progress_names_each_tree_the_apply_loop_handles(fx: Fixture, sleeper: int) -> None:
+    """One line per tree the apply loop handles, with its outcome, and the loop's start and end."""
+    live_record(fx, sleeper, fx.primary)
+    proc = _run_raw(fx, "-Apply", "-IdleHours", "0", as_json=False)
+    assert re.search(
+        r"^\[progress\] prune-merged: apply: started, \d+ prunable", proc.stderr, re.MULTILINE
+    ), proc.stderr
+    assert re.search(
+        r"^\[progress\] prune-merged: apply: removed repo-clean \[clean\] \(\d+ of \d+\)",
+        proc.stderr,
+        re.MULTILINE,
+    ), proc.stderr
+    assert re.search(r"^\[progress\] prune-merged: apply: done, removed \d+", proc.stderr, re.M)
+    assert not fx.sibling("clean").exists()
+
+
+#: Replaces this process's stderr with a writer that throws on every write, and proves that it throws.
+THROWING_STDERR = (
+    "$__w = [System.IO.StreamWriter]::new([System.IO.MemoryStream]::new()); $__w.Dispose(); "
+    "[Console]::SetError($__w); $__threw = $false; "
+    "try { [Console]::Error.WriteLine('probe') } catch { $__threw = $true }; "
+    "if (-not $__threw) { throw 'control: the replaced stderr did not throw' }"
+)
+
+
+def test_a_progress_write_that_throws_changes_neither_receipt_nor_exit_code(
+    fx: Fixture, sleeper: int
+) -> None:
+    """Every progress write is guarded: run in a process whose stderr throws on every write, the
+    script still writes its receipt and exits as the same run does with a working stderr."""
+    live_record(fx, sleeper, fx.primary)
+    _backdate(fx.primary, fx.primary / ".claude" / "worktrees" / "nested", hours=100)
+    control_file = fx.root / "control.json"
+    control = _run_raw(fx, "-ReceiptPath", str(control_file), as_json=False)
+    expected = json.loads(control_file.read_text(encoding="utf-8-sig"))
+
+    broken_file = fx.root / "broken.json"
+    env = {
+        **os.environ,
+        "T_SCRIPT": str(SCRIPT),
+        "T_REPO": str(fx.primary),
+        "T_CFG": str(fx.cfg),
+        "T_RECEIPT": str(broken_file),
+    }
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            f"{THROWING_STDERR}; & $env:T_SCRIPT -RepoRoot $env:T_REPO -SkipFetch -SkipGh "
+            "-ConfigRoot $env:T_CFG -ReceiptPath $env:T_RECEIPT; exit $LASTEXITCODE",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env=env,
+        check=False,
+    )
+    assert broken_file.is_file(), proc.stdout + proc.stderr
+    got = json.loads(broken_file.read_text(encoding="utf-8-sig"))
+    assert proc.returncode == control.returncode, proc.stdout + proc.stderr
+    assert got["exitCode"] == expected["exitCode"]
+    assert got["counts"] == expected["counts"]
+    assert [r["path"] for r in got["reportOnly"]] == [r["path"] for r in expected["reportOnly"]]
+    assert expected["reportOnly"], "anti-vacuity: the control listed nothing"
+
+
+def test_a_positional_repo_root_still_binds_as_repo_root(readonly_fx: Fixture) -> None:
+    """Positions 0 to 5 are explicit and match origin/main's: the first positional argument is -Name
+    and the second -RepoRoot. Had -ReceiptPath taken -RepoRoot's position,
+    `prune-merged.ps1 -Apply foo D:\\other` would have pruned the script's own checkout."""
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(SCRIPT),
+            "-SkipFetch",
+            "-SkipGh",
+            "-Json",
+            "-ConfigRoot",
+            str(readonly_fx.cfg),
+            "nomatch-xyz",
+            str(readonly_fx.primary),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    receipt = json.loads(proc.stdout)
+    assert Path(receipt["repoRoot"]) == readonly_fx.primary, receipt["repoRoot"]
+    assert receipt["namedMisses"] == ["nomatch-xyz"], receipt["namedMisses"]
+
+
+def test_a_seventh_positional_argument_is_refused_at_binding(readonly_fx: Fixture) -> None:
+    """-ReceiptPath is named-only. origin/main had six positional parameters and refused a seventh
+    positional argument at binding; with -ReceiptPath implicitly positional that line would run and
+    write the receipt to the stray path. The control proves the six positions themselves still bind."""
+    stray = readonly_fx.root / "stray-receipt.json"
+    six = [
+        "nomatch-xyz",
+        str(readonly_fx.primary),
+        str(readonly_fx.cfg),
+        "72",
+        "5",
+        "origin/main",
+    ]
+    base = ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(SCRIPT), "-SkipFetch", "-SkipGh"]
+
+    control = subprocess.run(
+        [*base, "-Json", *six],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    receipt = json.loads(control.stdout)
+    assert Path(receipt["repoRoot"]) == readonly_fx.primary, receipt["repoRoot"]
+
+    proc = subprocess.run(
+        [*base, *six, str(stray)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert "positional parameter cannot be found" in proc.stderr, proc.stderr
+    assert not stray.exists()
+
+
+def test_a_failed_receipt_write_leaves_the_file_at_the_path_untouched(
+    fx: Fixture, sleeper: int
+) -> None:
+    """The receipt goes to a temp file and is renamed onto the path; a failure removes only that temp
+    file. A read-only file standing at the path refuses the rename, and must survive as it was: the
+    old cleanup ran Remove-Item -Force on the caller's path and deleted it."""
+    live_record(fx, sleeper, fx.primary)
+    folder = fx.root / "receipts"
+    folder.mkdir()
+    existing = folder / "receipt.json"
+    existing.write_text("not ours", encoding="utf-8")
+    os.chmod(existing, stat.S_IREAD)
+    try:
+        proc = _run_raw(fx, "-ReceiptPath", str(existing), as_json=False)
+        assert "could not write the receipt" in proc.stderr, proc.stderr
+        assert existing.read_text(encoding="utf-8") == "not ours"
+        assert sorted(p.name for p in folder.iterdir()) == ["receipt.json"], list(folder.iterdir())
+    finally:
+        os.chmod(existing, stat.S_IREAD | stat.S_IWRITE)
+    # Control: a writable path takes the receipt, and leaves no temp file beside it.
+    proc = _run_raw(fx, "-ReceiptPath", str(existing), as_json=False)
+    assert json.loads(existing.read_text(encoding="utf-8-sig"))["exitCode"] == proc.returncode
+    assert sorted(p.name for p in folder.iterdir()) == ["receipt.json"], list(folder.iterdir())
+
+
+def test_a_receipt_that_cannot_be_built_keeps_the_exit_code() -> None:
+    """The receipt is built after the removals, the ledger and $exit are settled, so a failure to build
+    it must not turn the run's code into a crash's 1. Pinned on the source, since no fixture makes the
+    construction throw: it sits in a try whose catch rethrows only under -Json (where the receipt is the
+    output) and otherwise writes a note and no receipt, and the human path still ends `exit $exit`."""
+    src = SCRIPT.read_text(encoding="utf-8")
+    block = src[src.index("if ($Json -or $ReceiptPath) {") :]
+    block = block[: block.index("# --- REPORT-ONLY rows")]
+    assert re.search(r"\n    try \{\n    \$receipt = \[pscustomobject\]@\{", block), block[:400]
+    catch = block[block.index("    catch {") :]
+    assert catch.splitlines()[1].strip() == "if ($Json) { throw }", catch[:300]
+    assert "the receipt could not be built, so none was written" in catch
+    assert src.rstrip().endswith("exit $exit")
+
+
+def test_the_report_pass_progress_interval_is_fifty() -> None:
+    """A running count at least every 50 trees: the interval is one constant, read by every loop."""
+    src = SCRIPT.read_text(encoding="utf-8")
+    assert re.search(r"^\$PROGRESS_EVERY = 50$", src, re.MULTILINE)
+    assert src.count("% $PROGRESS_EVERY -eq 0") >= 3
+
+
+NESTED_INDEX_PROBE = (
+    ". $env:T_OCC; "
+    "$paths = @($env:T_PATHS | ConvertFrom-Json); "
+    "$occ = [pscustomobject]@{ Worktrees = @($paths | ForEach-Object { [pscustomobject]@{ Path = $_ } }) }; "
+    "$set = New-NestedWorktreeIndex -Occupancy $occ; "
+    "$rows = foreach ($p in $paths) { [pscustomobject]@{ path = $p; "
+    "slow = (@(Get-NestedWorktrees -Occupancy $occ -Path $p).Count -gt 0); "
+    "fast = $(if ($null -eq $set) { $null } else { $set.Contains((ConvertTo-Norm $p)) }) } }; "
+    "ConvertTo-Json -InputObject @{ isNull = ($null -eq $set); rows = @($rows) } -Depth 4"
+)
+
+
+@pytest.mark.parametrize(
+    ("paths", "ascii"),
+    [
+        (
+            [
+                "C:\\r\\repo",
+                "C:\\r\\repo\\.claude\\worktrees\\a",
+                "C:\\r\\repo\\.claude\\worktrees\\a\\.claude\\worktrees\\b",
+                "C:\\r\\repo-a",
+                "C:\\r\\repo-ab",
+                "C:/R/Repo-A/",
+                "C:\\r\\repo-a\\inner",
+                "\\\\host\\share\\x",
+                "\\\\host\\share\\x\\y",
+                "C:\\r\\other\\.claude\\worktrees\\lone",
+            ],
+            True,
+        ),
+        (["C:\\r\\repo", "C:\\r\\repo\\caf\u00e9", "C:\\r\\repo\\caf\u00e9\\n"], False),
+    ],
+    ids=["ascii", "non-ascii-falls-back"],
+)
+def test_the_nested_index_answers_as_get_nested_worktrees_does(
+    paths: list[str], ascii: bool
+) -> None:
+    """New-NestedWorktreeIndex replaced a scan of every worktree per tree (40 s per pass on ~1,580
+    worktrees) in the report-only pass. Its answer must be Get-NestedWorktrees's for every tree,
+    prefix-sharing siblings, a duplicate spelling, a UNC path and a tree inside a nested one included;
+    a list with a path that is not printable ASCII gets $null, so the caller asks the old way."""
+    env = {
+        **os.environ,
+        "T_OCC": str(SCRIPT.parent.parent / "coord" / "occupancy.ps1"),
+        "T_PATHS": json.dumps(paths),
+    }
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", NESTED_INDEX_PROBE],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["isNull"] is (not ascii), out
+    if ascii:
+        for row in out["rows"]:
+            assert row["fast"] == row["slow"], row
+        # Anti-vacuity: both answers occur.
+        assert {row["slow"] for row in out["rows"]} == {True, False}, out["rows"]

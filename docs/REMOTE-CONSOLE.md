@@ -97,7 +97,7 @@ web_console_public_address = "https://engine-host:8765"   # the origin the brows
 port = 8765
 tls_cert_file = "C:/mefor/tls/engine-cert.pem"   # PEM cert (chain); PEM paths, not secrets
 tls_key_file  = "C:/mefor/tls/engine-key.pem"    # may be omitted if the key is bundled in the cert PEM
-# tls_min_version = "1.2"        # "1.2" (default) or "1.3"
+# tls_min_version = "1.3"        # the default; "1.2" only for a client that cannot speak 1.3
 # tls_key_password is a SECRET — supply via MEFOR_API_TLS_KEY_PASSWORD, never the file
 ```
 
@@ -144,7 +144,9 @@ the better option when you cannot attest a revocation-checking PKI. For a proxy 
 set `local_access_only = false` and a `listen_address`, add `[api].tls_cert_file`, drop the
 acknowledgement, set `trusted_proxies` to the address the engine sees that proxy connect from, point
 the proxy at https, and set `MEFOR_TLS_REVOCATION_ATTESTED=1` in the service environment. [Plaintext proxy hop](SECURITY.md#plaintext-proxy-hop) and
-[API revocation gate](SECURITY.md#api-revocation-gate) say why.
+[API revocation gate](SECURITY.md#api-revocation-gate) say why. On that https hop the engine
+requires TLS 1.3 by default (`[api].tls_min_version`); [SECURITY.md, The proxy-to-engine TLS
+floor](SECURITY.md#the-proxy-to-engine-tls-floor) says what a proxy that cannot offer it needs.
 
 ```toml
 [security]
@@ -384,6 +386,7 @@ mTLS here is **transport authentication only** unless you also populate
 | Engine won't start: `refusing to serve the API with in-process TLS on non-loopback host … performs NO certificate revocation check` | The [API revocation gate](SECURITY.md#api-revocation-gate). Set `MEFOR_TLS_REVOCATION_ATTESTED=1` in the **service environment** (not the TOML), or move to Option B with the engine on loopback and let the proxy do revocation. |
 | Engine won't start: `refusing to serve on a … PHI instance … behind an upstream TLS terminator … without: [api].proxy_intra_service_auth …` | The Posture-B attestation gate on Option B. Declare **both** `[api].proxy_intra_service_auth` (`mtls`/`network`/`shared_secret`) and `[api].proxy_tls_min_version` (`1.2`/`1.3`) — see Option B's block. It fires on a PHI instance under `enforcement = enforce` with an off-loopback bind; the loopback-behind-a-proxy variant warns instead. |
 | Signed in, but every route returns `403` with `X-MFA-Required: 1` | `[security].require_mfa` is on (the default) and this account hasn't enrolled a factor. Enrol a factor at `/ui/account`: TOTP first, or a passkey the browser stores as discoverable. A local account the requirement covers cannot change its password until it holds one of those: the engine answers `enrol an authenticator app first`. A directory account may enrol either ([the order](SECURITY.md#webauthn-passkeys-wp-14b-adr-0068)). Until then, the console answers most pages with a redirect, usually to `/ui/mfa`. That page sends an account with no factor on to `/ui/account` to enrol. The account and enrolment pages serve the session meanwhile. |
+| A Python API client (`EngineClient`, the test harness) fails with `engine reply is in a content coding this client did not ask for`, or the tray shows `FOREIGN` while the engine runs | The client asks for `Accept-Encoding: identity` and refuses any other coding unread, so its size limit counts the bytes that arrived (BACKLOG #1577). The engine never compresses its API replies, so a proxy in between is compressing them. Have the proxy pass `Accept-Encoding: identity` through, or re-encode its replies as identity. The refusal carries no HTTP status, because the reply was never read. |
 
 The dashboard's live views take updates over the same-origin **`/ws/stats` WebSocket** and fall back
 to a ~5s fragment poll whenever that socket is closed or unavailable

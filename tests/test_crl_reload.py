@@ -21,6 +21,7 @@ All material is synthetic and minted here. No PHI.
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime
 import gc
 import itertools
@@ -33,6 +34,7 @@ import tempfile
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -67,6 +69,7 @@ from messagefoundry.config.tls_policy import (
     judge_crl_bytes,
     relax_verify_expiry,
 )
+from messagefoundry.keywrap import read_der_tlv
 from messagefoundry.pipeline import crl_reload
 from messagefoundry.pipeline.cert_expiry import MonitoredCert, _ca_file_crl_refusal
 from messagefoundry.pipeline.crl_reload import (
@@ -96,6 +99,123 @@ from tests.test_trust_anchor_byte_binding import _handshake
 
 _NOW = datetime.datetime.now(datetime.UTC)
 _DAY = datetime.timedelta(days=1)
+
+#: The ASN.1 string types ``cryptography`` 51 refuses to sign or parse a nonconforming value in,
+#: each with a test of a conforming value and the characters a stand-in is made of, one per
+#: attribute in turn so two stand-ins of one length differ. A partner's CRL file can still carry
+#: such a value, and OpenSSL still loads it, so :func:`_crl_pem` writes those bytes itself.
+_CHECKED_STRINGS: dict[_ASN1Type, tuple[Callable[[str], bool], str]] = {
+    _ASN1Type.NumericString: (lambda v: all(c in "0123456789 " for c in v), "0123456789"),
+    _ASN1Type.IA5String: (str.isascii, "abcdefghij"),
+}
+
+
+def _nonconforming(attribute: x509.NameAttribute[str | bytes]) -> bool:
+    """Whether ``attribute`` holds a value its string type does not allow. Reads the private
+    ``_type`` with a default, so a release that drops it reaches the engine's own named refusal
+    (:func:`test_openssl_takes_an_ascii_case_change_for_the_same_issuer_only_in_a_text_type`)
+    rather than failing here first."""
+    kind: _ASN1Type | None = getattr(attribute, "_type", None)
+    checked = None if kind is None else _CHECKED_STRINGS.get(kind)
+    return (
+        checked is not None and isinstance(attribute.value, str) and not checked[0](attribute.value)
+    )
+
+
+def _der_length(n: int) -> bytes:
+    """A minimal DER length. ``tests/test_crl_signature_at_start.py`` has its twin, but it imports
+    this module, so importing it back would be circular."""
+    if n < 0x80:
+        return bytes([n])
+    body = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(body)]) + body
+
+
+def _crl_der(
+    builder: x509.CertificateRevocationListBuilder,
+    issuer: x509.Name,
+    signer: CertificateIssuerPrivateKeyTypes,
+) -> bytes:
+    """``builder`` signed by ``signer`` with ``issuer`` as its issuer, as DER. A NumericString or an
+    IA5String value its type does not allow is written as its UTF-8 bytes, as ``cryptography`` 50
+    writes it and 51 refuses to: the name is signed with a conforming stand-in of the same length,
+    whose bytes are then swapped for the real ones in the signed part, which is signed again by
+    hand. Every other value keeps ``cryptography``'s own encoding."""
+    stand_ins: list[x509.NameAttribute[str | bytes]] = []
+    swaps: list[tuple[bytes, bytes]] = []
+    for position, attribute in enumerate(issuer):
+        if not _nonconforming(attribute):
+            stand_ins.append(attribute)
+            continue
+        assert isinstance(attribute.value, str)
+        raw = attribute.value.encode("utf-8")
+        fills = _CHECKED_STRINGS[attribute._type][1]
+        stand_in = fills[position % len(fills)] * len(raw)
+        stand_ins.append(x509.NameAttribute(attribute.oid, stand_in, attribute._type))
+        header = bytes([attribute._type.value]) + _der_length(len(raw))
+        swaps.append((header + stand_in.encode("ascii"), header + raw))
+    if swaps:
+        assert len(issuer.rdns) == len(stand_ins), "only one attribute per RDN is rebuilt"
+        issuer = x509.Name(stand_ins)
+    der = (
+        builder.issuer_name(issuer)
+        .sign(signer, hashes.SHA256())
+        .public_bytes(serialization.Encoding.DER)
+    )
+    if not swaps:
+        return der
+    assert isinstance(signer, ec.EllipticCurvePrivateKey), signer
+    outer = read_der_tlv(der, 0, len(der))
+    tbs_tlv = read_der_tlv(der, outer.start, outer.end)
+    algorithm = read_der_tlv(der, tbs_tlv.end, outer.end)
+    tbs = der[outer.start : tbs_tlv.end]
+    for stand_in_bytes, raw_bytes in swaps:
+        assert tbs.count(stand_in_bytes) == 1, stand_in_bytes
+        tbs = tbs.replace(stand_in_bytes, raw_bytes)
+    signature = b"\x00" + signer.sign(tbs, ec.ECDSA(hashes.SHA256()))
+    body = (
+        tbs + der[tbs_tlv.end : algorithm.end] + b"\x03" + _der_length(len(signature)) + signature
+    )
+    return b"\x30" + _der_length(len(body)) + body
+
+
+def _crl_pem(
+    builder: x509.CertificateRevocationListBuilder,
+    issuer: x509.Name,
+    signer: CertificateIssuerPrivateKeyTypes,
+) -> bytes:
+    """:func:`_crl_der`, as PEM, encoded here: ``cryptography`` 51 cannot load such a CRL to
+    encode it."""
+    text = base64.b64encode(_crl_der(builder, issuer, signer))
+    lines = b"\n".join(text[i : i + 64] for i in range(0, len(text), 64))
+    return b"-----BEGIN X509 CRL-----\n" + lines + b"\n-----END X509 CRL-----\n"
+
+
+def _minimal_crl(issuer: x509.Name) -> bytes:
+    """A CRL from ``issuer`` with no extensions, in effect for a day either side of now, as PEM."""
+    builder = x509.CertificateRevocationListBuilder().last_update(_NOW - _DAY)
+    key = ec.generate_private_key(ec.SECP256R1())
+    return _crl_pem(builder.next_update(_NOW + _DAY), issuer, key)
+
+
+def _unjudgeable(name: x509.Name) -> bool:
+    """Whether the ``cryptography`` in use refuses to parse a CRL from ``name``: 51 refuses a
+    nonconforming value in a type :data:`_CHECKED_STRINGS` names, and 50 takes it. Measured by
+    parsing, so the answer follows the library rather than its version number."""
+    if not any(_nonconforming(a) for a in name):
+        return False
+    pem = _minimal_crl(name)  # outside the probe: a build that fails is not a parse refusal
+    try:
+        x509.load_pem_x509_crl(pem).issuer  # noqa: B018 - the parse is the probe
+    except ValueError:
+        return True
+    return False
+
+
+def _assert_unjudgeable(issuer: x509.Name) -> None:
+    """The engine refuses a CRL from ``issuer`` as one it cannot judge."""
+    with pytest.raises(ValueError, match="cannot be judged"):
+        judge_every_crl(_minimal_crl(issuer), now=time.time())
 
 
 @dataclass
@@ -127,7 +247,6 @@ class _Pki:
         """A CRL issued ``issued`` ago (negative is in the future) that runs ``lasts`` from now."""
         builder = (
             x509.CertificateRevocationListBuilder()
-            .issuer_name(issuer or self.name)
             .last_update(_NOW - issued)
             .next_update(_NOW + lasts)
             .add_extension(aki or self.aki, False)
@@ -159,8 +278,7 @@ class _Pki:
                 ),
                 critical=True,
             )
-        signed = builder.sign(signer or self.key, hashes.SHA256())
-        return signed.public_bytes(serialization.Encoding.PEM)
+        return _crl_pem(builder, self.name if issuer is None else issuer, signer or self.key)
 
     def outbound_hop(self) -> ssl.SSLContext:
         """An outbound hop context, built the way ``[tls].crl_file`` reaches every outbound hop."""
@@ -512,14 +630,7 @@ def _judged(issuer: x509.Name) -> CrlBlock:
     test block groups by the issuer key the engine computes, not one this file guesses. Not
     cached: ``x509.Name`` equality ignores the string type, so a cache would hand a NumericString
     name the block of a UTF8String one."""
-    crl = (
-        x509.CertificateRevocationListBuilder()
-        .issuer_name(issuer)
-        .last_update(_NOW - _DAY)
-        .next_update(_NOW + _DAY)
-        .sign(ec.generate_private_key(ec.SECP256R1()), hashes.SHA256())
-    )
-    ((_, block),) = judge_every_crl(crl.public_bytes(serialization.Encoding.PEM), now=time.time())
+    ((_, block),) = judge_every_crl(_minimal_crl(issuer), now=time.time())
     return block
 
 
@@ -564,6 +675,22 @@ def _cn(value: str, kind: _ASN1Type) -> x509.Name:
     return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, value, kind)])
 
 
+def _neither_judged(first: str | x509.Name, second: str | x509.Name) -> bool:
+    """True, once asserted, when the ``cryptography`` in use refuses to parse a CRL from either
+    name: the engine then refuses each as a CRL it cannot judge, before any grouping, so the arm
+    has nothing more to check. False when it parses both; a mix is not a case these tests hold.
+    The refusal holds whatever OpenSSL makes of the pair: on such a library the engine refuses a
+    file OpenSSL would load, which fails closed, at start and at reload."""
+    names = [x509.Name.from_rfc4514_string(i) if isinstance(i, str) else i for i in (first, second)]
+    refused = [_unjudgeable(name) for name in names]
+    if not any(refused):
+        return False
+    assert all(refused), refused
+    for name in names:
+        _assert_unjudgeable(name)
+    return True
+
+
 # Vault BACKLOG #3755. OpenSSL takes two issuer names that differ only in the case of ASCII letters
 # in a text type for one issuer, and no other case change (``_crl_issuer_key`` in ``pki.py`` says
 # why). The handshake test below measures OpenSSL on the same kinds of change.
@@ -597,6 +724,8 @@ _ISSUER_PAIRS = [
 def test_a_replacement_supersedes_only_from_the_same_issuer(
     held: str | x509.Name, issuer: str | x509.Name, same: bool
 ) -> None:
+    if _neither_judged(held, issuer):
+        return
     now = _NOW.timestamp()
     verdict = supersede_refusal(
         [_block(held, 2, 5, b"old")], [_block(issuer, 1, 30, b"new")], now=now
@@ -609,6 +738,8 @@ def test_a_replacement_supersedes_only_from_the_same_issuer(
 def test_a_current_crl_covers_a_future_one_only_from_the_same_issuer(
     current: str | x509.Name, future: str | x509.Name, same: bool
 ) -> None:
+    if _neither_judged(current, future):
+        return
     now = _NOW.timestamp()
     later = _block(future, -1, 30, b"later")
     unmet = crl_not_in_effect([_block(current, 1, 30, b"now"), later], now=now)
@@ -822,7 +953,17 @@ def test_openssl_takes_an_ascii_case_change_for_the_same_issuer_only_in_a_text_t
     by name, and this test goes red with that refusal."""
     issuer = _upper_cn(pki, kind)
     assert _openssl_takes_for_the_ca(pki, issuer) is same
-    assert (_block(issuer, 1, 1, b"").issuer_key == _block(pki.name, 1, 1, b"").issuer_key) is same
+    _assert_the_key_agrees(issuer, pki.name, same)
+
+
+def _assert_the_key_agrees(issuer: x509.Name, ca: x509.Name, same: bool) -> None:
+    """The engine's issuer key groups a CRL from ``issuer`` with ``ca`` exactly when ``same``. Where
+    the ``cryptography`` in use refuses to parse that CRL, the engine refuses it as one it cannot
+    judge instead, whatever OpenSSL makes of it, which the caller has measured either way."""
+    if _unjudgeable(issuer):
+        _assert_unjudgeable(issuer)
+        return
+    assert (_block(issuer, 1, 1, b"").issuer_key == _block(ca, 1, 1, b"").issuer_key) is same
 
 
 def _openssl_takes_for_the_ca(pki: _Pki, issuer: x509.Name) -> bool:
@@ -873,7 +1014,7 @@ def test_the_issuer_key_reads_a_one_byte_text_type_as_openssl_does(
     pki = _make_pki(tmp_path, ca_cn)
     issuer = _cn(crl_cn, kind)
     assert _openssl_takes_for_the_ca(pki, issuer) is same
-    assert (_block(issuer, 1, 1, b"").issuer_key == _block(pki.name, 1, 1, b"").issuer_key) is same
+    _assert_the_key_agrees(issuer, pki.name, same)
 
 
 def test_a_reload_refuses_a_t61_replacement_openssl_takes_for_another_issuer(
@@ -944,7 +1085,9 @@ def test_a_reload_applies_a_replacement_whose_issuer_differs_only_in_ascii_case(
     """Vault BACKLOG #3755: in a text type the replacement supersedes, with no restart, and the
     SAME context then refuses the revoked peer, so OpenSSL took it for the held CRL's issuer too.
     Red before the fix, which refused it RESTART. In a NumericString OpenSSL keeps the issuers
-    apart, so it is refused and the hop keeps checking the CRL it holds."""
+    apart, so it is refused and the hop keeps checking the CRL it holds. Where ``cryptography``
+    refuses to parse that NumericString, the engine cannot judge the file, so the refusal asks for
+    the file to be fixed instead."""
     hop = pki.outbound_hop()
     issuer = _upper_cn(pki, kind)
     pki.crl.write_bytes(pki.crl_pem(issued=_DAY, lasts=60 * _DAY, revoke=True, issuer=issuer))
@@ -956,7 +1099,11 @@ def test_a_reload_applies_a_replacement_whose_issuer_differs_only_in_ascii_case(
         assert (outcome.reloaded, outcome.refusal) == (1, None), outcome
     else:
         assert outcome.reloaded == 0 and outcome.refusal is not None, outcome
-        assert outcome.refusal.remedy == RESTART, outcome
+        if _unjudgeable(issuer):
+            assert outcome.refusal.remedy == FIX, outcome
+            assert "cannot be judged" in outcome.refusal.reason, outcome
+        else:
+            assert outcome.refusal.remedy == RESTART, outcome
     assert _accepts(hop, pki.server()) is not applies
 
 
