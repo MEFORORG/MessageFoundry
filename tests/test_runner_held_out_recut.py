@@ -333,6 +333,83 @@ async def test_a_cut_stop_raises_no_start_alert_and_no_alert_rule_restarts_it(
         await real.stop()
 
 
+def _alerting_runner(store: MessageStore, tmp_path: Path) -> tuple[RegistryRunner, _RecordingSink]:
+    sink = _RecordingSink()
+    runner = RegistryRunner(
+        _registry(tmp_path, "IB"),
+        store,
+        egress=EgressSettings(deny_by_default=False),
+        alert_sink=sink,
+    )
+    return runner, sink
+
+
+async def test_a_cut_reload_stop_still_alerts(store: MessageStore, tmp_path: Path) -> None:
+    """Hold 2d02bd8 item 1: a reload's stop cut by a cancel left the inbound down with no
+    connection_stopped alert and marked so no alert rule recovered it. A reload does not want
+    the inbound down, so its cut stop alerts as it did at e90e52d."""
+    runner, sink = _alerting_runner(store, tmp_path)
+    stuck, real = await _held_out_by_a_failed_stop(runner)
+    stuck.cancel = True
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await runner.reload()
+        assert not runner.inbound_running("IB")
+        assert any(name == "IB" for name, _detail in sink.stopped)
+        assert not runner.inbound_stop_cut("IB")
+    finally:
+        stuck.cancel = False
+        stuck.fail = False
+        await runner.stop()
+        await real.stop()
+
+
+async def test_a_cut_restart_stop_still_alerts(store: MessageStore, tmp_path: Path) -> None:
+    """Hold 2d02bd8 item 1, the restart half: a restart wants the inbound back up, so its cut
+    stop alerts and leaves an alert rule free to restart it."""
+    runner, sink = _alerting_runner(store, tmp_path)
+    stuck, real = await _held_out_by_a_failed_stop(runner)
+    stuck.cancel = True
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await runner.restart_inbound("IB", operator=True)
+        assert any(name == "IB" for name, _detail in sink.stopped)
+        assert not runner.inbound_stop_cut("IB")
+    finally:
+        stuck.cancel = False
+        stuck.fail = False
+        await runner.stop()
+        await real.stop()
+
+
+async def test_a_failed_operator_stop_is_not_undone_by_an_alert_rule_restart(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Hold 2d02bd8 item 2: an operator stop that failed raised its alert, and an alert rule's
+    restart_inbound then retried the stop and bound the inbound again, undoing the stop."""
+    runner, sink = _alerting_runner(store, tmp_path)
+    stuck, real = await _held_out_by_a_failed_stop(runner)
+    try:
+        with pytest.raises(OSError, match="port release failed"):
+            await runner.stop_inbound("IB")
+        assert any(name == "IB" for name, _detail in sink.stopped)  # the failure still alerts
+        stuck.fail = False
+        calls = stuck.calls
+        engine = SimpleNamespace(registry_runner=runner)
+        await _alert_control_action(
+            engine,  # type: ignore[arg-type]
+            "restart_inbound",
+            "IB",
+            default_target=False,
+        )
+        assert not runner.inbound_running("IB")  # the operator's stop is not undone
+        assert stuck.calls == calls
+    finally:
+        stuck.fail = False
+        await runner.stop()
+        await real.stop()
+
+
 async def test_a_retried_stop_that_succeeds_clears_the_held_out_record(
     store: MessageStore, tmp_path: Path
 ) -> None:

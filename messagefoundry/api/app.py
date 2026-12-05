@@ -1243,11 +1243,11 @@ async def _alert_control_action(
             )
             return
         if rr.inbound_stop_cut(target):
-            # Its stop was asked for and cut by a cancel, so it is held out; a restart would
+            # A stop that wanted it down failed or was cut, so it is held out; a restart would
             # retry that stop and bind it again, undoing the stop (BACKLOG #4684).
             _log.info(
-                "alert control_action restart_inbound for %r not run: its stop was cut and it "
-                "is held out; stop or restart it to retry that stop",
+                "alert control_action restart_inbound for %r not run: a stop that wanted it down "
+                "did not finish and it is held out; stop or restart it to retry that stop",
                 target,
             )
             return

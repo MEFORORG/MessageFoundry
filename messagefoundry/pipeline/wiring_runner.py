@@ -2477,8 +2477,9 @@ class RegistryRunner:
         # a reload or a log-failure unbind. A per-connection stop or restart retries their stop,
         # and every teardown takes them back into its source phase.
         self._held_out_sources: dict[str, SourceConnector] = {}
-        # The held-out inbounds whose last stop was cut by a cancel rather than failing (hold
-        # e90e52d item 4): no alert rule restarts one (:meth:`inbound_stop_cut`).
+        # The held-out inbounds whose stop, asked for by a caller that wants them down, failed or
+        # was cut by a cancel (hold e90e52d item 4, hold 2d02bd8): no alert rule restarts one
+        # (:meth:`inbound_stop_cut`).
         self._cut_stops: set[str] = set()
         self._destinations: dict[str, DestinationConnector] = {}
         # One delivery worker per outbound connection, addressable by name so a reload can
@@ -4086,9 +4087,10 @@ class RegistryRunner:
         other._held_out_sources.clear()
 
     def inbound_stop_cut(self, name: str) -> bool:
-        """Whether this inbound is held out because its last stop was cut by a cancel (BACKLOG
-        #4684). That stop was asked for, so an alert rule's ``restart_inbound`` does not act on
-        it: a restart would retry the stop and bind it again, undoing the stop."""
+        """Whether this inbound is held out because a stop by a caller that wanted it down (an
+        operator stop, a DR park, a log-write halt or unbind) failed or was cut by a cancel
+        (BACKLOG #4684). That stop was asked for, so an alert rule's ``restart_inbound`` does not
+        act on it: a restart would retry the stop and bind it again, undoing the stop."""
         return name in self._cut_stops and name in self._held_out_sources
 
     def _may_be_listening(self, name: str) -> bool:
@@ -4722,7 +4724,7 @@ class RegistryRunner:
                     if name in keep:
                         continue
                     try:
-                        await self._stop_inbound_unsafe(name)
+                        await self._stop_inbound_unsafe(name, wants_down=True)
                     except Exception as exc:
                         if not unbind_past_failure:
                             raise
@@ -5022,7 +5024,7 @@ class RegistryRunner:
     async def stop_inbound(self, name: str) -> None:
         """Stop receiving on one inbound connection (its delivery workers keep draining)."""
         async with self._reload_lock:
-            await self._stop_inbound_unsafe(name)
+            await self._stop_inbound_unsafe(name, wants_down=True)
 
     async def restart_inbound(self, name: str, *, operator: bool = False) -> None:
         """Stop then start one inbound under one reload-lock span. Only an ``operator`` restart raises
@@ -5042,7 +5044,7 @@ class RegistryRunner:
             self._require_running(name)
             if self._dr_refuses(name, operator=operator):
                 return
-            await self._stop_inbound_unsafe(name)
+            await self._stop_inbound_unsafe(name, wants_down=False)
             try:
                 await self._resolving_start(name, resolve=operator)
             except Exception as exc:
@@ -6788,22 +6790,28 @@ class RegistryRunner:
                 # not a raise — reload() rolls the WHOLE graph back on an exception from here, and one
                 # unwritable log must not turn a routine reload into a full intake rollback.
                 self._log_write_refused_restart(name)
-                await self._stop_inbound_unsafe(name)
+                await self._stop_inbound_unsafe(name, wants_down=True)
                 return
             self._ensure_inbound_workers(name)
 
-    async def _stop_inbound_unsafe(self, name: str) -> None:
+    async def _stop_inbound_unsafe(self, name: str, *, wants_down: bool | None = None) -> None:
         """stop_inbound body without the reload lock — for callers that already hold it.
 
         A stop that fails holds the source out (BACKLOG #4684) rather than forget it, since its
         listener or poller may still be live, and re-raises the stop's own error. It is recorded
         failed (ADR 0031) with its ``connection_stopped`` alert, once while the record stands, so
-        its status shows it and a reload, which does not bind over it, keeps that record. A stop cut
-        by a cancel is held out too, and the cancel goes on unchanged, but it is not a failure to
-        start: it is recorded under a reason that says the stop was cut, logged at WARNING, and
-        raises no ``connection_stopped`` alert, so no alert rule's restart undoes the stop
-        (:meth:`inbound_stop_cut`). A held-out source has its stop retried here, and is released
-        only once that stop succeeds, which clears its failed record."""
+        its status shows it and a reload, which does not bind over it, keeps that record. A held-out
+        source has its stop retried here, and is released only once that stop succeeds, which
+        clears its failed record.
+
+        ``wants_down`` is the caller's intent. ``True`` is a caller that wants the inbound down: an
+        operator stop, a DR park, a log-write halt or unbind. Its stop, failed or cut by a cancel,
+        is marked, so no alert rule's restart undoes it (:meth:`inbound_stop_cut`); and a cut one is
+        not a failure to start, so it is recorded under a reason that says the stop was cut, logged
+        at WARNING, with no ``connection_stopped`` alert. ``False`` is a caller that wants it back
+        up, :meth:`restart_inbound`'s stop half, and ``None`` a reload's stop: neither marks, and a
+        cut stop of either is recorded failed with its alert, as any failed stop is. ``False`` also
+        clears an earlier mark, since the latest intent is up; ``None`` leaves it."""
         source = self._sources.pop(name, None)
         held = source is None
         if source is None:
@@ -6813,6 +6821,9 @@ class RegistryRunner:
         try:
             await source.stop()
         except asyncio.CancelledError:
+            if not wants_down:
+                self._hold_out_failed_stop(name, source, wants_down)
+                raise
             self._held_out_sources[name] = source
             self._cut_stops.add(name)
             if ("inbound", name) not in self._failed:
@@ -6824,24 +6835,34 @@ class RegistryRunner:
                 log.warning("%s", reason)
             raise
         except BaseException:
-            self._held_out_sources[name] = source
-            self._cut_stops.discard(name)
-            if ("inbound", name) not in self._failed:
-                # The text, not the stop's own error, which may quote a partner's file name; the
-                # caller gets that error, or the cancel.
-                self._record_failed(
-                    name,
-                    RuntimeError(
-                        f"inbound {name!r}: its stop() failed, so its listener may still be live "
-                        "and it is held out; stop or restart it to retry that stop"
-                    ),
-                    kind="inbound",
-                )
+            self._hold_out_failed_stop(name, source, wants_down)
             raise
         self._held_out_sources.pop(name, None)
         self._cut_stops.discard(name)
         if held:
             self._failed.pop(("inbound", name), None)
+
+    def _hold_out_failed_stop(
+        self, name: str, source: SourceConnector, wants_down: bool | None
+    ) -> None:
+        """Hold out a source whose stop failed, record it failed with its alert, and mark it or
+        not by the caller's intent (:meth:`_stop_inbound_unsafe`)."""
+        self._held_out_sources[name] = source
+        if wants_down:
+            self._cut_stops.add(name)
+        elif wants_down is False:
+            self._cut_stops.discard(name)
+        if ("inbound", name) not in self._failed:
+            # The text, not the stop's own error, which may quote a partner's file name; the
+            # caller gets that error, or the cancel.
+            self._record_failed(
+                name,
+                RuntimeError(
+                    f"inbound {name!r}: its stop() failed, so its listener may still be live "
+                    "and it is held out; stop or restart it to retry that stop"
+                ),
+                kind="inbound",
+            )
 
     def _record_failed(
         self, name: str, exc: BaseException, *, kind: Direction, store_fault: bool | None = None
@@ -7010,7 +7031,7 @@ class RegistryRunner:
             )
             for name in inbounds:
                 try:
-                    await self._stop_inbound_unsafe(name)
+                    await self._stop_inbound_unsafe(name, wants_down=True)
                 except Exception:
                     # One connection refusing to stop must not leave the others running: this is a
                     # fail-closed halt, so a partial stop is strictly better than an abandoned one.
@@ -7332,7 +7353,7 @@ class RegistryRunner:
         bound = [name for name in self.registry.inbound if self._may_be_listening(name)]
         for name in bound:
             try:
-                await self._stop_inbound_unsafe(name)
+                await self._stop_inbound_unsafe(name, wants_down=True)
             except Exception:
                 # One listener refusing to unbind must not leave the others up: a fail-closed halt is
                 # better partial than abandoned (same rule as _stop_all_for_log_failure).
