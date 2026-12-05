@@ -47,6 +47,7 @@ from messagefoundry.pipeline.security_notify import (
     _subject,
     security_notifier_from_settings,
 )
+from messagefoundry.transports.email import _total_refusal
 from tests._log_absence import assert_capture_sees
 
 # The module's own logger, named once so the capture filter and the module cannot drift apart.
@@ -149,22 +150,26 @@ async def test_notify_send_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.parametrize(
-    ("error", "code"),
+    ("error", "shown"),
     [
-        (smtplib.SMTPDataError(550, b"5.1.1 <bob@example.org>: Recipient address rejected"), "550"),
-        (smtplib.SMTPRecipientsRefused({"bob@example.org": (553, b"bob@example.org no")}), "553"),
-        (OSError("connect to bob@example.org relay refused"), None),
+        (
+            smtplib.SMTPDataError(550, b"5.1.1 <bob@example.org>: Recipient address rejected"),
+            "SMTPDataError, SMTP code 550",
+        ),
+        (OSError("connect to bob@example.org relay refused"), "OSError"),
+        # What CheckedEnvelope.send raises for a refusal of every recipient: counts and codes only.
+        (_total_refusal("alerts.smtp", 1, 1, [553]), "all 1 recipients refused (553)"),
     ],
 )
 async def test_a_failed_send_logs_no_reply_text_and_no_traceback(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     error: Exception,
-    code: str | None,
+    shown: str,
 ) -> None:
     """BACKLOG #6832 added item 2: a relay's reply can quote the notify address, and a traceback
-    of the exception would carry it into the general log. The line names the exception's type and
-    the SMTP code instead."""
+    of the exception would carry it into the general log. The line names the exception's class and
+    SMTP code instead, or an envelope refusal's own text, which holds no address."""
 
     def boom(**_: Any) -> None:
         raise error
@@ -181,13 +186,9 @@ async def test_a_failed_send_logs_no_reply_text_and_no_traceback(
     assert len(failed) == 1
     assert failed[0].exc_info is None and failed[0].exc_text is None
     message = failed[0].getMessage()
+    assert message.endswith(f": {shown}")
     assert "example.org" not in message and "rejected" not in message
-    assert type(error).__name__ in message
     assert "\n" not in message
-    if code is not None:
-        assert f"SMTP code {code}" in message
-    else:
-        assert "SMTP code" not in message
 
 
 async def test_the_no_address_and_queue_full_lines_escape_a_line_break_in_the_username(

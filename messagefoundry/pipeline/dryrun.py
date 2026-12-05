@@ -138,8 +138,8 @@ def read_fixture(
     left of the cap, so an oversized file, or one that grows while it is read, never lands in memory
     whole. An unreadable path (a directory named ``*.hl7``, a permission error) is a ``ValueError``
     naming the file by its :func:`~messagefoundry.redaction.safe_name` label, so every caller reports
-    it rather than raise a traceback. ``advice`` ends the
-    over-cap message; ``check`` passes its own for a fixture's ``.expect`` sidecar."""
+    it rather than raise a traceback. ``advice`` ends the over-cap message; ``check`` passes its own
+    for a fixture's ``.expect`` sidecar."""
     too_big = f"{path} is over the {cap}-byte dry-run file cap; {advice}"
     try:
         with path.open("rb") as fh:
@@ -150,9 +150,8 @@ def read_fixture(
             if len(data) > size:
                 data += fh.read(cap + 1 - len(data))
     except OSError as exc:
-        # A label for the path, and never the error's own text, which quotes it: `check` writes
-        # this into a CI log, and a fixture's folder or name can be built from a patient value
-        # (vault BACKLOG #3340).
+        # Never the error's own text, which quotes the path: `check` writes this into a CI log,
+        # and a fixture's folder or name can be built from a patient value (vault BACKLOG #3340).
         raise ValueError(
             f"cannot read fixture {safe_name(path.name)}: {exc.strerror or type(exc).__name__}"
         ) from exc

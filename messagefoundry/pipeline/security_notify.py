@@ -68,7 +68,7 @@ from messagefoundry.pipeline.alert_sinks import (
     _refuse_off_allowlist_smtp_host,
     send_plain_email,
 )
-from messagefoundry.transports.email import checked_sender
+from messagefoundry.transports.email import checked_sender, is_envelope_refusal
 
 log = logging.getLogger(__name__)
 
@@ -768,19 +768,18 @@ def _consume_outcome(send: asyncio.Future[bool]) -> None:
         send.exception()
 
 
-def _smtp_codes(exc: BaseException) -> str:
-    """``", SMTP code <n>"`` for the reply codes ``exc`` carries as numbers, else ``""``. Read from
-    attributes, never from the exception's text, which can quote the notify address. At least
-    ``SMTPResponseException`` holds one ``smtp_code`` and ``SMTPRecipientsRefused`` one per
-    refused recipient."""
-    codes: set[int] = set()
-    if isinstance(code := getattr(exc, "smtp_code", None), int):
-        codes.add(code)
-    if isinstance(refused := getattr(exc, "recipients", None), dict):
-        for reply in refused.values():
-            if isinstance(reply, tuple) and reply and isinstance(reply[0], int):
-                codes.add(reply[0])
-    return f", SMTP code {'/'.join(map(str, sorted(codes)))}" if codes else ""
+def _send_failure(exc: BaseException) -> str:
+    """``exc`` for the send-failure line, without its own text where that can quote the notify
+    address (BACKLOG #6832 added item 2). An envelope refusal keeps its text, which holds counts
+    and reply codes only (:func:`~messagefoundry.transports.email.is_envelope_refusal`); any other
+    error is its class and, where it carries one, its SMTP reply code. ``safe_exc`` does not fit:
+    it keeps an address quoted in an SMTP reply."""
+    if is_envelope_refusal(exc):
+        return str(exc)
+    code = getattr(exc, "smtp_code", None)
+    return (
+        f"{type(exc).__name__}, SMTP code {code}" if isinstance(code, int) else type(exc).__name__
+    )
 
 
 class _SendGate:
@@ -943,11 +942,9 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
             return False
         if self._closing:
             # At shutdown, for example a lock notice the teardown's cut drain left running (vault
-            # BACKLOG #3120). Recorded like a full queue's drop, so not at all where
-            # ``_record_dropped`` says. The close waits on the record tasks in flight when its last
-            # wait begins, and a cut close stops waiting (BACKLOG #6832 added item 1). A record
-            # started after that may meet the closed store, where it fails and is swallowed like any
-            # other.
+            # BACKLOG #3120). Recorded like a full queue's drop, when ``_record_dropped`` records at
+            # all. The close does not wait for a record started after its last wait begins (BACKLOG
+            # #6832 added item 1); one may meet the closed store, and fail like any other.
             if event.event_type not in LOG_SILENT_EVENT_TYPES:
                 log.warning(
                     "%s is closing; dropping %s for %s",
@@ -969,8 +966,7 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
 
     def _record_dropped(self, event: SecurityEvent, reason: str) -> None:
         # Off the caller's path: a notice must never block a sign-in or an admin action, and this
-        # write would wait on the store under exactly the overload that filled the queue. No sink, or
-        # the record-task cap reached, writes no record.
+        # write would wait on the store under exactly the overload that filled the queue.
         if self._audit is None or len(self._recording) >= _MAX_RECORDING:
             return
         task = asyncio.create_task(self._record_undelivered(event, {"reason": reason}))
@@ -1139,16 +1135,13 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
         # leaves no row (BACKLOG #3018). A lock notice fails silently here (BACKLOG #1131,
         # LOG_SILENT_EVENT_TYPES): a line per failed lock mail would show a logs:view reader when a
         # lock landed. A relay that is down still shows, on every other kind of notice.
-        #
-        # The exception's class and SMTP code only, never its text or traceback (BACKLOG #6832 added
-        # item 2): a relay's reply can quote the notify address, and ``safe_exc`` keeps it.
+        # No traceback: ``_send_failure`` says why.
         if event.event_type not in LOG_SILENT_EVENT_TYPES:
             log.warning(
-                "security-event email failed for %s (%s): %s%s",
+                "security-event email failed for %s (%s): %s",
                 scrub_log_argument(event.username),
                 notice_kind_log_label(event.event_type),
-                type(exc).__name__,
-                _smtp_codes(exc),
+                _send_failure(exc),
             )
 
     async def _record_undelivered(

@@ -63,7 +63,7 @@ from dataclasses import dataclass
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import getaddresses, parseaddr
-from typing import Any
+from typing import Any, TypeGuard
 
 from messagefoundry.config.models import ConnectorType, Destination, bool_setting
 from messagefoundry.config.settings import (
@@ -386,6 +386,14 @@ def _total_refusal(cell: str, seen: int, count: int, codes: list[int]) -> Delive
     return _TemporaryEnvelopeRefusal(text)
 
 
+def is_envelope_refusal(exc: BaseException) -> TypeGuard[DeliveryError]:
+    """Whether ``exc`` is a refusal :meth:`CheckedEnvelope.send` raised, partial or total, whose
+    text holds counts and reply codes but no address and no reply text."""
+    if isinstance(exc, NegativeAckError):
+        return exc.code in _REFUSAL_CODES
+    return isinstance(exc, _TemporaryEnvelopeRefusal)
+
+
 def envelope_refusal_under(exc: BaseException) -> DeliveryError | None:
     """The refusal :meth:`CheckedEnvelope.send` raised, partial or total, when ``exc``
     replaced it on the way out of a ``with smtplib.SMTP(...)`` block, or ``None``.
@@ -399,10 +407,7 @@ def envelope_refusal_under(exc: BaseException) -> DeliveryError | None:
     outside its handler. The dropped ``QUIT`` failure is logged here, by class and reply code
     only, since a reply text can echo an address."""
     context = exc.__context__
-    if isinstance(context, NegativeAckError):
-        if context.code not in _REFUSAL_CODES:
-            return None
-    elif not isinstance(context, _TemporaryEnvelopeRefusal):
+    if context is None or not is_envelope_refusal(context):
         return None
     logger.info(
         "%s; the relay then refused QUIT (%s %s), and the refusal stands",
