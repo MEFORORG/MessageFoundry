@@ -87,6 +87,30 @@ def test_refusal_log_stays_bounded_when_written_pairs_are_held_across_windows(
     assert reported + in_table + refusals._overflow == windows * 2
 
 
+_REPORTED = re.compile(r"\((\d+) more row\(s\) ")
+
+
+def test_refusal_log_counts_a_writing_pair_once_when_its_prune_folds(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A full table of held pairs whose windows closed is folded by the prune a write runs. The
+    writing pair's own held rows must be reported once, not once as its own and again in the
+    shared count (review round-405ed83b, finding 1)."""
+    now = [0.0]
+    refusals = _RefusalLog(window=60.0, clock=lambda: now[0], max_pairs=3)
+    for name in ("a", "b", "c"):
+        refusals.warning(name, _refusal("AR"), 1, "refused")
+        refusals.warning(name, _refusal("AR"), 1, "refused")  # held: 1 row
+    caplog.clear()
+    now[0] = 60.0
+    with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
+        refusals.warning("a", _refusal("AR"), 1, "refused")
+    reported = sum(int(m) for m in _REPORTED.findall(caplog.text))
+    in_table = sum(held for _last, held in refusals._state.values())
+    assert reported + in_table + refusals._overflow == 3
+    assert "(1 more row(s) refused with this code on this connection" in caplog.text
+
+
 def test_refusal_log_keeps_per_pair_counts_below_the_pair_cap() -> None:
     """Under the cap nothing changes: each held pair keeps its own count."""
     now = [0.0]

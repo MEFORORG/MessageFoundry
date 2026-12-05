@@ -892,9 +892,10 @@ _REFUSAL_LOG_WINDOW_SECONDS = 60.0
 # SQLSTATE, a DICOM status), so a peer that varies its code would otherwise get one line per code.
 _REFUSAL_LOG_MAX_LINES_PER_WINDOW = 100
 # Past this many (connection, code) pairs, a written line first forgets the pairs whose window has
-# closed and that hold no count. The next forget waits until the table doubles, so the cost stays
-# amortized when nothing can be forgotten. A pair the cross-pair cap would add past this many is
-# not added: its rows go to one shared count instead.
+# closed and that hold no count. If the table is still full, the pairs whose window has closed
+# also move their held counts to one shared count and are forgotten (_RefusalLog._prune). The next
+# forget waits until the table doubles, so the cost stays amortized. A pair the cross-pair cap
+# would add past this many is not added: its rows go to that shared count instead.
 _REFUSAL_LOG_MAX_PAIRS = 4096
 
 
@@ -1124,7 +1125,8 @@ class _RefusalLog:
 
     def held(self, name: str, code: str | _EngineCause, *, exhausted: bool = False) -> int:
         """How many rows the key ``(name, code, exhausted)`` has counted rather than logged since
-        its last line. 0 for a key with nothing held, or none at all."""
+        its last line. 0 for a key with nothing held, or none at all, and for one whose count a
+        full table moved to the shared count (:meth:`_prune`), which the next line reports."""
         return self._state.get((name, code, exhausted), (0.0, 0))[1]
 
     def warning(
@@ -1154,7 +1156,8 @@ class _RefusalLog:
         if now - last < self._window or self._lines >= self._max_lines:
             if key not in self._state and len(self._state) >= self._max_pairs:
                 # Only the cross-pair cap adds a pair here, one per code a peer sends, and its
-                # count stays until that pair writes again. Past the pair cap the rows are
+                # count stays until that pair writes again or a prune that leaves the table full
+                # moves it to the shared count (:meth:`_prune`). Past the pair cap the rows are
                 # counted in one total instead, so a peer cycling its code cannot grow the table.
                 # The prune keeps its amortized schedule: a full table of held pairs frees
                 # nothing, so it is not rescanned for every row.
@@ -1167,7 +1170,7 @@ class _RefusalLog:
             self._state[key] = (last, held + rows)
             return
         if len(self._state) >= self._prune_at:
-            self._prune(now)
+            self._prune(now, writing=key)
         self._lines += 1
         self._state[key] = (now, 0)
         like = "like it"
@@ -1189,16 +1192,19 @@ class _RefusalLog:
         args = (*args, like, self._window)
         log.warning(message, *args, stacklevel=stacklevel)
 
-    def _prune(self, now: float) -> None:
+    def _prune(
+        self, now: float, writing: tuple[str, str | _EngineCause, bool] | None = None
+    ) -> None:
         """Forget what carries nothing: a closed window AND no held count. If what is left still
         fills the table, a pair whose window closed also gives up its held count to the shared
         one, which the next line reports, so a pair held once and never written again cannot stay
-        for ever. Only pairs inside their window are kept then. The next prune waits until the
-        table doubles from what is left, so the cost stays amortized, and the threshold comes
-        back down once the table shrinks."""
+        for ever. Only pairs inside their window are kept then, and ``writing``, the pair whose
+        line is being written: that line reports its own count, so it is not counted twice. The
+        next prune waits until the table doubles from what is left, so the cost stays amortized,
+        and the threshold comes back down once the table shrinks."""
         kept = {k: v for k, v in self._state.items() if v[1] or now - v[0] < self._window}
         if len(kept) >= self._max_pairs:
-            closed = [k for k, v in kept.items() if now - v[0] >= self._window]
+            closed = [k for k, v in kept.items() if k != writing and now - v[0] >= self._window]
             for k in closed:
                 self._overflow += kept.pop(k)[1]
         self._state = kept
@@ -4306,7 +4312,9 @@ class RegistryRunner:
         when a listener may still be live. A stopped runner, or an unwound start, keeps the records
         for its next start and reload, which read them, but reports none of them, as
         :meth:`degraded_fhir_lookups` reports none. The runner's own logic reads the records
-        directly, through :meth:`_failed_reason`, so a start in progress still sees them."""
+        directly, through :meth:`_failed_reason`, so a start in progress still sees them. A
+        start in progress reports them too: it creates the in-flight watch before it builds any
+        lane, so :attr:`has_residual_state` is true from then on."""
         return self._running or self.has_residual_state
 
     def _failed_reason(self, kind: Direction, name: str) -> str | None:
@@ -4383,9 +4391,10 @@ class RegistryRunner:
 
     def dr_parks_inbound(self, name: str) -> bool:
         """Whether the DR run-profile's marker parks the INBOUND ``name``, whatever the run state.
-        A control reads this, not :meth:`inbound_filtered`: a rule firing while the runner is
-        stopped or starting must still leave a parked feed alone, since the start keeps the
-        marker it finds."""
+        A control reads this, not :meth:`inbound_filtered`, so a rule firing while the runner is
+        stopped still finds a marker the stop kept. It is read without the reload lock, so it
+        does not see a marker a start in progress has not written yet, and a start with the
+        profile off clears every marker."""
         return ("inbound", name) in self._filtered
 
     def outbound_filtered(self, name: str) -> str | None:
