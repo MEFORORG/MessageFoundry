@@ -12,6 +12,11 @@ the owner: two claimers on one FIFO lane. The DR activation's reload is one way 
 A non-owner's dispatcher now never holds the lane at all (``_pause_pooled_outbound``), so the
 tests read that invariant directly: no state for the foreign lane on this engine shard.
 
+Since BACKLOG #8214 item 28 only the owner takes the handoff, so a non-owner lifts its park at the
+closed-window reload instead, and the first test now covers that the lift and the later schedule
+removal still arm nothing there. A non-owner whose ownership read raises still takes the handoff
+(``_owns_for_pause``); the start-primitive test below covers the re-arm guard that path reaches.
+
 Viewed from engine shard ``a`` of a two-engine-shard universe, over one store. Ownership is computed
 with the production hash, as in ``tests/test_shard_lane_ownership.py``.
 """
@@ -121,7 +126,7 @@ def _runner(store: MessageStore, registry: Registry, **kwargs: Any) -> RegistryR
     )
 
 
-async def test_a_non_owner_does_not_resume_a_lane_its_handoff_took(
+async def test_a_non_owner_arms_nothing_across_a_closed_window_reload_and_a_schedule_removal(
     store: MessageStore, tmp_path: Path
 ) -> None:
     owned, foreign = _pick_dest("a"), _pick_dest("b")

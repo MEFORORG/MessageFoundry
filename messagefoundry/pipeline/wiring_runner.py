@@ -7237,9 +7237,11 @@ class RegistryRunner:
         when it raises, which is logged (BACKLOG #5704). Pausing is the fail-closed direction, so a
         lane whose owner cannot be read is paused rather than left delivering. A #122 halt that
         skipped such a lane left it unpaused, and it delivered again with no operator start once a
-        later probe cleared the latch, while its siblings waited for one. Read where a pause picks
-        its lanes: both halts (:meth:`_log_halt_lanes`, :meth:`_park_delivery_for_log_failure`) and
-        :meth:`_pause_pooled_outbound`. A lane another engine shard owns may be paused and alerted
+        later probe cleared the latch, while its siblings waited for one. Read at least where a
+        pause picks its lanes: both halts (:meth:`_log_halt_lanes`,
+        :meth:`_park_delivery_for_log_failure`) and :meth:`_pause_pooled_outbound`, and where a
+        closed-window reload hands an engine park to the calendar (:meth:`_reconcile_outbounds`),
+        where reading True keeps the lane paused (BACKLOG #8214 item 28). A lane another engine shard owns may be paused and alerted
         here as a result; that is the cost of not leaving an unplaced lane delivering."""
         try:
             return self._owns_destination(name)
@@ -12201,7 +12203,8 @@ class RegistryRunner:
     def _lane_may_deliver(self, name: str) -> bool:
         """The two conditions :meth:`_delivery_worker`'s loop-top gates refuse a claim on (the #122
         halt and the pause), as one predicate for its per-item re-check (#2771), the pooled seam's
-        gates around its pacing wait (#5709) and the batch body's (#5706). A new loop-top
+        gates around its pacing wait (#5709) and, through :meth:`_may_send`, the batch body's
+        (#5706, #8214 item 2). A new loop-top
         gate belongs here as well, or a claimed batch keeps sending under it. The pause is
         :attr:`_outbound_paused`, which a schedule window or a DR park joins through the same
         outbound stop an operator's takes; nothing here reads either directly."""
@@ -12210,8 +12213,9 @@ class RegistryRunner:
     def _may_send(self, name: str) -> bool:
         """:meth:`_lane_may_deliver`, and this node still leads (the L1 check, which
         :meth:`_process_delivery_item` explains): the question asked of claimed rows right before a
-        send. A refusal resolves through :meth:`_refuse_claimed`. Synchronous; ``is_leader`` reads
-        cached state."""
+        send, and by the coalescing window before each further claim (BACKLOG #8214 item 2), so it
+        runs once per window iteration and must stay cheap. A refusal resolves through
+        :meth:`_refuse_claimed`. Synchronous; ``is_leader`` reads cached state."""
         return self._lane_may_deliver(name) and self._coordinator.is_leader()
 
     async def _delivery_worker(self, name: str) -> None:
