@@ -61,6 +61,11 @@ param(
     # so the service runs it too. Defaults to the first python on PATH. Get-EngineBuildProblem
     # says what it refuses.
     [string]$BasePython,
+    # A folder of dependency wheels -EngineWheel installs from with no index, for a host that cannot
+    # reach pypi.org (vault BACKLOG #4597). Its *.whl files are copied into the root first, and pip
+    # reads that copy. The lock's --require-hashes still pins each one, so a wheel the lock does not
+    # name by hash is not installed. Off unless passed.
+    [string]$Wheelhouse,
     # The config directory the service loads. Required: it used to default to the checkout's
     # samples\config, a demo graph in a folder its developers can write (vault BACKLOG #2626).
     [string]$Config,
@@ -2795,6 +2800,9 @@ function Get-EngineBuildProblem {
       The root must not exist yet. A folder that already exists carries an access list this
       script did not set, and an explicit inheritable entry on it, such as CREATOR OWNER, would
       reach every file pip writes.
+
+      A $Wheelhouse, when passed, must be a folder holding at least one wheel (vault BACKLOG
+      #4597). Its wheels are not hashed here: the lock pins each one by hash at install time.
     #>
     param(
         [Parameter(Mandatory)][string]$InstallRoot,
@@ -2802,8 +2810,17 @@ function Get-EngineBuildProblem {
         [Parameter(Mandatory)][AllowEmptyString()][string]$WheelSha256,
         [Parameter(Mandatory)][string]$RequirementsLock,
         [Parameter(Mandatory)][AllowEmptyString()][string]$LockSha256,
-        [Parameter(Mandatory)][AllowEmptyString()][string]$BasePython
+        [Parameter(Mandatory)][AllowEmptyString()][string]$BasePython,
+        [string]$Wheelhouse
     )
+    if ($Wheelhouse) {
+        if (-not (Test-Path -LiteralPath $Wheelhouse -PathType Container)) {
+            return "-Wheelhouse '$Wheelhouse' is not a folder"
+        }
+        $houseWheels = @(Get-ChildItem -LiteralPath $Wheelhouse -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -eq '.whl' })
+        if (-not $houseWheels) { return "-Wheelhouse '$Wheelhouse' holds no wheel (*.whl)" }
+    }
     foreach ($pin in @(@("-EngineWheelSha256", $WheelSha256), @("-RequirementsLockSha256", $LockSha256))) {
         if ($pin[1] -notmatch '^[0-9A-Fa-f]{64}$') {
             return "$($pin[0]) must be a SHA-256 as 64 hex characters, not '$($pin[1])'"
@@ -2899,6 +2916,8 @@ function Build-EngineInstall {
            distribution is built, then the wheel with --no-deps, then run pip check. pip reads no
            configuration file or PIP_ variable meanwhile: PIP_CONFIG_FILE is the null device, as
            ensurepip sets it, and the operator's PIP_ variables, TEMP and TMP are put back after.
+           With $Wheelhouse, its wheels are copied into the stage in step 3, and both installs
+           run with --no-index, the lock's from that copy with --find-links (vault BACKLOG #4597).
         7. Make Administrators the owner of everything in the root.
 
       Unless every step completes, Ctrl+C included, the root is deleted, so a re-run does not meet
@@ -2911,7 +2930,8 @@ function Build-EngineInstall {
         [Parameter(Mandatory)][string]$WheelSha256,
         [Parameter(Mandatory)][string]$RequirementsLock,
         [Parameter(Mandatory)][string]$LockSha256,
-        [Parameter(Mandatory)][string]$BasePython
+        [Parameter(Mandatory)][string]$BasePython,
+        [string]$Wheelhouse
     )
     if (Test-Path -LiteralPath $InstallRoot) {
         throw "'$InstallRoot' already exists, so it is not built over. Nothing was installed."
@@ -2945,6 +2965,16 @@ function Build-EngineInstall {
             $problem = Get-FilePinProblem -Path $copy[0] -Expected $copy[1]
             if ($problem) { throw "Refusing the $($copy[2]): $problem. Nothing was installed." }
         }
+        # The wheelhouse's wheels, copied where only administrators can write, as the lock is. Their
+        # hashes are the lock's to check, at install time.
+        $index = @()
+        if ($Wheelhouse) {
+            $stagedDeps = Join-Path $stage "deps"
+            New-Item -ItemType Directory -Path $stagedDeps | Out-Null
+            Get-ChildItem -LiteralPath $Wheelhouse -File -Force | Where-Object { $_.Extension -eq '.whl' } |
+                ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stagedDeps $_.Name) }
+            $index = @("--no-index", "--find-links", $stagedDeps)
+        }
         New-Item -ItemType Directory -Path $buildTemp | Out-Null
         # Saved together and before any is changed, so the finally below puts back exactly these.
         # TMPDIR too: Python's tempfile reads it before TEMP and TMP, so it is cleared.
@@ -2970,9 +3000,9 @@ function Build-EngineInstall {
         $pipOptions = @("--isolated", "--no-input", "--disable-pip-version-check", "--no-cache-dir")
         $pip = @("-I", "-m", "pip", "install") + $pipOptions
         Invoke-EngineBuildStep -What "installing the dependencies requirements.lock pins" `
-            -Exe $venvPython -Arguments ($pip + @("--require-hashes", "--only-binary", ":all:", "-r", $stagedLock))
+            -Exe $venvPython -Arguments ($pip + $index + @("--require-hashes", "--only-binary", ":all:", "-r", $stagedLock))
         Invoke-EngineBuildStep -What "installing the engine wheel" -Exe $venvPython `
-            -Arguments ($pip + @("--no-deps", $stagedWheel))
+            -Arguments ($pip + @($index | Select-Object -First 1) + @("--no-deps", $stagedWheel))
         # --no-deps skipped the wheel's own requirements, so a lock from another release is caught
         # here rather than at the service's first start.
         Invoke-EngineBuildStep -What "checking the installed dependencies" -Exe $venvPython `
@@ -3164,14 +3194,16 @@ if ($BuildsInstall) {
             Select-Object -First 1
         $BasePython = if ($onPath) { $onPath.Source } else { "" }
     }
+    if ($Wheelhouse) { $Wheelhouse = Resolve-AbsolutePath $Wheelhouse }
     $buildProblem = Get-EngineBuildProblem -InstallRoot $DefaultInstallRoot -Wheel $EngineWheel `
         -WheelSha256 $EngineWheelSha256 -RequirementsLock $RequirementsLock `
-        -LockSha256 $RequirementsLockSha256 -BasePython $BasePython
+        -LockSha256 $RequirementsLockSha256 -BasePython $BasePython -Wheelhouse $Wheelhouse
     if ($buildProblem) { throw "Not building the engine install '$DefaultInstallRoot': $buildProblem." }
 } elseif ($EngineWheelSha256 -or $RequirementsLock -or $RequirementsLockSha256 -or $BasePython) {
     throw ("-EngineWheelSha256, -RequirementsLock, -RequirementsLockSha256 and -BasePython go only " +
         "with -EngineWheel.")
 }
+if ($Wheelhouse -and -not $BuildsInstall) { throw "-Wheelhouse goes only with -EngineWheel." }
 # With -PythonExe alone there is no launcher to name, and nothing below reads one.
 if ($UsesDefaultInstall) { $AppExe = Join-Path $DefaultInstallRoot "Scripts\messagefoundry.exe" }
 elseif ($AppExe) { $AppExe = Resolve-AbsolutePath $AppExe }
@@ -3493,7 +3525,8 @@ if ($BuildsInstall) {
     # AFTER the normalization, as the call below says.
     $NssmPath = Resolve-Nssm -Provided $NssmPath -NssmDir $NssmDir
     Build-EngineInstall -InstallRoot $DefaultInstallRoot -Wheel $EngineWheel -WheelSha256 $EngineWheelSha256 `
-        -RequirementsLock $RequirementsLock -LockSha256 $RequirementsLockSha256 -BasePython $BasePython
+        -RequirementsLock $RequirementsLock -LockSha256 $RequirementsLockSha256 -BasePython $BasePython `
+        -Wheelhouse $Wheelhouse
     foreach ($built in @($PythonExe, $AppExe)) {
         if (-not (Test-Path -LiteralPath $built -PathType Leaf)) {
             throw "The build of '$DefaultInstallRoot' left no '$built'."

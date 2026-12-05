@@ -1144,6 +1144,7 @@ _PATH_PARAMS = [
     "EngineWheel",
     "RequirementsLock",
     "BasePython",
+    "Wheelhouse",  # vault BACKLOG #4597
 ]
 
 

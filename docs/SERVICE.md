@@ -80,6 +80,23 @@ reading no configuration file or `PIP_` variable. So pip needs `pypi.org` for th
 it reads no mirror or proxy a `pip.ini` names. `Build-EngineInstall` in the script is the source
 of record for the steps and their order.
 
+**On a host with no `pypi.org` access, pass `-Wheelhouse <folder>`** (vault BACKLOG #4597): a
+folder holding the dependency wheels, such as one `pip download --only-binary :all: -r
+requirements.lock -d <folder>` filled on another machine. The installer copies its `*.whl` files
+into the root, beside the copies of the wheel and the lock, and pip installs from that copy with
+`--no-index`, so no index is asked. The lock's `--require-hashes` still pins every dependency, so a
+wheel the lock does not name by hash is refused, not installed.
+
+**The default lock installs every optional extra.** `requirements.lock` is exported with
+`--all-extras`, so a root built from it also holds the development tools and PySide6, and does
+not match the release SBOM, which lists the core runtime closure in
+`docker/locks/requirements-core.lock`. The default stays the all-extras lock, and this paragraph
+is where that gap is recorded (vault BACKLOG #4597). For a root that holds the core runtime only,
+pass `-RequirementsLock` with that file from the release's tag
+(`git show v<version>:docker/locks/requirements-core.lock`), and its hash as
+`-RequirementsLockSha256`. Its `requirements-sqlserver.lock` and `requirements-postgres.lock`
+siblings add a server store's driver.
+
 It refuses to build into a root that already exists, so it never upgrades in place; see
 [Update to a new build](#update-to-a-new-build-restart-vs-reinstall). An unfinished build deletes
 the root. NSSM is fetched and checked before the build, so a refused `-NssmPath` or `-NssmDir`, or
@@ -494,6 +511,14 @@ owner as
 [Install the engine where only administrators can write](#install-the-engine-where-only-administrators-can-write)
 shows. The installer refuses an editable install, so a restart never runs whatever branch a
 checkout has.
+
+**This recipe skips at least these controls the `-EngineWheel` build runs** (vault BACKLOG
+#4597): the wheel's `-EngineWheelSha256` pin and the lock's `-RequirementsLockSha256` pin; the
+copies into a folder only administrators can write, which pip then reads; the lock's install with
+`--require-hashes` and binary wheels only; pip reading no configuration file or `PIP_` variable;
+the `pip check` after the engine wheel; and the owner reset, unless you run it. Hash the new wheel
+against its release yourself before you install it. For the full set of controls, build a new root
+instead: stop the service, move the old root aside, and re-run the installer with `-EngineWheel`.
 
 **Reinstall** instead when paths or flags change (port, config dir, data dir) or the service
 definition drifted — the install script is idempotent (it stops and reconfigures in place):
