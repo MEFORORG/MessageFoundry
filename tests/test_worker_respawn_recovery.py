@@ -411,7 +411,9 @@ async def test_a_worker_that_returns_or_is_cancelled_hands_on_nothing(store: Mes
     assert runner._take_dead_rows(tasks["cancel"]) is None
     taken = runner._take_dead_rows(tasks["raise"])
     assert taken is not None and taken.ids == ["row-1"]
-    assert runner._take_dead_rows(tasks["raise"]) is None  # taken once
+    assert tasks["raise"] not in runner._held_rows_by_task  # taken out of the map, not copied
+    again = runner._take_dead_rows(tasks["raise"])  # the rows are taken once; a death stays one
+    assert again is not None and again.ids == []
 
 
 @pytest.mark.parametrize("per_lane", [True, False])
