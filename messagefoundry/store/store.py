@@ -4405,22 +4405,24 @@ _USER_RESEAL: Final = (
 #: command, can commit between the read and the write. On a store with no row sealer the compare on
 #: the seal then compares two empty seals and the write puts back every column that process
 #: changed; with a sealer the compare refuses the write, so it is lost. This statement takes the
-#: write lock first. Where no transaction is open it opens one and waits out another process's
-#: writer under ``busy_timeout``, as ``BEGIN IMMEDIATE`` does; where the transaction already holds
-#: the lock it changes nothing. In a deferred transaction that has already read, SQLite does not
-#: wait: it fails at once if another process holds the lock or committed since that read, as the
-#: write itself would. It covers the record ``_write_user`` reads, not a value its caller read
-#: before calling it. ``BEGIN`` itself stays in ``_writer_txn``.
+#: write lock first. Where no transaction is open it opens one and waits for another process's
+#: writer up to ``busy_timeout``, then raises, as ``BEGIN IMMEDIATE`` does; where the transaction
+#: already holds the lock it changes nothing. In a deferred transaction that has already read,
+#: SQLite does not wait: it fails at once if another process holds the lock or committed since that
+#: read, as the write itself would. It covers the record ``_write_user`` reads, not a value its
+#: caller read before calling it. ``BEGIN`` itself stays in ``_writer_txn``.
 #:
-#: Only a :class:`TransitRowSealer` skips it, so its Vault round trips are not made under the file
-#: lock; any other sealer takes it, a type added later included. Without the lock the write puts
-#: back nothing another sealing writer committed, but what it does instead turns on its caller, at
-#: least: under ``_writer_guard`` the read ran in autocommit, so the compare on the seal refuses
-#: the write, ``_write_user`` returns ``None``, and the write is lost; under a deferred
-#: ``_writer_txn`` that has read and not yet written, the write raises
-#: ``sqlite3.OperationalError`` at once, ``SQLITE_BUSY_SNAPSHOT`` where the other process committed
-#: since that read or ``SQLITE_BUSY`` where it holds the lock, and ``_writer_txn`` rolls back the
-#: caller's whole transaction. ADR 0207's section 6 note points here rather than restating this.
+#: Only a :class:`TransitRowSealer` skips it, so this statement puts none of its Vault round trips
+#: under the file lock; a caller that already holds that lock still makes them under it, at least
+#: ``_write_passkeys`` after its own statement. Any other sealer takes it, a type added later
+#: included. Where a Transit sealer skips it, the write puts back nothing another sealing writer
+#: committed, but what it does instead turns on its caller, at least: under ``_writer_guard`` the
+#: read ran in autocommit, so the compare on the seal refuses the write, ``_write_user`` returns
+#: ``None``, and the write is lost; under a deferred ``_writer_txn`` that has read and not yet
+#: written, the write raises ``sqlite3.OperationalError`` at once, ``SQLITE_BUSY_SNAPSHOT`` where
+#: the other process committed since that read or ``SQLITE_BUSY`` where it holds the lock, and
+#: ``_writer_txn`` rolls back the caller's whole transaction. ADR 0207's section 6 note points here
+#: rather than restating this.
 _USER_WRITE_LOCK: Final = "UPDATE users SET session_epoch=session_epoch WHERE 0"
 _USER_ROLES_CLEAR: Final = "DELETE FROM user_roles WHERE user_id=?"
 _USER_ROLE_INSERT: Final = (

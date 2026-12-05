@@ -332,16 +332,13 @@ Context item 1, so none can call the issuing route.
   judged on the record the write replaces. On a store with no row sealer that seal is empty and the
   compare guards nothing across processes, which is one reason the next item keeps the engine
   stopped. *(Recorded 2026-12-05, BACKLOG #4701: as built, `_write_user` writes every column from
-  the record it read, so on SQLite a write that lost that race would have put back every column a
-  concurrent process changed, a revoke's session epoch or a lockout included; on a store with a
-  row sealer the compare refused that write, and it was lost. SQLite's `_write_user` now takes
-  the database's write lock before its read, so no other process can commit between its read and
-  its write; where no transaction is open yet, as for the host command's issue, it waits out
-  another process's writer, and in a transaction that has already read it fails at once instead.
-  A Transit sealer, and only that type, skips that lock and keeps the compare. What a write that
-  loses the race then does turns on its caller, a lost write or a raised error among others, and
-  is stated once, beside the lock statement, `_USER_WRITE_LOCK` in `messagefoundry/store/store.py`.
-  PostgreSQL and SQL Server already read the row under a row lock in the write's own
+  the record it read, so on a keyless SQLite store a write that lost that race would have put back
+  every column a concurrent process changed, a revoke's session epoch or a lockout included.
+  SQLite's `_write_user` now takes the database's write lock before its read, so no other process
+  can commit between its read and its write. A Transit sealer, and only that type, skips that lock
+  and keeps the compare. When the lock waits, when it fails instead, and what a write that loses
+  the race does where the lock is skipped, are stated once, beside the lock statement,
+  `_USER_WRITE_LOCK` in `messagefoundry/store/store.py`. PostgreSQL and SQL Server already read the row under a row lock in the write's own
   transaction (`FOR UPDATE`, `UPDLOCK`). This covers at least the record `_write_user` reads, not
   a value its caller read before calling it. The decision above is kept as history.)*
 - **Whether it may run beside a live engine is not settled here.** That turns on whether a second
