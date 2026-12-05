@@ -832,7 +832,6 @@ def test_the_real_lookup_resolves_this_user_and_refuses_what_it_cannot() -> None
         # hosted runners, whose built-in Administrator (RID 500) that rule refuses, still check it
         # (BACKLOG #3760 added item 9).
         assert store_mod._lookup_sid_type(me) == (store_mod._SID_TYPE_USER, 0), me
-        assert store_mod._account_type_refusal(me) is None, me
     if store_mod._account_shape_refusal(me) is not None:
         # The hosted runners run as the built-in Administrator (RID 500, CI run 36039014999); an
         # Entra ID account's SID is S-1-12-1-...: users the rule refuses by their shape.

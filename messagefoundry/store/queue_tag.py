@@ -290,21 +290,20 @@ QUEUE_TAG_CAUSES: Final[Mapping[QueueTagCause, str]] = MappingProxyType(
     }
 )
 
-#: The table name :func:`alert_queue_tag_failure` hands the cipher's tag-failure hook for a corrupt
-#: cell (BACKLOG #5884), which ``pipeline.alerts.QUEUE_CORRUPT_SUBJECT`` spells too. A test pins the
-#: two spellings together. :func:`queue_alert_table` gives every cause's.
-QUEUE_CORRUPT_ALERT_TABLE: Final = "queue-corrupt"
-
 
 def queue_alert_table(cause: QueueTagCause) -> str:
-    """The table name :func:`alert_queue_tag_failure` hands the cipher's tag-failure hook for a
-    refusal with ``cause``, so each cause alerts under its own ``integrity_drift`` subject and
-    throttle key (BACKLOG #8264). The notifier's cooldown is per subject, so a wave of one cause,
-    such as Transit's ``unknown`` verdicts on every older row, cannot hold back another cause's
-    page, a failed tag's above all. ``tag`` is ``queue``, which ``pipeline.alerts`` maps to its
-    ``queue-tag`` subject as before; every other cause is ``queue-<cause>``, which it takes as the
-    subject itself, ``queue-corrupt`` among them (BACKLOG #5884)."""
-    return "queue" if cause == "tag" else f"queue-{cause}"
+    """The name :func:`alert_queue_tag_failure` hands the cipher's tag-failure hook for a refusal
+    with ``cause``: ``queue-<cause>``, which ``pipeline.alerts`` takes as the ``integrity_drift``
+    subject itself, so each cause alerts under its own subject and throttle key (BACKLOG #8264).
+    The notifier's cooldown is per subject, so a wave of one cause, such as Transit's ``unknown``
+    verdicts on every older row, cannot hold back another cause's page, a failed tag's above all.
+    ``tag`` gives ``queue-tag``, the drift subject as before, and ``corrupt`` gives
+    ``queue-corrupt`` (BACKLOG #5884); tests pin both to ``pipeline.alerts``' constants."""
+    return f"queue-{cause}"
+
+
+#: The name :func:`queue_alert_table` gives a corrupt cell (BACKLOG #5884).
+QUEUE_CORRUPT_ALERT_TABLE: Final = queue_alert_table("corrupt")
 
 
 class QueueTagError(CipherError):
@@ -838,15 +837,13 @@ def alert_queue_tag_failure(
         report(queue_alert_table(cause), reason)
 
 
-#: The values of ``store.store.Stage``, a queue row's stage, spelled here because ``store.store``
-#: imports this module; a test pins the two together.
-_KNOWN_STAGES: Final = frozenset({"ingress", "routed", "outbound", "response"})
-
-
 def _stage_label(row: Any) -> str:
-    """``row``'s stage as a queue-tag report names it: the stage when it is one the store writes,
-    else ``unrecognised-stage``. A database writer chooses the column's text, and the report puts
-    it into a WARNING, an audit detail and an alert a notifier sends on (BACKLOG #8264)."""
+    """``row``'s stage as a queue-tag report names it: the stage when it is a ``Stage`` value, else
+    ``unrecognised-stage``. A database writer chooses the column's text, and the report puts it
+    into a WARNING, an audit detail and an alert a notifier sends on (BACKLOG #8264)."""
+    from messagefoundry.store.store import Stage  # noqa: PLC0415 -- store.store imports this module
+
     stage = row["stage"]
     stage = getattr(stage, "value", stage)  # a str-valued Enum member, as queue_payload_aad reads
-    return stage if isinstance(stage, str) and stage in _KNOWN_STAGES else "unrecognised-stage"
+    known = isinstance(stage, str) and stage in Stage._value2member_map_
+    return stage if known else "unrecognised-stage"

@@ -1983,9 +1983,9 @@ QUEUE_TAG_SUBJECT = "queue-tag"
 #: tag-failure hook for one. One of the ``queue-<cause>`` subjects below.
 QUEUE_CORRUPT_SUBJECT = "queue-corrupt"
 
-#: How every queue-row subject but :data:`QUEUE_TAG_SUBJECT` begins: ``store.queue_tag``'s
-#: ``queue_alert_table`` hands the tag-failure hook ``queue-<cause>`` for each other cause, and that
-#: name is the subject (BACKLOG #8264). The notifier's cooldown is per subject, so on one shared
+#: How every queue-row subject begins: ``store.queue_tag``'s ``queue_alert_table`` hands the
+#: tag-failure hook ``queue-<cause>``, and that name is the subject (BACKLOG #8264), the two
+#: above among them. The notifier's cooldown is per subject, so on one shared
 #: subject a wave of one cause would hold back another's page, a failed tag's above all.
 _QUEUE_CAUSE_SUBJECT_PREFIX = "queue-"
 
@@ -1995,12 +1995,8 @@ def alert_cell_tag_failure(sink: AlertSink, table: str, reason: str) -> None:
     the reason states: a failed row tag, or for a queue row any cause
     ``store.queue_tag.QUEUE_TAG_CAUSES`` names, each under its own subject. The reason names a stage
     and a short row-id prefix, never a row value, so it carries no PHI. Never raises."""
-    if table == "queue":
-        subject = QUEUE_TAG_SUBJECT
-    elif table.startswith(_QUEUE_CAUSE_SUBJECT_PREFIX):
-        subject = table
-    else:
-        subject = f"{table}-tag"
+    # Any other table, ``queue`` included, takes ``<table>-tag``.
+    subject = table if table.startswith(_QUEUE_CAUSE_SUBJECT_PREFIX) else f"{table}-tag"
     try:
         sink.integrity_drift(subject, reason=reason, drift_count=1)
     except Exception:  # noqa: BLE001 — an alert-sink failure must never undo the dead-letter

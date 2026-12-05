@@ -122,8 +122,9 @@ async def test_a_wave_of_another_cause_does_not_mute_a_tag_drift_page() -> None:
         return [str(event["connection"]) for event in transport.events]
 
     drift = QueueTagError("t", cause="tag")
-    for cause in ("unknown", "ref-not-delivered", "blank"):
-        pages = await _pages([QueueTagError("w", cause=cause), drift])  # type: ignore[arg-type]
+    waves: tuple[QueueTagCause, ...] = ("unknown", "ref-not-delivered", "blank")
+    for cause in waves:
+        pages = await _pages([QueueTagError("w", cause=cause), drift])
         assert pages[-1] == QUEUE_TAG_SUBJECT and len(pages) == 2, (cause, pages)
     # Control: the cooldown is real, so a second drift page inside it is held back.
     assert await _pages([drift, drift]) == [QUEUE_TAG_SUBJECT]
@@ -147,9 +148,11 @@ def test_a_cause_outside_the_mapping_is_refused_and_never_breaks_the_alert() -> 
 def test_an_unrecognised_stage_is_named_by_a_fixed_word() -> None:
     """Round 1: ``row['stage']`` went into the alert text unvalidated; a database writer chooses
     it. A known stage is named; anything else is named ``unrecognised``."""
-    assert frozenset(stage.value for stage in Stage) == queue_tag._KNOWN_STAGES
     cipher = _Cipher()
     error = QueueTagError("t", cause="tag")
+    for stage in Stage:  # every stage the store writes is named, as a value or a member
+        alert_queue_tag_failure(cipher, _row(stage=stage), error=error, outcome="x")
+        assert cipher.alerts.pop()[1].startswith(f"a {stage.value} queue row "), stage
     alert_queue_tag_failure(cipher, _row(), error=error, outcome="was dead-lettered")
     alert_queue_tag_failure(
         cipher, _row(stage="SYNTH-INJECTED\r\nline"), error=error, outcome="was dead-lettered"
@@ -220,7 +223,8 @@ def test_an_audit_write_failing_on_an_engine_bug_logs_its_frames(
         (record,) = [r for r in caplog.records if "could not be written" in r.getMessage()]
         message = record.getMessage()
         assert ("Traceback (frames only):" in message) is frames, message
-        assert "record_audit" in message if frames else True
+        if frames:
+            assert "record_audit" in message
         assert "SYNTH" not in message and record.exc_info is None
 
 
