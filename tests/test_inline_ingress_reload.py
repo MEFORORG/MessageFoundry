@@ -430,3 +430,102 @@ async def test_a_worker_death_on_the_second_pass_is_counted_once(
     finally:
         gate.release()
         await runner.stop()
+
+
+# --- BACKLOG #8411: a reload during the inline transform, and a stale non-single decision ---------
+
+
+def _gated_handler(gate: _Gate) -> Callable[[Message], Send]:
+    def handle(msg: Message) -> Send:
+        gate.pause()
+        return Send("file_out", msg)
+
+    return handle
+
+
+def _counted(calls: list[str], handlers: list[str]) -> Callable[[Message], list[str]]:
+    def route(_msg: Message) -> list[str]:
+        calls.append("route")
+        return handlers
+
+    return route
+
+
+def _counting_handler(calls: list[str]) -> Callable[[Message], Send]:
+    def handle(msg: Message) -> Send:
+        calls.append("handle")
+        return Send("file_out", msg)
+
+    return handle
+
+
+async def test_a_reload_during_the_inline_transform_commits_none_of_its_output(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    gate = _Gate()
+    runner = await _start(_graph(tmp_path, _plain, handler=_gated_handler(gate)), store)
+    calls: list[str] = []
+    try:
+        mid = await _enqueue(runner, store, "XFORM1")
+        await gate.reached()
+        await runner.reload(_graph(tmp_path, _plain, handler=_counting_handler(calls)))
+        gate.release()
+        assert await _settled(store, mid) == MessageStatus.PROCESSED.value
+        # The replaced handler's output was dropped; the served graph's handler made the delivery.
+        assert calls == ["handle"]
+        assert await _delivered(tmp_path, "XFORM1")
+    finally:
+        gate.release()
+        await runner.stop()
+
+
+async def test_a_reload_dropping_the_inbound_during_the_transform_commits_none_of_its_output(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    gate = _Gate()
+    runner = await _start(_graph(tmp_path, _plain, handler=_gated_handler(gate)), store)
+    try:
+        mid = await _enqueue(runner, store, "XDROP1")
+        await gate.reached()
+        await runner.reload(_without_inbound(_graph(tmp_path, _plain)))
+        gate.release()
+        # It takes the split path, whose routed row waits for the inbound like any other.
+        for _ in range(500):
+            if await _status(store, mid) != MessageStatus.RECEIVED.value:
+                break
+            await asyncio.sleep(0.02)
+        assert await _status(store, mid) == MessageStatus.ROUTED.value
+        cur = await store._db.execute(
+            "SELECT COUNT(*) FROM queue WHERE stage = ?", (Stage.OUTBOUND.value,)
+        )
+        row = await cur.fetchone()
+        assert row is not None and row[0] == 0, "the replaced transform's output was committed"
+        assert not (tmp_path / "out" / "XDROP1.hl7").exists()
+    finally:
+        gate.release()
+        await runner.stop()
+
+
+@pytest.mark.parametrize("handlers", [[], ["h", "h"]], ids=["none", "several"])
+async def test_a_stale_non_single_router_decision_is_not_committed(
+    handlers: list[str], store: MessageStore, tmp_path: Path
+) -> None:
+    gate = _Gate()
+
+    def stale(_msg: Message) -> list[str]:
+        gate.pause()
+        return handlers
+
+    calls: list[str] = []
+    runner = await _start(_graph(tmp_path, stale), store)
+    try:
+        mid = await _enqueue(runner, store, "STALE1")
+        await gate.reached()
+        await runner.reload(_graph(tmp_path, _counted(calls, ["h"])))
+        gate.release()
+        assert await _settled(store, mid) == MessageStatus.PROCESSED.value
+        assert calls == ["route"], "the served graph's Router did not decide the row"
+        assert await _delivered(tmp_path, "STALE1")
+    finally:
+        gate.release()
+        await runner.stop()

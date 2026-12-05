@@ -14276,14 +14276,17 @@ class RegistryRunner:
     def _ingress_row_restarts(
         self, name: str, item: OutboxItem, read: Registry, repass: int
     ) -> bool:
-        """Whether an inline row whose Router selected one handler must start again, because a reload
-        replaced ``read``, the graph its inline gates describe (BACKLOG #5707). The restart follows
-        with no await, so the next pass finds the inbound this saw.
+        """Whether an inline row must start again, because a reload replaced ``read``, the graph its
+        inline gates describe (BACKLOG #5707), or the graph its inline transform ran on (BACKLOG
+        #8411). That holds whatever number of handlers its Router chose. The restart follows with no
+        await, so the next pass finds the inbound this saw.
 
         Not when the reload removed this inbound: a restart would reach the missing-inbound STOP, and
-        nothing re-arms a worker that stops while a later reload restores the inbound. That row
-        continues on the served graph, whose ``transform_one`` refuses a handler or an outbound that
-        graph no longer has. A reload landing during that transform is not covered.
+        nothing re-arms a worker that stops while a later reload restores the inbound. A row whose
+        Router met that reload continues on the served graph, whose ``transform_one`` refuses a
+        handler or an outbound that graph no longer has; one whose transform met it, or met a reload
+        this refuses for another reason below, commits none of that transform's output and takes the
+        split path instead.
 
         Nor when the engine is stopping or this inbound's log gate has closed: both are checked before
         a claim, and a restart would otherwise run the Router again past them."""
@@ -14417,9 +14420,11 @@ class RegistryRunner:
             # AND the graph has no live lookup AND ack_after=ingest AND not LOOPBACK
             # (graph-level gates, cached in self._inline_ok) — plus the per-message gates here.
             # BACKLOG #5707: those gates describe `registry`, and a reload may have replaced it
-            # during the Router, so such a row commits nothing here and starts again below.
+            # during the Router, so such a row commits nothing here and starts again below. So does
+            # an inline row whose Router chose no handler or several (BACKLOG #8411): its decision
+            # is the replaced graph's too.
+            restart = inline and self._ingress_row_restarts(name, item, registry, repass)
             single_inline = inline and len(names) == 1
-            restart = single_inline and self._ingress_row_restarts(name, item, registry, repass)
             if single_inline and not restart:
                 # M-single held. Run the single handler's transform OFF the loop (G4: keep the
                 # to_thread hop — SEC-013), mirroring _transform_worker. No lookup ExitStack:
@@ -14427,8 +14432,9 @@ class RegistryRunner:
                 # db_lookup()/fhir_lookup() inside the handler raises (fail-closed) — no hang.
                 hname = names[0]
                 content_type = ic.content_type.value
+                served = self.registry  # the graph this transform runs on (BACKLOG #8411)
                 inline_rc = RunContext(
-                    code_sets=self.registry.code_sets,
+                    code_sets=served.code_sets,
                     reference_view=self.store.reference_view(),
                     state_view=self.store.state_view(),
                     response_view=None,
@@ -14448,12 +14454,19 @@ class RegistryRunner:
                     ) = await self._off_loop_sandboxed(
                         name,
                         transform_one,
-                        self.registry,
+                        served,
                         hname,
                         item.payload,
                         content_type,
                         run_context=inline_rc,
                     )
+                # BACKLOG #8411: a reload during the transform replaced the graph its output came
+                # from, so nothing of it is committed. The row starts again where #5707 lets it;
+                # otherwise (a dropped inbound, the pass cap, a stop or a closed log gate) it takes
+                # the split path, whose transform worker runs the handler on the graph then served.
+                if self.registry is not served:
+                    restart = self._ingress_row_restarts(name, item, served, repass)
+                    deliveries_preview = []
                 # Split deliveries / pass-through / state exactly as the transform worker does.
                 deliveries = [(d.to, d.payload) for d in deliveries_preview if not d.is_passthrough]
                 pt_deliveries = [d for d in deliveries_preview if d.is_passthrough]
