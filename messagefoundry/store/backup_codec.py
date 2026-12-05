@@ -79,6 +79,7 @@ from typing import TYPE_CHECKING, BinaryIO
 from messagefoundry.credential import constant_time_equal
 from messagefoundry.redaction import json_loads_or_refusal
 from messagefoundry.store.crypto import (
+    _GCM_MAX_INVOCATIONS,
     STORE_SALT_BYTES,
     CipherError,
     _secure_zero,
@@ -218,6 +219,7 @@ def encrypt_stream(
     chunk_size: int | None = None,
     on_frames: Callable[[int], None] | None = None,
     salt: bytes | None = None,
+    max_invocations: int | None = None,
 ) -> str:
     """Encrypt the byte stream ``src`` into the ``.mfbak`` stream ``dst`` under ``key`` (the resolved
     32-byte store DEK), returning the key's ``key_id`` fingerprint (recorded in the manifest by the
@@ -238,7 +240,13 @@ def encrypt_stream(
     data sub-key and the header records the salt, so the DR site derives the same key from the DEK
     alone; the caller charges ``on_frames`` to that SUB-key's row. Without it (a store on the frozen v1
     writer, which has no salt) the frames are sealed under the DEK. Either way the returned ``key_id``
-    is the DEK's, which the DR site's key match compares."""
+    is the DEK's, which the DR site's key match compares.
+
+    ``max_invocations`` bounds the AES-GCM invocations this run may perform under that key: the
+    caller passes what the key's persisted total leaves of the single-key ceiling the store cipher
+    enforces. The run is refused with :class:`BackupCodecError` BEFORE the invocation that would
+    exceed it, so a partial archive is left in ``dst`` for the caller to discard. With ``None`` the
+    bound is that ceiling itself, which no one run can spend past either."""
 
     _validate_key(key)
     if salt is not None and len(salt) != STORE_SALT_BYTES:
@@ -253,6 +261,7 @@ def encrypt_stream(
     # READER rejects -- an unreadable backup discovered at restore time, which is the worst moment.
     if not 0 < size <= MAX_CHUNK_SIZE:
         raise BackupCodecError(f"chunk_size must be in 1..{MAX_CHUNK_SIZE} bytes (got {size})")
+    limit = invocation_limit(max_invocations)
     kid = key_fingerprint(key)
     header = ArchiveHeader(
         format_version=FORMAT_VERSION,
@@ -276,14 +285,19 @@ def encrypt_stream(
     # Counted separately from frame_index and incremented only AFTER a successful aes.encrypt, so the
     # figure is the invocations actually performed rather than the frames intended.
     performed = 0
-    current, eof = _read_up_to(src, size, "source chunk")
+    current, eof = read_up_to(src, size, "source chunk")
     try:
         while True:
-            # Once _read_up_to has seen the end of stream, the source is not read past it again.
+            # Once read_up_to has seen the end of stream, the source is not read past it again.
             nxt: bytes | bytearray = b""
             if not eof:
-                nxt, eof = _read_up_to(src, size, "source chunk")
+                nxt, eof = read_up_to(src, size, "source chunk")
             final = not nxt  # this is the last frame iff there is no more plaintext after it
+            if performed >= limit:
+                raise BackupCodecError(
+                    f"the archive needs more than the {limit} AES-GCM invocations left under this "
+                    "key's single-key bound; rotate the store key, then back up again"
+                )
             nonce = os.urandom(_NONCE_BYTES)
             ct = aes.encrypt(nonce, current, _aad(header_digest, frame_index, final=final))
             performed += 1
@@ -304,6 +318,23 @@ def encrypt_stream(
         if on_frames is not None and performed:
             on_frames(performed)
     return kid
+
+
+def invocation_limit(max_invocations: int | None) -> int:
+    """The most invocations one :func:`encrypt_stream` run may perform: ``max_invocations`` held
+    to the store cipher's single-key ceiling, which is also the bound when it is ``None``."""
+    if max_invocations is None:
+        return _GCM_MAX_INVOCATIONS
+    if not isinstance(max_invocations, int) or isinstance(max_invocations, bool):
+        raise BackupCodecError(
+            f"max_invocations must be an int (got {type(max_invocations).__name__})"
+        )
+    if max_invocations < 1:
+        raise BackupCodecError(
+            "this key has no AES-GCM invocations left under its single-key bound; rotate the "
+            "store key, then back up again"
+        )
+    return min(max_invocations, _GCM_MAX_INVOCATIONS)
 
 
 def _frame_aes(header: ArchiveHeader, key: bytes) -> AESGCM:
@@ -352,8 +383,10 @@ def _header_int(obj: dict[str, object], name: str) -> int:
     return value
 
 
-def _read_once(src: BinaryIO, n: int, what: str) -> bytes:
-    """One ``src.read(n)``, refused where it breaks the stream contract the codec relies on.
+def check_read(chunk: object, n: int, what: str) -> bytes:
+    """What one ``read(n)`` of the ``what`` returned, refused where it breaks the stream contract
+    the codec relies on, and returned as ``bytes`` otherwise. Takes the read's result rather than
+    the source, so an exception the source's own ``read`` raises is never taken for a refusal.
 
     ``None`` is a non-blocking source with no data ready: refused rather than read as EOF, which on
     the write side would seal a silently truncated backup as a complete one. More than ``n`` bytes
@@ -361,7 +394,6 @@ def _read_once(src: BinaryIO, n: int, what: str) -> bytes:
     produce an archive its own reader rejects. A ``memoryview`` or ``bytearray`` is copied to
     ``bytes``, because the source may reuse its buffer for the next read while this chunk is still
     held for the one-ahead read; anything else that is not ``bytes`` is refused."""
-    chunk = src.read(n)
     if chunk is None:
         raise BackupCodecError(
             f"the source stream had no data ready reading the {what} (non-blocking source)"
@@ -379,8 +411,14 @@ def _read_once(src: BinaryIO, n: int, what: str) -> bytes:
     return chunk
 
 
-def _read_up_to(src: BinaryIO, n: int, what: str) -> tuple[bytes | bytearray, bool]:
-    """Read ``n`` bytes, or fewer only at end of stream, and say whether the end was seen.
+def _read_once(src: BinaryIO, n: int, what: str) -> bytes:
+    """One ``src.read(n)``, held to :func:`check_read`."""
+    return check_read(src.read(n), n, what)
+
+
+def read_up_to(src: BinaryIO, n: int, what: str) -> tuple[bytes | bytearray, bool]:
+    """Read ``n`` bytes, or fewer only at end of stream, and say whether the end was seen. Each
+    read is held to :func:`check_read`.
 
     One ``read(n)`` may legally return fewer bytes without being at EOF (a raw pipe or socket), so
     this keeps reading until ``n`` bytes or an empty read. Each request asks for no more than what is
@@ -407,7 +445,7 @@ def _read_up_to(src: BinaryIO, n: int, what: str) -> tuple[bytes | bytearray, bo
 def _read_exact(src: BinaryIO, n: int, what: str) -> bytes | bytearray:
     """Read exactly ``n`` bytes or raise. Only a true end of stream short of ``n`` is a truncated or
     corrupt archive."""
-    data, _ = _read_up_to(src, n, what)
+    data, _ = read_up_to(src, n, what)
     if len(data) != n:
         raise BackupCodecError(f"truncated .mfbak archive (short read on {what})")
     return data
@@ -543,6 +581,8 @@ def decrypt_stream(
     its ``format_version`` differs from the version byte, or its ``chunk_size`` is out of range;
     as a key mismatch when its ``key_id`` changed; by the frame-length bound when a lowered
     ``chunk_size`` is below a real frame; and at the tag, which covers the header bytes as read.
+    A non-final frame that authenticates but does not hold exactly ``chunk_size`` bytes is refused,
+    an empty one included, so the number of frames read is bounded by the plaintext they carry.
     Each frame's plaintext is written to ``dst`` once that frame authenticates, before the next
     frame's length and ciphertext are read, so a refusal can leave earlier frames' plaintext in
     ``dst``: discard ``dst`` on any error.
@@ -597,12 +637,20 @@ def decrypt_stream(
         # frames, which the file's length already shows. Within one archive, a cut after a
         # non-final frame reads that frame as final, and bytes appended after the final frame read
         # it as non-final, so each fails the tag here.
-        ahead, _ = _read_up_to(src, 1, "frame boundary")
+        ahead, _ = read_up_to(src, 1, "frame boundary")
         this_final = not ahead
         plaintext = _open_frame(aes, nonce, ct, _aad(header_digest, frame_index, final=this_final))
         if plaintext is None:
             raise BackupCodecError(
                 _frame_refusal(aes, nonce, ct, header_digest, frame_index, this_final)
+            )
+        # The writer fills every frame but the last to chunk_size, so a shorter non-final frame is
+        # not its output. An empty one would also add a frame that never advances the plaintext
+        # ceiling below, so a key holder could append them without end.
+        if not this_final and len(plaintext) != header.chunk_size:
+            raise BackupCodecError(
+                f"malformed .mfbak frame {frame_index} (a non-final frame holds {len(plaintext)} "
+                f"bytes, not the {header.chunk_size}-byte chunk size every frame but the last holds)"
             )
         if max_plaintext_bytes is not None and written + len(plaintext) > max_plaintext_bytes:
             raise BackupCodecError(
