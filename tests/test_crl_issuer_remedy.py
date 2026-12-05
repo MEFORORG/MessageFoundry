@@ -6,13 +6,16 @@ and the refusal names its remedy.
 The engine cannot judge such a CRL, so a start and a running-hop reload refuse the file. The refusal
 used to carry only ``cryptography``'s parse error, which names no remedy. Each case here builds the
 issuer value as raw bytes, so the CRL carries what a partner's file could carry: ``cryptography``
-refuses to write such a value itself. All material is synthetic and minted here. No PHI.
+refuses to write such a value itself. All material is synthetic, minted here or by
+``tests/test_crl_reload.py``. No PHI.
 """
 
 from __future__ import annotations
 
 import datetime
+import ssl
 import time
+from pathlib import Path
 
 import pytest
 from cryptography import x509
@@ -21,9 +24,17 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.name import _ASN1Type
 from cryptography.x509.oid import NameOID
 
-from messagefoundry.config.tls_policy import judge_crl_bytes
+from messagefoundry import pki as pki_module
+from messagefoundry.config.tls_policy import crl_label, harden_crl_check, judge_crl_bytes
 from messagefoundry.pki import judge_every_crl
+from tests import test_crl_reload as _reload_suite
 from tests._approved_key_wrap import pem
+from tests.test_crl_reload import _Pki, _reload
+
+# The reload suite's fixtures, bound here by name so pytest finds them in this module too: an
+# empty registry and pass state per test, and one CA with a leaf and a CRL file.
+_fresh_registry = _reload_suite._fresh_registry
+pki = _reload_suite.pki
 
 _NOW = datetime.datetime.now(datetime.UTC)
 _DAY = datetime.timedelta(days=1)
@@ -36,8 +47,11 @@ _REMEDY = (
 )
 
 
-def _crl_pem(kind: _ASN1Type, raw: bytes, *, delta: bool = False) -> bytes:
-    """A CRL whose issuer is one common name of string type ``kind`` holding the bytes ``raw``.
+def _crl_pem(
+    kind: _ASN1Type, raw: bytes, *, delta: bool = False, as_tag: _ASN1Type | None = None
+) -> bytes:
+    """A CRL whose issuer is one common name of string type ``kind`` holding the bytes ``raw``,
+    tagged ``as_tag`` instead where one is given.
 
     It is built with a conforming stand-in of the same length, whose bytes are then swapped for
     ``raw``. The signature then no longer verifies, which no check here reads."""
@@ -56,7 +70,14 @@ def _crl_pem(kind: _ASN1Type, raw: bytes, *, delta: bool = False) -> bytes:
     )
     header = bytes([kind.value, len(raw)])
     assert der.count(header + stand_in.encode("ascii")) == 1
-    return pem(der.replace(header + stand_in.encode("ascii"), header + raw), "X509 CRL")
+    swapped = bytes([(kind if as_tag is None else as_tag).value, len(raw)]) + raw
+    return pem(der.replace(header + stand_in.encode("ascii"), swapped), "X509 CRL")
+
+
+def _bit_string_crl_pem() -> bytes:
+    """A CRL whose issuer's common name is a BIT STRING (no unused bits, then ``aa``), which
+    ``cryptography`` 50.0.2 refuses with a ``TypeError`` on the first issuer read, not at load."""
+    return _crl_pem(_ASN1Type.PrintableString, b"\x00aa", as_tag=_ASN1Type.BitString)
 
 
 @pytest.mark.parametrize(
@@ -122,6 +143,55 @@ def test_a_name_fault_outside_the_issuer_does_not_name_the_issuer_remedy() -> No
     assert der.count(b"\x13\x03aaa") == 1
     crl = pem(der.replace(b"\x13\x03aaa", b"\x13\x03a&b"), "X509 CRL")
     with pytest.raises(ValueError, match="AttributeTypeValue::value") as refused:
+        judge_every_crl(crl, now=time.time(), refuse_unread_extensions=True)
+    assert _REMEDY not in str(refused.value), refused.value
+
+
+def test_a_start_refuses_a_bit_string_issuer_with_the_label_and_the_remedy(tmp_path: Path) -> None:
+    """Red before the fix: ``cryptography``'s ``TypeError`` left the start unlabelled and without
+    the remedy. Through the start's own loader, on a file, as a CRL setting reaches it."""
+    crl = tmp_path / "issuer-bit-string.crl"
+    crl.write_bytes(_bit_string_crl_pem())
+    label = crl_label(str(crl), "[tls].crl_file")
+    with pytest.raises(ValueError) as refused:
+        harden_crl_check(
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), str(crl), setting="[tls].crl_file"
+        )
+    text = str(refused.value)
+    assert text.startswith(f"{label}: CRL block 1 of 1 cannot be judged: "), text
+    assert text.endswith(f". {_REMEDY}"), text
+
+
+def test_a_reload_of_a_bit_string_issuer_is_a_file_to_fix(pki: _Pki) -> None:
+    """Red before the fix: the reload classed the ``TypeError`` ``retry``, whose remedy says a
+    restart applies the file, while a start refuses it. Now it is ``fix_file``, as a start's
+    refusal is, and the running hop keeps the copy it holds."""
+    hop = pki.outbound_hop()
+    pki.crl.write_bytes(_bit_string_crl_pem())
+
+    outcome = _reload(pki)
+
+    assert outcome is not None and outcome.refusal is not None, outcome
+    assert (outcome.reloaded, outcome.remedy_class) == (0, "fix_file"), outcome
+    assert _REMEDY in outcome.refusal.reason, outcome.refusal.reason
+    assert hop.verify_flags & ssl.VERIFY_CRL_CHECK_LEAF  # the hop still checks its old copy
+
+
+@pytest.mark.parametrize("error", [ValueError, TypeError])
+def test_a_next_update_fault_does_not_name_the_issuer_remedy(
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    """The negative control for the issuer read: only that read takes the remedy, so a fault from
+    the ``nextUpdate`` handling after it leaves without it. The ValueError case is red before the
+    fix, whose catch also held the ``nextUpdate`` handling; the TypeError case is the control that
+    the issuer catch does not reach it either."""
+
+    def fails(_when: datetime.datetime, _now: float) -> int:
+        raise error("synthetic nextUpdate fault")
+
+    crl = _crl_pem(_ASN1Type.T61String, b"abc")
+    monkeypatch.setattr(pki_module, "_days_until", fails)
+    with pytest.raises(error, match="synthetic nextUpdate fault") as refused:
         judge_every_crl(crl, now=time.time(), refuse_unread_extensions=True)
     assert _REMEDY not in str(refused.value), refused.value
 

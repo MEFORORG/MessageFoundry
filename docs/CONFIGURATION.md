@@ -2585,11 +2585,11 @@ signature too*, further down, says what counts as proof, and names cases that lo
 
 **A CRL file whose CRL has an issuer name `cryptography` cannot parse is refused (engine PR 3638
 finding (a)).** Rule 1 refuses the file, because the engine cannot judge that CRL. This is about a
-CRL setting's file. A CRL carried inside a CA file is not judged by this rule, and this paragraph
-does not say what the engine does with one. Which values fail depends on the `cryptography`
-version. On 50.0.2, the version `requirements.lock` pins for CPython below 3.15 on Linux and
-Windows, at least a PrintableString holding a character that type does not allow, such as `&`, and
-a T61String, IA5String, VisibleString or UTF8String whose bytes are not valid UTF-8 fail. An
+CRL setting's file. A CRL carried inside a CA file is not judged by this rule. Which values fail
+depends on the `cryptography` version. On 50.0.2, the version `requirements.lock` pins for CPython
+below 3.15 on Linux and Windows, at least these fail: a PrintableString holding a character that
+type does not allow, such as `&`; a T61String, IA5String, VisibleString or UTF8String whose bytes
+are not valid UTF-8; and a BIT STRING value under an attribute other than x500UniqueIdentifier. An
 install made without the lock can run another version, whose behaviour was not measured here.
 `cryptography` 51's changelog says that it also rejects a NumericString holding anything but
 digits and spaces, and an IA5String holding a non-ASCII character. That was not measured here,
@@ -2606,12 +2606,8 @@ a reload, the running hops keep the copy they hold, the ERROR line carries the r
 names.** Re-tagging a value without re-encoding it is not enough: a T61String's Latin-1 bytes
 tagged as a UTF8String still fail.
 
-**Not every issuer fault takes that text.** It is added to at least the faults above. At least
-these are refused without it. One is an issuer fault at load whose `cryptography` text does not
-name `AttributeTypeValue::value`. Another, on 50.0.2, is a BIT STRING value under an attribute
-other than x500UniqueIdentifier, which raises a `TypeError`: a start refuses the file with that error alone, with no label, and a reload holds the file back as
-`retry`, reporting that it failed unexpectedly, and tries again every pass. Do not restart for that
-`retry`: a start refuses the same file. Every one of these needs the same fix.
+**Not every issuer fault takes that text.** At least an issuer fault at load whose `cryptography`
+text does not name `AttributeTypeValue::value` is refused without it. It needs the same fix.
 
 Where the CA certificate's subject holds the same value, reissue that certificate too. With only
 the CRL reissued, at least these can follow: a start can warn, and a reload hold the file back as

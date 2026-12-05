@@ -254,7 +254,7 @@ def read_crl_facts(pem: bytes, *, now: float) -> CrlFacts:
     Raises ``ValueError`` when the bytes carry no CRL at all -- a configured-but-CRL-less file must
     never degrade to "revocation checking silently off"."""
     crl, nxt = _parse_first_crl(pem)
-    return _crl_facts(crl, nxt, now)
+    return _crl_facts(crl.issuer.rfc4514_string(), nxt, now)
 
 
 def _parse_first_crl(
@@ -277,9 +277,9 @@ def _parse_first_crl(
     return crl, nxt
 
 
-def _crl_facts(crl: x509.CertificateRevocationList, nxt: datetime.datetime, now: float) -> CrlFacts:
+def _crl_facts(issuer: str, nxt: datetime.datetime, now: float) -> CrlFacts:
     return CrlFacts(
-        issuer=crl.issuer.rfc4514_string(),
+        issuer=issuer,
         next_update_iso=nxt.isoformat(),
         days_remaining=_days_until(nxt, now),
     )
@@ -380,11 +380,10 @@ def judge_every_crl(
     :func:`read_crl_facts` does. So does a BEGIN marker :func:`_crl_blocks` does not count. That is
     a model of OpenSSL, not a proof, so a load still counts what OpenSSL took
     (:func:`messagefoundry.config.tls_policy.crl_scratch_context`). A block whose issuer name
-    ``cryptography`` refuses raises that error followed by :data:`_ISSUER_REMEDY` in at least two
-    cases: a ``ValueError`` at load that names :data:`_NAME_VALUE_AT_LOAD`, and any ``ValueError``
-    from the first issuer read. Other issuer faults leave without it, at least a load error naming
-    another location, and on 50.0.2 a BIT STRING value under an attribute other than
-    x500UniqueIdentifier, which raises ``TypeError``.
+    ``cryptography`` refuses raises that error, as a ``ValueError``, followed by
+    :data:`_ISSUER_REMEDY` in two cases: a ``ValueError`` at load that names
+    :data:`_NAME_VALUE_AT_LOAD`, and a ``ValueError`` or ``TypeError`` from the first issuer read.
+    A load error naming another location leaves without it.
 
     **A delta CRL refuses too.** The engine turns on no extended or delta CRL support, so OpenSSL
     loses a revocation from a base-plus-delta file whichever delta rule it has. The rule changed
@@ -465,18 +464,22 @@ def judge_every_crl(
                     "issuer. This CRL refuses the whole file, even beside a usable CRL from the "
                     "same issuer: where the file holds one, remove this CRL"
                 )
-            # The issuer is first read here, after the checks above. ``cryptography`` decodes some
-            # issuer string types only on that read, and a ValueError from ``_crl_facts`` is its.
+            # The issuer is first read here, after the checks above, and only this read takes the
+            # remedy. ``cryptography`` decodes some issuer values only on it: a string it cannot
+            # decode raises ValueError, and a BIT STRING value under an attribute other than
+            # x500UniqueIdentifier raises TypeError, which must not leave unlabelled.
             try:
-                facts = _crl_facts(crl, nxt, now)
-            except ValueError as exc:
+                name = crl.issuer
+                issuer = name.rfc4514_string()
+            except (ValueError, TypeError) as exc:
                 raise ValueError(f"{exc}. {_ISSUER_REMEDY}") from exc
+            facts = _crl_facts(issuer, nxt, now)
             judged.append(
                 (
                     facts,
                     CrlBlock(
-                        issuer=facts.issuer,
-                        issuer_key=_crl_issuer_key(crl.issuer),
+                        issuer=issuer,
+                        issuer_key=_crl_issuer_key(name),
                         this_update=crl.last_update_utc,
                         next_update=nxt,
                         fingerprint=fingerprint,
