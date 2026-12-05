@@ -66,7 +66,7 @@ def _item(seq: int) -> SendItem:
 # --- File tab (BACKLOG #5948) ---------------------------------------------------------------------
 
 
-def test_file_drop_generates_on_the_worker_and_stops_inside_a_pause(
+def test_file_drop_generates_on_the_worker_and_shuts_down_inside_a_pause(
     qapp: Any, tmp_path: Path, off_gui_generation: list[threading.Thread]
 ) -> None:
     panel = file_panel.FilePanel()

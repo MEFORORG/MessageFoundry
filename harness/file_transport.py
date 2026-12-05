@@ -81,8 +81,11 @@ class FileDropWorker(QObject):
         try:
             Path(self._directory).mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            for item in paced(self._items, self._stop, 0.0):
-                self.result.emit(DropResult(item, "", str(exc)))
+            # No file of the batch can be written, so it ends here, with one failure the tab
+            # reports, rather than one result per item for up to a million items, each generated
+            # only to be refused (BACKLOG #8525).
+            log.warning("harness file drop batch could not create its directory: %s", exc)
+            self.failure = f"the drop directory could not be created: {exc}"
             return
         for item in paced(self._items, self._stop, self._rate):
             self.result.emit(self._write_one(item))
