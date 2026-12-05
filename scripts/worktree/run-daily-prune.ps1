@@ -87,8 +87,8 @@
     How many dated prune-*.log files to keep; older ones are deleted after each run. It counts only
     logs. Separately, each run deletes the prune-receipt-*.json and .prune-receipt-*.tmp files a
     killed run left, once they were last written more than 24 hours before the run started.
-    At least 1, so the trim can never delete this run's own log: -KeepLogs 0 is refused at binding,
-    before anything runs. Use 1 or more.
+    At least 1, because -KeepLogs 0 would keep no logs: it is refused at binding, before anything
+    runs. Use 1 or more.
 
 .NOTES
     A kill from outside (Task Scheduler's time limit, a reboot) writes nothing; -StopAfterMinutes is
@@ -204,14 +204,9 @@ function Exit-Run([int]$Code) {
     Write-RunProgress "done, exit $Code ($(($meaning -split ' -- ')[0]))"
     # Keep the log directory bounded. -ErrorAction SilentlyContinue because a log a human has open must
     # not turn a successful prune into a failed task run.
-    # This run's own log is never trimmed, even when other logs are newer, and counts as one of the
-    # -KeepLogs kept, hence the - 1. Compared as a full path, because -LogDir may be relative and
-    # FullName never is.
-    $ownLog = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($log)
     Get-ChildItem -LiteralPath $LogDir -Filter 'prune-*.log' -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -ne $ownLog } |
         Sort-Object LastWriteTime -Descending |
-        Select-Object -Skip ($KeepLogs - 1) |
+        Select-Object -Skip $KeepLogs |
         Remove-Item -Force -ErrorAction SilentlyContinue
     # The receipts a killed run left, and the temp files (.<receipt leaf>.<guid>.tmp) a run killed
     # between its receipt write and the rename left. Not counted against -KeepLogs: a count would reach

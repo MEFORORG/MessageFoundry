@@ -793,8 +793,8 @@ failed. Without a deadline the run is started with `&`, unbounded, as before.
 dated `prune-*.log` files and counts nothing else. The `prune-receipt-*.json` files a killed run left,
 and the `.prune-receipt-*.tmp` files a run killed mid-write leaves, are deleted once they were last
 written more than 24 hours before a run started, so no run deletes a concurrent run's live one.
-**`-KeepLogs 0` is now refused at binding, before anything runs**, because it would let the trim delete
-the run's own log. Use `-KeepLogs 1` or more.
+**`-KeepLogs 0` is now refused at binding, before anything runs**, because it would keep no logs. Use
+`-KeepLogs 1` or more.
 
 **Progress goes to the console, on stderr, and not to the log.** Each line starts `[progress] ` and
 ends with the elapsed time: the runner's phase starts and ends, and the lines `prune-merged.ps1` and
