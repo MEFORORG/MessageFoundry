@@ -336,6 +336,20 @@ class CrlBlock:
     selection: tuple[bytes | None, bytes | None, frozenset[str]] = (None, None, frozenset())
 
 
+#: Appended to the refusal of a CRL whose issuer name ``cryptography`` cannot parse, so the
+#: refusal names its remedy (engine PR 3638 finding (a)). Such a CRL stays refused: the engine
+#: cannot judge it.
+_ISSUER_REMEDY = (
+    "The CRL's issuer name does not parse: reissue the CRL with an issuer name whose values use a "
+    "string type that allows them, such as UTF8String"
+)
+
+#: Where ``cryptography`` locates a name value that fails while it loads a CRL, measured on 50.0.2
+#: for a PrintableString holding ``&``. At a CRL's load the issuer is the only name parsed, so the
+#: text marks an issuer fault. A miss only leaves the remedy off; the CRL is refused either way.
+_NAME_VALUE_AT_LOAD = "AttributeTypeValue::value"
+
+
 def judge_every_crl(
     pem: bytes,
     *,
@@ -362,7 +376,8 @@ def judge_every_crl(
     So here any such block raises, naming its position, and a file with no CRL raises as
     :func:`read_crl_facts` does. So does a BEGIN marker :func:`_crl_blocks` does not count. That is
     a model of OpenSSL, not a proof, so a load still counts what OpenSSL took
-    (:func:`messagefoundry.config.tls_policy.crl_scratch_context`).
+    (:func:`messagefoundry.config.tls_policy.crl_scratch_context`). A block whose issuer name
+    ``cryptography`` cannot parse raises its error followed by :data:`_ISSUER_REMEDY`.
 
     **A delta CRL refuses too.** The engine turns on no extended or delta CRL support, so OpenSSL
     loses a revocation from a base-plus-delta file whichever delta rule it has. The rule changed
@@ -405,7 +420,12 @@ def judge_every_crl(
     for index, block in enumerate(blocks, start=1):
         where = f"CRL block {index} of {len(blocks)}"
         try:
-            crl, nxt = _parse_first_crl(block)
+            try:
+                crl, nxt = _parse_first_crl(block)
+            except ValueError as exc:
+                if _NAME_VALUE_AT_LOAD not in str(exc):
+                    raise
+                raise ValueError(f"{exc}. {_ISSUER_REMEDY}") from exc
             try:
                 extensions = _crl_extensions(crl)
             except _UNREAD_EXTENSIONS as exc:
@@ -438,11 +458,17 @@ def judge_every_crl(
                     "issuer. This CRL refuses the whole file, even beside a usable CRL from the "
                     "same issuer: where the file holds one, remove this CRL"
                 )
+            # The issuer is first read here, after the checks above. ``cryptography`` decodes some
+            # issuer string types only on that read, and a ValueError from ``_crl_facts`` is its.
+            try:
+                facts = _crl_facts(crl, nxt, now)
+            except ValueError as exc:
+                raise ValueError(f"{exc}. {_ISSUER_REMEDY}") from exc
             judged.append(
                 (
-                    _crl_facts(crl, nxt, now),
+                    facts,
                     CrlBlock(
-                        issuer=crl.issuer.rfc4514_string(),
+                        issuer=facts.issuer,
                         issuer_key=_crl_issuer_key(crl.issuer),
                         this_update=crl.last_update_utc,
                         next_update=nxt,
