@@ -423,8 +423,6 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
         }
     }
     finally {
-        # On a throw or a Stop the echo is stopped with no further output and no wait.
-        Stop-ChildProgressEcho $echo -Quiet
         # Reached on a throw or a runspace Stop too: never leave the child running behind the run.
         if ($null -ne $p -and -not $p.HasExited) {
             try { $p.Kill($true) }
@@ -432,6 +430,9 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
                 Write-Error -Message "could not kill prune-merged.ps1 (pid $($p.Id)): $($_.Exception.Message)" -ErrorAction Continue
             }
         }
+        # After the kill, so the child is ended first, as on origin/main. On a throw or a Stop the echo is
+        # stopped with no further output, waited on for at most 500 ms, and disposed.
+        Stop-ChildProgressEcho $echo -Quiet
         if ($null -ne $p) { $p.Dispose() }
         if ($logged) { Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue }
     }

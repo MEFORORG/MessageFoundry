@@ -1041,6 +1041,12 @@ def test_the_wait_loop_and_kill_path_do_no_console_io() -> None:
         assert console_io not in path, console_io
     assert "if ($timedOut) { Stop-ChildProgressEcho $echo -Quiet; $echo = $null }" in path
     assert path.index("Stop-ChildProgressEcho $echo -Quiet") < path.index("Add-Content")
+    # In the finally, the kill runs first, as on origin/main; the echo is stopped only after it.
+    cleanup = body[body.index("    finally {\n        # Reached on a throw") :]
+    cleanup = cleanup[: cleanup.index("\n    }\n")]
+    assert cleanup.index("try { $p.Kill($true) }") < cleanup.index(
+        "Stop-ChildProgressEcho $echo -Quiet"
+    )
     # Anti-vacuity: the slice holds the kill.
     assert "$p.Kill($true)" in path
 
