@@ -9,9 +9,9 @@
   not only after a landed re-pend (items 10 and 27): a worker that dies holding nothing, one whose
   uncharged deaths reached the cap and one on a node that no longer leads all ran the replacement
   at once, so a recurring death spun with no pause.
-* A respawn the spawn refuses (at least: another shard owns the lane, or the lane went back to
-  the dispatcher) keeps the dead worker's record for the next spawn on the lane to re-pend, and is
-  logged with the count, rather than dropped silently (items 3 and 33)."""
+* A respawn the spawn refuses (at least: another engine shard owns the lane, or the lane went back
+  to the dispatcher) is logged with the count of rows the dead worker leaves in flight for the
+  next start's reset, rather than dropped silently (items 3 and 33)."""
 
 from __future__ import annotations
 
@@ -166,26 +166,33 @@ async def test_the_replacement_backs_off_after_every_death(
         assert rows == (["pending"] if case == "re-pended" else ["inflight"])
 
 
-@pytest.mark.parametrize("refused", [True, False], ids=["refused", "control-respawned"])
-async def test_a_refused_respawn_keeps_the_rows_for_the_next_spawn(
+@pytest.mark.parametrize(
+    ("refused", "held"),
+    [(True, 2), (True, 0), (False, 2)],
+    ids=["refused-holding", "refused-holding-nothing", "control-respawned"],
+)
+async def test_a_refused_respawn_is_logged_with_the_rows_it_leaves(
     tmp_path: Path,
     store: MessageStore,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     refused: bool,
+    held: int,
 ) -> None:
-    """The delivery worker dies holding two rows, and the respawn is refused because another
-    engine shard now owns the lane. That is logged with their count, and the dead worker's record
-    is kept while it stays the lane's registered worker, so the next spawn over it (the lane
-    coming back by a reload or an operator start) re-pends those rows before it claims, rather
-    than claiming past them. Before this the record was dropped, so the next spawn claimed past
-    them. In the control the respawn goes ahead, takes the record and logs nothing."""
+    """The delivery worker dies, and its respawn is refused. The engine-shard ownership gate
+    stands in here for every refusal ``_spawn_worker`` can make; each lasts the run, so no later
+    spawn takes the dead worker's record. The refusal is logged whether or not the worker held
+    rows, with the count it leaves in flight for the next start's reset, and the record is
+    dropped rather than kept for a re-pend that could only come late, over another consumer's
+    claims. In the control the respawn goes ahead, takes the record and logs no refusal."""
     runner = _runner(store, _registry(tmp_path))
     monkeypatch.setattr(runner, "_owns_destination", lambda name: not refused)
     monkeypatch.setattr(runner, "_running", True)
+    rows = [f"row-{i}" for i in range(held)]
 
     async def hold_then_die() -> None:
-        runner._held_rows().ids.extend(["row-1", "row-2"])
+        if rows:
+            runner._held_rows().ids.extend(rows)
         raise _Kill
 
     task = asyncio.create_task(hold_then_die())
@@ -194,16 +201,14 @@ async def test_a_refused_respawn_keeps_the_rows_for_the_next_spawn(
     with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
         runner._on_worker_done("OB", task)
     left = [r for r in caplog.records if "no respawn" in r.getMessage()]
+    assert task not in runner._held_rows_by_task
     if not refused:
         replacement = runner._workers["OB"]
         assert replacement is not task  # respawned over the dead worker
         replacement.cancel()
         await asyncio.gather(replacement, return_exceptions=True)
-        assert task not in runner._held_rows_by_task
         assert left == []
         return
     assert runner._workers["OB"] is task  # nothing spawned
     assert len(left) == 1
-    assert "2 held row(s)" in left[0].getMessage()
-    taken = runner._take_dead_rows(task)  # what the next spawn over it takes
-    assert taken is not None and taken.ids == ["row-1", "row-2"]
+    assert f"{held} held row(s)" in left[0].getMessage()
