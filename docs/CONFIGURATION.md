@@ -2584,31 +2584,22 @@ then decides. The remedy says what the reload found for the CRL it reports (vaul
 signature too*, further down, says what counts as proof, and names cases that load.
 
 **A CRL whose issuer name `cryptography` cannot parse is refused (engine PR 3638 finding (a)).**
-Rule 1 refuses a CRL file a CRL setting names when any CRL in it does not parse, even where OpenSSL
-would load it. Which issuer values stop the parse depends on the `cryptography` version installed.
-At least these do. Before 51 as well, measured on the version `requirements.lock` pins: a value
-its string type does not allow, such as a PrintableString holding `&`, and a value in
-PrintableString, T61String, IA5String or VisibleString whose bytes are not valid UTF-8, such as a
-Latin-1 byte in a T61String. On `cryptography` 51 and later, also a NumericString holding a letter
-and an IA5String holding a non-ASCII character. A deploying site would see the file refused when a hop builds its TLS
-context, so that hop does not start with it. A running hop that holds a copy keeps it, so a
-revocation only the new file lists is not enforced until the file is fixed. A hop that builds a
-context for each connection, the PostgreSQL store at least, holds no copy, so each new connection
-after the file changed is refused. The refusal carries the text `<file>: CRL block <i> of <n>
-cannot be judged: <error>`. `<file>` is `<setting> ('<path>')`, the path as Python quotes it, or
-`CRL file '<path>'` where the refusal names no setting, as on a reload when the hops holding the
-file name it under different settings. `<error>` is `cryptography`'s own parse error text. On a
-reload the ERROR line reads `crl_reload: refused to apply the replaced CRL file to <count> running
-TLS context(s), which keep the copy they hold: <refusal>. Fix the file: the engine would refuse to
-start on it too`, where `<refusal>` is that text, and the `crl_reload_refused` alert described
-further down carries the remedy token `fix_file`. **The remedy is to have the CA reissue the CRL
-with an issuer name `cryptography` can parse: each value in a string type that allows it, such as
-a UTF8String.** Neither refusal names that remedy itself. OpenSSL finds a CRL's CA by the issuer
-name, so the reissued name must still be one OpenSSL takes for the CA certificate's subject. Where
-that subject carries the same value, reissue the CA certificate under a parseable name too: the
-same value can stop the engine reading that subject, and in a NumericString OpenSSL compares the
-type and the exact bytes (`_crl_issuer_key` in [`pki.py`](../messagefoundry/pki.py) models it), so
-it would not take a re-encoded CRL name for that CA.
+Rule 1 refuses the file, because the engine cannot judge that CRL. Which values fail depends on the
+`cryptography` version. On 50.0.2, the version `requirements.lock` pins, at least a PrintableString
+holding a character that type does not allow, such as `&`, and a T61String, IA5String or
+VisibleString whose bytes are not valid UTF-8 fail. On 51, so do at least a NumericString holding
+anything but digits and spaces, and an IA5String holding a non-ASCII character. A deploying site
+would see the hop refuse to build its TLS context with the file, after a label naming the file:
+`CRL block <i> of <n> cannot be judged: <error>. The CRL's issuer name does not parse: reissue the
+CRL with an issuer name whose values use a string type that allows them, such as UTF8String`, where
+`<error>` is `cryptography`'s parse error. It names only the first block that fails, and only the
+first fault the engine meets in it, so another rule 1 fault in the same CRL can be named instead.
+The PostgreSQL store's refusal replaces this text with a fixed one that does not show it. On a
+reload, the running hops keep the copy they hold, the ERROR line carries the refusal, and the
+`crl_reload_refused` alert's `remedy_class` is `fix_file`. **The remedy is the one the refusal
+names.** Where the CA certificate's subject holds the same value, reissue that certificate the same
+way: with only the CRL reissued, a hop can warn that the engine matched the CRL to no CA certificate
+the hop lists, or refuse `[api].tls_client_crl_file` because a loaded client CA does not parse.
 
 **The private copy is about the temporary directory, not the CRL.** The reload loads a private copy
 of the file, made in the engine's temporary directory. When it cannot make that copy, it refuses with
