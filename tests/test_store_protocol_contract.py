@@ -99,12 +99,12 @@ def test_audit_store_methods_take_what_each_backend_takes(backend: type) -> None
     methods = [n for n, f in vars(AuditStore).items() if callable(f) and not n.startswith("_")]
     assert len(methods) >= 1
     assert "record_audit" in methods, "premise: the scan reads AuditStore's methods"
-    drift = {
-        name: sorted(set(_parameters(getattr(AuditStore, name))) ^ set(_parameters(impl)))
-        for name in methods
-        if (impl := getattr(backend, name, None)) is not None
-        and _parameters(getattr(AuditStore, name)) != _parameters(impl)
-    }
+    drift: dict[str, list[tuple[str, str]]] = {}
+    for name in methods:
+        declared = _parameters(getattr(AuditStore, name))
+        implemented = _parameters(getattr(backend, name))
+        if declared != implemented:
+            drift[name] = sorted(set(declared) ^ set(implemented))
     assert drift == {}, f"AuditStore and {backend.__name__} disagree on parameters: {drift}"
 
 

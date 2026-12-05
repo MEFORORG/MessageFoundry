@@ -29,7 +29,7 @@ from __future__ import annotations
 import ast
 import datetime
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -462,12 +462,9 @@ def test_the_warn_mode_line_names_when_a_class_can_alert(
 # --- ARM 7: a store without the rotation-meta slice fails closed (BACKLOG #6690) ---------------------
 
 
-@runtime_checkable
-class _NoStoreHasThis(Protocol):
+class _NoStoreHasThis:
     """Stands in for ``SecretRotationMetaStore`` in the engine, so a real store reads as one that
     does not implement the slice, as a backend without it would."""
-
-    def a_method_no_store_has(self) -> None: ...
 
 
 def _without_the_rotation_slice(monkeypatch: pytest.MonkeyPatch) -> None:

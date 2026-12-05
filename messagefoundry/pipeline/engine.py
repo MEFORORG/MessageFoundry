@@ -2198,9 +2198,7 @@ class Engine:
             return frozenset()
         if self._security_enforcement is not SecurityEnforcement.ENFORCE:
             return frozenset()
-        # A store without the rotation-meta slice keeps no stamp, and it is not the keyless case
-        # below, which states it fingerprints nothing: its held classes are returned, so each reads
-        # as an undetermined age and refuses (BACKLOG #6690). An empty set here was a skipped gate.
+        # Not the keyless case: a store without the slice falls through (see the docstring).
         if (
             isinstance(self.store, SecretRotationMetaStore)
             and self.store.secret_rotation_cipher() is None
