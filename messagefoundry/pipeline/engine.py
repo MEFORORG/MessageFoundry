@@ -3080,8 +3080,9 @@ class Engine:
         reconcile and still runs the refusals, over empty stamps (BACKLOG #6690); before, it skipped
         the refusals too. Its store key's age is then undetermined, which under ENFORCE refuses a
         keyed store's start unless ``store_key_last_rotated`` records the key's real rotation date
-        and that date is within ``store_key_max_age_days`` plus the grace, or the operator sets the
-        escape ``enforce_store_key_expiry = false``, a loosening the boot posture names.
+        and that date is within ``store_key_max_age_days`` plus ``enforce_grace_days``, or the
+        operator sets the escape ``enforce_store_key_expiry = false``, a loosening the boot posture
+        names.
         ``rotate-key`` records no date on such a store, so a rotation clears the refusal only once
         its day is recorded in that setting, the date a start reads. It fingerprints nothing, so
         an opted-in class cannot fire there, as on a keyless store, and
@@ -3100,7 +3101,8 @@ class Engine:
                 "here, and `messagefoundry rotate-key` records no date either. Under "
                 "[security].enforcement=enforce the engine refuses to start on a store key held in "
                 "this process unless [secret_rotation].store_key_last_rotated records the key's "
-                "real rotation date and that date is within its max age, or "
+                "real rotation date and that date is within store_key_max_age_days plus "
+                "enforce_grace_days, or "
                 "[secret_rotation].enforce_store_key_expiry = false accepts the risk (a LOOSENING, "
                 "named in the boot posture read-out). After a rotation, record its day there"
             )
