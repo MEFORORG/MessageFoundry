@@ -363,7 +363,12 @@ async def test_a_finalizer_failure_leaves_no_unowned_thread(
     before = set(threading.enumerate())
     await control.check_once()
     seen = _new_probe_threads(before)
-    assert len(seen) == 1, "control: the census found the worker an unpatched check started"
+    # The census matches by name across the process, so the hit is tied to the thread that ran this
+    # check's probe: a same-named thread leaked by another test cannot pass as the control's
+    # (BACKLOG #8411).
+    assert seen == probe.threads[-1:], (
+        "control: the census found the worker an unpatched check started"
+    )
     await control.stop()
     await asyncio.to_thread(seen[0].join, 10.0)
     assert not seen[0].is_alive(), "control: the stopped worker exited"
@@ -629,3 +634,32 @@ def test_a_probe_that_never_returns_does_not_block_process_exit(tmp_path: Path) 
     )
     assert done.returncode == 0, done.stderr
     assert "exited" in done.stdout
+
+
+_DOCS = Path(__file__).resolve().parent.parent / "docs"
+
+
+def _doc_entry(name: str, opener: str) -> str:
+    """The one line of ``docs/<name>`` that starts with ``opener``."""
+    text = (_DOCS / name).read_text(encoding="utf-8")
+    [line] = [line for line in text.splitlines() if line.startswith(opener)]
+    return line
+
+
+def test_the_documented_probe_figures_match_the_monitor() -> None:
+    """BACKLOG #8411: the figures an operator reads are the monitor's own, stated once each in
+    CONFIGURATION.md and not restated in the user guide, which points there."""
+    disk = _doc_entry("CONFIGURATION.md", "| `min_free_disk_mb` |")
+    depth = _doc_entry("CONFIGURATION.md", "| `max_staged_depth` |")
+    guide = _doc_entry("USER-GUIDE.md", "- **Intake paused.**")
+    timeout = f"{intake_bound.PROBE_TIMEOUT_SECONDS:g}-second timeout"
+    assert timeout in disk
+    assert timeout in depth
+    stuck = (
+        f"replaced after {intake_bound.PROBE_STUCK_SECONDS:g} seconds, "
+        f"up to {intake_bound.MAX_ABANDONED_DISK_PROBES} stuck probes"
+    )
+    assert stuck in disk
+    assert f"{intake_bound.PROBE_TIMEOUT_SECONDS:g}-second" not in guide
+    # Control: the guide entry is the one the figure used to be restated in.
+    assert "min_free_disk_mb" in guide and "max_staged_depth" in guide
