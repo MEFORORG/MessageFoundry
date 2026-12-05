@@ -13,7 +13,6 @@ import hashlib
 import io
 import json
 import os
-import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -283,9 +282,13 @@ async def test_a_failed_read_of_the_invocation_total_is_a_named_refusal(
     db = tmp_path / "live.db"
     store, _ = await _live_store(db, key)
 
+    class SyntheticStoreFault(RuntimeError):
+        """Not a driver's error, so ``safe_exc`` keeps its text and the cut really applies."""
+
     async def _locked(key_id: str) -> int:
-        # Long, so the cut would reach the remedy if the cause came first.
-        raise sqlite3.OperationalError("synthetic: database is locked " + "x " * 200)
+        # Long, so the cut would reach the remedy if the cause came first, and does reach the
+        # cause's text after its class name.
+        raise SyntheticStoreFault("synthetic store fault " * 30)
 
     audits: list[dict[str, Any]] = []
     real_audit = store.record_audit
@@ -312,17 +315,16 @@ async def test_a_failed_read_of_the_invocation_total_is_a_named_refusal(
             await runner.run_once(now=1000.0)
         assert caught.value.kind == "encrypt"
         # The remedy comes before the cause, so the 200-character cut of the failure record and the
-        # alert keeps it whole whatever the cause is.
-        remedy = (
-            "Check the store and rerun the backup by hand; the scheduler does not retry until its "
-            "next scheduled day"
-        )
+        # alert keeps it whole whatever the cause is, and the cause's class name still fits after it.
+        remedy = "Check the store and run the backup again by hand."
         (detail,) = audits
-        for recorded in (str(detail["error"]), *alerts):
-            assert remedy in recorded
-            assert recorded.index(remedy) + len(remedy) < 200
-            assert recorded.index(remedy) < recorded.index("Cause:")
         assert len(alerts) == 1
+        for recorded in (str(detail["error"]), *alerts):
+            assert "Cause: SyntheticStoreFault" in recorded
+            assert remedy in recorded
+            assert recorded.index(remedy) < recorded.index("Cause: SyntheticStoreFault")
+            # The long text really was cut, after the class name.
+            assert recorded.count("synthetic store fault") < 30
     finally:
         await store.close()
 

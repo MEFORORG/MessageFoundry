@@ -872,12 +872,12 @@ class BackupRunner:
             try:
                 spent = await self._store.cipher_invocations(charge_id)
             except Exception as exc:  # noqa: BLE001 -- any store fault; refused, never assumed zero
-                # Remedy before cause: the failure record and the alert keep only 200 characters.
+                # Remedy before cause, and short enough that the 200-character cut of the failure
+                # record and the alert keeps at least the cause's class name too.
                 raise BackupError(
                     "encrypt",
                     "could not read the key's invocation total; no archive frame was sealed. Check "
-                    "the store and rerun the backup by hand; the scheduler does not retry until "
-                    f"its next scheduled day. Cause: {safe_exc(exc)}",
+                    f"the store and run the backup again by hand. Cause: {safe_exc(exc)}",
                 ) from exc
             with self._frames_lock:
                 spent += sum(n for kid, n in self._frames if kid == charge_id)
