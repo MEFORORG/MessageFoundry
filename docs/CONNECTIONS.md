@@ -1216,9 +1216,14 @@ inbound(
   settings **refuses to build** with a clear error (never a silent no-op) — remove the settings or run the
   engine on Windows. CI cannot stand up a real alt-credential UNC share, so the live path is a
   Windows-CI/manual gate; the non-Windows refusal is unit-tested.
-- **A bad credential never crashes the connection.** A logon/auth failure is a logged `ERROR` — a delivery
-  retry/dead-letter on an outbound, a `failed` connection on a `validate_directory=true` inbound, or a
-  logged per-poll retry otherwise — never an accept-and-drop or a connection crash.
+- **A bad credential never crashes the connection.** A logon/auth failure is a logged `ERROR` — a
+  credential fault on an outbound, a `failed` connection on a `validate_directory=true` inbound, or a
+  logged per-poll retry otherwise — never an accept-and-drop or a connection crash. On an outbound, a
+  refused logon, or a share answering with a Win32 logon code such as 1326 (wrong user name or
+  password) or 1909 (account locked out), is a credential fault: under the default
+  `credential_fault_policy = "stop"` the lane stops and keeps its queue, so a backlog does not repeat
+  the refused logon toward a lockout (BACKLOG #8269). Fix the credential, then reload or restart.
+  Access denied (Win32 5) still retries, since it can be one path's permissions.
 - **Credentialed endpoint tester.** `POST /connections/{name}/test-credential` dials the share **under the
   configured alternate credential** (no real data written), returning a clear "reaches the share / does not"
   answer for setup — see [SECURITY.md](SECURITY.md) for the RBAC. It 400s if the connection has no

@@ -618,16 +618,29 @@ class FileDestination(DestinationConnector):
     async def send(
         self, payload: str, *, metadata: Mapping[str, str] | None = None
     ) -> None:  # metadata (#68): unused — no per-message header knob here
+        credential_refused = False
         try:
             await self._run_fs(self._write, payload)
         except OSError as exc:
             # Raised before a name was rendered, but reduced the way _write's arm is (BACKLOG #5302).
             reason = _write_failure_reason(exc)
+            credential_refused = self._cred_ctx is not None and wincred.is_logon_refusal(exc)
+        except wincred.CredentialError:
+            # The credential context was closed under this send by a stop or reload (BACKLOG
+            # #8269). Not an OSError, so it would otherwise escape as an internal error; the
+            # replacement connector may deliver, so it retries.
+            reason = "the alternate-credential context is closed (stop/reload)"
         else:
             return
         # Raised outside the handler, so the OS error is neither __cause__ nor __context__. The
         # configured directory goes last, so the store's length bound cuts it before the reason.
-        raise DeliveryError(f"file write failed: {reason} (directory {self.directory})")
+        text = f"file write failed: {reason} (directory {self.directory})"
+        if credential_refused:
+            # The credential itself was refused, so every queued row would meet the same refusal,
+            # and each retry is another failed logon toward a lockout (BACKLOG #8269): a credential
+            # fault, which stops the lane under the default credential_fault_policy.
+            raise NegativeAckError(text, code="file", permanent=True, credential_fault=True)
+        raise DeliveryError(text)
 
     def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
         """The payload refusals :meth:`send` makes before it writes a byte (vault BACKLOG #2829): a
@@ -751,6 +764,10 @@ class FileDestination(DestinationConnector):
         try:
             self._write_as(name, target, payload)
         except OSError as exc:
+            if self._cred_ctx is not None and wincred.is_logon_refusal(exc):
+                # A refused credential, which send turns into a credential fault (BACKLOG #8269);
+                # send's arm reduces the text the same way this one does.
+                raise
             # An OS error quotes the path it failed on, and its last part is this name, rendered
             # from message fields, or a bumped name-1.ext of it (BACKLOG #2814).
             reason = _write_failure_reason(exc)
@@ -3133,9 +3150,15 @@ def _describe_os_error(
     under ``recursive`` can be a partner-created SUBDIRECTORY, and a failed archive claim, whose path
     can be a bumped ``name-1.ext``. An ``OSError`` is reported by its type, errno and OS text, never
     its path. A ``ValueError`` or ``NotImplementedError`` from a listing is a glob pattern that
-    ``Path.glob`` refuses, which is operator configuration."""
+    ``Path.glob`` refuses, which is operator configuration.
+
+    A Windows error keeps its Win32 code, as ``[WinError N]`` the way Python itself prints one
+    (BACKLOG #8269): its errno is only the C runtime's mapping, which reads many share faults as
+    ``[Errno 22]``, so the Win32 code is the one that names the cause."""
     if isinstance(exc, OSError) and exc.errno is not None:
-        return f"{type(exc).__name__}: [Errno {exc.errno}] {exc.strerror or ''}".rstrip()
+        winerror = getattr(exc, "winerror", None)
+        code = f"WinError {winerror}" if isinstance(winerror, int) else f"Errno {exc.errno}"
+        return f"{type(exc).__name__}: [{code}] {exc.strerror or ''}".rstrip()
     # A message-only OSError keeps its message, redacted, with the known name swapped for a label.
     return safe_exc(exc, file_name=file_name)
 
@@ -3144,7 +3167,7 @@ def _write_failure_reason(exc: OSError) -> str:
     """The reason a file delivery failed, as its DeliveryError carries it (BACKLOG #2814, #5302).
 
     The text goes at least to last_error and the stored alert reason, so it keeps the type, errno
-    and OS text only, never the path an OS error quotes, whose last part can be a name rendered from
+    (or Win32 code) and OS text only, never the path an OS error quotes, whose last part can be a name rendered from
     message fields. An OSError with no errno keeps its type alone, unless its message is fixed words
     that never name a file: this module's own refusals, and a credential logon error, which carries
     a Win32 code."""

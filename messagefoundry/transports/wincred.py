@@ -56,9 +56,21 @@ __all__ = [
     "CredentialError",
     "CredentialUnsupportedError",
     "CredentialLogonError",
+    "LOGON_REFUSED_WINERRORS",
+    "is_logon_refusal",
     "is_supported",
     "ensure_supported",
 ]
+
+#: Win32 codes a share answers when it refuses the credential itself rather than the path: a wrong
+#: user name or password (1326, and 86 for a network password), and an account that is locked out,
+#: disabled, expired, or restricted by logon hours, workstation or logon type. Under
+#: ``LOGON32_LOGON_NEW_CREDENTIALS`` the logon call does not check the password, so a bad one first
+#: surfaces as one of these on the share operation. At least these; a code not listed retries as an
+#: ordinary transport failure. Access denied (5) is not here: it can be one path's permissions.
+LOGON_REFUSED_WINERRORS: frozenset[int] = frozenset(
+    {86, 1326, 1327, 1328, 1329, 1330, 1331, 1385, 1793, 1907, 1909}
+)
 
 _T = TypeVar("_T")
 
@@ -113,9 +125,20 @@ class CredentialUnsupportedError(CredentialError, ValueError):
 class CredentialLogonError(CredentialError, OSError):
     """``LogonUser``/``ImpersonateLoggedOnUser`` failed at runtime (a bad credential, a locked-out
     account, a rejected logon). An :class:`OSError` so it rides the File connectors' existing
-    ``except OSError`` paths (a destination maps it to :class:`DeliveryError`, a source's
+    ``except OSError`` paths (a destination maps it to a credential-fault ``NegativeAckError``, which
+    stops the lane under ``credential_fault_policy`` (BACKLOG #8269), a source's
     ``validate_startup`` to :class:`SourceStartupError`, and a poll scan logs-and-retries) — never a
     connection crash. The message carries the **Win32 error code only**, never any credential material."""
+
+
+def is_logon_refusal(exc: BaseException) -> bool:
+    """True when ``exc`` is the alternate credential failing, not the filesystem (BACKLOG #8269):
+    a :class:`CredentialLogonError`, or an ``OSError`` carrying a Win32 code from
+    :data:`LOGON_REFUSED_WINERRORS`. Retrying either would only repeat the refused logon, which can
+    lock the account out, so a caller stops instead. Only meaningful where a credential is set."""
+    if isinstance(exc, CredentialLogonError):
+        return True
+    return isinstance(exc, OSError) and getattr(exc, "winerror", None) in LOGON_REFUSED_WINERRORS
 
 
 def is_supported() -> bool:

@@ -19,6 +19,7 @@ import asyncio
 import errno
 import logging
 import os
+import sys
 import traceback
 from pathlib import Path
 from typing import cast
@@ -207,7 +208,9 @@ async def test_send_reports_an_error_before_the_name_by_errno_and_directory(tmp_
     with pytest.raises(DeliveryError) as raised:
         await _file_destination(out).send(BODY)
     text = str(raised.value)
-    assert text.startswith(f"file write failed: FileExistsError: [Errno {errno.EEXIST}]")
+    # Windows reports it by its Win32 code, 183 (BACKLOG #8269), and POSIX by its errno.
+    code = "WinError 183" if sys.platform == "win32" else f"Errno {errno.EEXIST}"
+    assert text.startswith(f"file write failed: FileExistsError: [{code}]")
     assert text.endswith(f"(directory {out})")
     # The raw OS error is not chained, so a traceback of the delivery error cannot print it.
     assert raised.value.__cause__ is None and raised.value.__context__ is None
@@ -320,7 +323,7 @@ def _share_not_found() -> FileNotFoundError:
 @pytest.mark.parametrize(
     ("raised", "kept"),
     [
-        (_share_not_found(), f"[Errno {errno.ENOENT}] The network path was not found"),
+        (_share_not_found(), "[WinError 53] The network path was not found"),
         (ValueError("embedded null character in path"), "[Errno {}] not a valid path"),
     ],
     ids=["share-not-found", "nul"],
