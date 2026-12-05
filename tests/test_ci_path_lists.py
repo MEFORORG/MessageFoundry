@@ -298,7 +298,13 @@ def _grep(
 #: tooling list's new line is unanchored at the end like its siblings, so `_ci_paths.pyx` rides too.
 _ADMITTED_SINCE_THE_PIN: dict[str, tuple[str, str]] = {
     "serverdb": (".github/ci-paths/serverdb.txt", r"^\.github/ci-paths/serverdb\.txt$"),
-    "docker": (".github/ci-paths/docker.txt", r"^\.github/ci-paths/docker\.txt$"),
+    # BACKLOG #8269 widened docker by the engine modules docker/smoke/send_adt.py runs; the shape
+    # is that list line, so nothing else rides on it.
+    "docker": (
+        ".github/ci-paths/docker.txt",
+        r"^(\.github/ci-paths/docker\.txt"
+        r"|messagefoundry/(controlchars|framing|mllpcodec|timezone|parsing/(_builtin_hl7|peek))\.py)$",
+    ),
     "packaging": (".github/ci-paths/packaging.txt", r"^\.github/ci-paths/packaging\.txt$"),
     "ide": (".github/ci-paths/ide.txt", r"^\.github/ci-paths/ide\.txt$"),
     "tooling": ("tests/_ci_paths.py", r"^tests/_ci_paths\.py"),
