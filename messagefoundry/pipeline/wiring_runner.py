@@ -7241,8 +7241,9 @@ class RegistryRunner:
         pause picks its lanes: both halts (:meth:`_log_halt_lanes`,
         :meth:`_park_delivery_for_log_failure`) and :meth:`_pause_pooled_outbound`, and where a
         closed-window reload hands an engine park to the calendar (:meth:`_reconcile_outbounds`),
-        where reading True keeps the lane paused (BACKLOG #8214 item 28). A lane another engine shard owns may be paused and alerted
-        here as a result; that is the cost of not leaving an unplaced lane delivering."""
+        where reading True keeps the lane paused (BACKLOG #8214 item 28). A lane another engine
+        shard owns may be paused and alerted here as a result; that is the cost of not leaving an
+        unplaced lane delivering."""
         try:
             return self._owns_destination(name)
         except Exception:
@@ -10082,7 +10083,7 @@ class RegistryRunner:
                 # got the reload lock. The scheduler starts the lane when its window opens.
                 # Only on the engine shard that owns the lane: another's calendar never runs it
                 # (_reconcile_schedule), so the park would stay for good, and the pause would
-                # silence that shard's watchdog pages for it (_pages_suppressed). There the
+                # silence that engine shard's watchdog pages for it (_pages_suppressed). There the
                 # reload lifts the park, and its dispatcher still never holds the lane (ADR 0073,
                 # BACKLOG #8214 item 28). An ownership read that raises keeps the handoff.
                 self._gate_parked.discard(name)
@@ -12204,8 +12205,8 @@ class RegistryRunner:
         """The two conditions :meth:`_delivery_worker`'s loop-top gates refuse a claim on (the #122
         halt and the pause), as one predicate for its per-item re-check (#2771), the pooled seam's
         gates around its pacing wait (#5709) and, through :meth:`_may_send`, the batch body's
-        (#5706, #8214 item 2). A new loop-top
-        gate belongs here as well, or a claimed batch keeps sending under it. The pause is
+        (#5706, #8214 item 2). A new loop-top gate belongs here as well, or a claimed batch keeps
+        sending under it. The pause is
         :attr:`_outbound_paused`, which a schedule window or a DR park joins through the same
         outbound stop an operator's takes; nothing here reads either directly."""
         return not self._delivery_halted and name not in self._outbound_paused

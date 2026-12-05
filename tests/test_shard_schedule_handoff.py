@@ -257,7 +257,9 @@ async def test_a_non_owner_lane_a_handoff_left_quiesces_when_the_box_goes_passiv
 ) -> None:
     """A closed-window reload on a non-owner, then a passive DR park, leaves the lane quiesced.
 
-    The handoff reload resumed the foreign lane in the runner's records only: the pause and the
+    Since BACKLOG #8214 item 28 only the owned control takes the handoff; the reload lifts the
+    foreign lane's park instead, the open-window path, and the passive park must still leave that
+    lane quiesced. The history: the handoff reload resumed the foreign lane in the runner's records only: the pause and the
     quiescence signal went, while this engine shard's dispatcher kept the lane PAUSED. The passive
     park then paused it again, which cleared the quiescence signal and asked the dispatcher for a
     pause it already had, so nothing set the signal again. The lane read ``stopping`` for good, and
