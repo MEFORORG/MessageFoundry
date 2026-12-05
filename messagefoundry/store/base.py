@@ -4699,9 +4699,11 @@ class SchemaNotProvisionedError(RuntimeError):
 
     External mode never runs schema DDL at open, so a fresh database, or the first start of a build
     whose schema moved, refuses here until a DDL-capable principal runs
-    :data:`PROVISION_SCHEMA_COMMAND`. ``schema`` is this login's default schema, and ``hint`` names a
-    cause re-running that command would not fix, so a refusal does not send an operator round a loop
-    of "already current" for the causes the backend can see."""
+    :data:`PROVISION_SCHEMA_COMMAND`. ``schema`` is where the runtime principal looked: on SQL Server
+    the login's default schema, on PostgreSQL ``[store].db_schema`` when ``schema_configured`` and
+    else the role's current schema (BACKLOG #6693). ``hint`` names a cause re-running that command
+    would not fix, so a refusal does not send an operator round a loop of "already current" for the
+    causes the backend can see."""
 
     def __init__(
         self,
@@ -4710,6 +4712,7 @@ class SchemaNotProvisionedError(RuntimeError):
         expected: str,
         *,
         schema: str | None = None,
+        schema_configured: bool = False,
         hint: str | None = None,
     ) -> None:
         self.backend = backend
@@ -4717,10 +4720,19 @@ class SchemaNotProvisionedError(RuntimeError):
         self.expected = expected
         self.schema = schema
         self.hint = hint
-        where = f" (this login's default schema is {schema!r})" if schema else ""
+        postgres = backend is StoreBackend.POSTGRES
+        principal = "role" if postgres else "login"
+        if not schema:
+            where = ""
+        elif postgres and schema_configured:
+            where = f" ([store].db_schema is {schema!r})"
+        elif postgres:
+            where = f" (this role's current schema is {schema!r})"
+        else:
+            where = f" (this login's default schema is {schema!r})"
         super().__init__(
             f"the {backend.value} store schema in database {database!r} is not provisioned for this "
-            f"build{where}: schema_meta is absent, not visible to this login, or records a different "
+            f"build{where}: schema_meta is absent, not visible to this {principal}, or records a different "
             f"DDL batch (this build expects {expected[:12]}...). [store].schema_management is "
             "'external', so the engine runs no schema DDL at open and is refusing to start. Have a "
             f"DBA run `{PROVISION_SCHEMA_COMMAND}` against this database as a principal that may "
