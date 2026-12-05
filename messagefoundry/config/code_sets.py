@@ -699,6 +699,9 @@ def _read_csv(name: str, text: str) -> dict[str, Any]:
             f"code set {name!r}: CSV needs a key column plus at least one value column"
         )
     single = len(value_fields) == 1
+    # The line each key was first read on, so a duplicate is named by where it is, never by its
+    # text: a key may be a value copied from a message field (BACKLOG #8269, as #5320 for a miss).
+    first_line: dict[str, int] = {}
     for row in reader:
         # An over-wide row (more cells than the header) lands in DictReader's ``restkey`` bucket
         # under the ``None`` key — silently sinking the extra cells (accept-and-drop, CLAUDE.md §1).
@@ -712,8 +715,12 @@ def _read_csv(name: str, text: str) -> dict[str, Any]:
         key = row.get(key_field)
         if key is None:
             continue  # short/blank row — DictReader fills missing cells with None
-        if key in data:
-            raise CodeSetError(f"code set {name!r}: duplicate key {key!r}")
+        if key in first_line:
+            raise CodeSetError(
+                f"code set {name!r}: duplicate key on line {reader.line_num}, first on line "
+                f"{first_line[key]}"
+            )
+        first_line[key] = reader.line_num
         if single:
             data[key] = row.get(value_fields[0])
         else:

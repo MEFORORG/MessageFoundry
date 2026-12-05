@@ -167,7 +167,8 @@ def test_upsert_pads_short_rows(tmp_path: Path) -> None:
 
 
 def test_duplicate_key_rejected(tmp_path: Path) -> None:
-    with pytest.raises(WiringError, match="duplicate key 'A'"):
+    # BACKLOG #8269: the duplicate is named by its rows, never by its text.
+    with pytest.raises(WiringError, match="duplicate key in row 1, first in row 0"):
         codeset_edit.upsert_code_set(
             tmp_path,
             "diets",
@@ -1856,7 +1857,8 @@ def test_cli_upsert_duplicate_key_emits_error(
         capsys,
     )
     assert rc == 1
-    assert "duplicate key 'A'" in json.loads(out)["error"]
+    error = json.loads(out)["error"]
+    assert "duplicate key in row 1, first in row 0" in error and "'A'" not in error
 
 
 def test_cli_upsert_control_char_name_emits_error(

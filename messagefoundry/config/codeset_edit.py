@@ -425,7 +425,9 @@ def _validate_rows(name: str, headers: list[str], rows: Any) -> list[list[str]]:
         raise WiringError(f"code set {name!r}: 'rows' must be a list")
     width = len(headers)
     emitted: list[list[str]] = []
-    keys: set[str] = set()
+    # The row each key was first seen in, so a duplicate is named by where it is, never by its text
+    # (BACKLOG #8269): a key may be a value copied from a message field.
+    keys: dict[str, int] = {}
     for i, row in enumerate(rows):
         if not isinstance(row, list):
             raise WiringError(f"code set {name!r}: row {i} must be a list of strings")
@@ -450,8 +452,10 @@ def _validate_rows(name: str, headers: list[str], rows: Any) -> list[list[str]]:
                 )
             continue
         if key in keys:
-            raise WiringError(f"code set {name!r}: duplicate key {key!r}")
-        keys.add(key)
+            raise WiringError(
+                f"code set {name!r}: duplicate key in row {i}, first in row {keys[key]}"
+            )
+        keys[key] = i
         emitted.append(padded)
     return emitted
 

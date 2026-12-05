@@ -51,8 +51,10 @@ def test_csv_multi_columns_maps_to_dict(tmp_path: Path) -> None:
 def test_csv_duplicate_key_is_error(tmp_path: Path) -> None:
     p = tmp_path / "dup.csv"
     p.write_text("code,value\nA,1\nA,2\n", encoding="utf-8")
-    with pytest.raises(CodeSetError, match="duplicate key 'A'"):
+    with pytest.raises(CodeSetError, match="duplicate key on line 3, first on line 2") as e:
         load_code_set(p)
+    # BACKLOG #8269: the duplicate is named by its lines, never by its text.
+    assert "'A'" not in str(e.value)
 
 
 def test_csv_needs_value_column(tmp_path: Path) -> None:

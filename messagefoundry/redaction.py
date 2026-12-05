@@ -3226,6 +3226,8 @@ def safe_exc(
         return f"{type(exc).__name__}: {driver}"
     if isinstance(exc, UnicodeError):
         return safe_text(_unicode_error_text(exc), limit=limit)
+    if (bare := _bare_key_shape(exc)) is not None:
+        return f"{type(exc).__name__}: {bare}"
     name = shown_class_name(exc)
     engine = _engine_message(exc)
     if engine is None and prints_a_codec_error(exc):  # RuntimeError(exc): the codec error's str()
@@ -3244,6 +3246,27 @@ def safe_exc(
         raw = _swap_forms(raw, forms, label)
     message = safe_text(raw, limit=limit)
     return f"{name}: {message}" if message else name
+
+
+def _bare_key_shape(exc: BaseException) -> str | None:
+    """The shape of the key a plain mapping lookup missed, for :func:`safe_exc` (BACKLOG #8269).
+
+    ``mapping[key]`` raises a builtin :class:`KeyError` whose one argument IS the key, with no words
+    around it, and in a Router or Handler that key is usually a message field. A field that no
+    pattern recognises, a bare MRN or account number, would otherwise pass :func:`safe_text` whole.
+    So a plain ``KeyError`` with one argument that is not prose renders as the key's length or
+    type, as :func:`~messagefoundry.config.code_sets._miss_text` does for a code set miss (#5320).
+    Prose is a string holding whitespace: the engine's own ``KeyError`` messages are sentences, and
+    keep their text. ``None`` for every other error. A key with whitespace in it, such as a spaced
+    name, takes the pattern path, as the text of any other error does."""
+    if type(exc) is not KeyError or len(exc.args) != 1:
+        return None
+    key = exc.args[0]
+    if isinstance(key, str):
+        if any(ch.isspace() for ch in key):
+            return None
+        return f"a key of {len(key)} character{'' if len(key) == 1 else 's'}"
+    return f"a key of type {type(key).__name__}"
 
 
 def _locale_encoding() -> str:
