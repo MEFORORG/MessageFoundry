@@ -1009,7 +1009,10 @@ That reading is false in the shipped code, and the exemption is to be re-checked
 off-box alert key allowlist once it is built. That re-check is a Manager decision, not part of
 the owner ruling of 2026-11-09 on the allowlist; [ADR
 0173](adr/0173-tls-peer-revocation-checking-and-ocsp-stapling-across-terminating-and-originating-surfaces.md)'s
-note of 2026-11-10 records both and which part each holds.)*
+note of 2026-11-10 records both and which part each holds. The owner has since accepted the risk
+of keeping this exemption until that allowlist is built, in a record that orders the re-check as a
+step on the allowlist's row (decision record `d20261110T123520455-794670`, 2026-11-10; BACKLOG
+#8194 item 12).)*
 
 **What `[egress]` does and does not bound — read this before you book it as the exfiltration control.**
 The check validates **declared connector settings** at config load / reload / start. It bounds the
@@ -1223,8 +1226,11 @@ bind-guard ladder above:
 
   **Two `[alerts]` hops are gated too** (BACKLOG #2193, owner ruling 2026-10-27). When its host is
   off the box, each is refused under `enforcement = enforce` as `serve` builds the alert notifier,
-  and builds with a WARNING under `warn`. `messagefoundry check` builds neither, so it does not
-  report them; the loosening report names a set attestation.
+  and builds with a WARNING under `warn`. A host off a non-empty `[alerts].webhook_allowed_hosts`
+  or `[alerts].smtp_allowed_hosts` never reaches either guard: that build refuses it first, at
+  every enforcement level, `warn` included (BACKLOG #5088; the `smtp_allowed_hosts` row of
+  [CONFIGURATION.md](CONFIGURATION.md#alerts) gives the remedy). `messagefoundry check` builds
+  neither, so it does not report them; the loosening report names a set attestation.
 
   - **The SMTP relay, when `[alerts].email_username` is set.** The login password crosses that
     hop, and the per-user security-event notifier sends over it with the same login, so both

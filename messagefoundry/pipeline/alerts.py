@@ -243,10 +243,25 @@ def sandbox_worker_refused_detail(*, content_only: bool) -> str:
     )
 
 
+#: The longest exception class name a ``connection_error`` alert shows (BACKLOG #8194 item 1).
+_SHOWN_ERROR_CLASS_MAX = 64
+
+
 def shown_error_class(error_class: str | None) -> str:
     """The exception class a ``connection_error`` alert shows in the log and off the box, or the
-    fixed token ``unnamed error`` for one that is not a plain identifier (BACKLOG #3210, #5021)."""
-    if type(error_class) is str and error_class.isascii() and error_class.isidentifier():
+    fixed token ``unnamed error`` for any other value (BACKLOG #3210, #5021).
+
+    Only ASCII letters, at most :data:`_SHOWN_ERROR_CLASS_MAX` of them, pass (BACKLOG #8194 item
+    1). A dynamically built class can be any identifier, such as ``Err_MRN12345``, and the class now
+    leaves the box through every ``[alerts]`` transport. Letters alone still pass a name such as
+    ``DeliveryError`` or ``gaierror``; a real class name with a digit or an underscore, such as
+    ``S3Error``, shows as the fixed token too, the safe direction."""
+    if (
+        type(error_class) is str
+        and 0 < len(error_class) <= _SHOWN_ERROR_CLASS_MAX
+        and error_class.isascii()
+        and error_class.isalpha()
+    ):
         return error_class
     return "unnamed error"
 
@@ -1229,7 +1244,9 @@ class AlertSink(Protocol):
 
 
 class LoggingAlertSink:
-    """Default :class:`AlertSink`: log each event at ``WARNING``. No message-body field, but not
+    """Default :class:`AlertSink`: log each event it implements, most at ``WARNING``; at least some
+    clears log at ``DEBUG``, a few conditions at ``ERROR``, and an inverse such as
+    ``connection_started`` is a no-op (BACKLOG #8194 item 3). No message-body field, but not
     PHI-free: an event's free-text detail or reason can go into the line (docs/PHI.md row 13)."""
 
     def connection_stopped(self, name: str, *, detail: str) -> None:

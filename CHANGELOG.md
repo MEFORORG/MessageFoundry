@@ -7,6 +7,18 @@ All notable changes to MessageFoundry are documented here. The format follows
 ## [Unreleased]
 
 ### Security
+- **A `connection_error` alert shows an exception class name only when it is 1 to 64 ASCII
+  letters.** Any other value, including an identifier with a digit or an underscore such as a
+  dynamically built `Err_MRN12345`, shows as the fixed token `unnamed error`, in the log line and
+  in every `[alerts]` transport. A real class name with a digit, such as `S3Error`, shows as the
+  token too. (`BACKLOG #8194`)
+- **An `email_subject_template` subject collapses every line break onto one line**, at least a
+  vertical tab, form feed, NEL and the Unicode line and paragraph separators, where it collapsed
+  only CR and LF. (`BACKLOG #6383`)
+- **An alert suspend whose alert closes while the suspend is written no longer mutes the next
+  incident.** The running notifier dropped the closed row's mute when the resolve landed, but a
+  suspend applied after that, by `POST /alerts/{id}/suspend` or by the startup prime, stayed and
+  muted the next stop until its window ended. Both now drop it. (`BACKLOG #4792`)
 - **`audit-verify` reports an altered genesis record as a broken chain under the host key
   provider.** Under `key_provider = "host"`, when the store id pin refuses the audit chain's first
   row itself (at least: not a genesis record, refused by the walk, missing while the log holds rows,

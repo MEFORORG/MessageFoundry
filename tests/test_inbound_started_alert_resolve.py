@@ -1095,3 +1095,84 @@ async def test_a_landed_resolve_settles_earlier_clears_and_drops_an_in_flight_su
     first.cancel()
     await asyncio.gather(*sink._state_tasks, return_exceptions=True)
     assert sink._pending_clears == {} and key not in sink._occurrences
+
+
+# --- BACKLOG #4792: a suspend must not outlive the row it muted -----------------------------------
+
+
+async def test_a_suspend_written_while_its_row_closes_does_not_mute_the_next_incident() -> None:
+    # The suspend route reads the token, then awaits its durable write; the auto-resolve lands
+    # meanwhile and closes the row. Applied after, the suspend would mute the next stop, a new
+    # incident, until its window ends.
+    key = "connection_stopped:IB"
+    sink = _primed(_FlakyResolve())
+    sink.resume("connection_stopped", "IB")
+    since = sink.suspend_token()
+    sink.connection_started("IB")
+    await _settle(sink)
+    sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
+    assert key not in sink._suspended
+    queued = sink._queue.qsize()
+    sink.connection_stopped("IB", detail="router halted")
+    assert sink._queue.qsize() == queued + 1  # the next stop pages, not muted
+
+
+async def test_a_suspend_written_while_an_operator_resolves_is_dropped() -> None:
+    key = "connection_stopped:IB"
+    sink = _primed(_FlakyResolve())
+    since = sink.suspend_token()
+    sink.forget("connection_stopped", "IB")  # the operator resolve route
+    sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
+    assert key not in sink._suspended
+
+
+async def test_a_suspend_read_after_the_close_or_for_another_key_is_kept() -> None:
+    sink = _primed(_FlakyResolve())
+    since = sink.suspend_token()
+    sink.forget("connection_stopped", "OTHER")
+    sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
+    assert "connection_stopped:IB" in sink._suspended
+    sink.forget("connection_stopped", "IB")
+    since = sink.suspend_token()
+    sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
+    assert "connection_stopped:IB" in sink._suspended
+
+
+def test_the_closed_key_record_is_bounded_and_an_evicted_key_reads_as_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Operator resolves of rollup keys make a new key each, so the record keeps only the last few;
+    # a key it dropped still reads as closed after a token read before the drop, never as open.
+    monkeypatch.setattr("messagefoundry.pipeline.alert_sinks._ROLLUP_KEYS_KEPT", 2)
+    sink = NotifierAlertSink([])
+    since = sink.suspend_token()
+    for name in ("A", "B", "C"):
+        sink.forget("connection_stopped", name)
+    assert list(sink._resolved_at) == ["connection_stopped:B", "connection_stopped:C"]
+    sink.suspend("connection_stopped", "A", until=time.time() + 3600, since=since)
+    assert "connection_stopped:A" not in sink._suspended
+    sink.suspend("connection_stopped", "A", until=time.time() + 3600, since=sink.suspend_token())
+    assert "connection_stopped:A" in sink._suspended
+
+
+async def test_the_startup_prime_skips_a_row_that_closed_while_it_read() -> None:
+    until = time.time() + 3600
+
+    class _ClosesDuringRead:
+        sink: NotifierAlertSink
+
+        async def list_active_alert_instances(self, **_kw: object) -> list[SimpleNamespace]:
+            self.sink.forget("connection_stopped", "IB")  # resolved while the read is in flight
+            return [
+                SimpleNamespace(
+                    event_type="connection_stopped", connection=c, suspended_until=until
+                )
+                for c in ("IB", "IB2")
+            ]
+
+    store = _ClosesDuringRead()
+    sink = NotifierAlertSink([], store=store)  # type: ignore[arg-type]
+    store.sink = sink
+    await sink.prime_suspensions()
+    assert "connection_stopped:IB" not in sink._suspended
+    assert sink._suspended["connection_stopped:IB2"] == until

@@ -1178,19 +1178,25 @@ that allowlist is built. A key allowlist filters only the alert copies routed th
 those claims can become true only for those copies. The allowlist's own row has to say which
 copies it routes. The other copies of an alert's text are not made PHI-free by it, and at least
 these stay as the shipped code has them: the stored `alert_instance.reason` and
-`connection_event.reason`, which a remote store or an audited reveal can still carry off the box,
+`connection_event.reason`, which a remote store or an audited reveal can still carry off the box
+(a remote store holds both columns ciphered when a store key is set, as their data-at-rest rows
+say; BACKLOG #8194 item 5),
 and the `LoggingAlertSink` line, which goes into the application log and from there wherever that
 log goes, unless the allowlist is built to cover that path too. The PHI.md logging inventory rows
 7, 8 and 13 and the [data-at-rest inventory](../PHI.md#2-where-phi-lives--data-at-rest-inventory)
 rows for those two columns say what each holds and where it goes. That limit is a reading of
-what a key allowlist can do, set by the Manager 30df8519 brief under BACKLOG #5021; it is not
-part of the owner ruling. Separately, a Manager decision (class B, Manager 30df8519, decision
+what a key allowlist can do, set by the Manager 30df8519 brief under BACKLOG #5021, and recorded
+after this note was first written as class B decision record `d20261110T123522020-1d15e4` (BACKLOG
+#8194 item 9); it is not part of the owner ruling. Separately, a Manager decision (class B, Manager 30df8519, decision
 record `d20261110T082816880-1913c6`), not the owner ruling, names two exemptions stated beside,
 or justified by, a PHI-free alert body, to be re-checked against that allowlist once it is built:
 [ADR 0029](0029-email-smtp-destination.md)'s decline to gate the sender domain of the `[alerts]`
 sink and the security notifier, and the `[alerts]` sinks sitting outside `[egress]`
-deny-by-default ([DEPLOYMENT.md](../DEPLOYMENT.md)). This note does not establish that no other
-exemption rests on that premise.
+deny-by-default ([DEPLOYMENT.md](../DEPLOYMENT.md)). The owner has since accepted the risk of
+keeping both exemptions until that allowlist is built, in a record that orders the re-check as a
+step on the allowlist's row (decision record `d20261110T123520455-794670`, class C, 2026-11-10;
+BACKLOG #8194 item 12). This note does not establish that no other exemption rests on that
+premise.
 
 **Note 2026-10-04: the hops outside the reads, graded by name (BACKLOG #2194).** Read at engine
 `76355472a`. This note grades the hops the list above left ungraded. It builds no guard, documents

@@ -107,16 +107,32 @@ async def test_the_reason_never_leaves_the_box(monkeypatch: pytest.MonkeyPatch) 
     assert [u["reason"] for u in store.upserts] == [_DETAIL]
 
 
-@pytest.mark.parametrize("error_class", [None, "", "Bad Class", f"Err_{_ECHO}-x", "Erré"])
-async def test_a_class_that_is_not_a_plain_identifier_is_a_fixed_token(
+#: A class name that IS a plain identifier, built around a synthetic identifier, as a dynamically
+#: named exception class could be (BACKLOG #8194 item 1).
+_IDENTIFIER_ECHO = "Err_MRN12345"
+
+
+@pytest.mark.parametrize(
+    "error_class",
+    [None, "", "Bad Class", f"Err_{_ECHO}-x", "Erré", _IDENTIFIER_ECHO, "E" * 65, "Error9"],
+)
+async def test_a_class_that_is_not_a_plain_class_name_is_a_fixed_token(
     monkeypatch: pytest.MonkeyPatch, error_class: str | None
 ) -> None:
+    # Driven through both [alerts] transports, the webhook and the email.
     posts, bodies = _wire(monkeypatch)
     await _fire(_RecordingStore(), error_class=error_class)
 
+    assert len(posts) == 1 and len(bodies) == 1
     assert json.loads(posts[0])["error_class"] == "unnamed error"
     assert "error_class: unnamed error" in bodies[0].splitlines()
-    assert _ECHO not in posts[0].decode("utf-8") and _ECHO not in bodies[0]
+    for echo in (_ECHO, _IDENTIFIER_ECHO, "MRN12345"):
+        assert echo not in posts[0].decode("utf-8") and echo not in bodies[0]
+
+
+@pytest.mark.parametrize("error_class", ["DeliveryError", "gaierror", "E" * 64])
+def test_a_plain_class_name_up_to_the_bound_is_shown(error_class: str) -> None:
+    assert shown_error_class(error_class) == error_class
 
 
 def test_a_class_name_that_is_not_a_str_is_a_fixed_token() -> None:

@@ -54,7 +54,8 @@ allowlisted values, so a template can express nothing but literal text + allowli
 The renderer **HTML-escapes every substituted value** in the HTML part (the operator's literal markup
 is left intact — only the interpolated values are escaped), so a value can never inject markup. The
 **subject** strips CR/LF from the rendered result (header-injection defence — a subject is one header
-line). The plain-text body is emitted unescaped (it is not markup). Values carry no PHI regardless, but
+line). *(Amended 2026-12-05, BACKLOG #6383: it collapses every character `str.splitlines()` breaks on,
+at least a vertical tab, form feed, NEL and the Unicode line and paragraph separators, not only CR/LF.)* The plain-text body is emitted unescaped (it is not markup). Values carry no PHI regardless, but
 escaping + single-lining are defence-in-depth on the off-box surface.
 
 ### §4 — `rule_id` as an operator label
