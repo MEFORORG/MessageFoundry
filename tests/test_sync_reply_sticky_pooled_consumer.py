@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""``reply_from`` is checked against the consumer that really drains its target (BACKLOG #6786).
+
+Under ``claim_mode = pooled`` the consumer of an outbound lane is decided once and is sticky for the
+engine's life (ADR 0066 D4, ``RegistryRunner._resolve_lane_consumer``): a lane that started FIFO
+stays on the OUTBOUND dispatcher after a reload flips it to UNORDERED, and keeps head-of-line
+blocking until the next engine start. ``check_http_sync_reply`` reads the declared ordering, so that
+flip passed it while the lane still blocked every caller behind a stuck head, the outage its FIFO
+refusal exists to stop. The runner's backstop now reads the sticky decision too.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import pytest
+
+from messagefoundry.config.models import ContentType, OrderingMode, RetryPolicy
+from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.wiring import (
+    Http,
+    InboundConnection,
+    Registry,
+    Rest,
+    WiringError,
+    apply_sync_reply_capture_implication,
+    build_inbound_connection,
+    build_outbound_connection,
+)
+from messagefoundry.pipeline.wiring_runner import RegistryRunner
+from messagefoundry.store import MessageStore
+
+_TARGET = "OB_PARTNER"
+
+
+@pytest.fixture
+async def store(tmp_path: Path) -> AsyncIterator[MessageStore]:
+    s = await MessageStore.open(tmp_path / "engine.db")
+    yield s
+    await s.close()
+
+
+def _graph() -> tuple[Registry, InboundConnection]:
+    """A serviceable reply_from graph: the target declares UNORDERED and a finite retry."""
+    reg = Registry()
+    ic = build_inbound_connection(
+        "IB_HTTP",
+        Http(port=0, reply_from=_TARGET),
+        router="r",
+        content_type=ContentType.JSON,
+    )
+    reg.add_inbound(ic)
+    reg.add_outbound(
+        build_outbound_connection(
+            _TARGET,
+            Rest(url="https://partner.example/ingest", capture_response=True),
+            ordering=OrderingMode.UNORDERED,
+            retry=RetryPolicy(max_attempts=3),
+        )
+    )
+    apply_sync_reply_capture_implication(reg)
+    return reg, ic
+
+
+def _runner(reg: Registry, store: MessageStore, claim_mode: str) -> RegistryRunner:
+    return RegistryRunner(
+        reg,
+        store,
+        claim_mode=claim_mode,
+        egress=EgressSettings(deny_by_default=False),
+    )
+
+
+async def test_a_target_the_pooled_dispatcher_still_drains_is_refused(store: MessageStore) -> None:
+    reg, ic = _graph()
+    runner = _runner(reg, store, "pooled")
+    # The sticky decision a start under FIFO left behind: the dispatcher drains the lane, so it
+    # keeps head-of-line blocking although the reloaded graph declares UNORDERED.
+    runner._worker_owned[_TARGET] = False
+    with pytest.raises(WiringError, match="still drained by the pooled OUTBOUND dispatcher"):
+        runner._make_sync_reply_resolver(ic, runner._reply_rendezvous.scope())
+
+
+async def test_a_worker_drained_target_still_passes(store: MessageStore) -> None:
+    # The control: the same graph, with the lane on its own worker as UNORDERED decides at start.
+    reg, ic = _graph()
+    runner = _runner(reg, store, "pooled")
+    runner._worker_owned[_TARGET] = True
+    assert runner._make_sync_reply_resolver(ic, runner._reply_rendezvous.scope()) is not None
+
+
+async def test_an_undecided_target_still_passes(store: MessageStore) -> None:
+    # A lane nothing has resolved yet is decided from its live ordering, UNORDERED here, so it will
+    # get its own worker.
+    reg, ic = _graph()
+    runner = _runner(reg, store, "pooled")
+    assert _TARGET not in runner._worker_owned
+    assert runner._make_sync_reply_resolver(ic, runner._reply_rendezvous.scope()) is not None
+
+
+async def test_per_lane_mode_has_no_sticky_consumer(store: MessageStore) -> None:
+    reg, ic = _graph()
+    runner = _runner(reg, store, "per_lane")
+    assert runner._make_sync_reply_resolver(ic, runner._reply_rendezvous.scope()) is not None

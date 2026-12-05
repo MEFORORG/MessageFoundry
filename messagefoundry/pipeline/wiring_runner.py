@@ -3460,7 +3460,9 @@ class RegistryRunner:
         refusals whenever its caller could not supply those defaults, so this is the backstop that
         makes them unconditional — a graph that would serialise every concurrent caller behind one
         FIFO lane fails to start rather than degrading silently under load, and ADR 0031 isolates
-        that to this one connection.
+        that to this one connection. It also refuses a target the pooled OUTBOUND dispatcher still
+        drains, whatever ordering the target now declares (BACKLOG #6786), since that consumer is
+        sticky and blocks its head; only the runner knows it, so the offline check cannot.
         """
         if ic.spec.type is not ConnectorType.HTTP or not ic.spec.settings.get("reply_from"):
             return None
@@ -3476,11 +3478,25 @@ class RegistryRunner:
             env_values=self._env_values,
         )
         settings = ic.spec.settings
+        target = str(settings["reply_from"])
+        if self._worker_owned.get(target) is False:
+            # BACKLOG #6786: the check above reads the DECLARED ordering, but under pooled a lane's
+            # consumer is sticky for the engine's life (_resolve_lane_consumer). A lane that started
+            # FIFO stays on the OUTBOUND dispatcher after a reload declares it UNORDERED, and keeps
+            # head-of-line blocking, the outage the FIFO refusal exists to stop. Only pooled
+            # records False; a lane nothing has resolved yet is decided from its live ordering.
+            raise WiringError(
+                f"inbound connection {ic.name!r}: reply_from names {target!r}, which is still "
+                "drained by the pooled OUTBOUND dispatcher, so it blocks its head on failure "
+                "whatever ordering it now declares: a lane's consumer is decided once and kept "
+                "until the next engine start (ADR 0066 D4). Restart the engine so the lane, "
+                "declared ordering=UNORDERED, gets its own worker"
+            )
         metrics = self._sync_reply_metrics.setdefault(ic.name, SyncReplyMetrics(ic.name))
         return SyncReplyResolverImpl(
             self.store,
             rendezvous,
-            destination=str(settings["reply_from"]),
+            destination=target,
             timeout=reply_seconds(settings, "reply_timeout"),
             content_type=str(settings.get("reply_content_type") or "passthrough"),
             on_timeout=str(settings.get("reply_on_timeout") or "504"),
