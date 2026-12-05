@@ -49,6 +49,8 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "scripts" / "worktree" / "install-daily-prune.ps1"
 RUNNER = ROOT / "scripts" / "worktree" / "run-daily-prune.ps1"
 PRUNE = ROOT / "scripts" / "worktree" / "prune-merged.ps1"
+PROGRESS_WRITER = ROOT / "scripts" / "worktree" / "progress-writer.ps1"
+FINISHED_HELPER = ROOT / "scripts" / "worktree" / "finished-worktree-removal.ps1"
 
 # A decoy name so nothing here can touch the real task, and one constant so a rename cannot leave two
 # tests pointing at differently-spelled tasks that both happen not to exist.
@@ -376,6 +378,7 @@ def copy_runner(
         shutil.copy2(ROOT / "scripts" / "coord" / name, scripts / "coord" / name)
     (scripts / "worktree").mkdir()
     shutil.copy2(RUNNER, scripts / "worktree" / RUNNER.name)
+    shutil.copy2(PROGRESS_WRITER, scripts / "worktree" / PROGRESS_WRITER.name)
     (scripts / "worktree" / PRUNE.name).write_text(prune_stub, encoding="utf-8")
     for name, text in (extra or {}).items():
         (scripts / "worktree" / name).write_text(text, encoding="utf-8")
@@ -533,13 +536,13 @@ def test_a_hand_run_stopped_part_way_leaves_the_shells_prompt_variables_alone(
 
 
 # A prune-merged.ps1 stand-in that REFUSES the prune (exit 2, nothing attempted) and lists one finished
-# tree for the -RemoveFinishedClaudeWorktrees step.
+# tree for the -RemoveFinishedClaudeWorktrees step, in the receipt the runner names with -ReceiptPath.
 REFUSING_PRUNE_STUB = (
-    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [switch]$Json, [switch]$SkipGh)\n"
-    "if ($Json) {\n"
+    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [string]$ReceiptPath)\n"
+    "if ($ReceiptPath) {\n"
     '  \'{"fence":{"idleHours":24},"counts":{"reportOnlyHeld":0},"reportOnly":['
-    '{"path":"X:/r/.claude/worktrees/a","claudeManaged":true,"branch":"b","whyFinished":"w"}]}\'\n'
-    "  exit 0\n"
+    '{"path":"X:/r/.claude/worktrees/a","claudeManaged":true,"branch":"b","whyFinished":"w"}]}\''
+    " | Set-Content -LiteralPath $ReceiptPath\n"
     "}\n"
     '"stub refused"\n'
     "exit $(if ($env:T_PRUNE_EXIT) { [int]$env:T_PRUNE_EXIT } else { 2 })\n"
@@ -686,10 +689,9 @@ def test_a_relative_repo_root_resolves_against_the_callers_location(
 
 # A prune-merged.ps1 stand-in that hangs, as one waiting on a git prompt would. It prints a line on each
 # stream, starts a grandchild that holds the output pipes and writes its pid to $env:T_GRANDCHILD, then
-# sleeps. With -Json and $env:T_LIST_ONLY set, only the listing run hangs; the prune run returns at once.
+# sleeps.
 HANGING_PRUNE_STUB = (
-    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [switch]$Json, [switch]$SkipGh)\n"
-    "if ($env:T_LIST_ONLY -and -not $Json) { 'stub prune done'; exit 0 }\n"
+    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [string]$ReceiptPath)\n"
     "'stub before the hang'\n"
     "[Console]::Error.WriteLine('stub stderr before the hang')\n"
     "$g = Start-Process -FilePath (Get-Process -Id $PID).Path -NoNewWindow -PassThru"
@@ -776,67 +778,100 @@ def test_a_prune_run_past_the_deadline_is_killed_with_its_tree_and_the_run_still
     assert not list((tmp_path / "logs").glob("prune-child-*")), "the logged output files were left"
 
 
-@requires_windows
-@pytest.mark.parametrize(("prune_exit", "expected"), [(0, 4), (2, 2)])
-def test_a_listing_run_past_the_deadline_is_killed_and_the_step_is_skipped(
-    tmp_path: Path, prune_exit: int, expected: int
-) -> None:
-    """The step's listing run is a second prune-merged.ps1 run, and the deadline bounds it too.
+# A stub that records each time it is started, with the parameters it was given, in $env:T_CALLS, and
+# writes the REFUSING stub's one-row receipt when it is given -ReceiptPath. With $env:T_NO_RECEIPT set
+# it writes none, as a prune run that stopped on an unhandled error would.
+COUNTING_PRUNE_STUB = (
+    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [switch]$Json, [switch]$SkipGh,"
+    " [string]$ReceiptPath)\n"
+    "Add-Content -LiteralPath $env:T_CALLS -Value (@($PSBoundParameters.Keys | Sort-Object) -join ',')\n"
+    "if ($ReceiptPath -and -not $env:T_NO_RECEIPT) {\n"
+    '  \'{"fence":{"idleHours":24},"counts":{"reportOnlyHeld":0},"reportOnly":['
+    '{"path":"X:/r/.claude/worktrees/a","claudeManaged":true,"branch":"b","whyFinished":"w"}]}\''
+    " | Set-Content -LiteralPath $ReceiptPath\n"
+    "}\n"
+    "'stub pruned'\n"
+    "exit 0\n"
+)
 
-    The prune run returns at once; the listing run hangs and is killed. The step attempts no tree. The
-    stop makes a clean prune's 0 into 4, and leaves a refused prune's 2 alone. On origin/main the
-    listing ran 40 seconds.
+
+@requires_windows
+@DEADLINES
+def test_the_step_takes_its_list_from_the_one_prune_run_and_never_scans_again(
+    tmp_path: Path, deadline: list[str]
+) -> None:
+    """The step used to run prune-merged.ps1 a second time with -Json, a second full scan of every
+    worktree (about 12 minutes on ~1,700 worktrees, 2026-12-04). Now the one prune run writes its
+    receipt to the file the runner names, and the step reads the list from there.
+
+    The stub counts its starts: exactly one, given -ReceiptPath and never -Json. The step still acts
+    on the row the receipt lists, and the receipt file is gone afterwards.
     """
-    grandchild = tmp_path / "grandchild.pid"
-    since = time.time() - 1
-    try:
-        proc, text = run_copied_runner(
-            tmp_path,
-            "-RepoRoot",
-            str(tmp_path),
-            "-StopAfterMinutes",
-            "0.2",
-            "-Apply",
-            "-RemoveFinishedClaudeWorktrees",
-            prune_stub=HANGING_PRUNE_STUB.replace(
-                "'stub prune done'; exit 0", f"'stub prune done'; exit {prune_exit}"
-            ),
-            extra={"finished-worktree-removal.ps1": REMOVING_HELPER_STUB},
-            env_extra={"T_GRANDCHILD": str(grandchild), "T_OUTCOME": "REMOVED", "T_LIST_ONLY": "1"},
-        )
-    finally:
-        grandchild_survived = _kill_if_alive(grandchild, since)
+    calls = tmp_path / "calls.txt"
+    proc, text = run_copied_runner(
+        tmp_path,
+        "-RepoRoot",
+        str(tmp_path),
+        "-RemoveFinishedClaudeWorktrees",
+        *deadline,
+        prune_stub=COUNTING_PRUNE_STUB,
+        extra={"finished-worktree-removal.ps1": REMOVING_HELPER_STUB},
+        env_extra={"T_OUTCOME": "WOULD-REMOVE", "T_CALLS": str(calls)},
+    )
     assert text is not None, proc.stdout + proc.stderr
-    assert grandchild.is_file(), f"the stub never reached its hang, so nothing was tested: {text}"
-    assert not grandchild_survived, f"the kill missed the stub's own child: {text}"
-    assert re.search(rf"^--- prune-merged\.ps1 exit {prune_exit} at ", text, re.MULTILINE), text
-    assert "  stderr: stub stderr before the hang" in text, text
-    assert TIMED_OUT_LINE.search(text), text
-    assert (
-        "=== finished .claude/worktrees: SKIPPED, the listing run was still running at the run's "
-        "deadline"
-    ) in text, text
-    assert "REMOVED" not in text, text
-    assert re.match(rf"=== exit {expected} \(", text.splitlines()[-1]), text
-    assert proc.returncode == expected, proc.stdout + proc.stderr
+    starts = calls.read_text(encoding="utf-8").splitlines()
+    assert len(starts) == 1, f"prune-merged.ps1 was started {len(starts)} times: {starts}"
+    assert "ReceiptPath" in starts[0].split(","), starts
+    assert "Json" not in starts[0].split(","), starts
+    assert "listed finished: 1 under .claude/worktrees; 0 elsewhere" in text, text
+    assert "(prune exit 0)" in text, text
+    assert "WOULD-REMOVE X:/r/.claude/worktrees/a" in text, text
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not list((tmp_path / "logs").glob("prune-receipt-*")), "the receipt file was left"
     assert not list((tmp_path / "logs").glob("prune-child-*")), "the logged output files were left"
 
 
+@requires_windows
+@pytest.mark.parametrize(("apply", "expected"), [(False, 2), (True, 1)], ids=["dry-run", "apply"])
+def test_a_prune_run_that_wrote_no_receipt_skips_the_step(
+    tmp_path: Path, apply: bool, expected: int
+) -> None:
+    """No receipt is no list, never an empty one: the step attempts no tree and raises the code as the
+    unreadable listing did (2 on a dry run; 1 under -Apply, where the prune may have removed siblings)."""
+    calls = tmp_path / "calls.txt"
+    proc, text = run_copied_runner(
+        tmp_path,
+        "-RepoRoot",
+        str(tmp_path),
+        "-RemoveFinishedClaudeWorktrees",
+        *(["-Apply"] if apply else []),
+        prune_stub=COUNTING_PRUNE_STUB,
+        extra={"finished-worktree-removal.ps1": REMOVING_HELPER_STUB},
+        env_extra={"T_OUTCOME": "REMOVED", "T_CALLS": str(calls), "T_NO_RECEIPT": "1"},
+    )
+    assert text is not None, proc.stdout + proc.stderr
+    assert "  could not read the prune run's receipt (exit 0): " in text, text
+    assert (
+        "=== finished .claude/worktrees: SKIPPED, the finished list could not be read; "
+        "no .claude/worktrees tree was attempted ==="
+    ) in text, text
+    assert "REMOVED" not in text, text
+    assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
+    assert proc.returncode == expected, proc.stdout + proc.stderr
+
+
 # The REFUSING stub's one finished row, with a line on stderr, which must be logged and kept out of the
-# JSON whichever way the listing run was started, and 2,000 rows outside .claude/worktrees. Printed as
-# prune-merged.ps1 prints it, multi-line JSON, so the listing parses only if every line keeps its place.
+# receipt whichever way the prune run was started, and 2,000 rows outside .claude/worktrees. Written as
+# prune-merged.ps1 writes it, multi-line JSON, so the receipt parses only if every line keeps its place.
 NOISY_LISTING_STUB = (
-    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [switch]$Json, [switch]$SkipGh)\n"
-    "if ($Json) {\n"
-    "  [Console]::Error.WriteLine('stub listing warning')\n"
-    "  $rows = @([pscustomobject]@{ path = 'X:/r/.claude/worktrees/a'; claudeManaged = $true;"
+    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours, [string]$ReceiptPath)\n"
+    "[Console]::Error.WriteLine('stub listing warning')\n"
+    "$rows = @([pscustomobject]@{ path = 'X:/r/.claude/worktrees/a'; claudeManaged = $true;"
     " branch = 'b'; whyFinished = 'w' })\n"
-    '  $rows += 1..2000 | ForEach-Object { [pscustomobject]@{ path = "X:/r/other/$_";'
+    '$rows += 1..2000 | ForEach-Object { [pscustomobject]@{ path = "X:/r/other/$_";'
     " claudeManaged = $false; branch = \"o$_\"; whyFinished = 'w' } }\n"
-    "  [pscustomobject]@{ fence = @{ idleHours = 24 }; counts = @{ reportOnlyHeld = 0 };"
-    " reportOnly = $rows } | ConvertTo-Json -Depth 6\n"
-    "  exit 0\n"
-    "}\n"
+    "[pscustomobject]@{ fence = @{ idleHours = 24 }; counts = @{ reportOnlyHeld = 0 };"
+    " reportOnly = $rows } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ReceiptPath\n"
     '"stub refused"\n'
     "exit 2\n"
 )
@@ -844,10 +879,10 @@ NOISY_LISTING_STUB = (
 
 @requires_windows
 @DEADLINES
-def test_a_listing_run_inside_the_deadline_is_read_as_before(
+def test_the_receipt_is_read_whichever_way_the_prune_run_was_started(
     tmp_path: Path, deadline: list[str]
 ) -> None:
-    """Started either way, the listing's stdout is parsed and its stderr is logged, not parsed."""
+    """Started either way, the receipt is parsed and the run's stderr is logged, not parsed."""
     proc, text = run_copied_runner(
         tmp_path,
         "-RepoRoot",
@@ -859,13 +894,410 @@ def test_a_listing_run_inside_the_deadline_is_read_as_before(
         env_extra={"T_OUTCOME": "WOULD-REMOVE"},
     )
     assert text is not None, proc.stdout + proc.stderr
-    assert "  stderr: stub listing warning" in text.splitlines(), text
+    assert "stub listing warning" in text.splitlines(), text
     assert "WOULD-REMOVE X:/r/.claude/worktrees/a" in text, text
     assert "listed finished: 1 under .claude/worktrees; 2000 elsewhere" in text, text
     assert "TIMED OUT" not in text, text
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert re.match(r"=== exit 2 \(REFUSED", text.splitlines()[-1]), text
     assert not list((tmp_path / "logs").glob("prune-child-*")), "the logged output files were left"
+    assert not list((tmp_path / "logs").glob("prune-receipt-*")), "the receipt file was left"
+
+
+# A stub that prints a progress line and an ordinary line on stderr, and one line on stdout.
+PROGRESS_PRUNE_STUB = (
+    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours)\n"
+    "[Console]::Error.WriteLine('[progress] stub: checked 50 of 100 (+1.0 s)')\n"
+    "[Console]::Error.WriteLine('stub ordinary stderr')\n"
+    "'stub stdout'\n"
+    "exit 0\n"
+)
+
+
+#: Replaces this process's stderr with a writer that throws on every write, and proves that it throws.
+THROWING_STDERR = (
+    "$__w = [System.IO.StreamWriter]::new([System.IO.MemoryStream]::new()); $__w.Dispose(); "
+    "[Console]::SetError($__w); $__threw = $false; "
+    "try { [Console]::Error.WriteLine('probe') } catch { $__threw = $true }; "
+    "if (-not $__threw) { throw 'control: the replaced stderr did not throw' }"
+)
+
+
+@requires_windows
+@DEADLINES
+def test_a_progress_write_that_throws_changes_neither_log_nor_exit_code(
+    tmp_path: Path, deadline: list[str]
+) -> None:
+    """Every progress write is guarded, the echo of the child's lines included: with a stderr that
+    throws on every write, the prune's exit 3 is still the run's code and the log still ends with it."""
+    runner, log_dir, env = copy_runner(tmp_path, PROGRESS_PRUNE_STUB.replace("exit 0", "exit 3"))
+    env.update({"T_RUNNER": str(runner), "T_LOGDIR": str(log_dir), "T_REPO": str(tmp_path)})
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            f"{THROWING_STDERR}; & $env:T_RUNNER -LogDir $env:T_LOGDIR -RepoRoot $env:T_REPO "
+            f"{' '.join(deadline)}; exit $LASTEXITCODE",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        cwd=tmp_path,
+        check=False,
+    )
+    text = read_log(log_dir)
+    assert text is not None, proc.stdout + proc.stderr
+    assert "STOPPED" not in text, text
+    assert "--- prune-merged.ps1 exit 3 at " in text, text
+    assert re.match(r"=== exit 3 \(ORPHANED", text.splitlines()[-1]), text
+    assert proc.returncode == 3, proc.stdout + proc.stderr
+
+
+@requires_windows
+def test_keep_logs_below_one_is_refused_before_anything_runs(tmp_path: Path) -> None:
+    """-KeepLogs 0 would keep no logs."""
+    proc, text = run_copied_runner(tmp_path, "-RepoRoot", str(tmp_path), "-KeepLogs", "0")
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert "KeepLogs" in proc.stderr, proc.stderr
+    assert text is None, text
+    # Control: 1 is accepted.
+    proc, text = run_copied_runner(tmp_path / "one", "-RepoRoot", str(tmp_path), "-KeepLogs", "1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert text is not None
+
+
+# A stub that writes a receipt temp file into the log directory while the run is going, as a concurrent
+# prune run between its write and its rename would leave one.
+LIVE_TMP_PRUNE_STUB = (
+    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours)\n"
+    "Set-Content -LiteralPath (Join-Path $env:T_LOGDIR '.prune-receipt-live.json.b.tmp') -Value 'live'\n"
+    "'stub pruned'\n"
+    "exit 0\n"
+)
+
+
+@requires_windows
+def test_the_trim_removes_only_receipt_files_older_than_24_hours(tmp_path: Path) -> None:
+    """A killed run leaves `prune-receipt-*.json`, or `.prune-receipt-*.tmp` if killed between the
+    write and the rename. They are not counted against -KeepLogs, since a count reaches a concurrent
+    run's live file: each run removes only those last written more than 24 hours before it started.
+    Ones from an hour ago, one written during the run, and any other file beside them are kept, even
+    with -KeepLogs 1, which a count would have applied to the two recent receipts."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    now = time.time()
+    files = {
+        "old_json": (log_dir / "prune-receipt-1-a.json", now - 25 * 3600),
+        "old_tmp": (log_dir / ".prune-receipt-1-a.json.a.tmp", now - 25 * 3600),
+        "recent_json": (log_dir / "prune-receipt-2-b.json", now - 3600),
+        "recent_json2": (log_dir / "prune-receipt-3-c.json", now - 3600),
+        "recent_tmp": (log_dir / ".prune-receipt-2-b.json.b.tmp", now - 3600),
+        "other": (log_dir / ".other.tmp", now - 25 * 3600),
+    }
+    for path, when in files.values():
+        path.write_text("x", encoding="utf-8")
+        os.utime(path, (when, when))
+    proc, text = run_copied_runner(
+        tmp_path,
+        "-RepoRoot",
+        str(tmp_path),
+        "-KeepLogs",
+        "1",
+        prune_stub=LIVE_TMP_PRUNE_STUB,
+        env_extra={"T_LOGDIR": str(log_dir)},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert text is not None
+    live = log_dir / ".prune-receipt-live.json.b.tmp"
+    assert live.is_file(), "anti-vacuity: the stub wrote no live temp file"
+    assert not files["old_json"][0].exists(), "a receipt older than 24 hours was left"
+    assert not files["old_tmp"][0].exists(), "a temp file older than 24 hours was left"
+    for key in ("recent_json", "recent_json2", "recent_tmp", "other"):
+        assert files[key][0].exists(), f"{key} was deleted"
+
+
+def test_the_wait_loop_and_kill_path_do_no_console_io() -> None:
+    """A console write can block (a QuickEdit selection), and a blocked write in the wait loop or the
+    kill path would hold the deadline kill and lose the TIMED OUT record. The echo runs on its own
+    runspace; from the loop to the log write the runner writes nothing to the console, and a killed
+    child's echo is stopped quietly before the log write."""
+    src = RUNNER.read_text(encoding="utf-8")
+    body = src[src.index("function Invoke-BoundedPrune(") :]
+    path = body[body.index("while (-not $p.WaitForExit(250)) {") :]
+    path = path[: path.index("$logged = $true")]
+    for console_io in (
+        "Write-ProgressText",
+        "Write-RunProgress",
+        "[Console]::Error.",
+        "[Console]::Out.",
+        "[Console]::Write",
+        "Write-Host",
+        "Write-Error",
+        "Show-ChildProgress",
+    ):
+        assert console_io not in path, console_io
+    assert "if ($timedOut) { Stop-ChildProgressEcho $echo -Quiet; $echo = $null }" in path
+    assert path.index("Stop-ChildProgressEcho $echo -Quiet") < path.index("Add-Content")
+    # In the finally, the kill runs first, as on origin/main; the echo is stopped only after it.
+    cleanup = body[body.index("    finally {\n        try {\n            # Reached on a throw") :]
+    cleanup = cleanup[: cleanup.index("\n    }\n")]
+    assert cleanup.index("try { $p.Kill($true) }") < cleanup.index(
+        "Stop-ChildProgressEcho $echo -Quiet"
+    )
+    # Anti-vacuity: the slice holds the kill.
+    assert "$p.Kill($true)" in path
+
+
+# A stand-in that prints a progress line every 100 ms and never exits, so the echo is running when the
+# deadline kill lands.
+PROGRESS_HANGING_PRUNE_STUB = (
+    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours)\n"
+    "'stub before the hang'\n"
+    "$i = 0\n"
+    'while ($true) { $i++; [Console]::Error.WriteLine("[progress] stub: tick $i");'
+    " [Console]::Error.Flush(); Start-Sleep -Milliseconds 100 }\n"
+)
+
+
+@requires_windows
+def test_a_deadline_kill_with_the_echo_running_still_logs_timed_out_and_the_exit_line(
+    tmp_path: Path,
+) -> None:
+    """With the echo busy at the deadline, the kill still lands, the log gets the TIMED OUT line and
+    then the exit line, the progress lines reached the console, and none of them is in the log."""
+    proc, text = run_copied_runner(
+        tmp_path,
+        "-RepoRoot",
+        str(tmp_path),
+        "-StopAfterMinutes",
+        "0.1",
+        prune_stub=PROGRESS_HANGING_PRUNE_STUB,
+    )
+    assert text is not None, proc.stdout + proc.stderr
+    lines = text.splitlines()
+    assert "stub before the hang" in lines, text
+    timed_out = [i for i, line in enumerate(lines) if TIMED_OUT_LINE.match(line)]
+    assert len(timed_out) == 1, text
+    assert re.match(r"=== exit 4 \(DEADLINE -- .*\) at \d\d:\d\d:\d\d ===$", lines[-1]), text
+    assert timed_out[0] < len(lines) - 1, text
+    assert "[progress] stub: tick 1" in proc.stderr.splitlines(), proc.stderr
+    assert "[progress]" not in text, text
+    # The stop's own console line is held until Exit-Run has logged the exit line, then printed.
+    assert re.search(
+        r"^\[progress\] run-daily-prune: prune run: stopped, prune-merged\.ps1 was still running",
+        proc.stderr,
+        re.MULTILINE,
+    ), proc.stderr
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+    assert not list((tmp_path / "logs").glob("prune-child-*")), "the logged output files were left"
+
+
+def test_a_deadline_stop_writes_no_console_line_before_the_exit_line() -> None:
+    """Every progress line on a stop path is held (Write-StopProgress), and Exit-Run queues the held
+    lines only after it has written the exit line, so the console shows them in the log's order."""
+    src = RUNNER.read_text(encoding="utf-8")
+    exit_run = src[src.index("function Exit-Run(") :]
+    exit_run = exit_run[: exit_run.index("\n}\n")]
+    assert exit_run.index("Add-Content -LiteralPath $log") < exit_run.index(
+        "foreach ($held in @($deferredProgress)) { Write-RunProgress $held }"
+    )
+    for held in (
+        'Write-StopProgress "prune run: not started, $stopReason"',
+        'if ($stopReason) { Write-StopProgress "prune run: stopped, $stopReason" }',
+        'Write-StopProgress "finished step: skipped, $stopReason"',
+    ):
+        assert held in src, held
+    # No direct progress line names a stop. The runner has 8 Write-RunProgress lines; the guard keeps
+    # the walk from passing on none.
+    progress_lines = [line.strip() for line in src.splitlines() if "Write-RunProgress" in line]
+    assert len(progress_lines) >= 8, progress_lines
+    direct = [line for line in progress_lines if "stopReason" in line or "stopped" in line]
+    assert direct == [], direct
+
+
+#: A direct console write: any of these on a line that is not a comment.
+_CONSOLE_WRITE = re.compile(
+    r"\[Console\]::(?:Error|Out)\.Write|\[Console\]::Write|\bWrite-Host\b|\bOut-Host\b"
+    r"|\$host\.UI\.Write",
+    re.IGNORECASE,
+)
+
+
+def _console_writes(text: str) -> list[str]:
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if not line.lstrip().startswith("#") and _CONSOLE_WRITE.search(line)
+    ]
+
+
+def test_every_progress_write_goes_through_the_queue() -> None:
+    """The runner and the finished step never write to the console themselves: every progress line,
+    the runner's phase lines, the held stop lines, the child echo and the step's `$say`, is queued, and
+    the one console write left is the background writer thread's in progress-writer.ps1. Write-Error on
+    the kill-failed and trap paths is not a progress write and is not counted."""
+    # Positive control: the scan catches each form of a direct write.
+    for direct in (
+        "    try { [Console]::Error.WriteLine($Line) } catch { $null = $_ }",
+        "[Console]::Out.Write('x')",
+        "[Console]::WriteLine('x')",
+        "Write-Host 'x'",
+        "$Host.UI.WriteLine('x')",
+    ):
+        assert _console_writes(direct) == [direct.strip()], direct
+    assert _console_writes("# [Console]::Error.WriteLine('a comment')") == []
+
+    for script in (RUNNER, FINISHED_HELPER, PROGRESS_WRITER):
+        assert _console_writes(script.read_text(encoding="utf-8")) == [], script.name
+    # The one console write is the writer thread's, in the C# it compiles: a background thread
+    # draining the queue.
+    writer = PROGRESS_WRITER.read_text(encoding="utf-8")
+    assert writer.count("Console.Error.WriteLine(") == 1
+    assert "foreach (string line in _queue.GetConsumingEnumerable())" in writer
+    assert "IsBackground = true" in writer
+
+    runner = RUNNER.read_text(encoding="utf-8")
+    assert "try { Write-QueuedProgress $Line } catch { $null = $_ }" in runner
+    assert "try { $null = $Sync.Queue.TryAdd($line) } catch { $null = $_ }" in runner
+    helper = FINISHED_HELPER.read_text(encoding="utf-8")
+    assert 'try { Write-QueuedProgress "[progress] finished-worktree-removal: ' in helper
+
+
+#: Replaces this process's stderr with a writer on a pipe nobody reads, filled first, so every later
+#: write blocks; and proves the fill itself is still blocked.
+BLOCKED_STDERR = (
+    "$__pipe = [System.IO.Pipes.AnonymousPipeServerStream]::new('Out', 'None'); "
+    "$__fill = $__pipe.WriteAsync([byte[]]::new(4MB), 0, 4MB); "
+    "if ($__fill.Wait(1000)) { throw 'control: the pipe took 4 MB, so writes would not block' }; "
+    "$__w = [System.IO.StreamWriter]::new($__pipe); $__w.AutoFlush = $true; "
+    "[Console]::SetError($__w)"
+)
+
+
+@requires_windows
+@DEADLINES
+def test_the_runner_exits_while_the_progress_writer_is_blocked(
+    tmp_path: Path, deadline: list[str]
+) -> None:
+    """With every console write blocked, the run still logs its exit line and exits with its code:
+    the writer is given at most 2 s at exit and then abandoned. Writing on the main thread, the run
+    would hang at its first progress line until the subprocess timeout."""
+    runner, log_dir, env = copy_runner(tmp_path, PROGRESS_PRUNE_STUB)
+    env.update({"T_RUNNER": str(runner), "T_LOGDIR": str(log_dir), "T_REPO": str(tmp_path)})
+    started = time.monotonic()
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            f"{BLOCKED_STDERR}; & $env:T_RUNNER -LogDir $env:T_LOGDIR -RepoRoot $env:T_REPO "
+            f"{' '.join(deadline)}; exit $LASTEXITCODE",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        env=env,
+        cwd=tmp_path,
+        check=False,
+    )
+    elapsed = time.monotonic() - started
+    text = read_log(log_dir)
+    assert text is not None, proc.stdout + proc.stderr
+    assert re.match(r"=== exit 0 \(OK\)", text.splitlines()[-1]), text
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "control:" not in proc.stderr, proc.stderr
+    # Nothing reached the real stderr: every progress line was queued for the blocked writer.
+    assert "[progress]" not in proc.stderr, proc.stderr
+    assert elapsed < 60, elapsed
+
+
+@requires_windows
+@DEADLINES
+def test_the_runner_completes_when_the_writer_cannot_be_compiled(
+    tmp_path: Path, deadline: list[str]
+) -> None:
+    """A refused or failed Add-Type leaves the writer type absent: progress is dropped and the run
+    completes with its own exit code and exit line. The control proves the broken copy really leaves
+    the type absent."""
+    runner, log_dir, env = copy_runner(tmp_path, PROGRESS_PRUNE_STUB)
+    broken = runner.parent / PROGRESS_WRITER.name
+    source = broken.read_text(encoding="utf-8")
+    marker = "public sealed class ProgressWriter"
+    assert marker in source
+    broken.write_text(
+        source.replace(marker, "public sealed class ProgressWriter : NoSuchBase"), "utf-8"
+    )
+
+    control = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            f". '{broken}'; if ('MessageFoundryWorktree.ProgressWriter' -as [type]) {{ 'present' }} "
+            "else { 'absent' }; Write-QueuedProgress 'dropped'; Start-ProgressWriter",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        cwd=tmp_path,
+        check=False,
+    )
+    assert control.returncode == 0, control.stdout + control.stderr
+    assert control.stdout.split() == ["absent", "False"], control.stdout + control.stderr
+
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(runner), "-LogDir", str(log_dir)]
+        + ["-RepoRoot", str(tmp_path), *deadline],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        cwd=tmp_path,
+        check=False,
+    )
+    text = read_log(log_dir)
+    assert text is not None, proc.stdout + proc.stderr
+    assert re.match(r"=== exit 0 \(OK\)", text.splitlines()[-1]), text
+    assert "stub stdout" in text.splitlines(), text
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[progress]" not in proc.stderr, proc.stderr
+
+
+@requires_windows
+@DEADLINES
+def test_progress_lines_reach_the_console_and_stay_out_of_the_log(
+    tmp_path: Path, deadline: list[str]
+) -> None:
+    """The child's `[progress] ` lines are echoed to the runner's stderr, started either way, and the
+    runner prints its own phase lines with the elapsed time; none of them is written to the log, which
+    keeps every other line it kept before."""
+    proc, text = run_copied_runner(
+        tmp_path, "-RepoRoot", str(tmp_path), *deadline, prune_stub=PROGRESS_PRUNE_STUB
+    )
+    assert text is not None, proc.stdout + proc.stderr
+    assert "[progress] stub: checked 50 of 100 (+1.0 s)" in proc.stderr.splitlines(), proc.stderr
+    assert re.search(
+        r"^\[progress\] run-daily-prune: prune run: started \(mode DRYRUN\) \(\+\d+\.\d s\)$",
+        proc.stderr,
+        re.MULTILINE,
+    ), proc.stderr
+    assert re.search(
+        r"^\[progress\] run-daily-prune: prune run: done, exit 0 \(\+\d+\.\d s\)$",
+        proc.stderr,
+        re.MULTILINE,
+    ), proc.stderr
+    assert re.search(r"^\[progress\] run-daily-prune: done, exit 0 \(OK\)", proc.stderr, re.M)
+    assert "[progress]" not in text, text
+    lines = text.splitlines()
+    assert "stub ordinary stderr" in lines, text
+    assert "stub stdout" in lines, text
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 # A stub that prints a line, records its pid in $env:T_STARTED, then waits long enough to be stopped.
