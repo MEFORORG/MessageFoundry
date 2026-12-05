@@ -141,7 +141,7 @@ def test_overdue_calendar_age_refuses() -> None:
     # The message must name the remedy, not just the fault: an operator meeting this at 3am needs the
     # two ways out (rotate, or accept the risk explicitly) in the line that stopped them.
     text = str(exc.value)
-    assert "rotate-key" in text
+    assert "Rotate the key (`messagefoundry rotate-key`)" in text
     assert "enforce_store_key_expiry = false" in text
 
 

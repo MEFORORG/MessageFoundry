@@ -872,8 +872,9 @@ class StoreKeyRotationOverdueError(RuntimeError):
     ``Engine.start()`` and aborts the ASGI lifespan.
 
     **Two distinct causes, and both refuse.** A *known* effective last-rotated date past
-    ``store_key_max_age_days + enforce_grace_days``; or an **undetermined** age (the reconcile failed,
-    leaving no stamp, and no ``store_key_last_rotated`` override is set). An undetermined age is not a
+    ``store_key_max_age_days + enforce_grace_days``; or an **undetermined** age (no stamp, because the
+    reconcile failed or the store keeps no rotation stamps, and no ``store_key_last_rotated`` override
+    is set). An undetermined age is not a
     young one: rendering it as safe would re-create the very defect this class replaces, one level
     removed and on shipped defaults.
 
@@ -887,19 +888,20 @@ class StoreKeyRotationOverdueError(RuntimeError):
         *,
         last_rotated: str,
         days_overdue: int | None,
-        rotation_dates_it: bool = True,
+        stamps_kept: bool,
     ) -> None:
-        # ``rotation_dates_it`` is False where a rotation records no date the next start can read,
-        # a store without the rotation-meta slice (BACKLOG #6690), so rotating is not offered there.
-        rotate = (
+        # ``stamps_kept`` is False on a store without the rotation-meta slice (BACKLOG #6690), where
+        # `rotate-key` records no date a start reads, so it is not offered as a remedy there. It has
+        # no default so that no raise site can offer it by omission.
+        remedy = (
             "Rotate the key (`messagefoundry rotate-key`), or record"
-            if rotation_dates_it
-            else "Record"
+            if stamps_kept
+            else "`messagefoundry rotate-key` records no date on this store, so record"
         )
         super().__init__(
             f"{_DEK_LABEL} ({_DEK_CLASS_ID}): {detail}. The engine REFUSES to start under "
-            f"[security].enforcement=enforce. {rotate} "
-            "the real rotation date in [secret_rotation].store_key_last_rotated, or set "
+            f"[security].enforcement=enforce. {remedy} the real rotation date in "
+            "[secret_rotation].store_key_last_rotated, or set "
             "[secret_rotation].enforce_store_key_expiry = false to run on a calendar-expired key "
             "(a LOOSENING — it is named in the boot posture read-out)."
         )
@@ -935,7 +937,8 @@ def enforce_store_key_expiry(
 
     ``stamps_kept`` is ``False`` for a store that keeps no rotation stamps (no
     ``SecretRotationMetaStore`` slice), so no reconcile ran. Empty stamps then mean that, not a
-    failed reconcile, and the undetermined-age refusal says so (BACKLOG #6690).
+    failed reconcile, and the undetermined-age refusal says so (BACKLOG #6690). Neither refusal
+    then offers ``rotate-key`` as a remedy.
 
     PHI/secret-safe: reads dates and a one-way key-id, never key material."""
     if enforcement is not SecurityEnforcement.ENFORCE:
@@ -946,8 +949,9 @@ def enforce_store_key_expiry(
     ts = time.time() if now is None else now
     today = datetime.datetime.fromtimestamp(ts, tz=_UTC).date()
 
-    # An EMPTY stamp map means the reconcile did not complete (the engine assigns the stamps only on
-    # its success path), so `_maybe_escalate_dek` — which runs at the END of a successful reconcile —
+    # An EMPTY stamp map means no reconcile completed: it failed (the engine assigns the stamps only on
+    # its success path), or the store keeps no stamps and none ran (``stamps_kept`` False, BACKLOG
+    # #6690). Either way `_maybe_escalate_dek` — which runs at the END of a successful reconcile —
     # never fired and NOTHING has alerted about this key yet. That is the flag the alerting below reads,
     # and it is why an alert here is not a duplicate: on the normal path the escalation alert has
     # already gone out on this exact condition, and sending a second one would train operators to
@@ -994,7 +998,7 @@ def enforce_store_key_expiry(
         cause = (
             "the rotation-meta reconcile failed"
             if stamps_kept
-            else "this store keeps no rotation stamps, so a rotation records no date here"
+            else "this store keeps no rotation stamps"
         )
         raise StoreKeyRotationOverdueError(
             f"its rotation age could not be determined ({cause}, and no "
@@ -1002,16 +1006,17 @@ def enforce_store_key_expiry(
             "young one",
             last_rotated="unknown",
             days_overdue=None,
-            rotation_dates_it=stamps_kept,
+            stamps_kept=stamps_kept,
         )
 
     days_overdue = (today - eff_last).days - settings.store_key_max_age_days
     if days_overdue <= settings.enforce_grace_days:
         return
     if not reconcile_alerted:
-        # The narrow path where the overdue branch is reached with NOTHING having alerted: the reconcile
-        # failed AND the operator set `store_key_last_rotated`, so there is an effective date to judge
-        # but no escalation alert went out. Without this the opt-out would start on a knowably expired
+        # The path where the overdue branch is reached with NOTHING having alerted: no reconcile
+        # completed (it failed, or the store keeps no stamps) AND the operator set
+        # `store_key_last_rotated`, so there is an effective date to judge but no escalation alert
+        # went out. Without this the opt-out would start on a knowably expired
         # key in silence — which is the exact shape this item exists to remove.
         _alert(eff_last.isoformat(), days_overdue)
     if not settings.enforce_store_key_expiry:
@@ -1028,6 +1033,7 @@ def enforce_store_key_expiry(
         f"{settings.enforce_grace_days}-day enforcement grace",
         last_rotated=eff_last.isoformat(),
         days_overdue=days_overdue,
+        stamps_kept=stamps_kept,
     )
 
 

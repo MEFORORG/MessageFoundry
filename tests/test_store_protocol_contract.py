@@ -5,10 +5,11 @@
 Arms:
 
 1. every method of every protocol class in the ``store`` package has a trivial body: a docstring,
-   ``...`` or ``pass``, as mypy reads one (BACKLOG #6005). A protocol method with a real body is a default a nominal
-   subclass inherits without a word from mypy: ``require_rcsi_for_pooled`` returned ``None``, so a
-   backend that subclassed the protocol and forgot the method would have skipped the pooled
-   snapshot-isolation check rather than failing to type-check.
+   ``...``, ``pass`` or ``raise NotImplementedError``, as mypy reads one (BACKLOG #6005). A protocol
+   method with a real body is a default a nominal subclass inherits without a word from mypy:
+   ``require_rcsi_for_pooled`` returned ``None``, so a backend that subclassed the protocol and forgot
+   the method would have skipped the pooled snapshot-isolation check. Its body now raises, and
+   ``QueueStore.require_rcsi_for_pooled`` says why mypy alone does not catch the omission.
 2. ``AuditStore``'s methods take the parameters each shipped backend takes, each with a default
    where the backend has one (BACKLOG #6688), so a caller typed against the protocol can use what
    every backend implements, ``expect_prev`` included.
@@ -24,10 +25,11 @@ import ast
 import inspect
 from collections.abc import Callable
 from pathlib import Path
+from typing import Self
 
 import pytest
 
-from messagefoundry.store.base import AuditStore, AuthStore, Store
+from messagefoundry.store.base import AuditStore, AuthStore, QueueStore, Store
 from messagefoundry.store.postgres import PostgresStore
 from messagefoundry.store.queue_tag import _AuditSink
 from messagefoundry.store.sqlserver import SqlServerStore
@@ -112,6 +114,32 @@ def test_the_body_check_flags_a_default() -> None:
         tree = ast.parse(f"def f(self) -> None:\n    {stub}\n")
         assert isinstance(tree.body[0], ast.FunctionDef)
         assert _trivial(tree.body[0].body), stub
+
+
+class _ForgotTheRcsiCheck(QueueStore):
+    """A nominal subclass that leaves ``require_rcsi_for_pooled`` out, built as the backends build
+    themselves, through a classmethod's ``cls()``."""
+
+    @classmethod
+    def build(cls) -> Self:
+        return cls()
+
+
+async def test_a_nominal_subclass_that_omits_the_rcsi_check_refuses() -> None:
+    """BACKLOG #6005: the protocol's body is what such a subclass inherits, so it must refuse. The
+    runner awaits it at a pooled start, and a raise fails that start closed."""
+    assert "require_rcsi_for_pooled" not in vars(_ForgotTheRcsiCheck), "premise: it is inherited"
+    store = _ForgotTheRcsiCheck.build()
+    with pytest.raises(NotImplementedError, match="refusing the pooled start") as exc:
+        await store.require_rcsi_for_pooled()
+    assert isinstance(exc.value, RuntimeError), "the runner's start fails closed on a RuntimeError"
+    assert "_ForgotTheRcsiCheck" in str(exc.value)
+
+
+@pytest.mark.parametrize("backend", _BACKENDS, ids=lambda c: c.__name__)
+def test_no_backend_resolves_to_the_refusing_protocol_body(backend: type[Store]) -> None:
+    """The refusing protocol body must never reach a shipped backend's pooled start."""
+    assert backend.require_rcsi_for_pooled is not QueueStore.require_rcsi_for_pooled
 
 
 def _parameters(fn: Callable[..., object]) -> list[tuple[str, str, str]]:

@@ -884,10 +884,17 @@ class QueueStore(StoreLifecycle, Protocol):
         pooled ``start()`` so no ``isinstance`` reach is needed, and a raise always fails that start
         closed.
 
-        **No default body here (BACKLOG #6005).** A backend that subclassed this protocol nominally
-        would inherit a default in silence and skip the check; with ``...``, mypy reports such a
-        subclass as abstract until it states its own answer."""
-        ...
+        **The body refuses (BACKLOG #6005).** A backend that subclassed this
+        protocol nominally and left the method out would inherit it, and it raises
+        :class:`NotImplementedError`, a :class:`RuntimeError`, so that backend's pooled start fails
+        closed rather than skipping the check. mypy does not stop that backend: it reports a direct
+        ``Backend(...)`` of such a subclass as abstract, but not the ``cls(...)`` inside an ``open()``
+        classmethod, which is how each shipped backend constructs itself. The shipped backends do not
+        subclass this protocol, and each defines its own method."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement require_rcsi_for_pooled, so the pooled "
+            "claim's snapshot-read guarantee is unverified; refusing the pooled start"
+        )
 
     async def mark_done(
         self, outbox_id: str, now: float | None = None, *, reply_dropped: str | None = None
@@ -2590,11 +2597,13 @@ class AuthStore(Protocol):
         Written at account creation (``create_user``), never updated afterwards — the directory's id
         for an account does not change, and a *row* that needs a different one is a different account.
 
-        **IT DIVERGES FROM ITS FEDERATED SIBLING ON WHEN THE BINDING CAN BE WRITTEN, and the
-        difference is the source of the claim, not a disagreement about strictness.** The engine never holds a federated ``(issuer, sub)`` pair until an IdP presents
-        it, so that binding cannot be written at creation: ``set_user_federated_subject`` writes it
-        later, as an administrative bind (``AuthService.bind_federated_subject``, BACKLOG #1143, ADR
-        0184), and a federated login never writes it. The directory id is different in kind: the
+        **IT DIVERGES FROM ITS FEDERATED SIBLING ON WHERE THE VALUE COMES FROM AND WHEN IT IS
+        WRITTEN, and the difference is the source of the claim, not a disagreement about
+        strictness.** The engine reads no federated ``sub`` itself: an administrator supplies it,
+        under the configured issuer, for an account that already exists, and
+        ``set_user_federated_subject`` writes the ``(issuer, sub)`` pair then, as an administrative
+        bind (``AuthService.bind_federated_subject``, BACKLOG #1143, ADR 0184). ``create_user`` takes
+        no such pair, and a federated login never writes it. The directory id is different in kind: the
         engine READS it itself, from its own service-account search, at the instant the row is
         created. Because it is available at creation, an account that lacks it was created without a
         directory read, and accepting one later would be accepting it on the strength of a name —

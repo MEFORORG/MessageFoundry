@@ -488,8 +488,35 @@ async def test_a_store_without_the_rotation_slice_refuses_the_dek(
     # The cause is this store's, not the failed reconcile the shipped backends' path names.
     assert "keeps no rotation stamps" in str(exc.value)
     assert "reconcile failed" not in str(exc.value)
-    assert "rotate-key" not in str(exc.value), "a rotation cannot date the key on this store"
+    _assert_names_the_no_slice_remedies(str(exc.value))
     assert "does not keep [secret_rotation] stamps" in caplog.text
+    assert "enforce_store_key_expiry = false" in caplog.text, "the warning names the escape"
+
+
+def _assert_names_the_no_slice_remedies(message: str) -> None:
+    """A rotation cannot date the key on a store without the slice, so the refusal must not offer
+    one as a remedy. It names the two that clear the refusal there (BACKLOG #6690)."""
+    assert "Rotate the key" not in message
+    assert "rotate-key` records no date on this store" in message
+    assert "date in [secret_rotation].store_key_last_rotated" in message
+    assert "[secret_rotation].enforce_store_key_expiry = false" in message
+
+
+def test_a_store_without_the_rotation_slice_names_working_remedies_for_a_known_date() -> None:
+    """The known-date refusal on such a store offered `rotate-key`, which records no date there,
+    so the next start would refuse again on the same configured date. The engine passes
+    ``stamps_kept=False`` for such a store; the test above covers that wiring."""
+    with pytest.raises(StoreKeyRotationOverdueError) as exc:
+        sr.enforce_store_key_expiry(
+            SecretRotationSettings(store_key_last_rotated="2020-01-01"),
+            {},
+            enforcement=SecurityEnforcement.ENFORCE,
+            dek_key_id="dekid-test",
+            now=_REF_TS,
+            stamps_kept=False,
+        )
+    assert exc.value.last_rotated == "2020-01-01"
+    _assert_names_the_no_slice_remedies(str(exc.value))
 
 
 async def test_a_store_without_the_rotation_slice_says_an_opted_in_class_cannot_fire(
