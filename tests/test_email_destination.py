@@ -26,7 +26,6 @@ from messagefoundry.config.models import ConnectorType, Destination
 from messagefoundry.config.settings import INSECURE_TLS_ESCAPE_ENV, EgressSettings, load_settings
 from messagefoundry.config.tls_policy import (
     HopPosture,
-    InsecureHopRefused,
     active_hop_posture,
 )
 from messagefoundry.config.wiring import WiringError
@@ -50,6 +49,7 @@ from tests._content_free import (
     escapes,
 )
 from tests._egress_policy import permitting
+from tests.test_rawtcp_hop_refusal_stops_lane import _assert_config_fault
 
 
 class _FakeSMTP:
@@ -434,9 +434,7 @@ async def test_send_time_backstop_refuses_at_the_byte_crossing(
     # files as an internal error and, under the default policy, dead-letters row by row.
     with pytest.raises(NegativeAckError) as refused:
         await d.send("PID|1|patient")
-    assert refused.value.code == "insecure-hop-refused"
-    assert (refused.value.permanent, refused.value.config_fault) == (True, True)
-    assert isinstance(refused.value.__cause__, InsecureHopRefused)
+    _assert_config_fault(refused.value, "EMAIL")
     assert _FakeSMTP.instances == []  # never dialed — refused before any socket
 
 

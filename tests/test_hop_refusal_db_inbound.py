@@ -55,6 +55,7 @@ from messagefoundry.transports.database import (
 )
 from messagefoundry.transports.db_endpoint import generic_hop_endpoint
 from tests.test_database_transport import _NO_MODE_REASON, _TLS_KEYWORDS_WITH_NO_MODE
+from tests.test_rawtcp_hop_refusal_stops_lane import _assert_config_fault
 
 SAMPLES_CONFIG = Path(__file__).resolve().parents[1] / "samples" / "config"
 
@@ -914,15 +915,8 @@ def test_generic_send_reasserts_at_the_byte_crossing() -> None:
     # Raised classified, as the lane-stopping configuration fault (BACKLOG #8214 item 22).
     with pytest.raises(NegativeAckError) as refused:
         asyncio.run(dest.send('{"x": 1}'))
-    _assert_hop_config_fault(refused.value)
+    _assert_config_fault(refused.value, "DATABASE")
     assert dest._pool is None  # refused before anything was opened
-
-
-def _assert_hop_config_fault(err: NegativeAckError) -> None:
-    assert err.code == "insecure-hop-refused"
-    assert (err.permanent, err.config_fault, err.credential_fault) == (True, True, False)
-    assert isinstance(err.__cause__, InsecureHopRefused)
-    assert str(err).startswith("DATABASE send refused: ")
 
 
 def test_weakened_send_refusal_is_classified(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -937,7 +931,7 @@ def test_weakened_send_refusal_is_classified(monkeypatch: pytest.MonkeyPatch) ->
     dest._hop_attested = False
     with pytest.raises(NegativeAckError) as refused:
         asyncio.run(dest.send('{"x": 1}'))
-    _assert_hop_config_fault(refused.value)
+    _assert_config_fault(refused.value, "DATABASE")
     assert dest._pool is None  # refused before anything was opened
 
 
