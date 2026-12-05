@@ -1598,9 +1598,10 @@ class TeardownReason(StrEnum):
     DEMOTE = "demote"
 
 
-#: Share of the demotion budget given to the cooperative quiesce phase. Larger than the source
-#: share because quiesce overrun is the only one that can STRAND: a hard-cancelled serializer
-#: leaves rows INFLIGHT, whereas an abandoned listener is duplicate-direction.
+#: Share of the demotion budget given to the cooperative quiesce phase. The source phase gets the
+#: rest of the budget, and never less than the remaining share. Larger than that share because
+#: quiesce overrun is the only one that can STRAND: a hard-cancelled serializer leaves rows
+#: INFLIGHT, whereas an abandoned listener is duplicate-direction.
 _DEMOTE_QUIESCE_SHARE = 0.7
 #: Used only if a caller passes no budget. Equals the stock 10/20/30 derivation; unreachable single-node.
 _DEMOTE_BUDGET_FALLBACK_SECONDS = 4.5
@@ -5201,9 +5202,10 @@ class RegistryRunner:
             )
 
     def _require_startable_outbound(self, name: str) -> None:
-        """Refuse an outbound START at its door, before the DR refusal and the #122 gate, for a
-        name this runner does not hold (``KeyError``) or a ``deployed=False`` lane
-        (:class:`NotDeployedError`), as :meth:`_start_outbound_unsafe` would (BACKLOG #6780)."""
+        """Refuse an outbound START for a name this runner does not hold (``KeyError``) or a
+        ``deployed=False`` lane (:class:`NotDeployedError`). The doors ask it before the DR
+        refusal and the #122 gate (BACKLOG #6780), and :meth:`_start_outbound_unsafe` asks it
+        too, for an internal caller."""
         self._validate_outbound(name)
         if not self._deployed(name, "outbound"):
             raise NotDeployedError(name)
@@ -5291,8 +5293,8 @@ class RegistryRunner:
         **A restart that does not resume the lane leaves the engine's park as it found it.** The
         stop half makes any pause the operator's (:meth:`_stop_outbound_unsafe`), and a reload
         resumes only an ENGINE park. So a lane the engine had parked gets that park back whenever
-        it is still paused on the way out: the gate refused, the start raised (such as
-        ``NotDeployedError``), or the call was cancelled. Otherwise the reload that builds or
+        it is still paused on the way out: at least when the gate refused, the start raised, or
+        the call was cancelled. Otherwise the reload that builds or
         re-deploys it left it paused, and a held failed lane stopped paging. A lane the operator
         had stopped stays theirs, so no reload undoes the stop (vault BACKLOG #3263). Only the
         ``_gate_parked`` marker is put back: a calendar park the stop half drops is not.
@@ -5613,9 +5615,15 @@ class RegistryRunner:
         an ``auto_start=False`` or ``deployed=False`` gate parks, and those the calendar parked
         outside their window (BACKLOG #6781). Their PENDING rows cannot deliver until a reload,
         a window open or an operator start lifts the park, so a drain that waits for the queue to
-        empty leaves them out (vault BACKLOG #3067). An OPERATOR pause is not included."""
+        empty leaves them out (vault BACKLOG #3067). An OPERATOR pause is not included, and nor is
+        a calendar park whose window is open now, which the scheduler's next tick resumes."""
         dr_parked = {n for (kind, n) in self._filtered if kind == "outbound"}
-        calendar_parked = self._schedule_parked & self._outbound_paused
+        now = self._schedule_clock()
+        calendar_parked: set[str] = set()
+        for name in self._schedule_parked & self._outbound_paused:
+            oc = self.registry.outbound.get(name)
+            if oc is None or oc.schedule is None or not oc.schedule.is_active(now):
+                calendar_parked.add(name)
         return frozenset(self._gate_parked | dr_parked | calendar_parked)
 
     def _dr_park_outbound(self, name: str, *, live: bool) -> None:
@@ -6223,9 +6231,7 @@ class RegistryRunner:
         REFUSES a ``deployed=False`` outbound (#233, ADR 0111) with :class:`NotDeployedError`: unlike
         ``auto_start=False`` — a boot gate an operator is *meant* to override at runtime — deploying a
         connection is a config change. There is no delivery worker to resume and no connector to build."""
-        self._validate_outbound(name)
-        if not self._deployed(name, "outbound"):
-            raise NotDeployedError(name)
+        self._require_startable_outbound(name)
         # DR-parked (#61, ADR 0048): there is no connector to build, so resuming would charge every
         # held row a failed attempt until a finite max_attempts dead-lettered it (vault BACKLOG #3067).
         self._refuse_dr_parked(name)
@@ -8426,9 +8432,9 @@ class RegistryRunner:
         _reload_lock) and idempotent — cleans up whatever is registered even if the runner never
         reached _running, so a half-started runner (review M-8) and a double stop() are both safe.
 
-        ``reason`` (ADR 0157 C6) selects the SOURCE + DISPATCHER phases and the bound on the
-        lookup-executor close wait (:meth:`_teardown_body` states it); every other phase, and
-        their order, is shared. Under SHUTDOWN the executed statements are the pre-ADR-0157 ones,
+        ``reason`` (ADR 0157 C6) selects the SOURCE + DISPATCHER phases, how the destination
+        connectors close, and the bound on the close wait (:meth:`_teardown_body` states it);
+        every other phase, and their order, is shared. Under SHUTDOWN the executed statements are the pre-ADR-0157 ones,
         except at least that the source stops now run concurrently and a failed one is raised once
         every stop has been joined (BACKLOG #1620); none is bounded or abandoned, except that a
         teardown cancelled from outside cuts them after a grace (ADR 0157 Amendment B).
@@ -8496,9 +8502,11 @@ class RegistryRunner:
             self._wake_all(Stage.INGRESS, Stage.ROUTED, Stage.RESPONSE, Stage.OUTBOUND)
         else:
             self._wake_worker_lanes()
-        # ONE deadline for every DEMOTE bound below (BACKLOG #6782). Each bound used to take its own
-        # share of the budget in turn, so their sum, and an unbounded destination close after them,
-        # held the reload lock, and the node's re-promotion, past the budget.
+        # The quiesce and source phases share ONE deadline under DEMOTE (BACKLOG #6782): they used to
+        # take their shares in turn, and an unbounded destination close followed them. The source
+        # phase still gets at least its own share when the quiesce overruns, and the closes below
+        # get a bound of their own, so a source phase that runs to the deadline, as a listener
+        # draining its clients does, does not leave them none.
         loop = asyncio.get_running_loop()
         deadline = loop.time() + budget
         if demote:
@@ -8514,7 +8522,9 @@ class RegistryRunner:
                 self._quiesce_workers_demote(budget * _DEMOTE_QUIESCE_SHARE),
                 self._quiesce_dispatchers_demote(budget * _DEMOTE_QUIESCE_SHARE),
             )
-            await self._stop_sources_demote(max(0.0, deadline - loop.time()))
+            await self._stop_sources_demote(
+                max(deadline - loop.time(), budget * (1.0 - _DEMOTE_QUIESCE_SHARE))
+            )
         else:
             # BACKLOG #1620: concurrent, so N slow inbound stops cost one, not N. Deliberately NOT
             # bounded here: every stop is joined before the dispatchers stop (the ordering below)
@@ -8586,7 +8596,11 @@ class RegistryRunner:
             # Detached, and joined by the one bounded wait below with the lookup closes, so a
             # destination close that hangs is abandoned with them rather than holding the
             # teardown (BACKLOG #6782). SHUTDOWN closes them in turn, unbounded, as it always has.
-            for name, connector in self._destinations.items():
+            # Dropped from the lane map at once, so a teardown that is cut before its clears, and
+            # the residual-state teardown after it, do not close the same connector twice.
+            closing = list(self._destinations.items())
+            self._destinations.clear()
+            for name, connector in closing:
                 self._track_detached_close(
                     asyncio.create_task(self._close_destination_on_demote(name, connector))
                 )
@@ -8626,32 +8640,35 @@ class RegistryRunner:
         # close that raises is logged by its task rather than unwinding this sequence. Never
         # cancelled by the wait, since a cancelled close leaves its pools open; asyncio.wait, unlike
         # gather, does not cancel them if this teardown is itself cancelled. Under DEMOTE the wait
-        # takes what is left of the budget's deadline as its timeout, and it covers the destination
-        # closes too (BACKLOG #6782). The fusing-executor shutdown and the sandbox close above are
-        # not bounded by it, so the worst-case teardown can still be longer than the budget. A
-        # timeout continues the sequence (ADR 0157: every DEMOTE bound is absorbed where it is
-        # set): the closes still pending are ABANDONED, held but never waited on again, so a
+        # takes the whole budget as its timeout, and it covers the destination closes too (BACKLOG
+        # #6782). Several steps are not bounded by any DEMOTE timeout, at least the fusing-executor
+        # shutdown, the sandbox close, the worker cancel and the dispatcher stop, and the
+        # connection-event flush has its own grace, so the worst-case teardown is longer than the
+        # budget. A timeout continues the sequence (ADR 0157: every DEMOTE bound is absorbed where
+        # it is set): the closes still pending are ABANDONED, held but never waited on again, so a
         # flapping node does not spend each later budget on the same hung close. Under SHUTDOWN
         # the wait is unbounded, as the live close always was, and an abandoned close is
         # cancelled: it already outlived a budget, and waiting on it would wedge the stop.
         self._retire_lookup_executor(self._lookup_executor)
         self._lookup_executor = None
         if self._lookup_close_tasks:
-            timeout = max(0.0, deadline - loop.time()) if demote else None
-            _done, still = await asyncio.wait(self._lookup_close_tasks, timeout=timeout)
+            _done, still = await asyncio.wait(
+                self._lookup_close_tasks, timeout=budget if demote else None
+            )
             if still:
                 self._abandoned_lookup_closes |= still
                 self._lookup_close_tasks -= still
                 log.warning(
                     "teardown: %d detached task(s) (closes and abandoned connector builds) still "
-                    "pending after the %.2fs budget; left running",
+                    "pending after %.2fs; left running",
                     len(still),
                     budget,
                 )
         if not demote and self._abandoned_lookup_closes:
             log.warning(
-                "teardown: cancelling %d detached task(s) a demotion abandoned; a sandbox session "
-                "close already running runs on, and one not yet started never runs",
+                "teardown: cancelling %d detached task(s) a demotion abandoned (lookup, sandbox "
+                "or outbound connector closes); a sandbox session close already running runs on, "
+                "and a close not yet started never runs",
                 len(self._abandoned_lookup_closes),
             )
             for _close_task in list(self._abandoned_lookup_closes):
@@ -9774,7 +9791,7 @@ class RegistryRunner:
                 # Not deployed outranks a DR park, so a door refuses it as not deployed.
                 self._filtered.pop(("outbound", name), None)
                 if not live:
-                    self._park_paused_or_idle_lane(name)
+                    self._park_unless_paused(name)
                 continue
             # Per-connection auto-start (#115): a reload must not RESURRECT a start-disabled lane. It had
             # no gate at all here, and in the DEFAULT pooled mode `live` below is keyed on the CONNECTOR
@@ -9793,12 +9810,7 @@ class RegistryRunner:
                     retired.append((name, stale))
                 self._failed.pop(("outbound", name), None)
                 self._dr_unbuilt.pop(name, None)
-                # A lane already paused keeps whoever paused it (BACKLOG #6783). Marking an
-                # operator's stop as the engine's park let a later reload with auto_start=True
-                # resume a lane the operator had stopped. A lane the engine already parks keeps
-                # its marker, so that reload still lifts it.
-                if name not in self._outbound_paused:
-                    self._park_outbound_lane(name)
+                self._park_unless_paused(name)
                 # The DR park is recorded here too, as at start (_start_outbound), so the doors
                 # refuse a start the profile would not allow (vault BACKLOG #3067).
                 self._dr_filters_out(name, oc.priority, kind="outbound")
@@ -10091,16 +10103,16 @@ class RegistryRunner:
             name, RuntimeError("the reload built no connector for this lane"), kind="outbound"
         )
 
-    def _park_paused_or_idle_lane(self, name: str) -> None:
-        """Park a lane that is not live, for step 3's not-deployed branch (the ``auto_start``
-        branch keeps a paused lane's owner, BACKLOG #6783). A lane an operator already stopped
-        is only recorded as the engine's park: it keeps the
-        quiescence its stop left, since a send may still be in flight on its connector, which the
-        reload closes only once its swap commits (BACKLOG #5718, #5755). An idle lane is parked as
-        :meth:`_park_outbound_lane` parks one."""
-        if name in self._outbound_paused:
-            self._gate_parked.add(name)
-        else:
+    def _park_unless_paused(self, name: str) -> None:
+        """Park a lane that is not live, for step 3's not-deployed and ``auto_start`` branches.
+        A lane already paused keeps whoever paused it, and the quiescence its pause left, since a
+        send may still be in flight on its connector, which the reload closes only once its swap
+        commits (BACKLOG #5718, #5755). Marking an operator's stop as the engine's park let a
+        later reload that deploys the lane, or sets ``auto_start`` true, resume a lane the
+        operator had stopped (BACKLOG #6783). A lane the engine already parks keeps its marker, so
+        that reload still lifts it. An idle lane is parked as :meth:`_park_outbound_lane` parks
+        one."""
+        if name not in self._outbound_paused:
             self._park_outbound_lane(name)
 
     def _close_retired(

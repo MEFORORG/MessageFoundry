@@ -21,11 +21,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, time
 from pathlib import Path
 
 import pytest
 
-from messagefoundry.config.models import ConnectorType
+from messagefoundry.config.models import ActiveWindow, ConnectorType, Schedule
 from messagefoundry.config.settings import EgressSettings
 from messagefoundry.config.wiring import ConnectionSpec, Registry, build_outbound_connection
 from messagefoundry.pipeline.wiring_runner import (
@@ -90,6 +91,8 @@ class _HaltProbe:
 async def test_an_unknown_outbound_is_refused_before_the_halt_probe(
     store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, door: str
 ) -> None:
+    # The restart case passed before #6780 too, through its stop half's own check; it is kept so
+    # moving the refusal to the door cannot lose it. The start case is the one #6780 fixed.
     runner = await _runner(store, _registry(tmp_path))
     try:
         halt = _HaltProbe(runner, monkeypatch)
@@ -158,6 +161,28 @@ async def test_a_calendar_park_counts_as_held_by_the_engine(
         await runner.stop()
 
 
+async def test_a_calendar_marked_lane_whose_window_is_open_is_not_held(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    # Its window is open, so the scheduler's next tick resumes it and its rows can still drain.
+    always = Schedule(
+        windows=[ActiveWindow(days=frozenset(range(7)), start=time(0, 0), end=time(23, 59, 59))]
+    )
+    reg = Registry()
+    spec = ConnectionSpec(
+        ConnectorType.FILE, {"directory": str(tmp_path / "out"), "filename": "{MSH-10}.hl7"}
+    )
+    reg.add_outbound(build_outbound_connection("out", spec, schedule=always))
+    runner = await _runner(store, reg)
+    try:
+        runner._schedule_clock = lambda: datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
+        await runner.stop_outbound("out")
+        runner._schedule_parked.add("out")
+        assert "out" not in runner.engine_parked_outbounds()
+    finally:
+        await runner.stop()
+
+
 async def test_a_dr_park_leaves_an_operator_stop_the_operators(
     store: MessageStore, tmp_path: Path
 ) -> None:
@@ -221,6 +246,31 @@ async def test_a_demote_still_closes_a_destination_inside_the_budget(
     assert not runner._abandoned_lookup_closes
 
 
+async def test_a_source_phase_that_uses_its_whole_share_leaves_the_closes_their_own_bound(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The source phase may run to its deadline (a listener draining its clients); the closes that
+    # follow still get a bound of their own, so a healthy close is not abandoned at once.
+    runner = await _runner(store, _registry(tmp_path))
+    connector = runner._destinations["out"]
+    real = type(connector).aclose
+    closed: list[object] = []
+
+    async def slowish_aclose(self: object) -> None:
+        await asyncio.sleep(0.05)
+        await real(self)  # type: ignore[arg-type]
+        closed.append(self)
+
+    async def slow_sources(budget: float) -> None:
+        await asyncio.sleep(budget + 0.05)
+
+    monkeypatch.setattr(type(connector), "aclose", slowish_aclose)
+    monkeypatch.setattr(runner, "_stop_sources_demote", slow_sources)
+    await asyncio.wait_for(runner.stop(reason=TeardownReason.DEMOTE, budget_seconds=1.0), 10)
+    assert closed == [connector]
+    assert not runner._abandoned_lookup_closes
+
+
 # --- BACKLOG #6783 ---------------------------------------------------------------
 
 
@@ -239,5 +289,30 @@ async def test_a_reload_keeps_an_operator_stop_across_auto_start_flips(
         await runner.reload(_registry(tmp_path, auto_start=True))
         assert not runner.outbound_running("out")  # the operator's stop stands
         assert runner.outbound_status("out") in ("stopping", "stopped")
+    finally:
+        await runner.stop()
+
+
+def _deployed_registry(tmp_path: Path, *, deployed: bool) -> Registry:
+    reg = Registry()
+    spec = ConnectionSpec(
+        ConnectorType.FILE, {"directory": str(tmp_path / "out"), "filename": "{MSH-10}.hl7"}
+    )
+    reg.add_outbound(build_outbound_connection("out", spec, deployed=deployed))
+    return reg
+
+
+async def test_a_reload_keeps_an_operator_stop_across_deployed_flips(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    runner = await _runner(store, _deployed_registry(tmp_path, deployed=True))
+    try:
+        await runner.stop_outbound("out")
+
+        await runner.reload(_deployed_registry(tmp_path, deployed=False))
+        assert "out" not in runner._gate_parked
+
+        await runner.reload(_deployed_registry(tmp_path, deployed=True))
+        assert not runner.outbound_running("out")  # the operator's stop stands
     finally:
         await runner.stop()
