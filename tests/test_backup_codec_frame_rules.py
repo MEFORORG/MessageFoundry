@@ -290,6 +290,11 @@ async def test_a_failed_read_of_the_invocation_total_is_a_named_refusal(
         with pytest.raises(BackupError, match="could not read the store key's AES-GCM") as caught:
             await _runner(store, tmp_path, key, db).run_once(now=1000.0)
         assert caught.value.kind == "encrypt"
+        # The refusal names its remedy, not only its cause.
+        assert str(caught.value).endswith(
+            "make sure the store is reachable and not locked, then run the backup again; "
+            "a scheduled site also retries at its next run"
+        )
     finally:
         await store.close()
 

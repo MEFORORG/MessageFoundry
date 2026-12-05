@@ -875,7 +875,8 @@ class BackupRunner:
                 raise BackupError(
                     "encrypt",
                     "could not read the store key's AES-GCM invocation total, so no archive frame "
-                    f"is sealed: {safe_exc(exc)}",
+                    f"is sealed: {safe_exc(exc)}; make sure the store is reachable and not locked, "
+                    "then run the backup again; a scheduled site also retries at its next run",
                 ) from exc
             with self._frames_lock:
                 spent += sum(n for kid, n in self._frames if kid == charge_id)
@@ -1243,7 +1244,8 @@ class BackupRunner:
         Without this the bound under-counts by every backup run: ``backup_codec`` constructs its own
         ``AESGCM`` over the same key bytes and never reaches ``AesGcmCipher._count_invocation``, yet a 10 GB
         store at the 1 MiB default chunk is ~10k invocations per run under that same key. Best-effort —
-        an accounting failure must never fail an otherwise-successful backup."""
+        a failure to charge frames after a run must never fail an otherwise-successful backup. A failed
+        read of the key's invocation total before any frame is sealed is different: it refuses the run."""
         with self._frames_lock:
             pending, self._frames = self._frames, []
         per_key: dict[str, int] = {}
