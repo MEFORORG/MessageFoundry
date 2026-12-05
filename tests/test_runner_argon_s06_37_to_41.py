@@ -348,8 +348,10 @@ async def test_an_unwound_start_stops_reporting_its_lane_records(
     )
     reached, release = _slow_start_step(runner, monkeypatch, fail=True)
     start = asyncio.create_task(runner.start())
-    await asyncio.wait_for(reached.wait(), 5.0)
-    release.set()
+    try:
+        await asyncio.wait_for(reached.wait(), 5.0)
+    finally:
+        release.set()
     with pytest.raises(RuntimeError, match="fatal start error"):
         await start
     assert not runner.running

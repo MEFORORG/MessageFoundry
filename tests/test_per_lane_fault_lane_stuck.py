@@ -267,12 +267,12 @@ def test_the_page_rearms_when_the_fault_run_closes(monkeypatch: pytest.MonkeyPat
 
 def _flaky_sink_log(calls: list[int], *, fails: int) -> Any:
     """A fault log paging at the first fault through a sink that records each call and raises
-    on the first ``fails`` of them."""
+    on the first ``fails`` of them, with a message that differs on every call."""
 
     def flaky(count: int) -> None:
         calls.append(count)
         if len(calls) <= fails:
-            raise RuntimeError("sink down")
+            raise RuntimeError(f"sink down, request {len(calls)}")
 
     return wiring_runner._WorkerFaultLog(
         "delivery", "OB", stuck_after=1, stuck_horizon=0.0, on_stuck=flaky
@@ -287,7 +287,8 @@ def test_a_page_that_raises_is_tried_again_with_its_line_on_a_backoff(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A sink that stays down is tried at every fault, so a transient failure cannot lose the
-    page, but its traceback is logged only on the 1st, 2nd, 4th and 8th failure."""
+    page, but its traceback is logged only on the 1st, 2nd, 4th and 8th failure, although its
+    error text differs every time."""
     calls: list[int] = []
     faults = _flaky_sink_log(calls, fails=100)
     with caplog.at_level("WARNING", logger=wiring_runner.log.name):
@@ -307,7 +308,21 @@ def test_a_page_that_raised_once_lands_at_the_next_fault(
             faults.failed(_EXC, _MSG)
     assert calls == [1, 2]  # retried once, then paged, and not again in this streak
     assert len(_alert_failure_lines(caplog)) == 1
-    assert any("lane_stuck alert recovered" in r.getMessage() for r in caplog.records)
+    assert any("lane_stuck alert sent after 1" in r.getMessage() for r in caplog.records)
+
+
+def test_each_streak_logs_its_own_first_failed_page(caplog: pytest.LogCaptureFixture) -> None:
+    """The failed-page count is per streak, so a later stuck episode's first failed page is
+    logged rather than falling between an earlier episode's emissions."""
+    calls: list[int] = []
+    faults = _flaky_sink_log(calls, fails=100)
+    with caplog.at_level("WARNING", logger=wiring_runner.log.name):
+        for _ in range(2):
+            faults.failed(_EXC, _MSG)
+        faults.healthy(progressed=True)  # the streak ends with its page unsent
+        faults.failed(_EXC, _MSG)
+    assert len(calls) == 3
+    assert len(_alert_failure_lines(caplog)) == 3  # 1st and 2nd of one streak, 1st of the next
 
 
 # --- a pass that resolved a row before its fault made progress ---------------------------------
@@ -360,8 +375,12 @@ async def test_a_fault_after_a_resolved_row_does_not_page(
     worker_attr: str, body_attr: str, stage: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A pass whose fault follows a resolved row ends the streak, as the pooled ADR 0070 streak
-    resets on a fault with progress before it. The store hands both rows out on every pass, so
-    every pass has that shape; what a real store claims next is not modelled here."""
+    resets on a fault with progress before it (the Lander's hold on PR 3647, item 1). The store
+    hands both rows out on every pass, so every pass has that shape; what a real store claims
+    next is not modelled here. For the delivery worker this is an UNORDERED lane, where it also
+    means a row that faults every pass while others deliver is not paged: that consequence is an
+    open review finding awaiting a ruling, and this case pins the hold's rule, not a verdict on
+    it."""
     raised = {"n": 0}
 
     async def first_resolves(lane: str, item: OutboxItem, *a: Any, **k: Any) -> Any:

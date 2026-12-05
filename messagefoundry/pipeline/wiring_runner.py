@@ -145,7 +145,7 @@ from messagefoundry.config.wiring import _type_name as _exc_type_name
 from messagefoundry.connection_events import CONNECTION_EVENT_KINDS
 from messagefoundry.connection_names import fhir_lookup_record_name, inbound_record_name
 from messagefoundry.fhirsearch import FhirSearchParams
-from messagefoundry.log_backoff import IN_THIS_RUN, FailureRun
+from messagefoundry.log_backoff import IN_THIS_RUN, FailureRun, is_emission
 from messagefoundry.logging_guard import LogSinkEvent
 from messagefoundry.logging_guard import active_guard as active_log_guard
 from messagefoundry.netaddr import (
@@ -830,14 +830,14 @@ class _WorkerFaultLog:
     lasted ``stuck_horizon`` seconds. An empty claim does not reset it, for the reason a run does
     not close on one. The page re-arms on a pass that made progress, or when the run closes. A
     page that raises is swallowed, since the worker must survive its own alert, and tried again
-    at the next fault; its failures are logged on the backoff a run uses, the 1st, 2nd, 4th ...
-    with the traceback, and one line once a page lands."""
+    at the next fault. Its failures are logged on the 1st, 2nd, 4th ... failed page of the
+    streak, whatever the error's text, with the traceback, and one line once a page lands."""
 
     __slots__ = (
         "_last_fault",
         "_name",
         "_on_stuck",
-        "_page_run",
+        "_page_failures",
         "_paged",
         "_repend_run",
         "_run",
@@ -868,11 +868,12 @@ class _WorkerFaultLog:
         self._streak = 0  # faults and failed re-pends since the last pass that made progress
         self._streak_since = 0.0  # time.monotonic() of the streak's first fault
         self._paged = False  # this streak has paged
-        self._page_run = FailureRun()  # the page's own failures, until one lands
+        self._page_failures = 0  # this streak's pages that raised
 
     def healthy(self, *, progressed: bool = False) -> None:
-        """Call on an empty claim and at the end of a pass that raised nothing; ``progressed``
-        says the pass resolved what it claimed, which ends a stuck streak."""
+        """Call on an empty claim, at the end of a pass that raised nothing, and after a pass
+        that resolved a row and then handed the rest back with no fault; ``progressed`` says the
+        pass resolved a row, which ends a stuck streak."""
         if progressed:
             self._end_streak()
         if (self._run.count or self._repend_run.count) and (
@@ -883,6 +884,7 @@ class _WorkerFaultLog:
     def _end_streak(self) -> None:
         self._streak = 0
         self._paged = False
+        self._page_failures = 0
 
     def failed(self, exc: BaseException, message: str, *, progressed: bool = False) -> None:
         """Call from the loop's ``except Exception`` arm, before the backoff. ``message`` is a
@@ -926,27 +928,29 @@ class _WorkerFaultLog:
             return
         try:
             self._on_stuck(self._streak)
-        except Exception as exc:  # noqa: BLE001 -- an alert must not kill the worker holding the lane
-            # Tried again at the next fault, so a sink that fails once still pages; logged on
-            # the backoff a run uses, so a sink that stays down is not a traceback a second.
-            self._page_run = self._page_run.record(
-                log,
-                exc,
-                "%s worker %r: lane_stuck alert failed; trying again at the next fault",
-                self._worker,
-                self._name,
-                level=logging.WARNING,
-                stacklevel=2,
-            )
+        except Exception:  # noqa: BLE001 -- an alert must not kill the worker holding the lane
+            # Tried again at the next fault, so a sink that fails once still pages. The line is
+            # throttled on this streak's count of failed pages, not on the error's text, so a
+            # sink whose message changes every call is not a traceback a second either.
+            self._page_failures += 1
+            if is_emission(self._page_failures):
+                log.warning(
+                    "%s worker %r: lane_stuck alert failed; trying again at the next fault "
+                    "(failed pages in this streak: %d)",
+                    self._worker,
+                    self._name,
+                    self._page_failures,
+                    exc_info=True,
+                )
         else:
             self._paged = True
-            self._page_run = self._page_run.clear(
-                log,
-                "%s worker %r: lane_stuck alert",
-                self._worker,
-                self._name,
-                level=logging.WARNING,
-            )
+            if self._page_failures:
+                log.warning(
+                    "%s worker %r: lane_stuck alert sent after %d failed page(s)",
+                    self._worker,
+                    self._name,
+                    self._page_failures,
+                )
 
     def _close(self) -> None:
         self._end_streak()
@@ -12097,8 +12101,11 @@ class RegistryRunner:
         may pass its whole claimed batch without tracking which row died. ``reschedule_claimed`` also
         undoes the claim's ``attempts`` increment, as it always has here, so ``max_attempts`` does NOT
         bound a row whose handoff faults every pass: the lane stays head-of-line blocked on it, and
-        the worker's fault log is what shows it, paging ``lane_stuck`` once its run reaches
-        ``infra_fault_stop_after`` failures (:meth:`_worker_fault_log`, BACKLOG #6785).
+        the worker's fault log is what shows it, paging ``lane_stuck`` once a streak of
+        ``infra_fault_stop_after`` faults with no progress has lasted the pooled horizon
+        (:meth:`_worker_fault_log`, :class:`_WorkerFaultLog`, BACKLOG #6785). A fault that follows
+        a resolved row ends that streak, so on an UNORDERED lane a row that faults every pass
+        while other rows deliver is not paged by it.
 
         A failure is caught, never raised: a re-pend that raises inside an except arm would kill the
         worker with the rows still in flight, which is strictly worse than the retry. It is logged at
@@ -12455,7 +12462,8 @@ class RegistryRunner:
                         return
                     progressed = True
                 claimed.clear()  # #1844: resolved, before anything else in the pass can raise
-                faults.healthy(progressed=True)
+                # Not a pass whose per-item gate handed its whole claim back unsent.
+                faults.healthy(progressed=progressed)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
