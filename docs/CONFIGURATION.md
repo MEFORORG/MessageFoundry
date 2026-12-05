@@ -2600,13 +2600,15 @@ refuse to build its TLS context with the file, after a label naming the file: `C
 <n> cannot be judged: <error>. The CRL's issuer name does not parse: reissue the CRL with an issuer
 name whose every value is a valid string of a type that allows it, such as a UTF8String holding
 valid UTF-8, and reissue the CA certificate the same way where its subject holds the same value`,
-where `<error>` is the error `cryptography` raised, less one full stop that ends it. It names only the first block that fails, and only
-the first fault the engine meets in it, so another rule 1 fault in the same CRL can be named
-instead. At the PostgreSQL store's open, its refusal replaces this text with a fixed one that does not show it. On
-a reload, the running hops keep the copy they hold, the ERROR line carries the refusal, and the
-`crl_reload_refused` alert's `remedy_class` is `fix_file`. **The remedy is the one the refusal
-names.** Re-tagging a value without re-encoding it is not enough: a T61String's Latin-1 bytes
-tagged as a UTF8String still fail.
+where `<error>` is the error `cryptography` raised, less one full stop that ends it. It names only
+the first block that fails, and only the first fault the engine meets in it, so another rule 1
+fault in the same CRL can be named instead. At the PostgreSQL store's open, its refusal replaces
+this text with a fixed one that does not show it. On a reload, the running hops keep the copy they
+hold, the ERROR line carries the refusal, and the `crl_reload_refused` alert's `remedy_class` is
+`fix_file`. Re-tagging a value without re-encoding it is not enough: a T61String's Latin-1 bytes
+tagged as a UTF8String still fail. The same text also follows at least one fault in the name's
+structure, an attribute repeated in one relative distinguished name, where every value can be a
+valid string. There `<error>` names the fault, and the CRL needs reissuing without it.
 
 **Not every issuer fault takes that text.** At least an issuer fault at load whose `cryptography`
 text does not name `AttributeTypeValue::value` is refused with that text alone. So a refusal that
@@ -2614,12 +2616,14 @@ carries a `cryptography` parse error and no remedy can still be an issuer fault.
 value of the CRL's issuer name is a valid string of a type that allows it; where one is not, the
 remedy above applies.
 
-Where the CA certificate's subject holds the same value, reissue that certificate too. With only
-the CRL reissued, at least these can follow: a start can warn, and a reload hold the file back as
-`no_issuer`, because the engine matched the CRL to no CA certificate the hop lists; a hop can
-refuse `[api].tls_client_crl_file` because a loaded client CA does not parse; or, where it checks
-the whole chain, it can refuse its CA file before it judges the CRL, with a refusal that does not
-carry this remedy.
+Where the CA certificate's subject holds the same value and only the CRL is reissued, at least
+these can follow: a start can warn, and a reload hold the file back as `no_issuer`, because the
+engine matched the CRL to no CA certificate the hop lists; a hop can refuse
+`[api].tls_client_crl_file` because a loaded client CA does not parse; or, where it checks the
+whole chain, it can refuse its CA file before it judges the CRL, with a refusal that does not
+carry this remedy. Where that subject value is a BIT STRING, the engine does not label the CA's
+fault: a start can log an ERROR or fail with a `TypeError` that names no file, and a reload can
+refuse with `retry`.
 
 **The private copy is about the temporary directory, not the CRL.** The reload loads a private copy
 of the file, made in the engine's temporary directory. When it cannot make that copy, it refuses with
