@@ -31,6 +31,7 @@ the ``body_ref`` column differ. So every deliverable row holds exactly one seale
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import time
@@ -777,40 +778,52 @@ async def report_queue_tag_failure(
     row's own value, JSON-encoded, kept as the evidence the WARNING and the alert leave out.
 
     The alert is raised first, so it waits on no audit write and survives that write's failure or
-    cancellation (BACKLOG #8264): the row is already dead-lettered. An alert that raises an
-    ``Exception`` is logged once the audit write has run, so it cannot skip that write. A row
+    cancellation (BACKLOG #8264): the row is already dead-lettered. The audit write runs whatever
+    the alert raises: an ``Exception`` from the alert is logged once the audit write has run, and a
+    ``BaseException`` propagates after it. A row
     missing ``channel_id``, which only the audit write reads, is logged as that write's failure
     with the frames of the engine bug it is (``KeyError``, or ``IndexError`` for SQLite's row
     class), and nothing raises."""
     ref = str(row["id"])[:_ROW_REF_LEN]
     alert_failure: str | None = None
     try:
-        alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
-    except Exception as exc:  # noqa: BLE001 -- a failed alert must not skip the audit row below
-        # The alert runs first, so an alert side that raises (a tag-failure hook, a logging
-        # filter) would otherwise skip the audit write and raise out of a report that must never
-        # raise (engine PR 3656 hold). It is logged only after the audit write, because a logging
-        # filter that broke the alert's WARNING could break this log line too. Only its text is
-        # kept: holding the error would keep its traceback, and the claim frame's locals, alive.
-        alert_failure = _failure_text(exc)
-    try:
-        detail = {"cause": _reported_cause(error), "queue_row": ref, "stage": row["stage"]}
-        await store.record_audit(
-            QUEUE_TAG_FAILED_ACTION,
-            actor="system",
-            channel_id=row["channel_id"],
-            detail=json.dumps(detail, sort_keys=True),
-        )
-    except Exception as exc:  # noqa: BLE001 -- the dead-letter stands whatever the audit write does
-        _log.error(
-            "the %s audit row for queue row %s could not be written%s",
-            QUEUE_TAG_FAILED_ACTION,
-            ref,
-            _failure_text(exc),
-        )
+        try:
+            alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
+        except Exception as exc:  # noqa: BLE001 -- a failed alert must not skip the audit row below
+            # The alert runs first, so an alert side that raises (a tag-failure hook, a logging
+            # filter) would otherwise skip the audit write and raise out of a report that must
+            # never raise (engine PR 3656 hold). It is logged only after the audit write, because a
+            # logging filter that broke the alert's WARNING could break this log line too. Only its
+            # text is kept: holding the error would keep its traceback, and the claim frame's
+            # locals, alive.
+            alert_failure = _failure_text(exc)
     finally:
-        if alert_failure is not None:
-            _log.error("the alert for queue row %s could not be raised%s", ref, alert_failure)
+        # The audit write runs in a finally so that a BaseException from the alert side
+        # (KeyboardInterrupt, SystemExit) still leaves the audit row, then propagates (engine
+        # PR 3656 second hold).
+        try:
+            detail = {"cause": _reported_cause(error), "queue_row": ref, "stage": row["stage"]}
+            await store.record_audit(
+                QUEUE_TAG_FAILED_ACTION,
+                actor="system",
+                channel_id=row["channel_id"],
+                detail=json.dumps(detail, sort_keys=True),
+            )
+        except Exception as exc:  # noqa: BLE001 -- the dead-letter stands whatever the audit does
+            _log.error(
+                "the %s audit row for queue row %s could not be written%s",
+                QUEUE_TAG_FAILED_ACTION,
+                ref,
+                _failure_text(exc),
+            )
+        finally:
+            if alert_failure is not None:
+                # A logging filter that raises here must neither make the report raise nor
+                # replace a CancelledError the audit write is propagating.
+                with contextlib.suppress(Exception):
+                    _log.error(
+                        "the alert for queue row %s could not be raised%s", ref, alert_failure
+                    )
 
 
 def _failure_text(exc: Exception) -> str:

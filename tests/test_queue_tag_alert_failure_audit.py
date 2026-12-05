@@ -131,3 +131,27 @@ def test_a_raising_logging_filter_still_writes_the_audit_row(
     assert [action for action, _channel, _detail in sink.rows] == [QUEUE_TAG_FAILED_ACTION]
     (failure,) = _alert_failures(caplog)
     assert "(RuntimeError, code None)" in failure.getMessage()
+
+
+class _SynthAbort(BaseException):
+    """A BaseException that is not an Exception, as KeyboardInterrupt or SystemExit would be."""
+
+
+class _AbortingCipher:
+    """A tag-failure hook that raises a BaseException, which the report must not swallow."""
+
+    def report_tag_failure(self, table: str, reason: str) -> None:
+        raise _SynthAbort
+
+
+def test_a_base_exception_from_the_alert_still_writes_the_audit_row_and_propagates() -> None:
+    sink = _Sink()
+    with pytest.raises(_SynthAbort):
+        asyncio.run(
+            report_queue_tag_failure(
+                sink, _AbortingCipher(), _row(), error=QueueTagError("t", cause="tag")
+            )
+        )
+    # The audit row is written before the BaseException leaves the report (engine PR 3656
+    # second hold), as origin/main wrote it.
+    assert [action for action, _channel, _detail in sink.rows] == [QUEUE_TAG_FAILED_ACTION]
