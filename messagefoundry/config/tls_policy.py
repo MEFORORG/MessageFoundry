@@ -221,8 +221,8 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     3.15 addition (typeshed guards it at ``sys.version_info >= (3, 15)``), so every context that calls
     this keeps the linked OpenSSL's default group list. While it returns ``None``, do not describe the
     engine's key-exchange groups as "pinned" anywhere: they are inherited. What the inherited list and
-    the pinned lists negotiate, as measured, is stated once, in ``docs/PHI.md`` section 4. The call
-    sites are derived by ``tests/test_tls_policy.py``, so no count is written here (BACKLOG #1105).
+    the pinned lists negotiate, as measured, is stated once, in ``docs/PHI.md`` section 4, which also
+    names at least the contexts that call this, so no count is written here (BACKLOG #1105).
 
     Where ``set_groups`` exists, the full list is tried first. An OpenSSL that cannot read it refuses
     the whole string rather than the names it does not know, so the classical tuple alone is pinned
@@ -232,12 +232,10 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     The **return value is the point.** A control that cannot report whether it did anything reports
     success forever; that is how a call with zero effect at every site survived three assessments.
     ``tests/test_tls_policy.py`` asserts the ``None`` on Python 3.14. On 3.15 that test is a strict
-    expected failure (``tests/_py315_tripwires.py``), so it reports an expected failure there, not
-    a red; ``test_the_py315_tripwire_mark_has_not_outlived_the_314_floor`` reds instead when 3.15
-    runs anywhere but the canary. The change that does that re-derives this docstring,
-    ``docs/PHI.md`` section 4 and the 11.6.2 row, and switches the test to ``get_groups()``.
+    expected failure, not a red: ``tests/_py315_tripwires.py`` says what that mark does and does not
+    catch. The test's own assertion message lists what must be re-derived once the pin takes.
 
-    Two traps for whoever does that work:
+    Two traps for whoever does the re-derivation:
 
     * ``SSLContext.set_ecdh_curve`` *does* exist and genuinely constrains the TLS 1.3
       ``supported_groups`` (verified: a server pinned to ``prime256v1`` refuses a client pinned to
