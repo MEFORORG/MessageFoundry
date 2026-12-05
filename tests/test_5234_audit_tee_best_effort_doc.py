@@ -57,11 +57,15 @@ def test_a_tee_line_that_fails_to_log_is_swallowed(monkeypatch: pytest.MonkeyPat
 
     tried: list[object] = []
 
-    def _broken(msg: object, *_a: object, **_k: object) -> None:
-        tried.append(msg)
-        raise OSError("a sink that fails")
+    class _BrokenLogger:
+        """Stands in for the module's audit logger, so no Logger instance is patched."""
 
-    monkeypatch.setattr(audit_tee.audit_logger, "info", _broken)
+        def info(self, msg: object, *_a: object, **_k: object) -> None:
+            tried.append(msg)
+            raise OSError("a sink that fails")
+
+    monkeypatch.setattr(audit_tee, "audit_logger", _BrokenLogger())
+    monkeypatch.setattr(audit_tee, "ensure_logger_sink", lambda _logger: None)
     monkeypatch.setattr(audit_tee, "_TEE_FAILURE_LOGGED", True)  # keep the once-per-process line
     audit_tee.emit_audit_tee(
         action="synthetic.action",

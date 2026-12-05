@@ -36,6 +36,7 @@ from messagefoundry.store.queue_tag import (
     alert_queue_tag_failure,
     queue_alert_table,
     report_queue_tag_failure,
+    unopenable_log_text,
 )
 from messagefoundry.store.store import Stage
 
@@ -143,6 +144,11 @@ def test_a_cause_outside_the_mapping_is_refused_and_never_breaks_the_alert() -> 
     assert len(cipher.alerts) == 1
     table, reason = cipher.alerts[0]
     assert table == queue_alert_table("unknown") and QUEUE_TAG_CAUSES["unknown"] in reason
+    assert unopenable_log_text(error) == "QueueTagError (cause unknown)"  # the WARNINGs agree
+    unhashable = QueueTagError("t")
+    unhashable.cause = ["x"]  # type: ignore[assignment]
+    alert_queue_tag_failure(cipher, _row(), error=unhashable, outcome="was dead-lettered")
+    assert cipher.alerts[-1][0] == queue_alert_table("unknown")
 
     # The audit row names the same cause the alert does (review round 1).
     class _Sink:
@@ -190,7 +196,8 @@ def test_an_unrecognised_stage_is_named_by_a_fixed_word() -> None:
 
 def test_a_cancelled_audit_write_still_raises_the_alert() -> None:
     """Round 1: a cancellation in the audit write skipped the alert for a row already
-    dead-lettered. The alert now follows the audit write whatever ends it."""
+    dead-lettered. The alert is now raised before the audit write, so nothing that ends that
+    write can cost it."""
 
     class _Cancelled:
         async def record_audit(self, action: str, **_kw: Any) -> None:
@@ -209,9 +216,10 @@ def test_a_cancelled_audit_write_still_raises_the_alert() -> None:
 def test_a_missing_channel_is_not_logged_as_the_audit_writes_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """R4-1: ``row['channel_id']`` was read inside the audit try, so a reader that forgot the
-    column logged a failed audit write. It is read before the write, as ``stage`` is, and the
-    already dead-lettered row's alert is still raised (review round 1)."""
+    """R4-1: a reader that forgot ``channel_id`` was logged as a failed audit write by class
+    alone, so the engine bug behind it could not be found. It is now logged with the frames of
+    the bug, reporting still never raises for an already dead-lettered row, and its alert, raised
+    before the audit write, still fires (review rounds 1 and 2)."""
     caplog.set_level(logging.DEBUG, logger="messagefoundry.store.queue_tag")
 
     class _Sink:
@@ -221,11 +229,13 @@ def test_a_missing_channel_is_not_logged_as_the_audit_writes_failure(
     row = _row()
     del row["channel_id"]
     cipher = _Cipher()
-    with pytest.raises(KeyError):
-        asyncio.run(
-            report_queue_tag_failure(_Sink(), cipher, row, error=QueueTagError("t", cause="tag"))
-        )
-    assert not [r for r in caplog.records if "could not be written" in r.getMessage()]
+    asyncio.run(
+        report_queue_tag_failure(_Sink(), cipher, row, error=QueueTagError("t", cause="tag"))
+    )
+    (record,) = [r for r in caplog.records if "could not be written" in r.getMessage()]
+    assert "(KeyError, code None)" in record.getMessage()
+    assert "Traceback (frames only):" in record.getMessage()
+    assert "report_queue_tag_failure" in record.getMessage()
     assert [table for table, _reason in cipher.alerts] == [queue_alert_table("tag")]
 
 

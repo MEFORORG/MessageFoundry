@@ -713,7 +713,7 @@ def unopenable_log_text(exc: BaseException) -> str:
     A key service's silence keeps its text in at least the :class:`QueueOpenFault` a claim builds
     for it, which the T17 path logs at ERROR."""
     if isinstance(exc, QueueTagError):
-        return f"{type(exc).__name__} (cause {exc.cause})"
+        return f"{type(exc).__name__} (cause {_reported_cause(exc)})"
     return type(exc).__name__
 
 
@@ -776,50 +776,47 @@ async def report_queue_tag_failure(
     :data:`QUEUE_TAG_CAUSES` (BACKLOG #5884), the same the alert names, and its ``stage`` is the
     row's own value, JSON-encoded, kept as the evidence the WARNING and the alert leave out.
 
-    The alert follows the audit write however that write ends, a cancellation included, which
-    then propagates once the alert is raised (BACKLOG #8264): the row is already dead-lettered,
-    and its alert must not wait on the audit row. A row missing ``channel_id`` or ``stage`` raises
-    ``KeyError`` before the audit write, so it is not logged as that write's failure; its alert is
-    still raised, but for a missing ``stage``, which the alert itself reads."""
+    The alert is raised first, so it waits on no audit write and survives that write's failure or
+    cancellation (BACKLOG #8264): the row is already dead-lettered. A row missing ``channel_id``,
+    which only the audit write reads, is logged as that write's failure with the frames of the
+    engine bug it is (``KeyError``, or ``IndexError`` for SQLite's row class), and nothing raises."""
     ref = str(row["id"])[:_ROW_REF_LEN]
+    alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
     try:
-        # Outside the audit write's own try, so a missing column is not logged as its failure.
-        stage, channel_id = row["stage"], row["channel_id"]
-        detail = {"cause": _reported_cause(error), "queue_row": ref, "stage": stage}
-        try:
-            await store.record_audit(
-                QUEUE_TAG_FAILED_ACTION,
-                actor="system",
-                channel_id=channel_id,
-                detail=json.dumps(detail, sort_keys=True),
-            )
-        except Exception as exc:  # noqa: BLE001 -- the dead-letter stands whatever the audit does
-            # Class, an error code and, for the engine's own bug, its frames, as cell_tag's audit
-            # failure logs them; no message and no exc_info: the error's traceback and __context__
-            # reach the claim frame, whose locals can hold other rows' opened bodies, and a
-            # driver's text is not this function's to vouch for (BACKLOG #5884, #8264).
-            from messagefoundry.store.cell_tag import (  # noqa: PLC0415 -- it imports this module
-                error_code,
-                own_bug_frames,
-            )
+        detail = {"cause": _reported_cause(error), "queue_row": ref, "stage": row["stage"]}
+        await store.record_audit(
+            QUEUE_TAG_FAILED_ACTION,
+            actor="system",
+            channel_id=row["channel_id"],
+            detail=json.dumps(detail, sort_keys=True),
+        )
+    except Exception as exc:  # noqa: BLE001 -- the dead-letter stands whatever the audit write does
+        # Class, an error code and, for the engine's own bug, its frames, as cell_tag's audit
+        # failure logs them; no message and no exc_info: the error's traceback and __context__
+        # reach the claim frame, whose locals can hold other rows' opened bodies, and a driver's
+        # text is not this function's to vouch for (BACKLOG #5884, #8264).
+        from messagefoundry.store.cell_tag import (  # noqa: PLC0415 -- it imports this module
+            error_code,
+            own_bug_frames,
+        )
 
-            _log.error(
-                "the %s audit row for queue row %s could not be written (%s, code %s)%s",
-                QUEUE_TAG_FAILED_ACTION,
-                ref,
-                type(exc).__name__,
-                error_code(exc),
-                own_bug_frames(exc),
-            )
-    finally:
-        alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
+        _log.error(
+            "the %s audit row for queue row %s could not be written (%s, code %s)%s",
+            QUEUE_TAG_FAILED_ACTION,
+            ref,
+            type(exc).__name__,
+            error_code(exc),
+            own_bug_frames(exc),
+        )
 
 
 def _reported_cause(error: QueueTagError) -> QueueTagCause:
     """``error.cause``, or ``unknown`` for a cause outside :data:`QUEUE_TAG_CAUSES`, which
-    :class:`QueueTagError` refuses to be built with but a later assignment can still set. The
-    audit detail and the alert both name this one (BACKLOG #8264)."""
-    return error.cause if error.cause in QUEUE_TAG_CAUSES else "unknown"
+    :class:`QueueTagError` refuses to be built with but a later assignment can still set, an
+    unhashable value included. The WARNINGs, the audit detail and the alert all name this one
+    (BACKLOG #8264)."""
+    cause = error.cause
+    return cause if isinstance(cause, str) and cause in QUEUE_TAG_CAUSES else "unknown"
 
 
 def alert_queue_tag_failure(
@@ -836,7 +833,8 @@ def alert_queue_tag_failure(
     mapping, which :class:`QueueTagError` refuses to carry, is reported as ``unknown``. The WARNING
     and the alert carry none of the error's text: the row's stage as :func:`_stage_label` names
     it, a short id prefix, the cause's words and ``outcome``. Unlike the tagged-cell path's
-    WARNING, none of these is rate-limited. Never raises for the row or the cause."""
+    WARNING, none of these is rate-limited. Never raises for the cause; a row missing ``id`` or
+    ``stage`` raises, as it did before."""
     ref = str(row["id"])[:_ROW_REF_LEN]
     cause = _reported_cause(error)
     words = QUEUE_TAG_CAUSES[cause]
@@ -856,5 +854,5 @@ def _stage_label(row: Any) -> str:
 
     stage = row["stage"]
     stage = getattr(stage, "value", stage)  # a str-valued Enum member, as queue_payload_aad reads
-    known = isinstance(stage, str) and stage in Stage._value2member_map_
+    known = isinstance(stage, str) and stage in {member.value for member in Stage}
     return stage if known else "unrecognised-stage"

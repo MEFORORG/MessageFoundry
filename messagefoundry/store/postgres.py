@@ -10108,10 +10108,8 @@ class PostgresStore(ServerCipherWalk):
 
         After the row commits, a **metadata copy** is teed off-box via the shared
         :func:`~messagefoundry.store.audit_tee.emit_audit_tee` (sec-offbox-log) — the same redaction
-        path the SQLite and SQL Server backends use, best-effort and not PHI-free. The tee is
-        best-effort too: an exception after the commit, such as a cancellation while the pool takes
-        the connection back, tees nothing; ``docs/SECURITY.md`` names the cases (vault BACKLOG
-        #5234)."""
+        path the SQLite and SQL Server backends use, best-effort and not PHI-free. The tee itself is
+        best-effort: ``docs/SECURITY.md`` names the committed rows it misses (vault BACKLOG #5234)."""
         now = time.time() if now is None else now
         async with self._timed_acquire() as conn, conn.transaction(isolation=_AUDIT_ISOLATION):
             appended = await self._append_audit_row(

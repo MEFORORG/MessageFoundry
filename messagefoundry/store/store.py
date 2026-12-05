@@ -20309,9 +20309,9 @@ class MessageStore:
         After the row is durably committed, a **metadata copy** is teed off-box via
         :func:`~messagefoundry.store.audit_tee.emit_audit_tee` (sec-offbox-log), the same shared
         redaction path every backend uses, so the copies a collector receives survive a host/DB
-        compromise. That redaction is best-effort, so the copy is not PHI-free. The tee is
-        best-effort too: an exception after the commit, a cancellation included, tees nothing, and
-        ``docs/SECURITY.md`` names the other committed rows the tee misses (vault BACKLOG #5234)."""
+        compromise. That redaction is best-effort, so the copy is not PHI-free, and the tee itself
+        is best-effort: ``docs/SECURITY.md`` names the committed rows it misses (vault BACKLOG
+        #5234)."""
         now = time.time() if now is None else now
         async with _writer_guard(self._db, self._lock):
             appended = await self._append_audit_row(

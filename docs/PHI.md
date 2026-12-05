@@ -130,7 +130,8 @@ subject, `queue_alert_table` there, so a wave of one cause does not hold back an
 the cipher's own error, and gets no `integrity.queue_tag_failed` audit row and no alert, when such
 a cipher cannot read its marker, a damaged v4 salt for example, and when its marker reads but names
 a key this process was not given, such as a retired key left out of the configured keys. The
-second is fixed by supplying that key, not by reading the marker. A failure on which Transit gave no verdict about the row is
+second stops once that key is supplied, not by reading the marker, and a row already
+dead-lettered under it stays dead until an operator replays it. A failure on which Transit gave no verdict about the row is
 no tag failure, and the claim does not dead-letter the row (BACKLOG #5765, #5735). Which failures
 are verdicts is stated once, in `_key_service_gave_no_verdict` in `store/queue_tag.py`. Only a row the pooled dispatcher claims through `claim_fifo_heads` takes the ADR 0070
 infra-fault path, so a fault that lasts there stops the lane with a `connection_stopped` alert
