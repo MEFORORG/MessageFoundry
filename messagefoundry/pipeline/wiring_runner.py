@@ -6851,8 +6851,15 @@ class RegistryRunner:
         its listener would resolve ``env()`` values the graph never promised exist, and claim a port the
         deployed connection that superseded it may hold. start()/reload() gate BEFORE calling this (a
         not-deployed inbound is skipped silently there, not treated as a fault), so this raise is the
-        operator/API path: deploying is a config change, not a runtime action."""
+        operator/API path: deploying is a config change, not a runtime action.
+
+        An inbound already listening is not bound again, but its internal lanes are still re-armed
+        (:meth:`_ensure_inbound_workers`), as a fresh bind re-arms them below (vault BACKLOG #8214
+        item 9). A content STOP leaves the listener bound, so without this an operator start of
+        such an inbound reported success and left the STOP's row at its stage."""
         if name in self._sources:
+            if self._running:
+                self._ensure_inbound_workers(name)
             return
         if not self._deployed(name, "inbound"):
             raise NotDeployedError(name)
@@ -9169,9 +9176,11 @@ class RegistryRunner:
         DB-assigned in commit order there, so the first committer gets the lower seq (no honored
         cross-inbound receive order to violate)."""
         # ADR 0066 D5: pooled mode replaces the per-inbound router/transform (+ loopback response)
-        # workers with the per-stage StageDispatchers, so this is a no-op — the gate lives HERE so no
-        # call site (start / start_inbound / reload) can leak a per_lane inbound worker under pooled.
+        # workers with the per-stage StageDispatchers, so no worker is spawned — the gate lives HERE so
+        # no call site (start / start_inbound / reload) can leak a per_lane inbound worker under pooled.
+        # The re-arm still happens, on the dispatchers (vault BACKLOG #8214 item 9).
         if self._claim_mode == "pooled":
+            self._rearm_stopped_inbound_lanes(name)
             return
         kinds = ["router", "transform"]
         ic = self.registry.inbound.get(name)
@@ -9196,6 +9205,24 @@ class RegistryRunner:
         # Not while the log halt gates the inbound either: a worker whose own stage holds was not
         # respawned, and its hold must stand.
         if rearmed and not gated:
+            self._release_operator_hold(name, "inbound")
+
+    def _rearm_stopped_inbound_lanes(self, name: str) -> None:
+        """The pooled twin of the per_lane respawn in :meth:`_ensure_inbound_workers` (vault BACKLOG
+        #8214 item 9): re-arm each of inbound ``name``'s internal lanes that a STOP left STOPPED,
+        and release the inbound's hold once no lane still needs it, as :meth:`_broadcast_to` does.
+
+        Only a STOPPED lane is touched. A lane still CLAIMING or PROCESSING is left, because a STOP
+        site records its hold before its lane reaches STOPPED, so that hold is live; so is a PAUSED
+        one. A lane the #122 log halt keeps STOPPED (:meth:`_log_halt_keeps_stopped`) is left too,
+        and then the hold stays for it."""
+        rearmed = False
+        for stage in _INTERNAL_STAGES:
+            d = self._dispatchers.get(stage)
+            if d is None or not d.stopped(name) or self._log_halt_keeps_stopped(stage, name):
+                continue
+            rearmed = d.resume_lane(name) or rearmed
+        if rearmed and not any(self._log_halt_keeps_stopped(s, name) for s in _INTERNAL_STAGES):
             self._release_operator_hold(name, "inbound")
 
     def _spawn_inbound_worker(self, kind: str, name: str) -> None:
@@ -13091,8 +13118,11 @@ class RegistryRunner:
         base = head.created_at if head.created_at is not None else time.time()
         deadline = base + cfg.max_wait_ms / 1000.0
         # BACKLOG #5706: an operator pause or the #122 halt ends the window too, so the window claims
-        # no further row under either; the gate below the loop hands back what it already holds.
-        while len(items) < cfg.max_count and self._lane_may_deliver(name):
+        # no further row under either; the gate below the loop hands back what it already holds. A
+        # lost lease ends it as well (vault BACKLOG #8214 item 2): the gate below would release every
+        # member anyway, so a demoted node claiming on to max_count only held the new leader's rows
+        # in flight for the rest of the wait.
+        while len(items) < cfg.max_count and self._may_send(name):
             more = await self.store.claim_next_fifo(name)
             if more is not None:
                 items.append(more)

@@ -1245,6 +1245,38 @@ async def test_a_demotion_alone_while_the_envelope_is_framed_sends_nothing(
     assert await _attempts(store, mids) == [0, 0, 0]
 
 
+async def test_a_demotion_mid_window_stops_claiming_and_releases_every_member(
+    store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vault BACKLOG #8214 item 2. Leadership is lost after the window has claimed one extra row.
+    The window claims no further row, so a demoted node does not hold the new leader's rows in
+    flight for the rest of its wait, and the gate after it releases the head and that extra.
+    Before the fix the window asked only the pause and the halt, so it kept claiming to
+    ``max_count``. The control is the claim count: the window really was coalescing."""
+    mids = await _enqueue(store, 4)
+    runner = _runner(store)
+    rec = _Recorder()
+    _wire_batch(runner, rec, BatchConfig(max_count=5, max_wait_ms=60000))
+    head = await store.claim_next_fifo(DEST)
+    real_claim = store.claim_next_fifo
+    window_claims = 0
+
+    async def _claim_then_demote(name: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal window_claims
+        window_claims += 1
+        got = await real_claim(name, *args, **kwargs)
+        _demote(runner, monkeypatch)  # the lease is lost inside the window
+        return got
+
+    monkeypatch.setattr(store, "claim_next_fifo", _claim_then_demote)
+    outcome, _ = await runner._process_delivery_batch(DEST, head, runner._batch[DEST])
+    assert window_claims == 1  # the window claimed one extra, then stopped claiming
+    assert rec.sent == []
+    assert outcome is wiring_runner._ItemOutcome.STOPPED
+    assert await _states(store, mids) == [QUEUED] * 4  # released for the new leader
+    assert await _attempts(store, mids) == [0, 0, 0, 0]
+
+
 async def test_a_demoted_node_with_no_connector_spends_no_attempt_on_a_batch(
     store: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
