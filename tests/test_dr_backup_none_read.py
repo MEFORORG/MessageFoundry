@@ -617,7 +617,7 @@ def test_the_placement_copy_refuses_an_end_of_stream_short_of_the_staged_size(
     dest = tmp_path / "placed.db"
     _refuse_links(monkeypatch)
     wrapped = _wrap_open(monkeypatch, _EndsEarly, src)
-    with pytest.raises(OSError, match=f"ended at {_CHUNK} of its {src.stat().st_size} bytes"):
+    with pytest.raises(OSError, match=f"holds {_CHUNK} bytes, not its {src.stat().st_size}"):
         dr._place_restored_store(src, dest)
     assert sum(w.faults for w in wrapped) == 1
     assert not dest.exists()

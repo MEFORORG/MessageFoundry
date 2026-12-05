@@ -866,7 +866,17 @@ class BackupRunner:
         frame_budget: int | None = None
         if key is not None:
             charge_id = _frame_key_id(key, salt)
-            spent = await self._store.cipher_invocations(charge_id)
+            # Charged first, so frames an earlier run sealed reach the persisted row even when this
+            # run is refused; any the charge leaves queued are added below.
+            await self._charge_archive_invocations()
+            try:
+                spent = await self._store.cipher_invocations(charge_id)
+            except Exception as exc:  # noqa: BLE001 -- any store fault; refused, never assumed zero
+                raise BackupError(
+                    "encrypt",
+                    "could not read the store key's AES-GCM invocation total, so no archive frame "
+                    f"is sealed: {safe_exc(exc)}",
+                ) from exc
             with self._frames_lock:
                 spent += sum(n for kid, n in self._frames if kid == charge_id)
             frame_budget = remaining_invocations(spent)
@@ -1453,15 +1463,16 @@ class BackupRunner:
                 tar.addfile(info, io.BytesIO(manifest_bytes))
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        if key is not None:
+            # Before the archive file is created, so a refusal leaves nothing at the destination.
+            check_frames_within(frames_for(tar_path.stat().st_size), frame_budget)
         with open(tar_path, "rb") as src, open(out_path, "wb") as dst:
             if key is not None:
                 # ASVS 11.3.4: every DR frame is an AES-GCM invocation under the key it is sealed
                 # under -- the store data sub-key for a salted archive, the DEK for an unsalted one
                 # (ADR 0196 AC-6) -- so it spends that key's budget. The id is derived here from the
                 # same (key, salt) the codec seals under, so the two cannot disagree. Record the
-                # count (the worker thread holds no store) and charge it after the run. A tar
-                # that needs more frames than the key has left is refused before any is sealed.
-                check_frames_within(frames_for(os.fstat(src.fileno()).st_size), frame_budget)
+                # count (the worker thread holds no store) and charge it after the run.
                 encrypt_stream(
                     src,
                     dst,
@@ -7579,7 +7590,7 @@ def _place_restored_store(
                 if copied != size:
                     raise OSError(
                         errno.EIO,
-                        f"the copy of the staged store ended at {copied} of its {size} bytes",
+                        f"the copy of the staged store holds {copied} bytes, not its {size}",
                     )
                 out.flush()
                 os.fsync(out.fileno())

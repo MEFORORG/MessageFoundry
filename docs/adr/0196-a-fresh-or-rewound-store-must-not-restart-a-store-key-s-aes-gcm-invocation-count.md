@@ -519,9 +519,13 @@ where they were, each marked as amended.
   count toward its 2^31 warning and 2^32 refusal. Under `vault_transit` the store has no
   `AesGcmCipher`, so nothing reads the DEK's row back.
 - `_charge_archive_invocations` drops the new total that `add_cipher_invocations` returns.
-- `encrypt_stream` checks no ceiling before or while it seals. That is the fourth review gap under
+- Since BACKLOG #6266 the backup runner reads this row's total before a run, with the frames it
+  has not charged, and refuses a run that needs more frames than the ceiling leaves; it takes the
+  figure from the row, not from `bounded_cipher`. It reserves nothing, so a spend on the same DEK
+  during the run is not counted against it. *(CORRECTED by BACKLOG #6266: this read
+  "`encrypt_stream` checks no ceiling before or while it seals. That is the fourth review gap under
   *Context*. A fix for that gap that takes its ceiling from `bounded_cipher` would get `None` here,
-  and would leave this row unenforced.
+  and would leave this row unenforced".)*
 - The Transit attestation (`store/transit_attestation.py`, ADR 0138's 2026-10-07 amendment) binds to
   the Transit data-key name. It does not cover the local DEK.
 - The key-age clock skips this DEK too. The engine passes `cipher_info().active_key_id` as
@@ -529,7 +533,9 @@ where they were, each marked as amended.
   (`pipeline/secret_rotation.py`) returns early, on the stated premise that a Transit store has no
   local DEK.
 
-So on this row nothing warns at 2^31 and nothing refuses at 2^32. ADR 0138's 2026-09-28 amendment
+So on this row nothing warns at 2^31, and the refusal at the ceiling is the backup runner's
+reading above, not a reservation. *(CORRECTED by BACKLOG #6266: this read "So on this row nothing
+warns at 2^31 and nothing refuses at 2^32".)* ADR 0138's 2026-09-28 amendment
 says the Transit path writes no `cipher_meta` row. That is true of the cells; the archive path
 writes this one.
 
@@ -544,8 +550,10 @@ precondition and attestation. BACKLOG #2187 also offered two other choices, and 
 seal Transit-mode archives under a salted sub-key, or seal them through Transit.
 
 Per engine `CLAUDE.md` section 0 there are no deployments. Take a first site on `vault_transit`
-that configures a key for the backup. It would seal every archive under that DEK in process. No
-enforced ceiling would cover that key's archive use.
+that configures a key for the backup. It would seal every archive under that DEK in process. The
+only ceiling on that key's archive use would be the backup runner's reading of the row before each
+run. *(CORRECTED by BACKLOG #6266: this read "No enforced ceiling would cover that key's archive
+use".)*
 
 ## Amendment (2026-10-20): the stored row id names the fingerprint scheme (BACKLOG #3421)
 

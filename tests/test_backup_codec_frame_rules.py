@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -255,6 +256,44 @@ async def test_the_runner_counts_frames_it_sealed_and_has_not_charged(
         await store.close()
 
 
+async def test_queued_frames_are_charged_even_when_the_run_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = generate_key()
+    db = tmp_path / "live.db"
+    store, cipher = await _live_store(db, key)
+    runner = _runner(store, tmp_path, key, db)
+    try:
+        spent = await store.cipher_invocations(cipher.invocation_key_id)
+        runner._frames.append((cipher.invocation_key_id, 7))
+        monkeypatch.setattr(bc, "_GCM_MAX_INVOCATIONS", spent + 8)
+        with pytest.raises(BackupError, match="no AES-GCM invocations left"):
+            await runner.run_once(now=1000.0)
+        assert await store.cipher_invocations(cipher.invocation_key_id) == spent + 7
+        assert runner._frames == []
+    finally:
+        await store.close()
+
+
+async def test_a_failed_read_of_the_invocation_total_is_a_named_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = generate_key()
+    db = tmp_path / "live.db"
+    store, _ = await _live_store(db, key)
+
+    async def _locked(key_id: str) -> int:
+        raise sqlite3.OperationalError("synthetic: database is locked")
+
+    monkeypatch.setattr(store, "cipher_invocations", _locked)
+    try:
+        with pytest.raises(BackupError, match="could not read the store key's AES-GCM") as caught:
+            await _runner(store, tmp_path, key, db).run_once(now=1000.0)
+        assert caught.value.kind == "encrypt"
+    finally:
+        await store.close()
+
+
 async def test_a_key_that_has_spent_its_invocations_is_refused_before_the_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -300,6 +339,8 @@ async def test_a_tar_that_needs_more_frames_than_are_left_seals_none(
         assert caught.value.kind == "encrypt"
         assert seen == []
         assert await store.cipher_invocations(cipher.invocation_key_id) == spent
+        # Refused before the archive file was created, so nothing is left at the destination.
+        assert list((tmp_path / "backups").glob("*")) == []
     finally:
         await store.close()
 
