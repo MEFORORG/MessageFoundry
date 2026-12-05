@@ -316,26 +316,45 @@ function Probe([string]$Name, [switch]$Recheck) {
 ConvertTo-Json -Compress -InputObject @{
     missing = (Probe 'Missing'); display = (Probe 'Windows Time')
     present = (Probe 'Present'); unreadable = (Probe 'Unreadable')
-    recheck = (Probe 'Present' -Recheck) }
+    recheck = (Probe 'Present' -Recheck); display_recheck = (Probe 'Windows Time' -Recheck) }
 """
     )
     r = _run(host, tmp_path, script)
     assert r["missing"] == "absent", r
-    assert "'Windows Time' (W32Time) is already registered" in str(r["display"]), r
     # Both calls come before the delete and the install, so both say so.
     untouched = "-DataDir was not deleted, and no service was installed or uninstalled."
+    # A match by display name only is some other service whose display name collides: the remedy
+    # suggests uninstalling nothing, on either call.
+    collides = (
+        "The display name of the registered service 'W32Time' collides with -ServiceName "
+        "'Windows Time': choose another -ServiceName."
+    )
+    for key in ("display", "display_recheck"):
+        display = str(r[key])
+        assert "'Windows Time' (W32Time) is already registered" in display, r
+        assert untouched in display, r
+        assert collides in display, r
+        assert "uninstall" not in display.split(untouched, 1)[1], r
     present = str(r["present"])
     assert "'Present' (Present) is already registered" in present, r
     assert untouched in present, r
-    assert "uninstall-service.ps1 -ServiceName 'Present'" in present, r
+    # The first check may still be racing a concurrent run: confirm whose it is before uninstalling.
+    assert (
+        "It may belong to a concurrent run of this script on this host, so confirm whose it is "
+        "before you remove anything. Only if an earlier run of this script left it, and no run is "
+        "using it, remove it with uninstall-service.ps1 -ServiceName 'Present'"
+    ) in present, r
     assert "-ServiceName" in present, r  # the remedy names the knob
     # The re-check found what the first check did not, so it may belong to a concurrent run: the
-    # remedy must not send the operator to uninstall it.
+    # remedy must not send the operator to uninstall it, nor let them reuse that run's -DataDir.
     recheck = str(r["recheck"])
     assert "'Present' (Present) is already registered" in recheck, r
     assert untouched in recheck, r
     assert "uninstall-service" not in recheck, r
-    assert "pass a -ServiceName no registered service uses, or stop that other run" in recheck, r
+    assert (
+        "pass a -ServiceName no registered service uses and a new -DataDir as well, or stop that "
+        "other run first. Never reuse a -DataDir another run may own."
+    ) in recheck, r
     # Any other SCM read failure is not "absent": the run stops rather than deleting -DataDir.
     assert "could not read 'Unreadable'" in str(r["unreadable"]), r
 

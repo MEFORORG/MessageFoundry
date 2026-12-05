@@ -519,17 +519,24 @@ function Assert-ServiceAbsent([string]$Name, [switch]$Recheck) {
 
       -Recheck is the second call. The first found no service, so one found now was registered
       while this run was setting up, possibly by a concurrent run, and the remedy must not send the
-      operator to uninstall it.
+      operator to uninstall it, or to reuse a -DataDir that run may own. Even the first call may
+      find a concurrent run's service, so its remedy asks the operator to confirm whose it is.
+      A match by display name only is some other service: its remedy uninstalls nothing.
     #>
     $found = @(Get-RegisteredService $Name)
     if ($found.Count -gt 0) {
-        $remedy = if ($Recheck) {
+        $remedy = if ($found[0].Name -ne $Name) {
+            "The display name of the registered service '$($found[0].Name)' collides with " +
+            "-ServiceName '$Name': choose another -ServiceName."
+        } elseif ($Recheck) {
             "It was registered while this run was setting up, possibly by another run on this host: " +
-            "pass a -ServiceName no registered service uses, or stop that other run first."
+            "pass a -ServiceName no registered service uses and a new -DataDir as well, or stop " +
+            "that other run first. Never reuse a -DataDir another run may own."
         } else {
-            "If an earlier run of this script left it, remove it with uninstall-service.ps1 " +
-            "-ServiceName '$($found[0].Name)'; otherwise run on a disposable host, or pass a " +
-            "-ServiceName no registered service uses."
+            "It may belong to a concurrent run of this script on this host, so confirm whose it is " +
+            "before you remove anything. Only if an earlier run of this script left it, and no run " +
+            "is using it, remove it with uninstall-service.ps1 -ServiceName '$($found[0].Name)'; " +
+            "otherwise run on a disposable host, or pass a -ServiceName no registered service uses."
         }
         throw ("a service named or displayed as '$Name' ($($found[0].Name)) is already registered on " +
             "this host. measure-store-access.ps1 installs and uninstalls its own service and deletes " +
