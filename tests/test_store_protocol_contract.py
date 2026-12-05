@@ -4,14 +4,14 @@
 
 Arms:
 
-1. every method of every protocol class in ``store/base.py`` has a trivial body, a docstring and
-   ``...`` at most (BACKLOG #6005). A protocol method with a real body is a default a nominal
+1. every method of every protocol class in the ``store`` package has a trivial body: a docstring,
+   ``...`` or ``pass``, as mypy reads one (BACKLOG #6005). A protocol method with a real body is a default a nominal
    subclass inherits without a word from mypy: ``require_rcsi_for_pooled`` returned ``None``, so a
    backend that subclassed the protocol and forgot the method would have skipped the pooled
    snapshot-isolation check rather than failing to type-check.
-2. ``AuditStore``'s methods take the parameters each shipped backend takes (BACKLOG #6688), so a
-   caller typed against the protocol can use what every backend implements, ``expect_prev``
-   included.
+2. ``AuditStore``'s methods take the parameters each shipped backend takes, each with a default
+   where the backend has one (BACKLOG #6688), so a caller typed against the protocol can use what
+   every backend implements, ``expect_prev`` included.
 3. ``get_user_by_directory_object_id`` describes ``set_user_federated_subject`` as that method
    describes itself (BACKLOG #6689): an administrative bind, never one on first presentation.
 
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -32,7 +33,7 @@ from messagefoundry.store.queue_tag import _AuditSink
 from messagefoundry.store.sqlserver import SqlServerStore
 from messagefoundry.store.store import MessageStore
 
-_BASE_PY = Path(__file__).resolve().parents[1] / "messagefoundry" / "store" / "base.py"
+_STORE_DIR = Path(__file__).resolve().parents[1] / "messagefoundry" / "store"
 _BACKENDS = (MessageStore, SqlServerStore, PostgresStore)
 
 
@@ -44,39 +45,52 @@ def _is_protocol(node: ast.ClassDef) -> bool:
     )
 
 
-def _trivial(body: list[ast.stmt]) -> bool:
-    """A docstring, then ``...`` alone: what mypy treats as no implementation."""
-    first = body[0] if body else None
-    if (
-        isinstance(first, ast.Expr)
-        and isinstance(first.value, ast.Constant)
-        and isinstance(first.value.value, str)
-    ):
-        body = body[1:]
+def _is_docstring(stmt: ast.stmt) -> bool:
     return (
-        len(body) == 1
-        and isinstance(body[0], ast.Expr)
-        and isinstance(body[0].value, ast.Constant)
-        and body[0].value.value is Ellipsis
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, str)
     )
 
 
-def test_every_protocol_method_in_base_has_no_default_body() -> None:
-    tree = ast.parse(_BASE_PY.read_text(encoding="utf-8"))
-    protocols = [n for n in tree.body if isinstance(n, ast.ClassDef) and _is_protocol(n)]
-    assert {"QueueStore", "AuditStore", "AuthStore", "Store"} <= {p.name for p in protocols}, (
+def _trivial(body: list[ast.stmt]) -> bool:
+    """A docstring, ``...`` or ``pass``, or a docstring then one of the other two: the bodies mypy
+    treats as no implementation."""
+    rest = body[1:] if body and _is_docstring(body[0]) else body
+    if not rest:
+        return True
+    only = rest[0]
+    return len(rest) == 1 and (
+        isinstance(only, ast.Pass)
+        or (
+            isinstance(only, ast.Expr)
+            and isinstance(only.value, ast.Constant)
+            and only.value.value is Ellipsis
+        )
+    )
+
+
+def test_every_store_protocol_method_has_no_default_body() -> None:
+    protocols = [
+        (path.name, node)
+        for path in sorted(_STORE_DIR.glob("*.py"))
+        for node in ast.parse(path.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.ClassDef) and _is_protocol(node)
+    ]
+    names = {cls.name for _, cls in protocols}
+    assert {"QueueStore", "AuditStore", "AuthStore", "Store", "SecretRotationMetaStore"} <= names, (
         "premise: the scan finds the store protocols"
     )
-    assert len(protocols) >= 4
+    assert len(protocols) >= 5
     concrete = [
-        f"{cls.name}.{fn.name} (line {fn.lineno})"
-        for cls in protocols
+        f"{module}:{cls.name}.{fn.name} (line {fn.lineno})"
+        for module, cls in protocols
         for fn in cls.body
         if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _trivial(fn.body)
     ]
     assert concrete == [], (
-        "a protocol method in store/base.py has a body a nominal subclass would inherit in "
-        f"silence; give it `...` and put the behaviour on each backend: {concrete}"
+        "a store protocol method has a body a nominal subclass would inherit in silence; give it "
+        f"`...` and put the behaviour on each backend: {concrete}"
     )
 
 
@@ -88,10 +102,19 @@ def test_the_body_check_flags_a_default() -> None:
     assert isinstance(new.body[0], ast.AsyncFunctionDef)
     assert not _trivial(old.body[0].body)
     assert _trivial(new.body[0].body)
+    for stub in ('"""Doc."""', "pass", '"""Doc."""\n    pass'):
+        tree = ast.parse(f"def f(self) -> None:\n    {stub}\n")
+        assert isinstance(tree.body[0], ast.FunctionDef)
+        assert _trivial(tree.body[0].body), stub
 
 
-def _parameters(fn: object) -> list[tuple[str, str]]:
-    return [(p.name, p.kind.name) for p in inspect.signature(fn).parameters.values()]  # type: ignore[arg-type]
+def _parameters(fn: Callable[..., object]) -> list[tuple[str, str, bool]]:
+    """Each parameter's name, kind, and whether it has a default: a keyword a backend requires is
+    one a protocol-typed caller that omits it would fail on."""
+    return [
+        (p.name, p.kind.name, p.default is not p.empty)
+        for p in inspect.signature(fn).parameters.values()
+    ]
 
 
 @pytest.mark.parametrize("backend", _BACKENDS, ids=lambda c: c.__name__)
@@ -99,12 +122,12 @@ def test_audit_store_methods_take_what_each_backend_takes(backend: type) -> None
     methods = [n for n, f in vars(AuditStore).items() if callable(f) and not n.startswith("_")]
     assert len(methods) >= 1
     assert "record_audit" in methods, "premise: the scan reads AuditStore's methods"
-    drift: dict[str, list[tuple[str, str]]] = {}
+    drift: dict[str, tuple[list[tuple[str, str, bool]], ...]] = {}
     for name in methods:
         declared = _parameters(getattr(AuditStore, name))
         implemented = _parameters(getattr(backend, name))
         if declared != implemented:
-            drift[name] = sorted(set(declared) ^ set(implemented))
+            drift[name] = (declared, implemented)
     assert drift == {}, f"AuditStore and {backend.__name__} disagree on parameters: {drift}"
 
 

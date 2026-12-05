@@ -12666,9 +12666,8 @@ class SecretRotationMetaStore(Protocol):
     the SQLite :class:`MessageStore`, ``SqlServerStore`` and ``PostgresStore`` all implement it (#1186);
     a backend that does not (e.g. a future keyless/read-only store) fails the ``isinstance``
     narrowing, keeps no stamp, and the watcher degrades to the operator-configured dates without
-    persistence. That is not a skipped gate: under ``[security].enforcement=enforce`` the engine's
-    expiry refusals read every age there as undetermined, so the store key refuses unless
-    ``store_key_last_rotated`` dates it, and so does each held opted-in class (BACKLOG #6690)."""
+    persistence. The engine's expiry refusals still run there (BACKLOG #6690);
+    ``Engine._reconcile_and_refuse_secret_expiry`` says what they refuse."""
 
     def secret_rotation_cipher(self) -> AesGcmCipher | None:
         """The cipher the watcher seals and opens fingerprint cells with (``None`` when the store is

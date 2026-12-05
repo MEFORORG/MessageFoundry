@@ -3212,8 +3212,8 @@ opt that class into `enforce_secret_expiry_classes` (below).
 **The store DEK's calendar expiry is ENFORCED** (ASVS 13.3.4, BACKLOG #1004). Under
 `[security].enforcement = enforce` with a keyed store, a DEK past `store_key_max_age_days +
 enforce_grace_days` escalates its alert at restart (`enforced = true`) **and refuses to start the
-engine**. A DEK whose age cannot be determined — the rotation-meta reconcile failed and no
-`store_key_last_rotated` is set — refuses on the same rule: an undetermined age is not a young one. This
+engine**. A DEK whose age cannot be determined — the rotation-meta reconcile failed, or the store
+keeps no rotation stamps, and no `store_key_last_rotated` is set — refuses on the same rule: an undetermined age is not a young one. This
 matches the same key's **usage** ceiling, which has always refused unconditionally at 2^32 encrypts. Set
 `enforce_store_key_expiry = false` to keep the alert and drop the refusal; that is a **security
 loosening** and it is named on every boot and in `GET /security/posture`.

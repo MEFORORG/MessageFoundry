@@ -687,7 +687,8 @@ value.
 > *Backend note:* the store-meta persistence rides the narrow `SecretRotationMetaStore` slice, implemented
 > by all three shipped backends (SQLite, SQL Server, Postgres) since #1186 — so the reconcile persists and
 > runs on each; a backend that did not implement it would degrade to the operator-configured dates without
-> persistence — never an error.
+> persistence, and under enforce its store key would refuse to start unless `store_key_last_rotated`
+> dates it (BACKLOG #6690).
 
 ### TLS key-exchange & cipher posture (ASVS 11.6.2)
 

@@ -2185,10 +2185,9 @@ class Engine:
     async def _expiry_enforced_held_ids(self) -> frozenset[str]:
         """The secret-class ids the engine holds AND fingerprints right now, for the opt-in non-DEK
         expiry refusal (BACKLOG #1932). Empty without an opt-in, off ENFORCE, or on a store that cannot
-        fingerprint (keyless), where a missing stamp is the ordinary state. A store without the
-        rotation-meta slice gets every held id, though it fingerprints none, so each refuses as an
-        undetermined age (BACKLOG #6690). Ids only; the values read to
-        find them are dropped here and never persisted or logged. Called OUTSIDE the reconcile's
+        fingerprint (keyless, ``vault_transit``, or no rotation-meta slice), where a missing stamp is
+        the ordinary state. Ids only; the values read to find them are dropped here and never
+        persisted or logged. Called OUTSIDE the reconcile's
         blanket handler, so a failure here refuses the start: that is the fail-closed direction, and it
         can only happen for an operator who opted in. A secrets directory that cannot be read raises
         its own ``SecretsDirectoryError`` here, which refuses the start naming the file (vault
@@ -2198,13 +2197,13 @@ class Engine:
             return frozenset()
         if self._security_enforcement is not SecurityEnforcement.ENFORCE:
             return frozenset()
-        # Not the keyless case: a store without the slice falls through (see the docstring).
         if (
-            isinstance(self.store, SecretRotationMetaStore)
-            and self.store.secret_rotation_cipher() is None
+            not isinstance(self.store, SecretRotationMetaStore)
+            or self.store.secret_rotation_cipher() is None
         ):
             # Keyless, or `vault_transit`, where fingerprinting stays off (BACKLOG #3472; whether it
-            # should start is vault BACKLOG #3473): no secret is
+            # should start is vault BACKLOG #3473), or a store with no rotation-meta slice, which
+            # this line used to pass over in silence (BACKLOG #6690): no secret is
             # fingerprinted, so no class can carry an age and the opt-in cannot fire. Say so rather
             # than let an operator believe the listed classes refuse. BACKLOG #2320: this line used
             # to say those classes "only alert", but reconcile_rotation_meta stamps a non-DEK class
@@ -2212,8 +2211,8 @@ class Engine:
             # never sees one. They do not alert either, and the line must say so.
             log.warning(
                 "[secret_rotation].enforce_secret_expiry_classes is set but this store does not "
-                "fingerprint secrets (keyless, or vault_transit, which keeps the store key out of "
-                "this process). The engine tracks no rotation age for the non-DEK secret classes "
+                "fingerprint secrets (keyless; vault_transit, which keeps the store key out of "
+                "this process; or a store that keeps no rotation stamps). The engine tracks no rotation age for the non-DEK secret classes "
                 "here, so those classes neither refuse nor alert: no secret_rotation alert fires "
                 "for them on this store"
             )
@@ -3078,21 +3077,21 @@ class Engine:
         graph, a refused start had already accepted traffic. A no-op without ``[secret_rotation]``.
 
         A store that does not keep the stamps (no :class:`SecretRotationMetaStore` slice) skips the
-        reconcile and still runs the refusals, over empty stamps (BACKLOG #6690). Every age is then
-        undetermined, which under ENFORCE refuses the store key unless
-        ``store_key_last_rotated`` dates it, and refuses each opted-in class the engine holds: the
-        failed-reconcile path, not a skipped gate."""
+        reconcile and still runs the refusals, over empty stamps (BACKLOG #6690); before, it skipped
+        the refusals too. Its store key's age is then undetermined, which under ENFORCE refuses a
+        keyed store's start unless ``store_key_last_rotated`` dates it. It fingerprints nothing, so
+        an opted-in class cannot fire there, as on a keyless store, and
+        :meth:`_expiry_enforced_held_ids` says so."""
         if self._secret_rotation_settings is None:
             return
         if isinstance(self.store, SecretRotationMetaStore):
             await self._reconcile_rotation_stamps(self.store, self._secret_rotation_settings)
         else:
-            log.error(
+            log.warning(
                 "[secret_rotation] is configured but this store does not keep [secret_rotation] "
                 "stamps (it does not implement SecretRotationMetaStore), so no secret's rotation "
-                "age can be determined. Under [security].enforcement=enforce the store key refuses "
-                "unless [secret_rotation].store_key_last_rotated dates it, and so does each class "
-                "in [secret_rotation].enforce_secret_expiry_classes the engine holds"
+                "age is tracked. Under [security].enforcement=enforce an encrypting store's key "
+                "refuses to start unless [secret_rotation].store_key_last_rotated dates it"
             )
         # ASVS 13.3.4 / BACKLOG #1004 — the DEK's CALENDAR expiry refusal, and its placement is
         # the control. It sits OUTSIDE the `except Exception` in `_reconcile_rotation_stamps` ON
@@ -3113,6 +3112,7 @@ class Engine:
             enforcement=self._security_enforcement,
             dek_key_id=self.store.cipher_info().active_key_id,
             alert_sink=self._alert_sink,
+            stamps_kept=isinstance(self.store, SecretRotationMetaStore),
         )
         # BACKLOG #1932 — the same refusal for the NON-DEK classes the operator opted into
         # [secret_rotation].enforce_secret_expiry_classes, sited here for the same reason. It is a
@@ -3130,8 +3130,8 @@ class Engine:
         self, store: SecretRotationMetaStore, settings: SecretRotationSettings
     ) -> None:
         """Reconcile the persisted [secret_rotation] stamps into ``_secret_rotation_stamps``. A
-        failure is logged and leaves the stamps as they were, which the refusals after it read as an
-        undetermined age; a secrets directory the engine must not use is raised."""
+        failure is logged and leaves the stamps as they were; a secrets directory the engine must not
+        use is raised."""
         # Reconcile the NON-SECRET fingerprint/tracked-since stamps once at start (ASVS 13.3.4): the
         # DEK is tracked live-by-default off a persisted key-id stamp; each held connector/AD/SMTP/
         # Vault/OIDC secret is fingerprinted with a keyed MAC sealed as a store-cipher cell

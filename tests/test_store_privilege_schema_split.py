@@ -57,6 +57,7 @@ from messagefoundry.store.base import (
     PROVISION_SCHEMA_COMMAND,
     SchemaNotProvisionedError,
     SchemaProvisionResult,
+    StoreNotFoundError,
     provision_store_schema,
 )
 from messagefoundry.store.crypto import generate_key, make_cipher
@@ -607,6 +608,18 @@ async def test_postgres_refusal_names_the_role_s_current_schema_when_none_is_con
     text = str(info.value)
     assert "(this role's current schema is 'public')" in text
     assert "login" not in text
+
+
+@pytest.mark.parametrize(
+    ("backend", "principal"),
+    [(StoreBackend.POSTGRES, "this role"), (StoreBackend.SQLSERVER, "this login")],
+)
+def test_the_absent_store_refusal_names_each_backend_s_principal(
+    backend: StoreBackend, principal: str
+) -> None:
+    """BACKLOG #6693's sibling: the no-store refusal said "this login" on Postgres too."""
+    text = str(StoreNotFoundError.server_schema(backend, "mefor"))
+    assert f"schema_meta table {principal} can see" in text
 
 
 async def test_postgres_external_opens_a_provisioned_schema() -> None:

@@ -2599,7 +2599,8 @@ class AuthStore(Protocol):
         engine READS it itself, from its own service-account search, at the instant the row is
         created. Because it is available at creation, an account that lacks it was created without a
         directory read, and accepting one later would be accepting it on the strength of a name —
-        which is the thing being replaced. Neither binding is written by the login that presents it.
+        which is the thing being replaced. Neither binding is written onto an existing row by the login
+        that presents it.
         """
         ...
 
@@ -4661,11 +4662,12 @@ class StoreNotFoundError(RuntimeError):
             if backend is StoreBackend.POSTGRES
             else "the login's default schema"
         )
+        principal = "role" if backend is StoreBackend.POSTGRES else "login"
         return cls(
             database or "",
             message=(
                 f"no MessageFoundry store in the {backend.value} database {database!r}: it has no "
-                "schema_meta table this login can see, and this command does not build one (check "
+                f"schema_meta table this {principal} can see, and this command does not build one (check "
                 f"[store].database and {where}. Under [store].schema_management = 'external', the "
                 f"default, a DBA builds the store with `{PROVISION_SCHEMA_COMMAND}`; under 'auto', "
                 "`python -P -X disable-remote-debug -m messagefoundry serve` builds it on its first run)"

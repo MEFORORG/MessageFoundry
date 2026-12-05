@@ -901,6 +901,7 @@ def enforce_store_key_expiry(
     dek_key_id: str | None,
     alert_sink: AlertSink | None = None,
     now: float | None = None,
+    stamps_kept: bool = True,
 ) -> None:
     """The store DEK's calendar-expiry **refusal** (ASVS 13.3.4, BACKLOG #1004) — raise
     :class:`StoreKeyRotationOverdueError` when the key is past
@@ -917,6 +918,10 @@ def enforce_store_key_expiry(
 
     ``enforce_store_key_expiry = false`` suppresses the **raise** and nothing else: the reminder still
     fires, because an operator who accepted the risk still needs to be told the key is stale.
+
+    ``stamps_kept`` is ``False`` for a store that keeps no rotation stamps (no
+    ``SecretRotationMetaStore`` slice), so no reconcile ran. Empty stamps then mean that, not a
+    failed reconcile, and the undetermined-age refusal says so (BACKLOG #6690).
 
     PHI/secret-safe: reads dates and a one-way key-id, never key material."""
     if enforcement is not SecurityEnforcement.ENFORCE:
@@ -955,8 +960,9 @@ def enforce_store_key_expiry(
     elif dek_stamp is not None:
         eff_last = dek_stamp.last_rotated
     else:
-        # UNDETERMINED age, and the store IS keyed and DOES track rotation meta — so this is not the
-        # keyless case, it is a reconcile that failed and was swallowed upstream. Ruled to REFUSE: an
+        # UNDETERMINED age, and the store IS keyed — so this is not the keyless case. Either the store
+        # tracks rotation meta and its reconcile failed and was swallowed upstream, or it keeps no
+        # stamps at all (``stamps_kept`` False, BACKLOG #6690). Ruled to REFUSE: an
         # undetermined age is not a young one, and the empty-scan-reads-as-clean-scan failure is exactly
         # what this item exists to remove. The alert is emitted IN ADDITION, never instead.
         #
@@ -971,8 +977,14 @@ def enforce_store_key_expiry(
                 "([secret_rotation].enforce_store_key_expiry=false) — starting on an unverified key age"
             )
             return
+        cause = (
+            "the rotation-meta reconcile failed"
+            if stamps_kept
+            else "this store keeps no rotation stamps, since it does not implement "
+            "SecretRotationMetaStore, so rotate-key cannot date the key here either"
+        )
         raise StoreKeyRotationOverdueError(
-            "its rotation age could not be determined (the rotation-meta reconcile failed and no "
+            f"its rotation age could not be determined ({cause}, and no "
             "[secret_rotation].store_key_last_rotated is set), and an undetermined age is not a "
             "young one",
             last_rotated="unknown",
