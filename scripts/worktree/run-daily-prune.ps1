@@ -85,8 +85,10 @@
 
 .PARAMETER KeepLogs
     How many dated logs to keep, and how many prune-receipt-*.json files a killed run left beside
-    them. Older ones of each are deleted after each run. At least 1, so the trim can never delete the
-    newest receipt, which may be a concurrent run's live one.
+    them. Older ones of each are deleted after each run. Each run also deletes the
+    .prune-receipt-*.tmp files written before it started, which a run killed mid-write left behind.
+    At least 1, so the trim can never delete the newest receipt, which may be a concurrent run's live
+    one: -KeepLogs 0 is refused at binding, before anything runs. Use 1 or more.
 
 .NOTES
     A kill from outside (Task Scheduler's time limit, a reboot) writes nothing; -StopAfterMinutes is
@@ -175,6 +177,9 @@ $receiptFile = $null
 # as they arrive. None of them is written to the log.
 $PROGRESS_PREFIX = '[progress] '
 $runClock = [System.Diagnostics.Stopwatch]::StartNew()
+# Exit-Run's trim removes only receipt temp files written before this, so a concurrent run's live one
+# is never touched.
+$runStartUtc = [DateTime]::UtcNow
 # A progress write NEVER throws: under ErrorActionPreference Stop a failed stderr write would reach the
 # trap, which can change the exit code, skip the step, or lose a row's log line. Every failure here is
 # swallowed, deliberately and whatever it is, because progress is display only.
@@ -206,6 +211,11 @@ function Exit-Run([int]$Code) {
             Select-Object -Skip $KeepLogs |
             Remove-Item -Force -ErrorAction SilentlyContinue
     }
+    # The temp file a prune run writes its receipt to before the rename (.<receipt leaf>.<guid>.tmp).
+    # A run killed between the two leaves it behind; one older than this run's start is such a leftover.
+    Get-ChildItem -LiteralPath $LogDir -Filter '.prune-receipt-*.tmp' -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTimeUtc -lt $runStartUtc } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
     exit $Code
 }
 

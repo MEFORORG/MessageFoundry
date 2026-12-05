@@ -4374,8 +4374,8 @@ def test_a_progress_write_that_throws_changes_neither_receipt_nor_exit_code(
 
 
 def test_a_positional_repo_root_still_binds_as_repo_root(readonly_fx: Fixture) -> None:
-    """-ReceiptPath is declared last, so positional binding is origin/main's: the first positional
-    argument is -Name and the second -RepoRoot. Declared before -RepoRoot it took that position, and
+    """Positions 0 to 5 are explicit and match origin/main's: the first positional argument is -Name
+    and the second -RepoRoot. Had -ReceiptPath taken -RepoRoot's position,
     `prune-merged.ps1 -Apply foo D:\\other` would have pruned the script's own checkout."""
     proc = subprocess.run(
         [
@@ -4400,6 +4400,43 @@ def test_a_positional_repo_root_still_binds_as_repo_root(readonly_fx: Fixture) -
     receipt = json.loads(proc.stdout)
     assert Path(receipt["repoRoot"]) == readonly_fx.primary, receipt["repoRoot"]
     assert receipt["namedMisses"] == ["nomatch-xyz"], receipt["namedMisses"]
+
+
+def test_a_seventh_positional_argument_is_refused_at_binding(readonly_fx: Fixture) -> None:
+    """-ReceiptPath is named-only. origin/main had six positional parameters and refused a seventh
+    positional argument at binding; with -ReceiptPath implicitly positional that line would run and
+    write the receipt to the stray path. The control proves the six positions themselves still bind."""
+    stray = readonly_fx.root / "stray-receipt.json"
+    six = [
+        "nomatch-xyz",
+        str(readonly_fx.primary),
+        str(readonly_fx.cfg),
+        "72",
+        "5",
+        "origin/main",
+    ]
+    base = ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(SCRIPT), "-SkipFetch", "-SkipGh"]
+
+    control = subprocess.run(
+        [*base, "-Json", *six],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    receipt = json.loads(control.stdout)
+    assert Path(receipt["repoRoot"]) == readonly_fx.primary, receipt["repoRoot"]
+
+    proc = subprocess.run(
+        [*base, *six, str(stray)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert "positional parameter cannot be found" in proc.stderr, proc.stderr
+    assert not stray.exists()
 
 
 def test_a_failed_receipt_write_leaves_the_file_at_the_path_untouched(

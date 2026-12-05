@@ -966,6 +966,45 @@ def test_keep_logs_below_one_is_refused_before_anything_runs(tmp_path: Path) -> 
     assert text is not None
 
 
+# A stub that writes a receipt temp file into the log directory while the run is going, as a concurrent
+# prune run between its write and its rename would leave one.
+LIVE_TMP_PRUNE_STUB = (
+    "param([string]$RepoRoot, [switch]$Apply, [double]$IdleHours)\n"
+    "Set-Content -LiteralPath (Join-Path $env:T_LOGDIR '.prune-receipt-live.json.b.tmp') -Value 'live'\n"
+    "'stub pruned'\n"
+    "exit 0\n"
+)
+
+
+@requires_windows
+def test_the_trim_removes_receipt_temp_files_a_killed_run_left(tmp_path: Path) -> None:
+    """A run killed between the receipt write and its rename leaves `.prune-receipt-*.tmp`. Each run
+    removes the ones written before it started, and leaves one written during it, which may be a
+    concurrent run's live file, and any other file beside them."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    old = log_dir / ".prune-receipt-1-a.json.a.tmp"
+    old.write_text("left", encoding="utf-8")
+    other = log_dir / ".other.tmp"
+    other.write_text("keep", encoding="utf-8")
+    an_hour_ago = time.time() - 3600
+    os.utime(old, (an_hour_ago, an_hour_ago))
+    os.utime(other, (an_hour_ago, an_hour_ago))
+    proc, text = run_copied_runner(
+        tmp_path,
+        "-RepoRoot",
+        str(tmp_path),
+        prune_stub=LIVE_TMP_PRUNE_STUB,
+        env_extra={"T_LOGDIR": str(log_dir)},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert text is not None
+    live = log_dir / ".prune-receipt-live.json.b.tmp"
+    assert live.is_file(), "anti-vacuity: the stub wrote no live temp file"
+    assert not old.exists(), "the killed run's temp file was left"
+    assert other.exists()
+
+
 def test_the_deadline_is_checked_before_the_console_echo() -> None:
     """A console write can block (a QuickEdit selection), so the wait loop must check the deadline,
     and reach the kill, before it echoes; past the deadline nothing is echoed in the loop."""

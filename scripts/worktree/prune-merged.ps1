@@ -291,7 +291,11 @@ param(
     # Restrict to these worktrees (slug `<repo>-<name>` or bare `<name>`), and confirm them past the
     # recent-activity veto. Never overrides the liveness fence, the DEAD or STALE record hold, a nested
     # worktree, or a worktree lock.
-    [string[]]$Name,
+    # Positions 0 to 5 are explicit, and match the implicit ones origin/main had (Name, RepoRoot,
+    # ConfigRoot, IdleHours, StartSkewMinutes, MainRef). Once any parameter names a Position, a parameter
+    # without one is named-only, so -ReceiptPath takes no position and a seventh positional argument is
+    # refused at binding, as before.
+    [Parameter(Position = 0)][string[]]$Name,
     # Don't ask gh about merged PRs (offline, or no gh).
     [switch]$SkipGh,
     # Emit JSON: the same decision objects the table renders, plus the fence receipt and the counts.
@@ -304,10 +308,10 @@ param(
     [switch]$ReapVenvs,
     # Repo to operate on. Defaults to this script's own checkout; tests point it at a fixture so the
     # real logic is what gets exercised.
-    [string]$RepoRoot,
+    [Parameter(Position = 1)][string]$RepoRoot,
     # Config roots for the liveness fence. Defaults to every <userprofile>\.claude* registry. Setting it
     # explicitly REPLACES the real registry, so the run is reported as reduced-assurance.
-    [string[]]$ConfigRoot,
+    [Parameter(Position = 2)][string[]]$ConfigRoot,
     # A worktree whose git metadata or working tree was written more recently than this is treated as
     # occupied.
     #
@@ -326,22 +330,21 @@ param(
     # and so does anything under the 12h floor, because only the literal 0 used to be declared:
     # `-IdleHours 0.5`, typed for "half an hour",
     # released every worktree on this repo and printed no warning at all.
-    [double]$IdleHours = 72,
+    [Parameter(Position = 3)][double]$IdleHours = 72,
     # Liveness fence tolerance, passed through to the shared fence. Unbounded by default, as in
     # remove.ps1 (vault BACKLOG #2985, item 9 and added item 4): the registry's own default of 15 reads a
     # record as STALE, which vetoes nothing, when its live process started more than 15 minutes before
     # the session registered. Only a process started after the record then reads as a reused pid.
-    [int]$StartSkewMinutes = [int]::MaxValue,
+    [Parameter(Position = 4)][int]$StartSkewMinutes = [int]::MaxValue,
     # The ref a branch must be merged into.
-    [string]$MainRef = 'origin/main',
+    [Parameter(Position = 5)][string]$MainRef = 'origin/main',
     # ALSO write that same JSON receipt to this file, whatever -Json says, so a caller can read the
     # REPORT-ONLY rows of THIS run instead of running a second full scan for them. run-daily-prune.ps1
     # -RemoveFinishedClaudeWorktrees passes it; its header says why that keeps the step's decisions.
     # Written at the end of the run, after the apply loop, and on the three preamble refusals; an
     # unhandled error before the receipt is written leaves none, which the caller reads as no list.
-    # LAST in this block on purpose: parameters bind by position in declaration order, so declared
-    # anywhere earlier it would take a position an existing positional call gives to -RepoRoot or a
-    # later parameter.
+    # Named-only on purpose: it carries no Position, and the explicit positions above make every
+    # parameter without one named-only, so no positional call can bind a stray argument here.
     [string]$ReceiptPath
 )
 
