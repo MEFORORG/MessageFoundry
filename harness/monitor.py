@@ -209,13 +209,15 @@ class MonitorPoller(QObject):
             return client.list_dead_letters(limit=200).dead_letters
         except StepUpRequired as exc:
             self._dead_letters_held = True
-            self.step_up_required.emit(exc.action)
+            if not self._cancelled:  # a stopping poller's refusal is not the panel's to hold
+                self.step_up_required.emit(exc.action)
             return None
         except IdpStepUpRequired as exc:
             # Only the web console can answer this one, at the identity provider, so it is said
             # once and the read held, rather than failing the whole poll every tick.
             self._dead_letters_held = True
-            self.idp_step_up_required.emit(str(exc))
+            if not self._cancelled:
+                self.idp_step_up_required.emit(str(exc))
             return None
 
 
@@ -248,6 +250,10 @@ class MonitorPanel(QWidget):
         self._poll_client: EngineClient | None = None
         self._thread: QThread | None = None
         self._poller: MonitorPoller | None = None
+        # The last poller stopped, kept alive until the next stop: a signal it queued before it
+        # stopped is told from the current poller's by sender() identity, which a new poller
+        # allocated at the freed one's address would pass.
+        self._retired_poller: MonitorPoller | None = None
         # True while a step-up password prompt is up (see _step_up).
         self._step_up_open = False
 
@@ -578,6 +584,7 @@ class MonitorPanel(QWidget):
     def _stop_poller(self) -> None:
         poller, thread = self._poller, self._thread
         self._poller = self._thread = None
+        self._retired_poller = poller
         self._drop_dead_letter_hold()
         if poller is not None:
             # Cancel first (from this GUI thread) so an in-flight _poll abandons its remaining calls;
@@ -601,8 +608,8 @@ class MonitorPanel(QWidget):
         note = self._dead_note
         if note is not None and not note.isHidden():
             note.setText(
-                "Dead letters are being read again. Until that read lands, the table shows what "
-                "it last read."
+                "Dead letters are not refreshed yet: the table shows what it last read until the "
+                "restarted poll reads them again. If it does not, reconnect."
             )
 
     # --- connected view ------------------------------------------------------
@@ -755,6 +762,7 @@ class MonitorPanel(QWidget):
 
         if snapshot.dead_letters is None:
             return  # not read this tick: the table keeps what it last showed, under the note
+        self._dead_refusal = None  # read: nothing is held any more
         if self._dead_note is not None:
             self._dead_note.setVisible(False)
         dead = self._dead_table

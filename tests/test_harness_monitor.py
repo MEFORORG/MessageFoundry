@@ -413,7 +413,7 @@ def test_a_re_proof_from_the_tab_restarts_the_poller_and_clears_the_note(
         assert view.client.purposes == ["message_open"]
         assert view.restarts == 1
         assert not view.note.isHidden()
-        assert view.note.text().startswith("Dead letters are being read again.")
+        assert view.note.text().startswith("Dead letters are not refreshed yet:")
         view.tabs.setCurrentIndex(0)
         view.click_dead_letters_tab(qapp)
         assert len(view.prompts) == 1
@@ -458,6 +458,45 @@ def test_a_declined_or_refused_re_proof_leaves_the_note_and_asks_on_the_next_vis
         view.click_dead_letters_tab(qapp)
         assert len(view.prompts) == 2
     finally:
+        view.close()
+
+
+def test_a_stopping_pollers_refused_read_is_not_handed_over(qapp: Any) -> None:
+    """RED when: a dead-letter read refused after the panel cancelled its poller still emits the
+    refusal, which the panel could then hold for a poller that holds nothing (BACKLOG #8525)."""
+    from harness.monitor import MonitorPoller
+
+    poller = MonitorPoller("http://127.0.0.1:1", None)
+    client = _DeadLetterRefusingClient()
+    step_ups: list[Any] = []
+    poller.step_up_required.connect(step_ups.append)
+    poller.request_cancel()
+    assert poller._read_dead_letters(client) is None  # type: ignore[arg-type]
+    assert step_ups == [] and client.calls == ["dead"]
+
+
+def test_a_dead_letter_read_that_lands_drops_the_hold(
+    qapp: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RED when: a dead-letter read that lands hides the note but keeps the refusal, so the next
+    visit to the tab asks for a password nothing waits on (BACKLOG #8525)."""
+    from harness.monitor import MonitorSnapshot
+
+    view = _DeadLetterView(monkeypatch, ("typed-pw", True))
+    table = SimpleNamespace(
+        begin_populate=lambda: None, setRowCount=lambda _n: None, end_populate=lambda: None
+    )
+    try:
+        view.poller.step_up_required.emit("message_open")
+        qapp.processEvents()
+        view.panel._stats = SimpleNamespace(setText=lambda _t: None)  # type: ignore[assignment]
+        view.panel._live_table = view.panel._dead_table = table  # type: ignore[assignment]
+        view.panel._on_snapshot(MonitorSnapshot(stats={}, connections=[], dead_letters=[]))
+        assert view.note.isHidden()
+        view.click_dead_letters_tab(qapp)
+        assert view.prompts == []
+    finally:
+        view.panel._stats = view.panel._live_table = view.panel._dead_table = None
         view.close()
 
 
