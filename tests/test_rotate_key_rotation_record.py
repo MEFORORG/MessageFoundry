@@ -590,6 +590,7 @@ def test_a_record_whose_dates_do_not_parse_reads_as_an_undetermined_age(
             {_DEK: _held_stamp(key, last_rotated)},
             enforcement=SecurityEnforcement.ENFORCE,
             dek_key_id=_key_id(key),
+            stamps_kept=True,
         )
 
 
@@ -615,6 +616,7 @@ def test_an_overdue_refusal_stands_after_a_partial_run(
             {_DEK: _held_stamp(key_b, last_rotated)},
             enforcement=SecurityEnforcement.ENFORCE,
             dek_key_id=_key_id(key_b),
+            stamps_kept=True,
         )
 
 

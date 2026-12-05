@@ -120,6 +120,7 @@ def _enforce(**over: Any) -> None:
         "dek_key_id": "dekid-aaa",
         "alert_sink": None,
         "now": _REF_TS,
+        "stamps_kept": True,
     }
     kw.update(over)
     enforce_store_key_expiry(

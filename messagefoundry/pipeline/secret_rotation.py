@@ -891,17 +891,20 @@ class StoreKeyRotationOverdueError(RuntimeError):
         stamps_kept: bool,
     ) -> None:
         # ``stamps_kept`` is False on a store without the rotation-meta slice (BACKLOG #6690), where
-        # `rotate-key` records no date a start reads, so it is not offered as a remedy there. It has
-        # no default so that no raise site can offer it by omission.
+        # `rotate-key` records no date a start reads, so a rotation alone is not offered as the
+        # remedy there: the operator must also record that day. It has no default so that no raise
+        # site can offer a rotation alone by omission.
         remedy = (
-            "Rotate the key (`messagefoundry rotate-key`), or record"
+            "Rotate the key (`messagefoundry rotate-key`), or record the real rotation date in "
+            "[secret_rotation].store_key_last_rotated"
             if stamps_kept
-            else "`messagefoundry rotate-key` records no date on this store, so record"
+            else "Rotate the key (`messagefoundry rotate-key`) and then record that day in "
+            "[secret_rotation].store_key_last_rotated, because `rotate-key` records no date on "
+            "this store; or record the key's real rotation date there"
         )
         super().__init__(
             f"{_DEK_LABEL} ({_DEK_CLASS_ID}): {detail}. The engine REFUSES to start under "
-            f"[security].enforcement=enforce. {remedy} the real rotation date in "
-            "[secret_rotation].store_key_last_rotated, or set "
+            f"[security].enforcement=enforce. {remedy}, or set "
             "[secret_rotation].enforce_store_key_expiry = false to run on a calendar-expired key "
             "(a LOOSENING — it is named in the boot posture read-out)."
         )
@@ -917,7 +920,7 @@ def enforce_store_key_expiry(
     dek_key_id: str | None,
     alert_sink: AlertSink | None = None,
     now: float | None = None,
-    stamps_kept: bool = True,
+    stamps_kept: bool,
 ) -> None:
     """The store DEK's calendar-expiry **refusal** (ASVS 13.3.4, BACKLOG #1004) — raise
     :class:`StoreKeyRotationOverdueError` when the key is past
@@ -938,7 +941,8 @@ def enforce_store_key_expiry(
     ``stamps_kept`` is ``False`` for a store that keeps no rotation stamps (no
     ``SecretRotationMetaStore`` slice), so no reconcile ran. Empty stamps then mean that, not a
     failed reconcile, and the undetermined-age refusal says so (BACKLOG #6690). Neither refusal
-    then offers ``rotate-key`` as a remedy.
+    then offers ``rotate-key`` alone as a remedy, since it records no date there. It is required,
+    so no caller gets the slice store's wording by omission.
 
     PHI/secret-safe: reads dates and a one-way key-id, never key material."""
     if enforcement is not SecurityEnforcement.ENFORCE:

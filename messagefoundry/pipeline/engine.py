@@ -3079,10 +3079,11 @@ class Engine:
         A store that does not keep the stamps (no :class:`SecretRotationMetaStore` slice) skips the
         reconcile and still runs the refusals, over empty stamps (BACKLOG #6690); before, it skipped
         the refusals too. Its store key's age is then undetermined, which under ENFORCE refuses a
-        keyed store's start unless ``store_key_last_rotated`` dates it, or the operator sets the
-        escape ``enforce_store_key_expiry = false``, a loosening the boot posture names. ``rotate-key``
-        records no date on such a store, so a rotation alone does not clear the refusal; the
-        configured date is the one a start reads. It fingerprints nothing, so
+        keyed store's start unless ``store_key_last_rotated`` records the key's real rotation date
+        and that date is within ``store_key_max_age_days`` plus the grace, or the operator sets the
+        escape ``enforce_store_key_expiry = false``, a loosening the boot posture names.
+        ``rotate-key`` records no date on such a store, so a rotation clears the refusal only once
+        its day is recorded in that setting, the date a start reads. It fingerprints nothing, so
         an opted-in class cannot fire there, as on a keyless store, and
         :meth:`_expiry_enforced_held_ids` says so."""
         if self._secret_rotation_settings is None:
@@ -3097,10 +3098,11 @@ class Engine:
                 "[secret_rotation] is configured but this store does not keep [secret_rotation] "
                 "stamps, so the engine records no rotation date or fingerprint for any secret "
                 "here, and `messagefoundry rotate-key` records no date either. Under "
-                "[security].enforcement=enforce a store key held in this process refuses to start "
-                "unless [secret_rotation].store_key_last_rotated dates it, or "
+                "[security].enforcement=enforce the engine refuses to start on a store key held in "
+                "this process unless [secret_rotation].store_key_last_rotated records the key's "
+                "real rotation date and that date is within its max age, or "
                 "[secret_rotation].enforce_store_key_expiry = false accepts the risk (a LOOSENING, "
-                "named in the boot posture read-out)"
+                "named in the boot posture read-out). After a rotation, record its day there"
             )
         # ASVS 13.3.4 / BACKLOG #1004 — the DEK's CALENDAR expiry refusal, and its placement is
         # the control. It sits OUTSIDE the `except Exception` in `_reconcile_rotation_stamps` ON

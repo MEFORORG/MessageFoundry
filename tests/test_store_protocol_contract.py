@@ -57,6 +57,13 @@ def _is_docstring(stmt: ast.stmt) -> bool:
     )
 
 
+def _raises_not_implemented(exc: ast.expr | None) -> bool:
+    """``NotImplementedError`` itself, bare or called, as mypy's trivial-body check reads it; not
+    another exception whose message merely names it."""
+    target = exc.func if isinstance(exc, ast.Call) else exc
+    return isinstance(target, ast.Name) and target.id == "NotImplementedError"
+
+
 def _trivial(body: list[ast.stmt]) -> bool:
     """A docstring, ``...``, ``pass`` or ``raise NotImplementedError``, or a docstring then one of
     the others: the bodies mypy treats as no implementation."""
@@ -66,10 +73,7 @@ def _trivial(body: list[ast.stmt]) -> bool:
     only = rest[0]
     return len(rest) == 1 and (
         isinstance(only, ast.Pass)
-        or (
-            isinstance(only, ast.Raise)
-            and "NotImplementedError" in ast.unparse(only.exc or ast.Constant(None))
-        )
+        or (isinstance(only, ast.Raise) and _raises_not_implemented(only.exc))
         or (
             isinstance(only, ast.Expr)
             and isinstance(only.value, ast.Constant)
@@ -110,10 +114,21 @@ def test_the_body_check_flags_a_default() -> None:
     assert isinstance(new.body[0], ast.AsyncFunctionDef)
     assert not _trivial(old.body[0].body)
     assert _trivial(new.body[0].body)
-    for stub in ('"""Doc."""', "pass", '"""Doc."""\n    pass', "raise NotImplementedError"):
+    for stub in (
+        '"""Doc."""',
+        "pass",
+        '"""Doc."""\n    pass',
+        "raise NotImplementedError",
+        'raise NotImplementedError("why")',
+    ):
         tree = ast.parse(f"def f(self) -> None:\n    {stub}\n")
         assert isinstance(tree.body[0], ast.FunctionDef)
         assert _trivial(tree.body[0].body), stub
+    # A real raise of another type is a default, even where its message names NotImplementedError.
+    for real in ('raise RuntimeError("NotImplementedError")', "raise ValueError"):
+        tree = ast.parse(f"def f(self) -> None:\n    {real}\n")
+        assert isinstance(tree.body[0], ast.FunctionDef)
+        assert not _trivial(tree.body[0].body), real
 
 
 class _ForgotTheRcsiCheck(QueueStore):

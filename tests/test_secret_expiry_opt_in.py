@@ -495,10 +495,13 @@ async def test_a_store_without_the_rotation_slice_refuses_the_dek(
 
 def _assert_names_the_no_slice_remedies(message: str) -> None:
     """A rotation cannot date the key on a store without the slice, so the refusal must not offer
-    one as a remedy. It names the two that clear the refusal there (BACKLOG #6690)."""
-    assert "Rotate the key" not in message
-    assert "rotate-key` records no date on this store" in message
-    assert "date in [secret_rotation].store_key_last_rotated" in message
+    one alone as a remedy: a rotation clears it there only with that day recorded in the setting.
+    It also names the escape (BACKLOG #6690)."""
+    assert "Rotate the key (`messagefoundry rotate-key`), or" not in message
+    assert "rotate-key`) and then record that day in [secret_rotation].store_key_last_rotated" in (
+        message
+    )
+    assert "`rotate-key` records no date on this store" in message
     assert "[secret_rotation].enforce_store_key_expiry = false" in message
 
 

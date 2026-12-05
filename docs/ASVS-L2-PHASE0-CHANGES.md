@@ -677,8 +677,9 @@ value.
 >   start**: `enforce_store_key_expiry` raises `StoreKeyRotationOverdueError` out of `Engine.start()`,
 >   aborting the ASGI lifespan. It is called **outside** the blanket handler guarding the reconcile above
 >   — beneath it the refusal would be logged and stepped over, which is a traceback rather than a
->   control. An **undetermined** age (the reconcile failed and no `store_key_last_rotated` override is
->   set) refuses too: an undetermined age is not a young one. `enforce_store_key_expiry = false` keeps the
+>   control. An **undetermined** age (no stamp, at least because the reconcile failed or the backend
+>   keeps no stamps per the note below, and no `store_key_last_rotated` override set) refuses too: an
+>   undetermined age is not a young one. `enforce_store_key_expiry = false` keeps the
 >   alert, drops the refusal, and is named as a security loosening on every boot.
 > - **Review cadence.** This section + the keyed-secret enumeration are reviewed **quarterly** and on any
 >   new `[store].cipher_provider` / `CRITICAL_SECRETS` change, tied to the drift guard above +
@@ -687,10 +688,11 @@ value.
 > *Backend note:* the store-meta persistence rides the narrow `SecretRotationMetaStore` slice, implemented
 > by all three shipped backends (SQLite, SQL Server, Postgres) since #1186 — so the reconcile persists and
 > runs on each; a backend that did not implement it would degrade to the operator-configured dates without
-> persistence, and under enforce its store key would refuse to start unless `store_key_last_rotated`
-> dates it or `enforce_store_key_expiry = false` accepts the risk, a loosening the boot posture names
-> (BACKLOG #6690). `rotate-key` records no date on such a backend, so a rotation alone would not clear
-> that refusal.
+> persistence, and under enforce the engine would refuse to start on its store key unless
+> `store_key_last_rotated` records the key's real rotation date within its max age, or
+> `enforce_store_key_expiry = false` accepts the risk, a loosening the boot posture names (BACKLOG
+> #6690). `rotate-key` records no date on such a backend, so a rotation would clear that refusal only
+> once its day is recorded in `store_key_last_rotated`.
 
 ### TLS key-exchange & cipher posture (ASVS 11.6.2)
 
