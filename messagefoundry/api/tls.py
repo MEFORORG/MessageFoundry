@@ -231,11 +231,11 @@ def serves_p384_placeholder(api: ApiSettings, cert_file: str) -> bool:
         return False
 
 
-#: The last causes that may mean a client cannot speak TLS 1.3: OpenSSL's refusal of a ClientHello
-#: offering no version the floor allows, and a protocol_version alert from the client. The hold on
-#: the PQC TLS wave names both. The alert can also come from a client that offered 1.3 and then
-#: refused it, so the remedy says "may".
-_PROTOCOL_VERSION_CAUSES = frozenset({"UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION"})
+#: The last cause that may mean a client cannot speak TLS 1.3: the server's own protocol_version
+#: alert, which OpenSSL records as UNSUPPORTED_PROTOCOL when a ClientHello offers no version the
+#: floor allows. A TLSV1_ALERT_PROTOCOL_VERSION cause is an alert the CLIENT sent, after the server
+#: chose a version the client had offered, so lowering the floor cannot change it; it is not mapped.
+_PROTOCOL_VERSION_CAUSES = frozenset({"UNSUPPORTED_PROTOCOL"})
 
 
 def _handshake_remedy(reason: str, *, floor_tls13: bool, p384_placeholder: bool) -> str:

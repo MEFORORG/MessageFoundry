@@ -1353,18 +1353,20 @@ those versions; it is then a named loosening
 
 The log's `TLS handshake failed on the API listener` WARNING names these remedies itself:
 
-- **`UNSUPPORTED_PROTOCOL` or `TLSV1_ALERT_PROTOCOL_VERSION`** at the 1.3 floor: the client may
-  speak TLS 1.2 but not 1.3. The line names `[api].tls_min_version = "1.2"`, the loosening above.
-  It does not help a client below TLS 1.2, which every floor refuses.
+- **`UNSUPPORTED_PROTOCOL`** at the 1.3 floor, the engine's own protocol-version alert: the client
+  may speak TLS 1.2 but not 1.3. The line names `[api].tls_min_version = "1.2"`, the loosening
+  above. It does not help a client below TLS 1.2, which every floor refuses, and a TLS scanner
+  probing old versions raises the same cause, so lower the floor only for a client you know of.
 - **`NO_SHARED_CIPHER`** at the 1.2 floor while the engine serves its minted P-384 placeholder: the
   cause may be the curve. At TLS 1.2 a client that does not offer the `secp384r1` group cannot use
   a P-384 certificate. Supply an operator certificate (`[api].tls_cert_file`), or have the client
-  offer `secp384r1`. A placeholder an earlier version minted on P-256 gets no such line.
+  offer `secp384r1`. A suite the client and engine do not share raises the same cause. A
+  placeholder an earlier version minted on P-256 gets no such line.
 
 At least one P-384 refusal gets no remedy line: a TLS 1.3 client whose signature schemes omit
 `ecdsa_secp384r1_sha384` is refused (the `make_self_signed` docstring in `messagefoundry/pki.py`
-records the measurement), under a cause the line does not map, and the same two remedies apply to
-it.
+records the measurement), under a cause the line does not map. Supply an operator certificate, or
+have the client offer the `ecdsa_secp384r1_sha384` signature scheme.
 
 Send a test message and confirm it flows through:
 

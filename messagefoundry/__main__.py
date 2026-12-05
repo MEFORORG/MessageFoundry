@@ -5733,7 +5733,11 @@ def _serve(args: argparse.Namespace) -> int:
         "ws": floored_ws,
         "timeout_graceful_shutdown": _UVICORN_DRAIN_SECONDS,  # BACKLOG #3256; see the constant
     }
-    from messagefoundry.api.tls import ApiHandshakeRecord, build_api_ssl_context
+    from messagefoundry.api.tls import (
+        ApiHandshakeRecord,
+        build_api_ssl_context,
+        serves_p384_placeholder,
+    )
 
     api_handshakes: ApiHandshakeRecord | None = None
     if _material is not None:
@@ -5793,8 +5797,6 @@ def _serve(args: argparse.Namespace) -> int:
         # Vault BACKLOG #3302: the loop runs every API handshake, so a failed one left no record.
         # The WARNING names a remedy where it has one, which depends on the context's floor and
         # on whether the served certificate is the minted P-384 placeholder.
-        from messagefoundry.api.tls import serves_p384_placeholder
-
         api_handshakes = ApiHandshakeRecord(
             ctx, p384_placeholder=serves_p384_placeholder(settings.api, _cert)
         )

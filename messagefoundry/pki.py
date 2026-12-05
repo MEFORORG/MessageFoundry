@@ -2024,9 +2024,13 @@ def read_self_signed_facts(pem: bytes) -> SelfSignedFacts:
 
 def ec_curve_name(pem: bytes) -> str | None:
     """The EC curve of the first certificate in ``pem``, such as ``secp384r1``, or ``None`` when its
-    key is not EC. Raises ``ValueError`` when ``pem`` is not a parseable certificate. Reads only
-    the public certificate, never a key."""
-    public = x509.load_pem_x509_certificate(pem).public_key()
+    key is not EC. Raises ``ValueError`` when ``pem`` is not a parseable certificate, or carries a
+    key cryptography cannot load. Reads only the public certificate, never a key."""
+    cert = x509.load_pem_x509_certificate(pem)
+    try:
+        public = cert.public_key()
+    except UnsupportedAlgorithm as exc:
+        raise ValueError(f"the certificate's key cannot be read: {exc}") from exc
     return public.curve.name if isinstance(public, ec.EllipticCurvePublicKey) else None
 
 

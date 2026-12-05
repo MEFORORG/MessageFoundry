@@ -108,10 +108,23 @@ def test_a_tls12_client_without_secp384r1_is_told_the_curve_may_be_the_cause(
             True,
             True,
         ),
+        # The client's own protocol_version alert comes after the server chose a version the
+        # client offered, so lowering the floor cannot change it.
+        (
+            "1 failed handshake(s) since the last report; last cause SSLError "
+            "TLSV1_ALERT_PROTOCOL_VERSION",
+            True,
+            True,
+        ),
         # A cause with no mnemonic names nothing.
         ("1 failed handshake(s) since the last report; last cause SSLError", True, True),
     ],
-    ids=["protocol-at-1.2-floor", "no-shared-cipher-at-1.3-floor", "no-mnemonic"],
+    ids=[
+        "protocol-at-1.2-floor",
+        "no-shared-cipher-at-1.3-floor",
+        "client-protocol-alert",
+        "no-mnemonic",
+    ],
 )
 def test_no_remedy_where_it_cannot_apply(
     reason: str, floor_tls13: bool, p384_placeholder: bool
@@ -138,3 +151,6 @@ def test_the_p384_placeholder_is_read_from_the_served_certificate(tmp_path: Path
     assert pki.ec_curve_name(older.read_bytes()) == "secp256r1"
     assert api_tls.serves_p384_placeholder(pre_mint, str(older)) is False
     assert api_tls.serves_p384_placeholder(pre_mint, str(tmp_path / "missing.pem")) is False
+    garbage = tmp_path / "garbage.pem"
+    garbage.write_bytes(b"not a certificate")
+    assert api_tls.serves_p384_placeholder(pre_mint, str(garbage)) is False
