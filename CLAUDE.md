@@ -512,7 +512,8 @@ gates a merge**, and no seat has to clear one.
    drift is a reason to re-check the rest. An item already answered is a good outcome: record it and
    stop. BACKLOG #1448; the evidence is in [`docs/METHOD.md`](docs/METHOD.md).
 7. **One plain command per shell call** (items 7 to 11: owner approval 2026-12-05, in the Lander's
-   chat, record d20261205T214656132-e45c7c). No chaining (`&&`, `||`, `;`), pipe, loop, heredoc or
+   chat, record d20261205T214656132-e45c7c; the wording is the Manager's, decision
+   d20261205T220008981-344c59). No chaining (`&&`, `||`, `;`), pipe, loop, heredoc or
    here-string, command substitution, subshell, background job, redirect, `cd` or `Set-Location`,
    and no `bash -c`, `sh -c`, `cmd /c` or `pwsh -Command` wrapper. Read files with Read, Grep and
    Glob. Bound long output with the tool's own flags, for example `pytest -q --tb=short`, not with
@@ -530,7 +531,7 @@ gates a merge**, and no seat has to clear one.
     that commit, and that commit stops. A commit of corrected content is a new act. The fix must
     change the committed content. Changing how the command is written is the dropped split route.
     Editing the check, at least a `noqa`, an ignore list, hook config or `--no-verify`, is never a
-    fix. It is still listed as a refusal.
+    fix. The refused commit is still listed as a refusal.
 11. **The refusal list.** The Builder's report lists every refusal that the Builder and each of its
     forks and subagents received: which check refused, when, what kind of act, and whether the
     agent stopped. No refused command text and no output. Take each review round's entry from that

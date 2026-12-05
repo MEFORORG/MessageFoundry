@@ -9,7 +9,7 @@ sha, so the review's read is checkable and the review itself runs no git fetch. 
 carries the stop-at-refusal rule to every review fork and asks for a closing ``Refusals:`` line.
 
 This test pins the example line's form and the Builder-side fetch instruction in the bullet around
-it. It does not pin the rest of the line's wording.
+it. It does not pin the rest of the line's wording, the list of forbidden shell forms included.
 """
 
 from __future__ import annotations
@@ -27,6 +27,9 @@ _READ_AT_SHA = (
 _NO_FETCH = "run no git fetch"
 _REFUSAL_CLAUSE = "stop that act, with no split, no reroute and no retry."
 _REFUSALS_LINE = "End your output with one line: Refusals: none"
+# What makes the rules reach every fork: who they bind, and the order to hand them on.
+_BINDS_EVERY_AGENT = "Rules for you and every agent you start:"
+_HAND_ON = "Give each agent you start the text from"
 
 # What the bullet around the example must tell the Builder to run, before each round.
 _BUILDER_FETCH = "run `git fetch origin main`, then `git rev-parse origin/main`"
@@ -38,8 +41,9 @@ _REVIEW_RUNS_NO_FETCH = "run no `git fetch`"
 # A line of the right form. The CLAUDE.md line is longer; these are the parts this test pins.
 _GOOD = (
     "xhigh round-<hex> Review this branch's diff against origin/main"
-    f"{_READ_AT_SHA} Rules for you and every agent you start: {_NO_FETCH}; at any refusal, "
-    f"{_REFUSAL_CLAUSE} {_REFUSALS_LINE} (checked: own turn and each helper's report)."
+    f"{_READ_AT_SHA} {_BINDS_EVERY_AGENT} {_NO_FETCH}; at any refusal, {_REFUSAL_CLAUSE} "
+    f'{_HAND_ON} "read files with Read" to "no retry". '
+    f"{_REFUSALS_LINE} (checked: own turn and each helper's report)."
 )
 _GOOD_BULLET = (
     "- Name [`docs/REVIEW-STANDARDS.md`](docs/REVIEW-STANDARDS.md) as an instruction. Before each\n"
@@ -79,8 +83,13 @@ _FETCH_UNSAID = _swap(_GOOD, f"{_NO_FETCH}; ", "")
 _WRAPPED = _swap(_GOOD, " Rules for you", "\n  Rules for you")
 _NO_REFUSAL_CLAUSE = _swap(_GOOD, _REFUSAL_CLAUSE, "report it.")
 _NO_REFUSALS_LINE = _swap(_GOOD, _REFUSALS_LINE, "End your output with a summary")
+# The rules bind the reviewer alone, or are never handed to the agents it starts.
+_BINDS_REVIEWER_ONLY = _swap(_GOOD, _BINDS_EVERY_AGENT, "Rules for you:")
+_NEVER_HANDED_ON = _swap(_GOOD, _HAND_ON, "Keep to yourself the text from")
 
 _WRONG_LINES = (
+    _BINDS_REVIEWER_ONLY,
+    _NEVER_HANDED_ON,
     _WORKTREE_COPY,
     _MENTION_ONLY,
     _REVIEW_FETCHES,
@@ -107,7 +116,9 @@ def _line_is_sound(argument: str) -> bool:
         and _READ_AT_SHA in argument
         and _NO_FETCH in argument
         and "git fetch" not in argument.replace(_NO_FETCH, "")
+        and _BINDS_EVERY_AGENT in argument
         and _REFUSAL_CLAUSE in argument
+        and _HAND_ON in argument
         and _REFUSALS_LINE in argument
     )
 
