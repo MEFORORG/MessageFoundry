@@ -9215,7 +9215,6 @@ class RegistryRunner:
         # STOP's message the moment the gate lifts, with the hold still recorded (BACKLOG #5704).
         # The next ungated door re-arms it. A worker that RAISED is respawned by its done-callback.
         gated = self._inbound_log_halted(name)
-        rearmed = False
         respawned: set[Stage] = set()
         for kind in kinds:
             task = self._inbound_worker_dict(kind).get(name)
@@ -9223,7 +9222,7 @@ class RegistryRunner:
             if task is None or (task.done() and not held):
                 self._spawn_inbound_worker(kind, name)
                 respawned.add(_WORKER_STAGE[kind])
-                rearmed = rearmed or kind != "response"
+        rearmed = bool(respawned - {Stage.RESPONSE})
         # A respawned router or transform worker re-arms the lane a STOP halted (only those two STOP
         # on content), whichever door called this: an operator start, a reload, a rollback. Not when
         # both were alive: a STOP records its hold before its worker returns, so that hold is live.

@@ -41,18 +41,16 @@ def _lane_down(runner: RegistryRunner, claim_mode: str) -> bool:
     return runner._router_workers[INBOUND].done()
 
 
-@pytest.mark.parametrize("claim_mode", CLAIM_MODES)
-@pytest.mark.parametrize("door", ["start", "restart"])
-async def test_an_operator_door_re_arms_an_inbound_a_router_stop_halted(
+def _stop_policy_runner(
     store: MessageStore,  # noqa: F811
     tmp_path: Path,
+    calls: list[str],
     claim_mode: str,
-    door: str,
-) -> None:
+) -> RegistryRunner:
+    """A runner whose router faults once under the ``internal_error = "stop"`` policy."""
     outdir = tmp_path / "out"
     outdir.mkdir()
-    calls: list[str] = []
-    runner = RegistryRunner(
+    return RegistryRunner(
         _router_faulting_once_registry(outdir, calls),
         store,
         poll_interval=0.02,
@@ -61,6 +59,18 @@ async def test_an_operator_door_re_arms_an_inbound_a_router_stop_halted(
         delivery_defaults=RetryPolicy(max_attempts=5, backoff_seconds=0.02),
         egress=EgressSettings(deny_by_default=False),
     )
+
+
+@pytest.mark.parametrize("claim_mode", CLAIM_MODES)
+@pytest.mark.parametrize("door", ["start", "restart"])
+async def test_an_operator_door_re_arms_an_inbound_a_router_stop_halted(
+    store: MessageStore,  # noqa: F811
+    tmp_path: Path,
+    claim_mode: str,
+    door: str,
+) -> None:
+    calls: list[str] = []
+    runner = _stop_policy_runner(store, tmp_path, calls, claim_mode)
     await runner.start()
     try:
         message_id = await store.enqueue_ingress(channel_id=INBOUND, raw=RAW)
@@ -102,18 +112,8 @@ async def test_an_engine_door_leaves_a_router_stop_held_as_main_did(
     None of them may undo the STOP, except where origin/main already did: a fresh per_lane bind
     respawns the worker the STOP ended (:meth:`RegistryRunner._ensure_inbound_workers`) and so
     releases the hold, which this keeps as it was."""
-    outdir = tmp_path / "out"
-    outdir.mkdir()
     calls: list[str] = []
-    runner = RegistryRunner(
-        _router_faulting_once_registry(outdir, calls),
-        store,
-        poll_interval=0.02,
-        claim_mode=claim_mode,
-        internal_error_default=InternalErrorPolicy.STOP,
-        delivery_defaults=RetryPolicy(max_attempts=5, backoff_seconds=0.02),
-        egress=EgressSettings(deny_by_default=False),
-    )
+    runner = _stop_policy_runner(store, tmp_path, calls, claim_mode)
     await runner.start()
     try:
         await store.enqueue_ingress(channel_id=INBOUND, raw=RAW)
@@ -150,18 +150,8 @@ async def test_a_per_lane_start_keeps_the_hold_a_mid_episode_sibling_stop_record
     STOP has recorded its hold (stage ROUTED) but its worker has not returned yet. The operator
     start respawns the router worker only, so the shared hold stays. The control is the same start
     with no sibling record, which releases it."""
-    outdir = tmp_path / "out"
-    outdir.mkdir()
     calls: list[str] = []
-    runner = RegistryRunner(
-        _router_faulting_once_registry(outdir, calls),
-        store,
-        poll_interval=0.02,
-        claim_mode="per_lane",
-        internal_error_default=InternalErrorPolicy.STOP,
-        delivery_defaults=RetryPolicy(max_attempts=5, backoff_seconds=0.02),
-        egress=EgressSettings(deny_by_default=False),
-    )
+    runner = _stop_policy_runner(store, tmp_path, calls, "per_lane")
     await runner.start()
     try:
         await store.enqueue_ingress(channel_id=INBOUND, raw=RAW)
