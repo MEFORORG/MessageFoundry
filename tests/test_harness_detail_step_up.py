@@ -26,7 +26,11 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QInputDialog  # noqa: E402
 
-from harness._console_widgets import MessageDetailPanel  # noqa: E402
+from harness._console_widgets import (  # noqa: E402
+    MessageDetailPanel,
+    _BodySnapshot,
+    _StepUpRefusal,
+)
 from harness.monitor import MonitorPanel  # noqa: E402
 from messagefoundry.apiclient import (  # noqa: E402
     ApiError,
@@ -70,6 +74,7 @@ class _Client:
         self.opens = 0
         self.opened: list[str] = []
         self.bodies = 0
+        self.token_generation = 0  # the shared token cell's counter; a re-proof moves it
 
     def get_message(self, message_id: str) -> Any:
         self.opens += 1
@@ -110,7 +115,18 @@ def _settle(qapp: Any, done: Callable[[], bool]) -> None:
 
 
 def _panel(client: Any, step_up: Any) -> tuple[MessageDetailPanel, list[str]]:
-    panel = MessageDetailPanel(client, poll_client=client, step_up=step_up)
+    prompt = step_up
+    if step_up is not None and not isinstance(client, EngineClient):
+        # A True answer stands for a reauth(), which moves the fake's token generation as the
+        # real client's adopted rotation moves the shared cell's.
+        def proving(action: str | None) -> bool:
+            answer = step_up(action)
+            if answer is True:
+                client.token_generation += 1
+            return answer
+
+        prompt = proving
+    panel = MessageDetailPanel(client, poll_client=client, step_up=prompt)
     errors: list[str] = []
     panel.error.connect(errors.append)
     return panel, errors
@@ -311,8 +327,113 @@ def test_a_prompt_that_raises_something_else_is_reported_not_wedged(qapp: Any) -
     try:
         panel.load("m1")
         _settle(qapp, lambda: bool(errors))
-        assert errors == ["the message could not be opened: RuntimeError"]
+        # The prompt failed, not the open (BACKLOG #8525 item 13).
+        assert errors == ["the step-up prompt failed: RuntimeError"]
         assert panel._summary.text() == "The message could not be opened."
+    finally:
+        panel.stop()
+
+
+def test_a_prompt_fault_after_its_proof_repeats_the_open_once(qapp: Any) -> None:
+    """RED when: a fault raised after the re-proof went through, such as the poller failing to
+    restart, is reported as the open's failure and not counted as a proof (BACKLOG #8525 item 14).
+    The session was re-proved, so the open is repeated under it and nothing is asked again."""
+    client = _Client(open_refusals=1)
+
+    def prove_then_break() -> bool:
+        client.token_generation += 1  # reauth() adopted the rotated token
+        raise RuntimeError("the poller would not restart")
+
+    step_up = _StepUp(prove_then_break)
+    panel, errors = _panel(client, step_up)
+    try:
+        panel.load("m1")
+        _settle(qapp, lambda: _opened(panel) or bool(errors))
+        assert errors == []
+        assert step_up.actions == ["act"]
+        assert client.opens == 2
+        assert _opened(panel)
+    finally:
+        panel.stop()
+
+
+class _ProvedElsewhereClient(_Client):
+    """Refuses the first open for its session as a re-proof made through another client of the
+    session replaces the token, as the search prompt or the main client's Replay or Purge
+    prompt would while the open is out."""
+
+    def get_message(self, message_id: str) -> Any:
+        if self.opens == 0:
+            self.token_generation += 1
+        return super().get_message(message_id)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [StepUpRequired("step-up required", status=403, action="act"), ApiError("gone", status=401)],
+    ids=["step-up", "rotation-race-401"],
+)
+def test_an_open_refused_under_a_token_replaced_elsewhere_is_sent_again_unprompted(
+    qapp: Any, error: ApiError
+) -> None:
+    """RED when: the panel counts only its own prompts' proofs, so an open refused for a session
+    another path re-proved meanwhile prompts for a password just typed (BACKLOG #8525 item 9)."""
+    client = _ProvedElsewhereClient(open_refusals=1, error=error)
+    step_up = _StepUp(True)
+    panel, errors = _panel(client, step_up)
+    try:
+        panel.load("m1")
+        _settle(qapp, lambda: _opened(panel) or bool(errors))
+        assert step_up.actions == []
+        assert client.opened == ["m1", "m1"]
+        assert errors == []
+        assert _opened(panel)
+    finally:
+        panel.stop()
+
+
+def test_a_landed_open_clears_the_session_refusal_mark(qapp: Any) -> None:
+    """RED when: ``_session_refused_seq`` keeps a reported refusal's open after a later open of
+    the panel lands (BACKLOG #8525 item 15)."""
+    client = _Client(open_refusals=1)
+    panel, errors = _panel(client, _StepUp(False))
+    try:
+        panel.load("m1")
+        _settle(qapp, lambda: bool(errors))
+        assert panel._session_refused_seq == panel._open_seq
+        panel.load("m2")
+        _settle(qapp, lambda: _opened(panel))
+        assert panel._session_refused_seq is None
+        panel.load("m3")
+        _settle(qapp, lambda: panel._message_id == "m3")
+        panel.clear()
+        assert panel._session_refused_seq is None
+    finally:
+        panel.stop()
+
+
+class _Interrupt(BaseException):
+    pass
+
+
+def test_a_body_prompt_raising_a_base_exception_offers_show_body_again(qapp: Any) -> None:
+    """RED when: a BaseException out of the body read's prompt leaves Show body disabled under the
+    open message (BACKLOG #8525 item 15). It is not reported, and it propagates."""
+
+    def interrupted() -> bool:
+        raise _Interrupt
+
+    client = _Client()
+    panel, errors = _panel(client, _StepUp(interrupted))
+    try:
+        panel.load("m1")
+        _settle(qapp, lambda: _opened(panel))
+        panel._show_body.setEnabled(False)  # as _on_show_body leaves it while the read is out
+        refused = _BodySnapshot("m1", panel._open_seq, None, "refused", _StepUpRefusal("act"))
+        with pytest.raises(_Interrupt):
+            panel._apply_body(refused)
+        assert panel._show_body.isEnabled()
+        assert errors == []
     finally:
         panel.stop()
 
@@ -444,6 +565,7 @@ class _ScriptedClient:
         self._bodies = list(bodies or [])
         self.opened: list[str] = []
         self.bodies = 0
+        self.token_generation = 0  # as on _Client
 
     @staticmethod
     def _next(script: list[str]) -> None:
@@ -628,13 +750,12 @@ def test_a_body_prompt_that_raises_something_else_is_reported_and_logged_without
         _settle(qapp, lambda: _opened(panel))
         panel._on_show_body()
         _settle(qapp, lambda: bool(errors))
-        assert errors == ["the body could not be read: RuntimeError"]
+        # The prompt failed, not the body read (BACKLOG #8525 item 13).
+        assert errors == ["the step-up prompt failed: RuntimeError"]
         assert panel._show_body.isEnabled()
         assert panel._raw.toPlainText() == ""
         warnings = _panel_warnings(caplog)
-        assert [r.getMessage() for r in warnings] == [
-            "message body read for m1 raised RuntimeError"
-        ]
+        assert [r.getMessage() for r in warnings] == ["step-up prompt raised RuntimeError"]
         assert _FAULT_TEXT not in caplog.text
     finally:
         panel.stop()
@@ -654,11 +775,13 @@ def test_a_superseded_body_prompt_fault_is_still_logged(
         _settle(qapp, lambda: _opened(panel))
         panel._on_show_body()
         _settle(qapp, lambda: panel._message_id == "m2")
-        assert errors == []  # superseded: nothing is said on screen about m1's body
+        # Nothing is said about m1's body, which was superseded, but the operator's prompt failed,
+        # and that is reported as a refused re-proof of a superseded read is.
+        assert errors == ["the step-up prompt failed: RuntimeError"]
+        assert client.bodies == 1
+        assert panel._raw.toPlainText() == ""
         warnings = _panel_warnings(caplog)
-        assert [r.getMessage() for r in warnings] == [
-            "message body read for m1 raised RuntimeError"
-        ]
+        assert [r.getMessage() for r in warnings] == ["step-up prompt raised RuntimeError"]
         assert _FAULT_TEXT not in caplog.text
     finally:
         panel.stop()

@@ -56,6 +56,8 @@ class _SearchClient:
         self._refusals = refusals
         self._error = error or StepUpRequired("step-up required", status=403)
         self.searches = 0
+        # The shared token cell's counter: a test's prompt moves it to stand for a re-proof.
+        self.token_generation = 0
 
     def list_messages(self, **_kw: Any) -> Any:
         return SimpleNamespace(messages=[], total=0)
@@ -187,34 +189,72 @@ def test_a_refresh_during_the_prompt_neither_searches_nor_prompts_again(qapp: An
         panel.stop()
 
 
-def test_a_prompt_fault_is_reported_and_a_refresh_latched_meanwhile_still_runs(
+_FAULT_TEXT = "PID|1||100^^^H^MR||DOE^JANE"  # what a fault's text could quote
+
+
+def test_a_prompt_fault_before_a_proof_is_reported_by_type_and_a_latched_refresh_dropped(
     qapp: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # A prompt raising something other than ApiError used to escape the result slot: nothing was
-    # reported, and a refresh latched while the prompt was up was never run.
+    """RED when: the fault is reported with its text, as a fault of the search, and a refresh
+    latched while the prompt was up is run, which repeats the refused search and prompts again at
+    once (BACKLOG #8525 items 12 and 13). No proof was made, as on a decline."""
     caplog.set_level(logging.DEBUG, logger="harness._console_widgets")
-    client = _SearchClient(refusals=1)
+    client = _SearchClient(refusals=2)
     panel_box: list[MessagesPanel] = []
+    calls: list[str | None] = []
 
-    def latch_a_refresh_then_break(_action: str | None) -> bool:
+    def latch_a_refresh_then_break(action: str | None) -> bool:
+        calls.append(action)
         panel_box[0].refresh(autosize=True)
-        raise RuntimeError("the poller would not restart")
+        raise RuntimeError(_FAULT_TEXT)
 
     panel, errors = _search(qapp, client, None)
     panel_box.append(panel)
     panel._step_up = latch_a_refresh_then_break
     try:
-        _settle(qapp, panel, client, 2)
-        assert errors == ["the poller would not restart"]
-        assert client.searches == 2  # the latched refresh, run once the fault was reported
-        assert panel._table.rowCount() == 1
+        _settle(qapp, panel, client, 1)
+        assert errors == ["the step-up prompt failed: RuntimeError"]
+        assert calls == [None]  # prompted once, not again for the latched refresh
+        assert client.searches == 1
         assert not panel._loading
         assert panel._pending is None
-        logged = [r.getMessage() for r in caplog.records if r.name == "harness._console_widgets"]
-        assert logged == ["message search step-up prompt raised RuntimeError"]
+        logged = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "harness._console_widgets" and r.levelno == logging.WARNING
+        ]
+        assert logged == ["step-up prompt raised RuntimeError"]
+        assert _FAULT_TEXT not in caplog.text
     finally:
         panel.stop()
         panel_box.clear()
+
+
+def test_a_prompt_fault_after_its_proof_repeats_the_search_once(
+    qapp: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """RED when: a fault raised after the re-proof went through, such as the poller failing to
+    restart, is reported as the search's failure and the proof is wasted (BACKLOG #8525 item 14).
+    The proof is made, so the search is repeated under it, once, and nothing is asked again."""
+    caplog.set_level(logging.WARNING, logger="harness._console_widgets")
+    client = _SearchClient(refusals=1)
+
+    def prove_then_break(_action: str | None) -> bool:
+        client.token_generation += 1  # reauth() adopted the rotated token
+        raise RuntimeError("the poller would not restart")
+
+    panel, errors = _search(qapp, client, None)
+    panel._step_up = prove_then_break
+    try:
+        _settle(qapp, panel, client, 2)
+        assert errors == []
+        assert client.searches == 2
+        assert panel._table.rowCount() == 1
+        assert [r.getMessage() for r in caplog.records if r.name == "harness._console_widgets"] == [
+            "step-up prompt raised RuntimeError"
+        ]
+    finally:
+        panel.stop()
 
 
 class _Interrupt(BaseException):

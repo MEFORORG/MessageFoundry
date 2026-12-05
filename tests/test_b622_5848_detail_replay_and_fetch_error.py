@@ -49,6 +49,8 @@ class _FakeClient:
     contract break such as a closed client. A fresh exception per call: a stored one would keep its
     traceback, and with it the panel's frame, alive in a Qt reference cycle."""
 
+    token_generation = 0  # the shared token cell's counter, which every open records
+
     def __init__(self, *, fails: bool = False) -> None:
         self.release = threading.Event()
         self.replayed: list[str] = []

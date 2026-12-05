@@ -37,7 +37,7 @@ from harness import monitor  # noqa: E402
 from harness.monitor import MonitorPanel  # noqa: E402
 from messagefoundry.api import create_managed_app  # noqa: E402
 from messagefoundry.api.auth_models import CurrentUser, LoginResponse  # noqa: E402
-from messagefoundry.apiclient import ApiError, EngineClient  # noqa: E402
+from messagefoundry.apiclient import ApiError, EngineClient, StepUpRequired  # noqa: E402
 
 ADT = "MSH|^~\\&|APP|FAC|RAPP|RFAC|20260604||ADT^A01|MSG1|P|2.5.1\rPID|1||100^^^H^MR||DOE^JANE\r"
 
@@ -224,6 +224,123 @@ def test_poller_cancel_abandons_remaining_calls(qapp: Any) -> None:
         # whatever thread runs it next, and a Qt object destroyed off the GUI thread can strand
         # its timers.
         poller._client = None
+
+
+class _DeadLetterRefusingClient:
+    """Serves stats and connections, and refuses the dead-letter read for a step-up, as the
+    engine's PHI-read gate does for a host the session has not verified from."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def stats(self) -> Any:
+        self.calls.append("stats")
+        return SimpleNamespace(outbox_by_status={"PENDING": 1})
+
+    def connections(self) -> list[Any]:
+        self.calls.append("connections")
+        return []
+
+    def list_dead_letters(self, **_k: Any) -> Any:
+        self.calls.append("dead")
+        raise StepUpRequired("step-up required", status=403)
+
+
+def test_a_dead_letter_step_up_refusal_is_handed_to_the_gui_thread_once(qapp: Any) -> None:
+    """RED when: the poller's GET /dead-letters, refused for a step-up its handler-less client
+    cannot prompt for, fails the whole poll on every tick instead of asking the GUI thread for a
+    proof (BACKLOG #8525 item 10). Stats and connections are still polled meanwhile."""
+    from harness.monitor import MonitorPoller
+
+    poller = MonitorPoller("http://127.0.0.1:1", None)
+    client = _DeadLetterRefusingClient()
+    poller._client = client  # type: ignore[assignment]
+    snapshots: list[Any] = []
+    failures: list[str] = []
+    step_ups: list[Any] = []
+    poller.snapshot.connect(snapshots.append)
+    poller.failed.connect(failures.append)
+    poller.step_up_required.connect(step_ups.append)
+    try:
+        poller._poll()
+        poller._poll()
+        assert failures == []
+        assert step_ups == [None]  # once, with the refusal's action: a session-window gate here
+        assert client.calls == ["stats", "connections", "dead", "stats", "connections"]
+        assert [s.dead_letters for s in snapshots] == [None, None]
+        assert snapshots[0].stats == {"PENDING": 1}
+    finally:
+        poller._client = None  # the poller and its client hold each other, as above
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [
+        (True, "connected"),  # re-proved: _step_up restarts the poller, nothing to report
+        (False, "dead letters not refreshed: the engine wants your password again"),
+        (ApiError("re-verification failed", status=403), "dead letters not refreshed: "),
+    ],
+    ids=["re-proved", "declined", "refused"],
+)
+def test_the_panel_answers_the_pollers_dead_letter_step_up(
+    qapp: Any, monkeypatch: pytest.MonkeyPatch, answer: bool | ApiError, status: str
+) -> None:
+    from harness.monitor import MonitorPoller
+
+    asked: list[str | None] = []
+
+    def step_up(self: MonitorPanel, action: str | None = None) -> bool:
+        asked.append(action)
+        if isinstance(answer, ApiError):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(MonitorPanel, "_step_up", step_up)
+    panel = MonitorPanel()
+    panel._set_status("connected")
+    panel._client = SimpleNamespace(token_generation=0)  # type: ignore[assignment]
+    poller = MonitorPoller("http://127.0.0.1:1", None)
+    stale = MonitorPoller("http://127.0.0.1:1", None)  # one stopped since, as on a reconnect
+    panel._poller = poller
+    poller.step_up_required.connect(panel._on_poll_step_up)
+    stale.step_up_required.connect(panel._on_poll_step_up)
+    try:
+        stale.step_up_required.emit("message_open")
+        assert asked == []
+        poller.step_up_required.emit("message_open")
+        assert asked == ["message_open"]
+        assert panel._status.text().startswith(status)
+    finally:
+        panel._poller = None
+        panel._client = None
+        panel.shutdown()
+
+
+def test_the_pollers_step_up_signal_reaches_the_panel(
+    qapp: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_start_poller`` wires the signal, so the refusal reaches the GUI-thread re-proof."""
+    asked: list[str | None] = []
+
+    def step_up(self: MonitorPanel, action: str | None = None) -> bool:
+        asked.append(action)
+        return False
+
+    monkeypatch.setattr(MonitorPanel, "_step_up", step_up)
+    panel = MonitorPanel()
+    panel._client = SimpleNamespace(  # type: ignore[assignment]
+        base_url="http://127.0.0.1:1", token=None, token_generation=0
+    )
+    try:
+        panel._start_poller()
+        poller = panel._poller
+        assert poller is not None
+        poller.step_up_required.emit(None)
+        assert asked == [None]
+    finally:
+        panel._stop_poller()
+        panel._client = None
+        panel.shutdown()
 
 
 def test_monitor_panel_builds_disconnected(qapp: Any) -> None:
