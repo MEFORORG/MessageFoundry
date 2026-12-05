@@ -18,7 +18,6 @@ view widgets, rehomed here from the retired desktop console (BACKLOG #103).
 from __future__ import annotations
 
 import contextlib
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -40,6 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from harness._console_widgets import (
+    ERROR_COLOR,
     ConfigurableTable,
     MessageDetailPanel,
     MessagesPanel,
@@ -52,8 +52,6 @@ from harness._login import LoginDialog
 from messagefoundry.api.models import ConnectionRow, DeadLetterRow, PendingApprovalResponse
 from messagefoundry.api_tls_source import GENERATED_CERT_NAME
 from messagefoundry.apiclient import ApiError, EngineClient, IdpStepUpRequired, StepUpRequired
-
-_log = logging.getLogger(__name__)
 
 # https because the engine always serves TLS (ADR 0172). A stock engine's certificate is one it minted
 # itself and no trust store holds it, so the bar beside the URL takes the PEM to pin.
@@ -107,6 +105,9 @@ class MonitorPoller(QObject):
     # The dead-letter read was refused for a step-up, which this handler-less client cannot prompt
     # for. Carries the refusal's StepUpRequired.action, a str or None, to the GUI thread.
     step_up_required = Signal(object)
+    # The dead-letter read was refused for a step-up only the identity provider can give, through
+    # the web console. Carries the refusal's text.
+    idp_step_up_required = Signal(str)
 
     def __init__(
         self,
@@ -196,10 +197,12 @@ class MonitorPoller(QObject):
 
         ``GET /dead-letters`` is a PHI read, which the engine refuses with a step-up at least from
         a host the session has not verified from. This client has no handler to prompt, so the
-        refusal goes to the GUI thread by :attr:`step_up_required`, once, and the read is held for
-        the rest of this poller's life rather than refused and asked for again every tick, while
-        stats and connections are still polled. A re-proof restarts the poller on the new token,
-        and the new poller reads the dead letters again (BACKLOG #8525)."""
+        refusal goes to the GUI thread by :attr:`step_up_required`, once, where the panel notes it
+        and asks for the password only on an act of the operator's (see
+        ``MonitorPanel._on_poll_step_up``). The read is held for the rest of this poller's life
+        rather than refused and asked for again every tick, while stats and connections are still
+        polled. A re-proof restarts the poller on the new token, and the new poller reads the
+        dead letters again (BACKLOG #8525)."""
         if self._dead_letters_held:
             return None
         try:
@@ -212,7 +215,7 @@ class MonitorPoller(QObject):
             # Only the web console can answer this one, at the identity provider, so it is said
             # once and the read held, rather than failing the whole poll every tick.
             self._dead_letters_held = True
-            self.failed.emit(f"dead letters not read: {exc}; re-verify in the web console")
+            self.idp_step_up_required.emit(str(exc))
             return None
 
 
@@ -254,6 +257,11 @@ class MonitorPanel(QWidget):
         self._dead_table: ConfigurableTable | None = None
         # Says the Dead Letters table is not being refreshed, while the poller holds that read.
         self._dead_note: QLabel | None = None
+        # The current poller's held dead-letter refusal, answered on the operator's next visit to
+        # the Dead Letters tab (see _on_poll_step_up); None when nothing waits on a password.
+        self._dead_refusal: StepUpRefusal | None = None
+        self._tabs: QTabWidget | None = None
+        self._dead_page: QWidget | None = None
         self._messages: MessagesPanel | None = None
         self._detail: MessageDetailPanel | None = None
 
@@ -452,8 +460,9 @@ class MonitorPanel(QWidget):
         main client's stash holds an action only while its handler runs, and a call arriving then
         is declined below.
 
-        ``asks`` names what needs the password, in the prompt: the poller's prompt opens with no
-        act of the operator's, so it says what it is for.
+        ``asks`` names what needs the password, in the prompt: the dead-letter prompt opens on a
+        visit to the Dead Letters tab, not on an act that itself needs the password, so it says
+        what it is for.
 
         The re-proof rotates the session, so the poller's copy of the old token is dead: it is
         restarted on the new one. A restart that fails is logged and reported, and True is still
@@ -519,6 +528,7 @@ class MonitorPanel(QWidget):
             self._body.removeWidget(inner)
             inner.deleteLater()
         self._stats = self._live_table = self._dead_table = self._dead_note = None
+        self._tabs = self._dead_page = None
         self._messages = self._detail = None
         self._body.setCurrentIndex(0)
         self._connect_btn.setText("Connect")
@@ -556,6 +566,7 @@ class MonitorPanel(QWidget):
         poller.snapshot.connect(self._on_snapshot)
         poller.failed.connect(self._on_poll_failed)
         poller.step_up_required.connect(self._on_poll_step_up)
+        poller.idp_step_up_required.connect(self._on_poll_idp_step_up)
         self._thread = thread
         self._poller = poller
         thread.start()
@@ -563,6 +574,8 @@ class MonitorPanel(QWidget):
     def _stop_poller(self) -> None:
         poller, thread = self._poller, self._thread
         self._poller = self._thread = None
+        # The held refusal was that poller's: a restarted one reads the dead letters afresh.
+        self._dead_refusal = None
         if poller is not None:
             # Cancel first (from this GUI thread) so an in-flight _poll abandons its remaining calls;
             # then the blocking stop() runs on the worker, stopping its QTimer and closing its
@@ -641,7 +654,7 @@ class MonitorPanel(QWidget):
         # so an empty or old table is not read as the engine's current list (BACKLOG #8525).
         self._dead_note = QLabel()
         self._dead_note.setTextFormat(Qt.TextFormat.PlainText)
-        self._dead_note.setStyleSheet("color: #c62828;")
+        self._dead_note.setStyleSheet(f"color: {ERROR_COLOR};")
         self._dead_note.setVisible(False)
         dead_buttons = QHBoxLayout()
         dead_buttons.addWidget(replay_sel)
@@ -653,8 +666,42 @@ class MonitorPanel(QWidget):
         dead_layout.addWidget(self._dead_note)
         dead_layout.addWidget(self._dead_table, stretch=1)
         tabs.addTab(dead, "Dead Letters")
+        self._watch_dead_letter_tab(tabs, dead)
 
         return tabs
+
+    def _watch_dead_letter_tab(self, tabs: QTabWidget, dead: QWidget) -> None:
+        """Make a visit to the Dead Letters tab the act that answers a held dead-letter refusal:
+        switching to it, by click or keyboard, or clicking it while it is already showing. The
+        tab bar emits ``tabBarClicked`` before it switches, so a click that switches is left to
+        ``currentChanged`` and asks once."""
+        self._tabs, self._dead_page = tabs, dead
+        tabs.currentChanged.connect(self._on_tab_changed)
+        tabs.tabBarClicked.connect(self._on_tab_clicked)
+
+    def _is_dead_tab(self, index: int) -> bool:
+        tabs = self._tabs
+        return tabs is not None and self.sender() is tabs and tabs.widget(index) is self._dead_page
+
+    @Slot(int)
+    def _on_tab_changed(self, index: int) -> None:
+        if self._is_dead_tab(index):
+            self._ask_dead_letter_step_up_soon()
+
+    @Slot(int)
+    def _on_tab_clicked(self, index: int) -> None:
+        if (
+            self._is_dead_tab(index)
+            and self._tabs is not None
+            and self._tabs.currentIndex() == index
+        ):
+            self._ask_dead_letter_step_up_soon()
+
+    def _ask_dead_letter_step_up_soon(self) -> None:
+        """Ask once control is back in the event loop, not inside the tab bar's mouse press: a
+        modal opened there would swallow the release the tab bar is waiting for."""
+        if self._dead_refusal is not None:
+            QTimer.singleShot(0, self, self._ask_dead_letter_step_up)
 
     @Slot(object)
     def _on_snapshot(self, snapshot: MonitorSnapshot) -> None:
@@ -721,27 +768,67 @@ class MonitorPanel(QWidget):
 
     @Slot(object)
     def _on_poll_step_up(self, action: object) -> None:
-        """The poller's dead-letter read was refused for a step-up (BACKLOG #8525). Answer it with
-        the GUI-thread re-proof the message panels use; once re-proved, ``_step_up`` restarts the
-        poller, whose new read carries the fresh proof. Declined, refused or failed, the table
-        keeps what it last showed under a note saying so, until a re-proof from any prompt or a
-        reconnect restarts the poller and its read clears the note."""
-        poller, client = self._poller, self._client
-        if poller is None or client is None or self.sender() is not poller:
-            return  # sent by a poller stopped since, whose session may not be this one
-        refusal = StepUpRefusal(action if isinstance(action, str) else None)
+        """The poller's dead-letter read was refused for a step-up (BACKLOG #8525). It is held and
+        noted above the table, and no prompt opens here: a modal popped by a background poll
+        would take keystrokes typed elsewhere, and a stray Enter would spend a wrong password on
+        the re-proof budget and the lockout. The operator's next visit to the Dead Letters tab
+        asks for the password (``_ask_dead_letter_step_up``). A re-proof from any prompt, or a
+        reconnect, also restarts the poller, whose read clears the note."""
+        if not self._from_current_poller():
+            return
+        self._dead_refusal = StepUpRefusal(action if isinstance(action, str) else None)
+        self._note_dead_letters_held("the engine wants your password again before reading them")
+
+    def _ask_dead_letter_step_up(self) -> None:
+        """Answer the held dead-letter refusal with the GUI-thread re-proof the message panels
+        use, on a visit to the Dead Letters tab. Once re-proved, ``_step_up`` restarts the poller,
+        whose new read carries the fresh proof, and the note goes. Declined, refused or failed,
+        the note stays, says why, and the next visit asks again."""
+        refusal, client = self._dead_refusal, self._client
+        if refusal is None or client is None:
+            return  # answered, or the poller restarted, since this ask was queued
 
         def prompt(refused_action: str | None) -> bool:
             return self._step_up(refused_action, asks="Reading the dead letters")
 
         answer = ask_step_up(prompt, refusal, client, what="the dead-letter read")
-        if answer is True or self._dead_note is None:
+        if answer is True:  # _step_up's poller restart has already dropped the refusal
+            if self._dead_note is not None:
+                self._dead_note.setVisible(False)
             return
-        reason = "the engine wants your password again" if answer is False else answer
-        self._dead_note.setText(
-            f"Dead letters are not being refreshed: {reason}. They are read again after your "
-            "next re-verification, or on a reconnect."
+        if self._dead_refusal is refusal:  # not superseded while the prompt was up
+            reason = "the engine wants your password again" if answer is False else answer
+            self._note_dead_letters_held(reason)
+
+    @Slot(str)
+    def _on_poll_idp_step_up(self, message: str) -> None:
+        """The poller's dead-letter read was refused for a step-up only the identity provider
+        can give, which this harness cannot ask for (BACKLOG #8525). It is noted above the table
+        like a password refusal, and no visit to the tab asks for anything."""
+        if not self._from_current_poller():
+            return
+        self._dead_refusal = None
+        self._note_dead_letters_held(
+            message,
+            then="This sign-in re-verifies only in the web console; the dead letters are read "
+            "again on a reconnect after that.",
         )
+
+    def _from_current_poller(self) -> bool:
+        """False for a signal from a poller stopped since, whose session may not be this one."""
+        poller = self._poller
+        return poller is not None and self._client is not None and self.sender() is poller
+
+    def _note_dead_letters_held(
+        self,
+        reason: str,
+        *,
+        then: str = "Click the Dead Letters tab to enter your password; they are also read again "
+        "after any re-verification, or on a reconnect.",
+    ) -> None:
+        if self._dead_note is None:
+            return
+        self._dead_note.setText(f"Dead letters are not being refreshed: {reason}. {then}")
         self._dead_note.setVisible(True)
 
     # --- actions (GUI thread) ------------------------------------------------

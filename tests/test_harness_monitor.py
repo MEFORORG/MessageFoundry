@@ -278,65 +278,219 @@ def test_a_dead_letter_step_up_refusal_is_handed_to_the_gui_thread_once(qapp: An
         poller._client = None  # the poller and its client hold each other, as above
 
 
-@pytest.mark.parametrize(
-    ("answer", "note"),
-    [
-        (True, None),  # re-proved: _step_up restarts the poller, nothing to note
-        (False, "Dead letters are not being refreshed: the engine wants your password again."),
-        (
-            ApiError("re-verification failed", status=403),
-            "Dead letters are not being refreshed: re-verification failed.",
-        ),
-    ],
-    ids=["re-proved", "declined", "refused"],
-)
-def test_the_panel_answers_the_pollers_dead_letter_step_up(
-    qapp: Any, monkeypatch: pytest.MonkeyPatch, answer: bool | ApiError, note: str | None
-) -> None:
-    """The prompt says what it is for, since no act of the operator's opened it, and a refresh
-    nobody re-proved for is noted above the table, not in a status line the next act overwrites."""
-    from PySide6.QtWidgets import QLabel
+class _DeadLetterView:
+    """A panel with the connected view's Dead Letters tab and note, wired as ``_build_inner``
+    wires them, a poller whose signals reach it as ``_start_poller`` connects them, and a password
+    prompt that records each opening. ``_stop_poller`` and ``_start_poller`` are stubbed to count
+    the restart a re-proof makes, without a thread."""
 
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, answer: tuple[str, bool], *, refuse: bool = False
+    ) -> None:
+        from PySide6.QtWidgets import QLabel, QTabWidget, QWidget
+
+        from harness.monitor import MonitorPoller
+
+        self.prompts: list[str] = []
+        self.restarts = 0
+
+        def get_text(_parent: object, _title: str, label: str, *_a: object) -> tuple[str, bool]:
+            self.prompts.append(label)
+            return answer
+
+        def stop(panel: MonitorPanel) -> None:
+            panel._poller = None
+            panel._dead_refusal = None
+
+        def start(panel: MonitorPanel) -> None:
+            self.restarts += 1
+
+        monkeypatch.setattr(QInputDialog, "getText", get_text)
+        monkeypatch.setattr(MonitorPanel, "_stop_poller", stop)
+        monkeypatch.setattr(MonitorPanel, "_start_poller", start)
+        self.panel = MonitorPanel()
+        self.client = _ReauthClient(refuse=refuse)
+        self.panel._client = self.client  # type: ignore[assignment]
+        self.panel._dead_note = QLabel()
+        self.panel._dead_note.setVisible(False)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(QWidget(), "Live")
+        dead = QWidget()
+        self.tabs.addTab(dead, "Dead Letters")
+        self.panel._watch_dead_letter_tab(self.tabs, dead)
+        self.tabs.resize(400, 200)
+        self.tabs.show()
+        self.poller = MonitorPoller("http://127.0.0.1:1", None)
+        self.panel._poller = self.poller
+        self.poller.step_up_required.connect(self.panel._on_poll_step_up)
+        self.poller.idp_step_up_required.connect(self.panel._on_poll_idp_step_up)
+
+    @property
+    def note(self) -> Any:
+        assert self.panel._dead_note is not None
+        return self.panel._dead_note
+
+    def click_dead_letters_tab(self, qapp: Any) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        bar = self.tabs.tabBar()
+        QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=bar.tabRect(1).center())
+        qapp.processEvents()
+
+    def close(self) -> None:
+        self.tabs.close()
+        self.tabs.deleteLater()
+        self.panel._poller = None
+        self.panel._client = None
+        self.panel._dead_note = None
+        self.panel.shutdown()
+
+
+@pytest.mark.parametrize("on_the_tab", [False, True], ids=["elsewhere", "on-dead-letters"])
+def test_a_background_dead_letter_step_up_opens_no_prompt(
+    qapp: Any, monkeypatch: pytest.MonkeyPatch, on_the_tab: bool
+) -> None:
+    """RED when: the poller's refused dead-letter read pops a modal password prompt by itself, so a
+    stray Enter typed elsewhere would submit a wrong password that counts toward the re-proof
+    budget and the lockout (BACKLOG #8525). It is noted above the table instead, naming the act
+    that asks, whichever tab is showing when it arrives."""
+    view = _DeadLetterView(monkeypatch, ("", False))
+    try:
+        if on_the_tab:
+            view.tabs.setCurrentIndex(1)
+            qapp.processEvents()
+        view.poller.step_up_required.emit("message_open")
+        qapp.processEvents()
+        assert view.prompts == []
+        assert not view.note.isHidden()
+        assert view.note.text().startswith("Dead letters are not being refreshed:")
+        assert "Dead Letters tab" in view.note.text()
+    finally:
+        view.close()
+
+
+@pytest.mark.parametrize("how", ["switch", "click", "click-current"])
+def test_opening_the_dead_letters_tab_asks_for_the_password_once(
+    qapp: Any, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """RED when: the operator's act of opening the Dead Letters tab, by keyboard or click, or a
+    click on it while it is already showing, does not ask for the held read's re-proof, or a click
+    that switches to it asks twice (BACKLOG #8525)."""
+    view = _DeadLetterView(monkeypatch, ("", False))
+    try:
+        if how == "click-current":
+            view.tabs.setCurrentIndex(1)
+            qapp.processEvents()
+        view.poller.step_up_required.emit("message_open")
+        qapp.processEvents()
+        assert view.prompts == []
+        if how == "switch":
+            view.tabs.setCurrentIndex(1)
+            qapp.processEvents()
+        else:
+            view.click_dead_letters_tab(qapp)
+        assert view.prompts == ["Reading the dead letters needs your password again:"]
+    finally:
+        view.close()
+
+
+def test_a_re_proof_from_the_tab_restarts_the_poller_and_clears_the_note(
+    qapp: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RED when: a re-proof made from the Dead Letters tab does not post the refusal's action,
+    restart the poller on the rotated session, or clear the note; or the next visit asks again
+    though nothing is held (BACKLOG #8525)."""
+    view = _DeadLetterView(monkeypatch, ("typed-pw", True))
+    try:
+        view.poller.step_up_required.emit("message_open")
+        qapp.processEvents()
+        view.click_dead_letters_tab(qapp)
+        assert view.client.passwords == ["typed-pw"]
+        assert view.client.purposes == ["message_open"]
+        assert view.restarts == 1
+        assert view.note.isHidden()
+        view.tabs.setCurrentIndex(0)
+        view.click_dead_letters_tab(qapp)
+        assert len(view.prompts) == 1
+    finally:
+        view.close()
+
+
+@pytest.mark.parametrize(
+    ("refuse", "reason"),
+    [
+        (False, "Dead letters are not being refreshed: the engine wants your password again"),
+        (True, "Dead letters are not being refreshed: re-verification failed."),
+    ],
+    ids=["declined", "refused"],
+)
+def test_a_declined_or_refused_re_proof_leaves_the_note_and_asks_on_the_next_visit(
+    qapp: Any, monkeypatch: pytest.MonkeyPatch, refuse: bool, reason: str
+) -> None:
+    """RED when: a declined or refused re-proof hides the note, so an old table reads as current,
+    or the next visit to the tab does not ask again (BACKLOG #8525)."""
+    answer = ("typed-pw", True) if refuse else ("", False)
+    view = _DeadLetterView(monkeypatch, answer, refuse=refuse)
+    try:
+        view.poller.step_up_required.emit(None)
+        qapp.processEvents()
+        view.click_dead_letters_tab(qapp)
+        assert len(view.prompts) == 1
+        assert view.restarts == 0
+        assert not view.note.isHidden()
+        assert view.note.text().startswith(reason)
+        view.tabs.setCurrentIndex(0)
+        view.click_dead_letters_tab(qapp)
+        assert len(view.prompts) == 2
+    finally:
+        view.close()
+
+
+def test_a_stopped_pollers_step_up_is_ignored(qapp: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A poller stopped since, as on a reconnect, may hold another session's refusal: it is
+    neither noted nor asked for."""
     from harness.monitor import MonitorPoller
 
-    asked: list[tuple[str | None, str]] = []
-
-    def step_up(self: MonitorPanel, action: str | None = None, *, asks: str = "") -> bool:
-        asked.append((action, asks))
-        if isinstance(answer, ApiError):
-            raise answer
-        return answer
-
-    monkeypatch.setattr(MonitorPanel, "_step_up", step_up)
-    panel = MonitorPanel()
-    panel._dead_note = QLabel()
-    panel._dead_note.setVisible(False)
-    panel._client = SimpleNamespace(token_generation=0)  # type: ignore[assignment]
-    poller = MonitorPoller("http://127.0.0.1:1", None)
-    stale = MonitorPoller("http://127.0.0.1:1", None)  # one stopped since, as on a reconnect
-    panel._poller = poller
-    poller.step_up_required.connect(panel._on_poll_step_up)
-    stale.step_up_required.connect(panel._on_poll_step_up)
+    view = _DeadLetterView(monkeypatch, ("typed-pw", True))
+    stale = MonitorPoller("http://127.0.0.1:1", None)
+    stale.step_up_required.connect(view.panel._on_poll_step_up)
+    stale.idp_step_up_required.connect(view.panel._on_poll_idp_step_up)
     try:
         stale.step_up_required.emit("message_open")
-        assert asked == []
-        poller.step_up_required.emit("message_open")
-        assert asked == [("message_open", "Reading the dead letters")]
-        if note is None:
-            assert panel._dead_note.isHidden()
-        else:
-            assert not panel._dead_note.isHidden()
-            assert panel._dead_note.text().startswith(note)
+        stale.idp_step_up_required.emit("step up at the identity provider")
+        qapp.processEvents()
+        view.click_dead_letters_tab(qapp)
+        assert view.prompts == []
+        assert view.note.isHidden()
     finally:
-        panel._poller = None
-        panel._client = None
-        panel._dead_note = None
-        panel.shutdown()
+        view.close()
+
+
+def test_an_idp_dead_letter_hold_is_noted_and_never_prompts(
+    qapp: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RED when: an oidc session's dead-letter hold is only a status line the next act overwrites,
+    not the note above the table, or opening the tab asks for a password the engine would refuse
+    for that session (BACKLOG #8525)."""
+    view = _DeadLetterView(monkeypatch, ("typed-pw", True))
+    try:
+        view.poller.idp_step_up_required.emit("step up at the identity provider")
+        qapp.processEvents()
+        assert not view.note.isHidden()
+        assert view.note.text().startswith(
+            "Dead letters are not being refreshed: step up at the identity provider."
+        )
+        assert "web console" in view.note.text()
+        view.click_dead_letters_tab(qapp)
+        assert view.prompts == []
+    finally:
+        view.close()
 
 
 def test_an_idp_step_up_of_the_dead_letter_read_is_said_once_and_held(qapp: Any) -> None:
     """RED when: an oidc session's dead-letter refusal, which only the web console can answer,
-    fails the whole poll on every tick (BACKLOG #8525)."""
+    fails the whole poll on every tick, or is not handed to the panel's note (BACKLOG #8525)."""
     from harness.monitor import MonitorPoller
 
     class IdpRefusingClient(_DeadLetterRefusingClient):
@@ -350,14 +504,16 @@ def test_an_idp_step_up_of_the_dead_letter_read_is_said_once_and_held(qapp: Any)
     snapshots: list[Any] = []
     failures: list[str] = []
     step_ups: list[Any] = []
+    idp: list[str] = []
     poller.snapshot.connect(snapshots.append)
     poller.failed.connect(failures.append)
     poller.step_up_required.connect(step_ups.append)
+    poller.idp_step_up_required.connect(idp.append)
     try:
         poller._poll()
         poller._poll()
-        assert step_ups == []
-        assert len(failures) == 1 and "re-verify in the web console" in failures[0]
+        assert step_ups == [] and failures == []
+        assert idp == ["step up at the identity provider"]
         assert client.calls == ["stats", "connections", "dead", "stats", "connections"]
         assert [s.dead_letters for s in snapshots] == [None, None]
     finally:
@@ -392,7 +548,10 @@ def test_a_poller_restart_fault_after_a_re_proof_still_answers_true(
 def test_the_pollers_step_up_signal_reaches_the_panel(
     qapp: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``_start_poller`` wires the signal, so the refusal reaches the GUI-thread re-proof."""
+    """``_start_poller`` wires both signals, so a refusal is held for the operator's next visit to
+    the Dead Letters tab, an identity-provider one is not, and neither opens a prompt."""
+    from harness._console_widgets import StepUpRefusal
+
     asked: list[str | None] = []
 
     def step_up(self: MonitorPanel, action: str | None = None, **_kw: Any) -> bool:
@@ -408,8 +567,12 @@ def test_the_pollers_step_up_signal_reaches_the_panel(
         panel._start_poller()
         poller = panel._poller
         assert poller is not None
-        poller.step_up_required.emit(None)
-        assert asked == [None]
+        poller.step_up_required.emit("message_open")
+        assert panel._dead_refusal == StepUpRefusal("message_open")
+        poller.idp_step_up_required.emit("step up at the identity provider")
+        assert panel._dead_refusal is None
+        qapp.processEvents()
+        assert asked == []
     finally:
         panel._stop_poller()
         panel._client = None
@@ -427,6 +590,10 @@ def test_monitor_panel_builds_disconnected(qapp: Any) -> None:
 
 class _ReauthClient:
     """Records what ``reauth`` was given, and refuses it when told to."""
+
+    token_generation = (
+        0  # what ask_step_up reads to tell a fault after the re-proof from one before
+    )
 
     def __init__(self, refuse: bool = False) -> None:
         self.refuse = refuse
@@ -996,6 +1163,10 @@ def test_monitor_observes_engine(qapp: Any, server: tuple[str, Path]) -> None:
         assert panel._poll_client._step_up_handler is None
         assert panel._messages is not None and panel._messages._poll is panel._poll_client
         assert panel._detail is not None and panel._detail._poll is panel._poll_client
+        # BACKLOG #8525: the connected view watches its own Dead Letters tab for the visit that
+        # answers a held dead-letter refusal.
+        assert panel._tabs is not None and panel._dead_page is not None
+        assert panel._tabs.tabText(panel._tabs.indexOf(panel._dead_page)) == "Dead Letters"
 
         def ctx() -> str:
             """Failure-path only. The status label carries 'poll failed: …' when the background
