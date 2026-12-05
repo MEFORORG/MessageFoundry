@@ -1123,6 +1123,10 @@ class Engine:
         initial = env_values_provider() if env_values_provider is not None else env_values
         self._env_values: dict[str, Any] = dict(initial or {})
         self._registry_runner: RegistryRunner | None = None
+        # Runners a failed single-node first load cleared while they still held out a source whose
+        # stop failed (BACKLOG #4684): the next first load adopts those sources, and stop() retries
+        # whatever is left, so a listener that may still be live is never out of reach.
+        self._held_out_runners: list[RegistryRunner] = []
         # Active-passive graph supervisor (Workstream A1). In CLUSTERED mode the wired graph (listeners
         # + workers) runs ONLY while this node holds leadership: this task polls leadership and
         # starts/stops the graph on acquire/lose, so a standby stays warm without binding listeners or
@@ -1604,13 +1608,21 @@ class Engine:
                 # waits out such a reload that is still binding. The outbound sessions the
                 # attempt opened are closed too, as after a release. A second cancellation
                 # stops this, which is the caller insisting, as in the runner's reload rollback.
+                # The marks this park sets are abandoned, so a stop of it cut by a cancel, which
+                # logs at WARNING only, is recorded failed with its alert here, even when the
+                # park itself is cut.
+                parked: set[str] = set()
                 try:
-                    await rr.park_intake(standby, keep=listening)
+                    await rr.park_intake(
+                        standby, keep=listening, unbind_past_failure=True, marked=parked
+                    )
                 except Exception:
                     log.exception(
                         "DR activation failed, and unbinding the listeners it had bound failed "
-                        "too; POST /config/reload unbinds them"
+                        "too; stop or restart each inbound left bound, which retries its stop"
                     )
+                finally:
+                    rr.alert_held_out_park_stops(parked)
                 try:
                     await rr.close_passive_connectors()
                 except Exception:
@@ -1816,17 +1828,19 @@ class Engine:
         # outbounds the profile parks hold their rows through the drain.
         standby = self._dr_settings.priority_threshold
         before = rr.dr_intake_state()
+        marked: set[str] = set()
         try:
-            await rr.park_intake(standby)
+            await rr.park_intake(standby, marked=marked)
             rr.notify_work()  # wake every stage so the workers drain the residual backlog promptly
             depth, held = await self._drain_pipeline()
             # Again, for a listener an operator started during the drain: none is bound on return.
-            await rr.park_intake(standby)
+            await rr.park_intake(standby, marked=marked)
         except BaseException:
             # The coordinator keeps the box active, so the runner leaves the standby with it. The
             # profile's markers are written again from the graph as it is now, so the feeds below
             # the threshold stay parked, and the next reload binds the auto-start ones at or above it.
-            rr.restore_dr_intake(before)
+            # The marks the park's failed stops set are cleared, so an alert rule may restart one.
+            rr.restore_dr_intake(before, frozenset(marked))
             raise
         # No await from here to the return, so nothing can cut in between the latch going off
         # and the coordinator recording the hand-back. The coordinator closes the connectors after
@@ -2007,6 +2021,11 @@ class Engine:
         runner: RegistryRunner | None = None
         try:
             runner = self.add_registry(registry)
+            # A source an earlier failed first load held out may still be listening, so this start
+            # retries its stop rather than binding over it (BACKLOG #4684).
+            for prior in self._held_out_runners:
+                runner.adopt_held_out(prior)
+            self._held_out_runners = [p for p in self._held_out_runners if p.has_residual_state]
             # That check warned for this graph, so this start does not (vault BACKLOG #2910),
             # except for a lookup it left out, which the start warns for (vault BACKLOG #3582).
             if self._coordinator.is_clustered():
@@ -2038,7 +2057,11 @@ class Engine:
             # path and no-op the start, wedging intake. Clear it so a retry re-enters cleanly.
             # Exception only: RegistryRunner.start() does not tear itself down on a cancellation,
             # so clearing the reference then would orphan a running runner that engine.stop()
-            # could no longer reach.
+            # could no longer reach. A source the failed start held out after its stop failed may
+            # still be listening, so its runner stays in reach of the next load and of stop()
+            # (BACKLOG #4684).
+            if runner is not None and runner.has_residual_state:
+                self._held_out_runners.append(runner)
             self._registry_runner = None
             self._env_values = previous_env_values
             raise
@@ -4909,6 +4932,14 @@ class Engine:
         if self._reference_runner is not None:
             with steps.step("reference sync runner"):
                 await self._reference_runner.stop()
+        held_out, self._held_out_runners = self._held_out_runners, []
+        for prior in held_out:
+            # A failed first load's held-out source (BACKLOG #4684): retry its stop. A failure is
+            # logged, not raised, so it does not keep the live graph below from stopping.
+            try:
+                await prior.stop()
+            except Exception as exc:
+                log.warning("a held-out inbound stop failed again at shutdown: %s", safe_exc(exc))
         if self._registry_runner is not None:
             # Ends the stop here, before the graph stop, in the cases _StopSteps names, so a
             # wedged inbound cannot hold it; the store is left open.

@@ -97,7 +97,7 @@ web_console_public_address = "https://engine-host:8765"   # the origin the brows
 port = 8765
 tls_cert_file = "C:/mefor/tls/engine-cert.pem"   # PEM cert (chain); PEM paths, not secrets
 tls_key_file  = "C:/mefor/tls/engine-key.pem"    # may be omitted if the key is bundled in the cert PEM
-# tls_min_version = "1.2"        # "1.2" (default) or "1.3"
+# tls_min_version = "1.3"        # the default; "1.2" only for a client that cannot speak 1.3
 # tls_key_password is a SECRET — supply via MEFOR_API_TLS_KEY_PASSWORD, never the file
 ```
 
@@ -144,7 +144,9 @@ the better option when you cannot attest a revocation-checking PKI. For a proxy 
 set `local_access_only = false` and a `listen_address`, add `[api].tls_cert_file`, drop the
 acknowledgement, set `trusted_proxies` to the address the engine sees that proxy connect from, point
 the proxy at https, and set `MEFOR_TLS_REVOCATION_ATTESTED=1` in the service environment. [Plaintext proxy hop](SECURITY.md#plaintext-proxy-hop) and
-[API revocation gate](SECURITY.md#api-revocation-gate) say why.
+[API revocation gate](SECURITY.md#api-revocation-gate) say why. On that https hop the engine
+requires TLS 1.3 by default (`[api].tls_min_version`); [SECURITY.md, The proxy-to-engine TLS
+floor](SECURITY.md#the-proxy-to-engine-tls-floor) says what a proxy that cannot offer it needs.
 
 ```toml
 [security]

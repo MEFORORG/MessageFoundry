@@ -149,6 +149,7 @@
 . "$PSScriptRoot\..\coord\occupancy.ps1"
 . "$PSScriptRoot\..\coord\coord-root.ps1"
 . "$PSScriptRoot\worktree-gates.ps1"
+. "$PSScriptRoot\progress-writer.ps1"
 
 # Get-AllocationRefusal and Get-TreeClaimsDirs live in worktree-gates.ps1, shared with hygiene-report.ps1
 # (BACKLOG #5647), so the report holds back the same trees this step refuses.
@@ -366,12 +367,39 @@ function Invoke-FinishedWorktreeRemoval {
         }
     }
 
-    foreach ($path in @($Paths | Where-Object { $_ })) {
+    # CONSOLE PROGRESS, on STDERR so the rows stay this function's only output: a line at the start and
+    # the end with the elapsed time, one line per tree decided (NOT-REACHED rows are counted, not listed),
+    # and a running count every 50 trees. Each re-check below is unchanged by it.
+    $todo = @($Paths | Where-Object { $_ })
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    # A progress write NEVER throws: under ErrorActionPreference Stop a failed write would end the run
+    # part way and could lose a REMOVED or ORPHANED row. Every failure is swallowed, deliberately and
+    # whatever it is, because progress is display only. Each row is emitted BEFORE its progress line.
+    # The lines go through progress-writer.ps1's queue, so this thread never writes to the console: under
+    # run-daily-prune.ps1 the runner's writer takes them; called on its own, this call starts a writer
+    # and gives it at most 2 s to drain at the end.
+    $ownWriter = Start-ProgressWriter
+    $say = {
+        param([string]$Text)
+        try { Write-QueuedProgress "[progress] finished-worktree-removal: $Text (+$($clock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture)) s)" }
+        catch { $null = $_ }
+    }
+    try {
+    $tally = [ordered]@{}
+    $decided = 0
+    & $say "started, $($todo.Count) tree(s) to re-check, mode $(if ($Apply) { 'APPLY' } else { 'DRYRUN' })"
+
+    foreach ($path in $todo) {
+        if ($decided -gt 0 -and $decided % 50 -eq 0) {
+            & $say "decided $decided of $($todo.Count) ($(($tally.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" }) -join ', '))"
+        }
+        $decided++
         $row = [pscustomobject]@{ Path = $path; Outcome = 'REFUSED'; Reason = ''; Command = "git -C `"$Primary`" worktree remove `"$path`"" }
         # A run-wide refusal still wins: it is the one line saying the setup is broken.
         if (-not $allRefusal -and $null -ne $StopAt -and [DateTime]::UtcNow -ge $StopAt.ToUniversalTime()) {
             $row.Outcome = 'NOT-REACHED'
             $row.Reason = "the run's deadline ($($StopAt.ToLocalTime().ToString('HH:mm:ss'))) passed first; nothing was attempted"
+            $tally[$row.Outcome] = 1 + [int]$tally[$row.Outcome]
             $row
             continue
         }
@@ -393,8 +421,13 @@ function Invoke-FinishedWorktreeRemoval {
             elseif ($row.Outcome -eq 'REFUSED') { $row.Reason = "a check could not complete: $($_.Exception.Message)" }
             else { $row.Reason = "$($row.Reason); then an error: $($_.Exception.Message)" }
         }
+        $tally[$row.Outcome] = 1 + [int]$tally[$row.Outcome]
         $row
+        & $say "$($row.Outcome) $path ($decided of $($todo.Count)) -- $($row.Reason)"
     }
+    & $say "done, decided $decided of $($todo.Count) ($(($tally.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" }) -join ', '))"
+    }
+    finally { if ($ownWriter) { Stop-ProgressWriter -WaitMs 2000 } }
 }
 
 function Invoke-OneRemoval {

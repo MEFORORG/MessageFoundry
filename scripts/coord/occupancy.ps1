@@ -644,6 +644,31 @@ function Get-NestedWorktrees {
         })
 }
 
+# The same question Get-NestedWorktrees answers -- does $Path contain another registered worktree? --
+# for a caller that asks it of EVERY worktree, answered from one pass over the list. Get-NestedWorktrees
+# scans the whole list per call, so asking it of each of N worktrees costs N*N; on ~1,580 worktrees that
+# measured 40 s of CPU per pass (2026-12-04). This returns a set of every proper ancestor of every
+# worktree, as ConvertTo-Norm spells it, and $Path contains a registered worktree exactly when the set
+# holds (ConvertTo-Norm $Path): Get-NestedWorktrees keeps each p with p -ne n and p.StartsWith("n/"),
+# and p starts with "n/" exactly when n is the part of p before one of p's slashes, which also makes p
+# longer than n. Get-NestedWorktrees compares in the current culture and the set ordinally; those agree
+# for printable-ASCII strings, so this returns $null when any worktree path is anything else, and the
+# caller then asks Get-NestedWorktrees per path. It answers yes or no only: a caller that names the
+# nested trees still calls Get-NestedWorktrees.
+function New-NestedWorktreeIndex {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$Occupancy)
+    $norms = @($Occupancy.Worktrees | ForEach-Object { ConvertTo-Norm $_.Path })
+    if (@($norms -cmatch '[^\x20-\x7e]').Count -gt 0) { return $null }
+    $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($p in $norms) {
+        # [char], so IndexOf is the ordinal overload, not the culture-sensitive string one.
+        for ($i = $p.IndexOf([char]'/'); $i -ge 0; $i = $p.IndexOf([char]'/', $i + 1)) { $null = $set.Add($p.Substring(0, $i)) }
+    }
+    # The comma keeps the set whole: a returned collection is otherwise unrolled into its items.
+    return , $set
+}
+
 # The inverse: registered worktrees that CONTAIN $Path. A caller enumerating candidates by name prefix
 # needs this, because `<primary>-pins/.claude/worktrees/x` also starts with `<primary>-` and so passed a
 # prefix test as a candidate in its own right -- the nested tree being, by construction, where a live

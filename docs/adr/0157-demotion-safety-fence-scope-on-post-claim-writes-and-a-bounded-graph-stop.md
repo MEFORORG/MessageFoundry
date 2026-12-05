@@ -1249,7 +1249,9 @@ and then re-raised; the Lander held it on exactly this, 2026-10-27.) `_stop` is 
 teardown, so the worker and dispatcher loops have already stopped claiming, as they had under the
 serial loop. A message the still-live listener takes in that window is committed at the ingress
 stage before its ACK, so it is durable, and the next `start()` drains it: `start()` first re-runs
-teardown on the residual state, then builds fresh workers that claim it.
+teardown on the residual state, then builds fresh workers that claim it. *(Amended 2026-12-03,
+BACKLOG #4684: an inbound whose stop fails again in that teardown is held out of it rather than
+blocking the start. See Amendment E.)*
 
 ### What an outer cancel does now
 
@@ -1327,8 +1329,8 @@ At least these, read 2026-10-26:
   `_stop_sources_demote` therefore stops waiting on its row step at once. The cut ends the task's
   awaits only: a store commit or a mark `UPDATE` already running on a driver thread still
   completes there. A DEMOTE stop still abandoned at engine shutdown is cancelled by
-  `_settle_pending_source_stops`, the only caller of which is the SHUTDOWN `stop()`; it gets the
-  grace only if the node leads then.
+  `_settle_pending_source_stops`, called by the SHUTDOWN `stop()` and, since Amendment E, by
+  `start()` before it binds; it gets the grace only if the node leads then.
 
   **Every wait after the cancel is bounded.** The cut task is joined for at most
   `_CUT_JOIN_TIMEOUT_S`, again through an `asyncio.wait`, so a further cancel is not forwarded into
@@ -1530,3 +1532,69 @@ carry no epoch fence, so an empty result there has one meaning, and C2 and C3 ar
 **Tests.** The SQLite cases are in `tests/test_mark_failed_status_term.py`. The Postgres and SQL
 Server cases run against fake connections in `tests/test_dead_letter_resolved_server_offline.py`;
 they prove the statement order and the branch taken, not real locking.
+
+## Amendment E (2026-12-03): a stop that keeps failing no longer blocks start(), and start() settles abandoned stops (BACKLOG #4684)
+
+Amendment B left three behaviours on the failed-stop path unchanged from the serial loop. This
+amendment changes each.
+
+**A stop that keeps failing no longer keeps `start()` from building the graph (N1).** `start()`'s
+residual-state teardown holds out each inbound whose stop failed again
+(`_teardown_holding_out_failed_stops`). The teardown then runs to its end over the rest, and the
+held-out inbounds are kept apart from the running sources (`_held_out_sources`), because a
+listener that did not stop may still be live. Nothing binds over one: `start()`, a reload and a
+per-connection start skip or refuse it, since a second listener or poller over it would take the
+same port or resource twice. It does not read as running. Each is recorded failed (ADR 0031) with
+its `connection_stopped` alert. A per-connection stop or restart of that inbound retries its stop
+and releases it only once the stop succeeds, and every later teardown takes it back into its
+source phase. Only a failure of the source phase is held out; the source phase names those
+inbounds, so a failure of any later phase still raises. A message such a listener takes in
+meanwhile is committed at ingress before its ACK and drained by the workers this start builds for
+every declared inbound. Such a listener keeps the intake settings of the graph it was built
+under, while routing follows the served graph, as on residual state before this amendment.
+
+**`stop()` and `start()` both settle a prior demotion's abandoned stops (N2).** `stop()` settles
+them even when its teardown raises, though not on a cancel, which must not wait out the settle
+bound. `start()` settles them before it binds anything, so a listener still releasing its port is
+not raced by its own rebind. This adds up to `_PENDING_STOP_SETTLE_SECONDS` to a re-promotion
+that follows a demotion with a stop still running, under `_reload_lock`; on the bound the stops
+are cancelled and the start goes on. A cancel during the settle leaves the stops tracked, so the
+next `stop()` settles them.
+
+**A start failure stays the raised error when the unwind's stop also fails (N4).** The
+failed-start unwind holds out a failing stop the same way, so the rest of what the start built is
+released, and logs it; the start failure is raised.
+
+**The per-connection, halt and release stop paths hold a failing stop out too (N5).** A
+per-connection stop or restart whose stop fails holds that inbound out and re-raises the stop's
+own error. It is recorded failed with its `connection_stopped` alert, once while the record
+stands, and a reload, which does not bind over it, keeps that record. A stop cut by a cancel is
+held out too. Only a stop whose caller wants the inbound down, an operator stop, a scheduled
+window close, a DR park or a log-write halt, is marked, whether it failed or was cut. Such a cut
+stop is not a failure to start: it is recorded under a reason that says the stop was cut, logged
+at WARNING, and raises no `connection_stopped` alert. A cut reload or restart stop is not marked,
+and is recorded failed with its alert, as any failed stop is. An alert rule's `restart_inbound`
+is refused for a marked inbound, so the stop that was asked for is not undone; the remedy is an
+operator stop or restart of that inbound. A DR release that fails clears the marks its park set,
+since the box is active again. Its line names the remedy that works, a stop or restart of that
+inbound. Once a failed release clears those marks, or a failed activation abandons its park's,
+`alert_held_out_park_stops` records again, with its `connection_stopped` alert, each such inbound
+still held out whose cut stop logged at WARNING and has not alerted since, so it alerts once. The #122 log-write halt, and
+the unbind at a start into an unwritable log, retry the stop of a held-out inbound with the
+rest. A retried stop that succeeds clears the record only on the paths that retry it one
+inbound at a time: a per-connection stop or restart, those two, and the DR park below. A
+teardown, a start or a demotion that retries it does not clear the record. A DR release (`park_intake`) stops the held-out inbounds it parks along with the running
+ones and, as before, ends at the first stop that fails, with the parks written; a box that stays
+active keeps its later inbounds bound. A failed activation's park runs on a box that is passive
+again, so it goes on past a failed stop and raises the first failure once every stop is tried.
+A reload that fails or is cancelled does not rebind a held-out inbound in its rollback, so that inbound stays down until a retried stop of it succeeds,
+through a stop or a restart of that inbound; a restart then binds it. **The DEMOTE teardown still
+forgets one:** `_stop_sources_demote` logs a stop that fails and the teardown then clears the
+sources, so a re-promotion can bind over a listener whose demotion stop failed. A start of a
+held-out inbound raises `InboundHeldOutError`, a `WiringError`, so the control route answers it with an audited 409. On a single node, a failed
+first load whose unwind held a source out keeps that runner in the engine's reach: the next first
+load adopts its held-out sources before it starts, and `Engine.stop()` retries whatever is left.
+
+The plain SHUTDOWN `stop()` is unchanged: a failed stop still ends its teardown before the drain
+side, as Amendment B states. Tests: `tests/test_runner_failed_stop_restart.py` and
+`tests/test_runner_held_out_recut.py`.

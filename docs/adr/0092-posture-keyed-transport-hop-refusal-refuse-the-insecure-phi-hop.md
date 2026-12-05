@@ -243,9 +243,10 @@ shipping interpreter (Python 3.14.6 / OpenSSL 3.5.7):
 A skip was concealing a false assertion, and this ADR cited it as proof. That is worse than an untested
 claim, because it reads as evidence.
 
-**What this ADR relies on is unaffected.** The forward-secrecy property comes from the **TLS 1.2+ floor**,
-which *is* enforced, and the inherited default list is itself forward-secret — the residual is *wider than
-policy*. §4(a) (the `service_cert_auth` audit row) and §4(c) (the real mutual-TLS handshake
+**What this ADR relies on is unaffected.** At a TLS 1.2 floor, the forward-secrecy property does not
+come from the TLS version floor; at a TLS 1.3 floor, the API's default, the floor is what guarantees
+it. [PHI.md](../PHI.md) section 4 states the host condition and what gives it at each floor. The inherited default list is itself
+forward-secret — the residual is *wider than policy*. §4(a) (the `service_cert_auth` audit row) and §4(c) (the real mutual-TLS handshake
 against the built `CERT_REQUIRED` context) were re-confirmed and stand.
 
 > **Corrected 2026-12-01.** Two claims were removed from this amendment.
@@ -265,3 +266,14 @@ interpreter to grow the API turns the suite red and forces this amendment, `PHI.
 `SSLContext.set_ecdh_curve` does exist and genuinely constrains the TLS 1.3 `supported_groups`, but it
 takes exactly one OpenSSL curve short name — it cannot express a preference list, and pinning through it
 would refuse two of the three approved groups. It is a costed hardening option, not a drop-in.
+
+> **Note 2026-12-04 (BACKLOG #8724).** The approved list changed: it now leads with the hybrid ML-KEM
+> groups and adds `secp521r1`, so "the three approved groups" above counts the old list, and item 3's
+> `secp521r1` is no longer a non-approved group. What the engine's contexts negotiate, on Python 3.14
+> and once the pin takes effect, is stated in [PHI.md](../PHI.md) section 4, not here.
+>
+> **Corrected 2026-12-04.** The paragraph that begins "What this ADR relies on is unaffected" read
+> that the forward-secrecy property comes from the TLS 1.2+ floor. A TLS 1.2 floor alone does not
+> exclude static-RSA key transport. Its "does not come from the TLS version floor" is limited to a
+> TLS 1.2 floor. These two notes change no other
+> wording in this ADR.

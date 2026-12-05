@@ -193,11 +193,13 @@ class _Pki:
         return self.dir / name
 
     def settings(self, **update: Any) -> ApiSettings:
+        # The client is TLS 1.2 (see client), and the API's default floor is 1.3 (BACKLOG #8725).
+        fields: dict[str, Any] = {"tls_min_version": "1.2", **update}
         return ApiSettings(
             tls_cert_file=str(self.path("server.pem")),
             tls_key_file=str(self.path("server-key.pem")),
             tls_client_ca_file=str(self.path("root.pem")),
-            **update,
+            **fields,
         )
 
     def client(self, bundle: str) -> ssl.SSLContext:

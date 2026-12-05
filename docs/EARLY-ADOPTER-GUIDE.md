@@ -105,7 +105,7 @@ column before you plan around a row.
 |---|---|---|---|
 | **Sign-in, RBAC and the hash-chained audit log** | Built | Always on. `serve` always requires sign-in, and no setting turns it off. | [SECURITY.md](SECURITY.md) |
 | **At-rest body encryption** (AES-256-GCM) and key rotation | Built | Required. The engine refuses to start without a store key unless you take the audited opt-out. | [PHI.md §3](PHI.md#3-encryption-at-rest) |
-| **API TLS** (HTTPS/WSS, TLS 1.2 or later) | Built | Always served, with one exception. With no operator certificate the engine serves a self-signed placeholder ([ADR 0172](adr/0172-the-engine-always-serves-tls-minting-a-self-signed-certificate-on-first-run.md)). The exception is a declared TLS-terminating proxy with no operator certificate: the engine then speaks plain HTTP to that proxy. A non-loopback bind with no operator certificate is refused, and the placeholder does not count. [SECURITY.md, Enforcement model](SECURITY.md#enforcement-model) states the rule and its one dev escape. | [DEPLOYMENT.md](DEPLOYMENT.md) |
+| **API TLS** (HTTPS/WSS, TLS 1.3 by default, TLS 1.2 by choice) | Built | Always served, with one exception. With no operator certificate the engine serves a self-signed placeholder ([ADR 0172](adr/0172-the-engine-always-serves-tls-minting-a-self-signed-certificate-on-first-run.md)). The exception is a declared TLS-terminating proxy with no operator certificate: the engine then speaks plain HTTP to that proxy. A non-loopback bind with no operator certificate is refused, and the placeholder does not count. [SECURITY.md, Enforcement model](SECURITY.md#enforcement-model) states the rule and its one dev escape. | [DEPLOYMENT.md](DEPLOYMENT.md) |
 | **MLLP-over-TLS** (TLS 1.2 or later) | Built | Off. MLLP is plaintext until you set `tls = true` on the connection. At the shipped `[security].enforcement = enforce`, a non-loopback plaintext MLLP listener is refused. [PHI.md §4](PHI.md#4-data-in-transit) states the exceptions. | [DEPLOYMENT.md](DEPLOYMENT.md) |
 | **mTLS** (API clients and MLLP partners) | Built | Off. API mTLS acts only once `[api].tls_client_ca_file` names a CA. An inbound MLLP connection asks for a client certificate only once its `tls_ca_file` names a CA. An outbound one presents a client certificate only once you give it `tls_cert_file`. | [DEPLOYMENT.md](DEPLOYMENT.md) |
 | **Certificate revocation checking** | Built | Not on every hop. Where it is built, it reads a CRL file your PKI publishes. You name one per hop, for example `[logging].forward_tls_crl_file`. | [DEPLOYMENT.md](DEPLOYMENT.md#revocation-guard-behavior) says which hops are covered and which are not |
@@ -399,6 +399,10 @@ curl.exe --cacert <DataDir>\api-generated-cert.pem https://127.0.0.1:8765/health
 # tail <DataDir>\logs\service.out.log for the "wiring started" banner
 ```
 
+On Windows Server 2019 or Windows 10, `curl.exe` cannot speak TLS 1.3, the API's default floor
+(`[api].tls_min_version`), so that line fails the handshake there.
+[SERVICE.md, Verify it's running](SERVICE.md#verify-its-running) gives a probe that works.
+
 Then send a synthetic message to confirm the end-to-end path. The scaffolded starter feed listens on
 MLLP `2575` and ships a PHI-free fixture at `messages/sets/example_adt.hl7` — send it with any MLLP
 client. The convenience senders (`samples/send_mllp.py`, `python -m harness`) ship with the **engine
@@ -462,7 +466,8 @@ below are what you do about it. Complete this checklist **before any real PHI fl
 
 - [ ] **API off-loopback requires native TLS.** The API binds `127.0.0.1` by default. To reach it from
       another host, configure **in-process TLS** (`[api].tls_cert_file` + `[api].tls_key_file`,
-      `tls_min_version` ≥ 1.2, opt-in mTLS via `tls_client_ca_file`) **or** front it with a TLS terminator
+      `tls_min_version` `1.3` by default, `1.2` only for a client that cannot speak 1.3, opt-in mTLS
+      via `tls_client_ca_file`) **or** front it with a TLS terminator
       (`[api].tls_terminated_upstream = true` + `[api].trusted_proxies`). With no `[api].tls_cert_file`
       the proxy-to-engine hop is plaintext, and
       [SECURITY.md, Plaintext proxy hop](SECURITY.md#plaintext-proxy-hop) says which bind that needs.
@@ -895,6 +900,7 @@ for a clean drain. Always **drain → stop → back up → change → restart
 | **Full disk / `storage_threshold`** | Free space / tighten `[retention]` / VACUUM → confirm `/status` disk-free recovers. |
 | **Crash / unexpected restart** | Startup auto-recovers in-flight rows → verify `/health`, the "wiring started" banner, and that backlog drains. A `[dr]` box that was activated comes back passive, binds no listener, delivers nothing and raises the critical `dr_restarted_passive` alert with an ERROR log line; it never re-activates itself, so once the operator has confirmed the primary is not serving, the operator re-runs `POST /dr/activate`, or runs a successful `POST /dr/release` to record that it stays passive (BACKLOG #5965). |
 | **Planned maintenance** | Drain-and-stop (graceful), perform the change, restart, verify. |
+| **An inbound reads failed after its stop failed** ("held out") | Its listener may still be live, so the engine does not bind a second one over it: a reload, a DR release and a reload that fails or is cancelled and rolls back all leave it down, recorded failed with a `connection_stopped` alert. A stop by a caller that wanted the inbound down, such as an operator stop or a DR park, that a cancel cut is logged at WARNING with no alert, and the inbound is marked, so an alert rule's restart is refused for it. A DR park's cut stop does not stay silent: once the release fails or the activation rolls back, the inbound still held out raises its `connection_stopped` alert once. A per-connection stop of that inbound retries the stop; a restart retries it and binds the inbound once the stop succeeds (BACKLOG #4684). |
 
 ---
 

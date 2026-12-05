@@ -40,6 +40,9 @@ log = logging.getLogger(__name__)
 #: The package whose version is compared (the running engine), used as the alert/"connection" label.
 PACKAGE_NAME = "messagefoundry"
 
+#: The shortest wait between passes, whatever interval is given.
+MIN_INTERVAL_SECONDS = 1.0
+
 
 @dataclass(frozen=True)
 class UpdateCheckResult:
@@ -104,6 +107,12 @@ def installed_pinned_version() -> str | None:
         return metadata.version(PACKAGE_NAME)
     except metadata.PackageNotFoundError:
         return None
+    except (OSError, ValueError) as exc:
+        # The scan reads .dist-info files on sys.path: an unreadable directory raises OSError and
+        # malformed metadata ValueError. The check is advisory, so either reads as "nothing to
+        # compare against" rather than failing the pass.
+        log.warning("update check: cannot read installed distribution metadata: %s", exc)
+        return None
 
 
 class UpdateCheckRunner:
@@ -148,15 +157,17 @@ class UpdateCheckRunner:
     # --- lifecycle -----------------------------------------------------------
 
     def start(self) -> None:
-        """Spawn the supervised diff loop (no-op when disabled)."""
+        """Spawn the supervised diff loop (no-op when disabled). Never runs a pass itself, so a
+        failing metadata read cannot raise out of it."""
         if self._task is not None:
             return
         if not self.enabled:
             log.debug("update check disabled ([update_check].enabled=false); not starting")
             return
         self._stop.clear()
-        # Run one pass immediately so /status has a result without waiting a full interval.
-        self.run_once()
+        # The loop runs its first pass at once, so /status has a result without waiting a full
+        # interval. Not here: the pass scans distribution metadata on disk, which must not run on
+        # the event loop, and a failing pass must not abort the engine start that called this.
         self._task = asyncio.create_task(self._run())
         log.info(
             "update check enabled (no-network local diff; every %gs)",
@@ -177,18 +188,24 @@ class UpdateCheckRunner:
 
     async def _run(self) -> None:
         # One isolated pass per interval; an error in a pass is logged and the loop continues (a version
-        # diff must never take the engine down). Cooperatively cancellable via _stop.
+        # diff must never take the engine down). Cooperatively cancellable via _stop. The first pass
+        # runs at once; each later one after an interval.
         while not self._stop.is_set():
-            await self._sleep(self._settings.check_interval_seconds)
-            if self._stop.is_set():
-                break
             try:
-                self.run_once()
+                # The pinned read scans distribution metadata on disk, so it runs off the loop.
+                pinned = await asyncio.to_thread(self._pinned_source)
+                self._apply(pinned)
             except Exception:
                 log.exception("update check failed; will retry next interval")
+            await self._sleep(self._settings.check_interval_seconds)
 
     async def _sleep(self, delay: float) -> None:
-        """Sleep up to ``delay``, waking immediately on stop (so shutdown isn't held by the interval)."""
+        """Sleep up to ``delay``, waking immediately on stop (so shutdown isn't held by the interval).
+        A delay below :data:`MIN_INTERVAL_SECONDS`, or nan, sleeps that minimum instead: the setting
+        refuses one not above zero at load, and no interval, however built, may busy-loop the
+        metadata scan."""
+        if not delay >= MIN_INTERVAL_SECONDS:
+            delay = MIN_INTERVAL_SECONDS
         try:  # noqa: SIM105
             await asyncio.wait_for(self._stop.wait(), delay)
         except TimeoutError:
@@ -199,9 +216,14 @@ class UpdateCheckRunner:
     def run_once(self) -> UpdateCheckResult:
         """Run the no-network diff once: compare the running version against the installed/pinned one,
         store the result for ``/status``, and emit a single ``update_available`` alert when the running
-        build is older. Synchronous (metadata read only — no I/O that blocks meaningfully) and pure of
-        side effects beyond the (best-effort) alert + the stored result. Never raises on a sink error."""
-        pinned = self._pinned_source()
+        build is older. Synchronous, and the default pinned source scans distribution metadata on
+        disk, so call it off the event loop (a test seam); the supervised loop reads the pinned side
+        in a thread, then applies it the same way. Pure of side effects beyond the (best-effort)
+        alert + the stored result. Never raises on a sink error."""
+        return self._apply(self._pinned_source())
+
+    def _apply(self, pinned: str | None) -> UpdateCheckResult:
+        """Compare against ``pinned``, store the result, and alert on drift (:meth:`run_once`)."""
         update_available = pinned is not None and (
             compare_versions(self._current_version, pinned) < 0
         )

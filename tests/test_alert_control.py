@@ -464,6 +464,9 @@ async def test_callback_maps_action_to_runner_restart() -> None:
         def inbound_filtered(self, name: str) -> str | None:
             return None
 
+        def inbound_stop_cut(self, name: str) -> bool:
+            return False
+
         def outbound_dr_failed(self, name: str) -> bool:
             return False
 
@@ -590,6 +593,9 @@ class _RecordingRunner:
 
     def inbound_filtered(self, name: str) -> str | None:
         return None
+
+    def inbound_stop_cut(self, name: str) -> bool:
+        return False
 
     def outbound_dr_failed(self, name: str) -> bool:
         return False
