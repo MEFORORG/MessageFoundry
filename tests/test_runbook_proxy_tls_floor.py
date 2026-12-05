@@ -238,17 +238,17 @@ def test_nginx_fence_cipher_list_is_forward_secret_by_the_engines_own_gate() -> 
 
 
 def test_nginx_fence_pins_the_engines_approved_kex_groups() -> None:
-    """nginx hands ``ssl_ecdh_curve`` to OpenSSL's group-list parser, so the fence may carry the
-    engine's full list where nginx links OpenSSL 3.5 or later, or the classical tuple the engine
-    itself falls back to on an older OpenSSL (BACKLOG #8724). Any other list drifts."""
-    from messagefoundry.config.tls_policy import APPROVED_KEX_GROUPS, CLASSICAL_KEX_GROUPS
+    """nginx hands ``ssl_ecdh_curve`` to OpenSSL's group-list parser, so the fence carries the
+    engine's full list, hybrid groups included (BACKLOG #8724). The classical fallback is not
+    accepted here: a fence cannot choose by its nginx's OpenSSL, and a classical fence on an nginx
+    linked to OpenSSL 3.5 would drop the hybrid group its default list negotiates."""
+    from messagefoundry.config.tls_policy import APPROVED_KEX_GROUPS
 
     curves = _directive(_fence("nginx"), "ssl_ecdh_curve")
-    assert curves in (APPROVED_KEX_GROUPS, CLASSICAL_KEX_GROUPS), (
+    assert curves == APPROVED_KEX_GROUPS, (
         f"the nginx fence pins key-exchange groups {curves!r} but the engine pins "
-        f"{APPROVED_KEX_GROUPS!r} on its own contexts, or {CLASSICAL_KEX_GROUPS!r} where its OpenSSL "
-        f"refuses the hybrid groups (config/tls_policy) — the browser hop and the engine hop must "
-        f"not drift apart (ASVS 11.6.2)"
+        f"{APPROVED_KEX_GROUPS!r} on its own contexts (config/tls_policy.APPROVED_KEX_GROUPS) — the "
+        f"browser hop and the engine hop must not drift apart (ASVS 11.6.2)"
     )
 
 

@@ -13,9 +13,11 @@ Python 3.14 can neither pin a group list (``SSLContext.set_groups``) nor report 
   so the list the 3.15 pin will apply is measured now, in the server role and the client role.
 
 Every test is skipped where the ``openssl`` command, or for the first half the interpreter's own
-OpenSSL, is older than 3.5: no older OpenSSL has an ML-KEM group. Each handshake offers groups
-explicitly on both sides, so a host ``openssl.cnf`` that changes the default list does not change a
-result. ``docs/PHI.md`` section 4 reads these results.
+OpenSSL, is older than 3.5: no older OpenSSL has an ML-KEM group. So a green run on a host without
+a 3.5 ``openssl`` command has not run them. The ``s_server``/``s_client`` handshakes name their
+groups on both sides, so a host ``openssl.cnf`` does not change them; the engine-context half
+measures the inherited default, which such a file can change. ``docs/PHI.md`` section 4 reads
+these results.
 """
 
 from __future__ import annotations
@@ -171,6 +173,10 @@ def _s_server(cert: Path, groups: str, version: str) -> Iterator[int]:
             f"-{version}",
             "-groups",
             groups,
+            # The engine's contexts carry OP_CIPHER_SERVER_PREFERENCE, which CPython sets on every
+            # context, so the server's own order decides inside a tuple. Without this flag the
+            # client's order would, and the test would measure a server no engine context runs.
+            "-serverpref",
             "-www",
         ],
         stdin=subprocess.DEVNULL,
@@ -264,9 +270,9 @@ def test_the_engine_api_context_negotiates_a_hybrid_group_when_the_client_offers
         # The hybrid tuple outranks a classical key share: the reason for the "/".
         ("*X25519:X25519MLKEM768", "X25519MLKEM768"),
         ("*X25519:SecP384r1MLKEM1024", "SecP384r1MLKEM1024"),
-        # Inside the hybrid tuple the client's order wins, so a peer that prefers the
-        # P-384 hybrid gets it.
-        ("*secp384r1:SecP384r1MLKEM1024:X25519MLKEM768", "SecP384r1MLKEM1024"),
+        # Inside the hybrid tuple the server's order wins (OP_CIPHER_SERVER_PREFERENCE), so a
+        # peer that prefers the P-384 hybrid but also offers X25519MLKEM768 gets X25519MLKEM768.
+        ("*secp384r1:SecP384r1MLKEM1024:X25519MLKEM768", "X25519MLKEM768"),
         ("SecP256r1MLKEM768", "SecP256r1MLKEM768"),
         ("X25519", "X25519"),
         ("secp256r1", "secp256r1"),
@@ -286,8 +292,9 @@ def test_the_pin_as_a_server_prefers_any_hybrid_group_the_client_offers(
 def test_the_pin_as_a_server_refuses_a_client_with_only_finite_field_groups(
     p384_pair: Path,
 ) -> None:
-    """The pin drops the finite-field groups OpenSSL 3.5's default list accepts (PP-26-4956 action 2:
-    remove deprecated DH). The second handshake is the control that the harness reads a success."""
+    """At TLS 1.3 the pin drops the finite-field groups OpenSSL 3.5's default list accepts. It does
+    not govern TLS 1.2 DHE suites (docs/PHI.md section 4). The second handshake is the control
+    that the harness reads a success."""
     with _s_server(p384_pair, APPROVED_KEX_GROUPS, "tls1_3") as port:
         refused = _s_client(port, "ffdhe2048:ffdhe3072", "tls1_3")
     assert _negotiated_group(refused) is None, refused[-2000:]

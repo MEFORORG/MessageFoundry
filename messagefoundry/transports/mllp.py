@@ -804,7 +804,7 @@ def _mllp_ssl_context(
                 harden_crl_check(
                     ctx, str(crl), setting=f"inbound connection '{name}' tls_crl_file", chain=True
                 )
-        harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+        harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
         # Narrow first, assert last, both spelled here -- do NOT fold them into one call; see
         # apply_connection_tls_ciphers. Unset (the default) narrows to the approved AEAD suites
         # (BACKLOG #300, the ADR 0188 amendment); set, to the operator's validated string.
@@ -858,7 +858,7 @@ def _mllp_ssl_context(
         ctx.verify_mode = ssl.CERT_NONE
     if cert:  # optional client identity for mTLS
         load_connection_cert_chain(ctx, cert, key, key_password)
-    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+    harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
     # See the listener above: narrow first (ADR 0188), assert second, both visible here. The pair runs
     # on the tls_verify=false path too -- a hop that skips certificate verification still negotiates a
     # suite, and an operator who narrowed this connection meant that hop as much as any other.

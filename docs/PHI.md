@@ -1749,8 +1749,8 @@ of the table above states the API hop's posture: the engine always serves TLS
 and a declared upstream terminator is the one exception. This paragraph read `[ROADMAP]`, designed
 and *Proposed* until 2026-10-10 (BACKLOG #1133).
 
-**Key-exchange parameters `[PARTIAL — hybrid post-quantum key exchange is negotiated where the linked
-OpenSSL is 3.5 or later and the peer offers it; the group pin is INERT until Python 3.15]` (ASVS
+**Key-exchange parameters `[PARTIAL — on Python 3.14 X25519MLKEM768 is the one hybrid group negotiated,
+where the linked OpenSSL is 3.5 or later and the peer offers it; the group pin is INERT until Python 3.15]` (ASVS
 11.6.2; NSA advisory PP-26-4956, action 2).** This paragraph is the one statement of what the engine's
 TLS contexts negotiate for key exchange. The code is
 [config/tls_policy.py](../messagefoundry/config/tls_policy.py): `APPROVED_KEX_GROUPS`, `harden_kex_groups`
@@ -1758,9 +1758,8 @@ and `kex_groups_report`, which `GET /security/posture` returns as `kex_groups`.
 
 - **Forward secrecy comes from the suites, not from the version floor.** TLS 1.3 key exchange is
   ephemeral: (EC)DHE, finite-field DHE, or a hybrid group. OpenSSL does not accept a PSK-only TLS 1.3
-  resumption, which has none, unless `SSL_OP_ALLOW_NO_DHE_KEX` is set, and the engine sets it nowhere. At TLS 1.2 a
-  version floor alone
-  does not exclude static-RSA key transport. What excludes it is the approved suite list each built
+  resumption, which has none, unless `SSL_OP_ALLOW_NO_DHE_KEX` is set, and the engine sets it
+  nowhere. At TLS 1.2 a version floor alone does not exclude static-RSA key transport. What excludes it is the approved suite list each built
   context narrows to (`narrow_to_approved_suites`, whose docstring says which contexts) and the
   `tls_ciphers` validator below.
 - **The approved list prefers the hybrid ML-KEM groups (BACKLOG #8724).** `APPROVED_KEX_GROUPS` is two
@@ -1769,34 +1768,44 @@ and `kex_groups_report`, which `GET /security/posture` returns as `kex_groups`.
   and `X25519`. NSA advisory PP-26-4956 action 2 asks TLS to use a hybrid key exchange per IETF RFC
   10024, whose groups these three are. The same action asks for TLS 1.3, which
   `[api].tls_min_version` ([CONFIGURATION.md](CONFIGURATION.md)) carries, and for the removal of
-  weaker curves and deprecated DH. This list removes the finite-field groups and keeps the weaker
-  curves, for partners that offer nothing else. It is not CNSA-compliant and does not claim to be:
-  CNSA 1.0 permits only P-384 for ECDH, and the list also accepts `X25519`, `secp256r1` and
-  `secp521r1`. `SecP384r1MLKEM1024`, the CNSA-aligned hybrid, is negotiated when a peer prefers it,
-  and is not preferred otherwise.
+  weaker curves and deprecated DH. This list removes the finite-field groups from TLS 1.3 only and
+  keeps the weaker curves, for partners that offer nothing else. It does not govern TLS 1.2 DHE: the
+  approved TLS 1.2 suite list still holds `DHE-RSA-AES256-GCM-SHA384`, so on 3.15 an engine client
+  at a TLS 1.2 minimum would still negotiate 2048-bit finite-field DH with a server that offers only
+  that suite (measured 2026-12-04 with `s_client` carrying the pin). It is not CNSA-compliant and
+  does not claim to be: CNSA 1.0 permits only P-384 for ECDH, and the list also accepts `X25519`,
+  `secp256r1` and `secp521r1`. `SecP384r1MLKEM1024`, the CNSA-aligned hybrid, is negotiated with a
+  peer that offers it and not `X25519MLKEM768`. A peer that offers both gets `X25519MLKEM768`,
+  whatever its own order, because CPython sets `OP_CIPHER_SERVER_PREFERENCE` on every context and
+  the server's order then decides inside a tuple.
 - **On Python 3.14 the list is INERT and the groups are inherited.** `SSLContext.set_groups` is a
   Python 3.15 API, so `harden_kex_groups` pins nothing and returns `None`, and every built context
-  keeps the linked OpenSSL's default group list. With OpenSSL 3.5 or later that default already
-  negotiates `X25519MLKEM768` with a peer that offers it. Measured 2026-12-04, CPython 3.14.7 /
-  OpenSSL 3.5.7, by `tests/test_tls_kex_hybrid.py` against the engine's own API server context. OpenSSL
-  added the ML-KEM groups in 3.5, so with an older linked OpenSSL no hybrid group is offered or
-  accepted. The inherited default is also wider than the approved list: it accepts at least
-  `ffdhe2048`, `ffdhe3072` and `secp521r1`, as `test_which_kex_groups_the_built_context_actually_accepts`
-  in `tests/test_api_tls.py` measures at a TLS 1.3 server minimum, against what a client offering one
-  group at a time can offer. NIST SP 800-57 Part 1 rates a 2048-bit finite-field group at 112 bits of
-  security strength. Do not describe the groups as pinned while `harden_kex_groups` returns `None`.
+  keeps the linked OpenSSL's default group list. With OpenSSL 3.5 or later, and no host OpenSSL
+  configuration that changes that default, it negotiates `X25519MLKEM768` with a peer that offers
+  it. It refuses a peer that offers only `SecP384r1MLKEM1024` or only `SecP256r1MLKEM768`, which are
+  not in OpenSSL 3.5's default list. Measured 2026-12-04, CPython 3.14.7 / OpenSSL 3.5.7, against
+  the engine's own API server context, the first by `tests/test_tls_kex_hybrid.py`. OpenSSL added
+  the ML-KEM groups in 3.5, so with an older linked OpenSSL no hybrid group is offered or accepted.
+  The inherited default is also wider than the approved list: it accepts at least `ffdhe2048` and
+  `ffdhe3072`, as `test_which_kex_groups_the_built_context_actually_accepts` in `tests/test_api_tls.py`
+  measures at a TLS 1.3 server minimum, and `X448`, measured once with `s_client` the same day. NIST
+  SP 800-57 Part 1 rates a 2048-bit finite-field group at 112 bits of security strength. Do not
+  describe the groups as pinned while `harden_kex_groups` returns `None`.
 - **On Python 3.15 the list is pinned.** Measured 2026-12-04 with the `openssl` 3.5.7 `s_server`
   and `s_client` carrying the exact string, since no interpreter here can pin it yet. As a server, it
   negotiates a hybrid group with any peer that offers one, even where the peer's key share is
-  classical, at the cost of one HelloRetryRequest; inside the hybrid tuple the peer's order wins. A
-  classical-only peer negotiates its own group. A peer offering only `secp521r1` connects, which the
+  classical, at the cost of one HelloRetryRequest; inside a tuple the server's order wins, as the
+  bullet above says. A classical-only peer negotiates a group it offers. A peer offering only `secp521r1` connects, which the
   previous list (`X25519:secp384r1:secp256r1`) refused. A peer offering only finite-field groups is
   refused. As a client, it negotiates `X25519MLKEM768` with a hybrid-capable server and `X25519`
-  with an `X25519` server, both without a HelloRetryRequest; a server with only `secp256r1`,
-  `secp384r1` or `secp521r1` costs one, as it did under the previous list. At TLS 1.2 it reaches a
-  server whose ECDSA certificate is on P-256, P-384 or P-521. The previous list failed every TLS 1.2
-  handshake with a P-521 ECDSA server, because at TLS 1.2 the client's group list also limits the
-  certificate's curve. `tests/test_tls_kex_hybrid.py` repeats these handshakes.
+  with an `X25519` server, both without a HelloRetryRequest; a server with only `secp256r1` or
+  `secp384r1` costs one, as it did under the previous list, and one with only `secp521r1` costs one
+  where the previous list failed the handshake. At TLS 1.2 it reaches a server whose ECDSA
+  certificate is on P-256, P-384 or P-521. The previous list failed every TLS 1.2 handshake with a
+  P-521 ECDSA server, because at TLS 1.2 the client's group list also limits the certificate's
+  curve. `tests/test_tls_kex_hybrid.py` repeats these handshakes with the `openssl` command, not with
+  an engine-built client context, and it skips wherever that command is older than 3.5, so a green
+  run there has not repeated them.
 - **An OpenSSL older than 3.5 gets the classical groups.** OpenSSL refuses a group list naming a
   group it does not know as a whole (measured on 3.5.7 with an unknown name), and an older OpenSSL
   knows no ML-KEM group. So `harden_kex_groups` then pins the classical tuple alone, logs that once

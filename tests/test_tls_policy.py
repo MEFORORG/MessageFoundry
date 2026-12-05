@@ -225,7 +225,9 @@ def test_a_pin_that_raises_reports_nothing_pinned() -> None:
     assert harden_kex_groups(_Rejecting()) is None  # type: ignore[arg-type]
 
 
-def test_an_openssl_without_the_hybrid_groups_gets_the_classical_pin() -> None:
+def test_an_openssl_without_the_hybrid_groups_gets_the_classical_pin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """BACKLOG #8724: an OpenSSL older than 3.5 refuses the whole hybrid string, not the names it
     lacks. The helper must then pin the classical tuple and say so, rather than pin nothing and leave
     the context on that OpenSSL's default list, which carries finite-field groups."""
@@ -239,6 +241,7 @@ def test_an_openssl_without_the_hybrid_groups_gets_the_classical_pin() -> None:
             if grouplist != CLASSICAL_KEX_GROUPS:
                 raise ssl.SSLError("unknown group")
 
+    monkeypatch.setattr(tls_policy, "_KEX_PIN_WARNED", False)  # restored after: the flag is global
     ctx = _PreHybrid()
     assert harden_kex_groups(ctx) == CLASSICAL_KEX_GROUPS  # type: ignore[arg-type]
     assert ctx.offered == [APPROVED_KEX_GROUPS, CLASSICAL_KEX_GROUPS], (

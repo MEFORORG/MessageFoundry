@@ -176,8 +176,9 @@ _APPROVED_TLS_MIN_VERSIONS = ("1.2", "1.3")
 #: The key-exchange groups :func:`harden_kex_groups` pins, in OpenSSL 3.5 group-list syntax (BACKLOG
 #: #8724). Two tuples split by ``/``: the hybrid ML-KEM groups, then the classical ECDHE groups. A
 #: server takes the first tuple it shares a group with, so a peer that offers any hybrid group gets
-#: one; inside a tuple the peer's order wins. A client sends key shares for the two ``*`` groups.
-#: ``docs/PHI.md`` section 4 holds the measurements behind each member and the order.
+#: one. Inside a tuple the server's own order wins on the engine's contexts, because CPython sets
+#: ``OP_CIPHER_SERVER_PREFERENCE`` on every context. A client sends key shares for the two ``*``
+#: groups. ``docs/PHI.md`` section 4 holds the measurements behind each member and the order.
 APPROVED_KEX_GROUPS = (
     "*X25519MLKEM768:SecP384r1MLKEM1024:SecP256r1MLKEM768/*X25519:secp384r1:secp256r1:secp521r1"
 )
@@ -185,7 +186,9 @@ APPROVED_KEX_GROUPS = (
 #: The classical tuple of :data:`APPROVED_KEX_GROUPS` in the plain colon syntax every OpenSSL 3 reads.
 #: :func:`harden_kex_groups` pins it where the linked OpenSSL refuses the full list, as at least one
 #: older than 3.5 does: it knows neither the ML-KEM groups nor the tuple and key-share syntax.
-CLASSICAL_KEX_GROUPS = APPROVED_KEX_GROUPS.rpartition("/")[2].replace("*", "")
+#: Spelled out rather than sliced from the list above, so a tuple added there never becomes the
+#: fallback by position; ``tests/test_tls_policy.py`` holds the two in step.
+CLASSICAL_KEX_GROUPS = "X25519:secp384r1:secp256r1:secp521r1"
 
 
 def fips_attestation() -> tuple[bool | None, str]:
@@ -223,7 +226,8 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
 
     Where ``set_groups`` exists, the full list is tried first. An OpenSSL that cannot read it refuses
     the whole string rather than the names it does not know, so the classical tuple alone is pinned
-    next, and the return value says which one took. Either failure is logged once per process.
+    next, and the return value says which one took. The first shortfall a process meets is logged,
+    once; the linked OpenSSL does not change at runtime, so in practice only one kind ever occurs.
 
     The **return value is the point.** A control that cannot report whether it did anything reports
     success forever; that is how a call with zero effect at every site survived three assessments.
@@ -2178,7 +2182,7 @@ def assert_ldap3_tls_suites(
                 has_own_ca=bool(ca_certs_data),
                 record_held_copy=False,
             )
-        harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+        harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
         _narrow_library_context(ctx, connector=connector, hop="the LDAPS TLS context")
         harden_cipher_suites(ctx, connector=connector)
         _hold_to_approved_list(ctx, connector=connector, hop="the LDAPS TLS context")
@@ -4086,7 +4090,7 @@ def build_smtp_tls_context(
         # Order is load-bearing: check_hostname must go False BEFORE verify_mode, or ssl raises.
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+    harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
     narrow_to_approved_suites(ctx)  # approved AEAD default (BACKLOG #300)
     harden_cipher_suites(ctx, connector=cell)  # assert forward secrecy (ASVS 12.1.2)
     if verify:  # nothing to strict-validate on the CERT_NONE path (ASVS 12.1.4)
