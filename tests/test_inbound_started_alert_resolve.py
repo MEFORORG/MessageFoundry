@@ -1115,6 +1115,7 @@ async def test_a_suspend_written_while_its_row_closes_does_not_mute_the_next_inc
     queued = sink._queue.qsize()
     sink.connection_stopped("IB", detail="router halted")
     assert sink._queue.qsize() == queued + 1  # the next stop pages, not muted
+    await _settle(sink)
 
 
 async def test_a_suspend_written_while_an_operator_resolves_is_dropped() -> None:

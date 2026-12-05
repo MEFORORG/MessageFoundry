@@ -255,10 +255,11 @@ def shown_error_class(error_class: str | None) -> str:
     1). A dynamically built class can be any identifier, such as ``Err_MRN12345``, and the class now
     leaves the box through every ``[alerts]`` transport. Letters alone still pass a name such as
     ``DeliveryError`` or ``gaierror``; a real class name with a digit or an underscore, such as
-    ``S3Error``, shows as the fixed token too, the safe direction."""
+    ``S3Error``, shows as the fixed token too, the safe direction. The bound is on the name's
+    shape, not where it came from: a dynamically built name of letters alone still passes."""
     if (
         type(error_class) is str
-        and 0 < len(error_class) <= _SHOWN_ERROR_CLASS_MAX
+        and len(error_class) <= _SHOWN_ERROR_CLASS_MAX
         and error_class.isascii()
         and error_class.isalpha()
     ):

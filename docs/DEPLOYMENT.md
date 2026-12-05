@@ -1009,10 +1009,9 @@ That reading is false in the shipped code, and the exemption is to be re-checked
 off-box alert key allowlist once it is built. That re-check is a Manager decision, not part of
 the owner ruling of 2026-11-09 on the allowlist; [ADR
 0173](adr/0173-tls-peer-revocation-checking-and-ocsp-stapling-across-terminating-and-originating-surfaces.md)'s
-note of 2026-11-10 records both and which part each holds. The owner has since accepted the risk
-of keeping this exemption until that allowlist is built, in a record that orders the re-check as a
-step on the allowlist's row (decision record `d20261110T123520455-794670`, 2026-11-10; BACKLOG
-#8194 item 12).)*
+note of 2026-11-10 records both, which part each holds, and the owner's later acceptance of
+the risk of keeping this exemption until then (decision record `d20261110T123520455-794670`;
+BACKLOG #8194 item 12).)*
 
 **What `[egress]` does and does not bound — read this before you book it as the exfiltration control.**
 The check validates **declared connector settings** at config load / reload / start. It bounds the

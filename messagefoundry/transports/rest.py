@@ -1885,8 +1885,9 @@ def enforce_send_time_length_limits(
     travels through ``safe_exc`` into at least ``last_error`` and ``message_events.detail``, and on the
     ``DeliveryError`` arm through ``_note_lane_unhealthy`` → ``connection_error`` into the stored
     alert reason, which an operator can reveal (on a remote store that copy sits off the box,
-    ciphered when a store key is set). ``redaction.py`` concedes single-token identifiers are its acknowledged residual, so only
-    the class and the length may appear in the message, wherever it travels. Since BACKLOG #5021
+    ciphered when a store key is set). ``redaction.py`` concedes single-token identifiers are its
+    acknowledged residual, so only the class and the length may appear in the message, wherever
+    it travels. Since BACKLOG #5021
     the alert transports no longer send that reason off the box; the rule does not rest on them
     (BACKLOG #8194 item 7).
     """
