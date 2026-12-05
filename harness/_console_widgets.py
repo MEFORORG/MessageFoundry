@@ -491,7 +491,11 @@ class MessageDetailPanel(QWidget):
         known."""
         if snap.open_seq != self._open_seq or snap.message_id != self._pending_id:
             return  # a newer load() (or a clear()) superseded this result
-        if _sent_under_a_replaced_token(snap.session_refused, sent_under, self._poll):
+        # Never for the repeat, as in MessagesPanel._apply: resent as a fresh open, its refusal
+        # would open a second prompt for one open.
+        if not retried and _sent_under_a_replaced_token(
+            snap.session_refused, sent_under, self._poll
+        ):
             self._submit_open(snap.message_id, snap.open_seq, retried=False)
             return
         try:
@@ -614,7 +618,9 @@ class MessageDetailPanel(QWidget):
         ``sent_under`` are as on :meth:`_apply`."""
         if snap.open_seq != self._open_seq or snap.message_id != self._message_id:
             return
-        if _sent_under_a_replaced_token(snap.session_refused, sent_under, self._poll):
+        if not retried and _sent_under_a_replaced_token(  # as in _apply
+            snap.session_refused, sent_under, self._poll
+        ):
             self._submit_body(snap.message_id, snap.open_seq, retried=False)
             return
         # Show body stays disabled while the prompt is up, so a press in its nested event loop

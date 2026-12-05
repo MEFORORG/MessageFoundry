@@ -449,6 +449,64 @@ def test_a_body_read_refused_under_a_token_replaced_elsewhere_is_sent_again_unpr
         panel.stop()
 
 
+class _RepeatReplacedElsewhereClient(_Client):
+    """Refuses every open and body read with a step-up, and replaces the token through another
+    client of the session while the repeat after the panel's own prompt is out, as a re-proof
+    made by the search prompt or the main client's Replay or Purge prompt would."""
+
+    def get_message(self, message_id: str) -> Any:
+        if self.opens == 1:
+            self.token_generation += 1
+        return super().get_message(message_id)
+
+    def get_message_body(self, message_id: str, *, surface: str) -> Any:
+        if self.bodies == 1:
+            self.token_generation += 1
+        return super().get_message_body(message_id, surface=surface)
+
+
+def test_a_repeat_open_refused_under_a_token_replaced_elsewhere_is_reported_not_prompted(
+    qapp: Any,
+) -> None:
+    """RED when: the repeat after a step-up, refused while a re-proof elsewhere replaced the
+    token, is sent again as a fresh open, whose refusal opens a second password prompt for one
+    open (PR 3658 hold)."""
+    client = _RepeatReplacedElsewhereClient(open_refusals=5)
+    step_up = _StepUp(True)
+    panel, errors = _panel(client, step_up)
+    try:
+        panel.load("m1")
+        _settle(qapp, lambda: bool(errors))
+        assert step_up.actions == ["act"]
+        assert client.opens == 2
+        assert errors == ["step-up required"]
+        assert not _opened(panel)
+    finally:
+        panel.stop()
+
+
+def test_a_repeat_body_read_refused_under_a_token_replaced_elsewhere_is_reported_not_prompted(
+    qapp: Any,
+) -> None:
+    """RED when: as above, for the body read: its repeat is resent as a fresh read and prompts a
+    second time for one press of Show body (PR 3658 hold)."""
+    client = _RepeatReplacedElsewhereClient(body_refusals=5)
+    step_up = _StepUp(True)
+    panel, errors = _panel(client, step_up)
+    try:
+        panel.load("m1")
+        _settle(qapp, lambda: _opened(panel))
+        panel._on_show_body()
+        _settle(qapp, lambda: bool(errors))
+        assert step_up.actions == ["act"]
+        assert client.bodies == 2
+        assert errors == ["step-up required"]
+        assert panel._raw.toPlainText() == ""
+        assert panel._show_body.isEnabled()
+    finally:
+        panel.stop()
+
+
 class _Interrupt(BaseException):
     pass
 

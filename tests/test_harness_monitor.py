@@ -370,13 +370,13 @@ def test_a_background_dead_letter_step_up_opens_no_prompt(
         view.close()
 
 
-@pytest.mark.parametrize("how", ["switch", "click", "click-current"])
+@pytest.mark.parametrize("how", ["click", "click-current"])
 def test_opening_the_dead_letters_tab_asks_for_the_password_once(
     qapp: Any, monkeypatch: pytest.MonkeyPatch, how: str
 ) -> None:
-    """RED when: the operator's act of opening the Dead Letters tab, by keyboard or click, or a
-    click on it while it is already showing, does not ask for the held read's re-proof, or a click
-    that switches to it asks twice (BACKLOG #8525)."""
+    """RED when: a click on the Dead Letters tab, switching to it or while it is already showing,
+    does not ask for the held read's re-proof, or a click that switches to it asks twice (BACKLOG
+    #8525). A keyboard tab change asks nothing (PR 3658 hold; the test below)."""
     view = _DeadLetterView(monkeypatch, ("", False))
     try:
         if how == "click-current":
@@ -385,12 +385,38 @@ def test_opening_the_dead_letters_tab_asks_for_the_password_once(
         view.poller.step_up_required.emit("message_open")
         qapp.processEvents()
         assert view.prompts == []
-        if how == "switch":
-            view.tabs.setCurrentIndex(1)
-            qapp.processEvents()
-        else:
-            view.click_dead_letters_tab(qapp)
+        view.click_dead_letters_tab(qapp)
+        assert view.tabs.currentIndex() == 1
         assert view.prompts == ["Reading the dead letters needs your password again:"]
+    finally:
+        view.close()
+
+
+@pytest.mark.parametrize("key", ["ctrl-tab", "arrow"])
+def test_a_keyboard_tab_change_to_dead_letters_opens_no_prompt(
+    qapp: Any, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    """RED when: reaching the Dead Letters tab by keyboard (Ctrl+Tab, or an arrow key on the tab
+    bar) opens the modal password prompt, so the keys typed next and an Enter could post a wrong
+    password that spends the re-proof budget and counts toward lockout (PR 3658 hold). The tab
+    shows, the note still names the click that asks, and nothing is asked."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    view = _DeadLetterView(monkeypatch, ("", False))
+    try:
+        view.poller.step_up_required.emit("message_open")
+        qapp.processEvents()
+        if key == "ctrl-tab":
+            QTest.keyClick(view.tabs, Qt.Key.Key_Tab, Qt.KeyboardModifier.ControlModifier)
+        else:
+            QTest.keyClick(view.tabs.tabBar(), Qt.Key.Key_Right)
+        for _ in range(5):
+            qapp.processEvents()
+        assert view.tabs.currentIndex() == 1
+        assert view.prompts == []
+        assert not view.note.isHidden()
+        assert "Dead Letters tab" in view.note.text()
     finally:
         view.close()
 

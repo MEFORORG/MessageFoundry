@@ -22,7 +22,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QMetaObject, QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
@@ -263,7 +264,7 @@ class MonitorPanel(QWidget):
         self._dead_table: ConfigurableTable | None = None
         # Says the Dead Letters table is not being refreshed, while the poller holds that read.
         self._dead_note: QLabel | None = None
-        # The current poller's held dead-letter refusal, answered on the operator's next visit to
+        # The current poller's held dead-letter refusal, answered on the operator's next click on
         # the Dead Letters tab (see _on_poll_step_up); None when nothing waits on a password.
         self._dead_refusal: StepUpRefusal | None = None
         self._tabs: QTabWidget | None = None
@@ -467,7 +468,7 @@ class MonitorPanel(QWidget):
         is declined below.
 
         ``asks`` names what needs the password, in the prompt: the dead-letter prompt opens on a
-        visit to the Dead Letters tab, not on an act that itself needs the password, so it says
+        click on the Dead Letters tab, not on an act that itself needs the password, so it says
         what it is for.
 
         The re-proof rotates the session, so the poller's copy of the old token is dead: it is
@@ -693,35 +694,34 @@ class MonitorPanel(QWidget):
         return tabs
 
     def _watch_dead_letter_tab(self, tabs: QTabWidget, dead: QWidget) -> None:
-        """Make a visit to the Dead Letters tab the act that answers a held dead-letter refusal:
-        switching to it, by click or keyboard, or clicking it while it is already showing. The
-        tab bar emits ``tabBarClicked`` before it switches, so a click that switches is left to
-        ``currentChanged`` and asks once."""
+        """Make a left click on the Dead Letters tab the act that answers a held dead-letter
+        refusal, whether it switches to the tab or the tab is already showing. A keyboard tab
+        change (Ctrl+Tab, or an arrow key on the tab bar) only shows the tab: a modal opened then
+        would take the keys typed next, and an Enter would post a wrong password that spends the
+        re-proof budget and counts toward lockout. The note above the table names the click.
+
+        The click is read at its left-button release, not from ``tabBarClicked``, which fires on
+        the press of any button and before a style that selects on release has switched."""
         self._tabs, self._dead_page = tabs, dead
-        tabs.currentChanged.connect(self._on_tab_changed)
-        tabs.tabBarClicked.connect(self._on_tab_clicked)
+        tabs.tabBar().installEventFilter(self)
 
-    def _is_dead_tab(self, index: int) -> bool:
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         tabs = self._tabs
-        return tabs is not None and self.sender() is tabs and tabs.widget(index) is self._dead_page
-
-    @Slot(int)
-    def _on_tab_changed(self, index: int) -> None:
-        if self._is_dead_tab(index):
-            self._ask_dead_letter_step_up_soon()
-
-    @Slot(int)
-    def _on_tab_clicked(self, index: int) -> None:
         if (
-            self._is_dead_tab(index)
-            and self._tabs is not None
-            and self._tabs.currentIndex() == index
+            tabs is not None
+            and watched is tabs.tabBar()
+            and event.type() == QEvent.Type.MouseButtonRelease
+            and isinstance(event, QMouseEvent)
+            and event.button() == Qt.MouseButton.LeftButton
+            and tabs.widget(tabs.tabBar().tabAt(event.position().toPoint())) is self._dead_page
         ):
             self._ask_dead_letter_step_up_soon()
+        return super().eventFilter(watched, event)
 
     def _ask_dead_letter_step_up_soon(self) -> None:
-        """Ask once control is back in the event loop, not inside the tab bar's mouse press: a
-        modal opened there would swallow the release the tab bar is waiting for."""
+        """Ask once control is back in the event loop, not inside the tab bar's own handling of
+        the release, so the tab bar finishes the click (a style that selects on release switches
+        there) before the modal opens."""
         if self._dead_refusal is not None:
             QTimer.singleShot(0, self, self._ask_dead_letter_step_up)
 
@@ -794,7 +794,7 @@ class MonitorPanel(QWidget):
         """The poller's dead-letter read was refused for a step-up (BACKLOG #8525). It is held and
         noted above the table, and no prompt opens here: a modal popped by a background poll
         would take keystrokes typed elsewhere, and a stray Enter would spend a wrong password on
-        the re-proof budget and the lockout. The operator's next visit to the Dead Letters tab
+        the re-proof budget and the lockout. The operator's next click on the Dead Letters tab
         asks for the password (``_ask_dead_letter_step_up``). A re-proof from any prompt, or a
         reconnect, also restarts the poller, whose read clears the note."""
         if not self._from_current_poller():
@@ -804,9 +804,9 @@ class MonitorPanel(QWidget):
 
     def _ask_dead_letter_step_up(self) -> None:
         """Answer the held dead-letter refusal with the GUI-thread re-proof the message panels
-        use, on a visit to the Dead Letters tab. Once re-proved, ``_step_up`` restarts the poller,
+        use, on a click on the Dead Letters tab. Once re-proved, ``_step_up`` restarts the poller,
         whose new read carries the fresh proof, and the note goes when that read lands. Declined,
-        refused or failed, the note stays, says why, and the next visit asks again."""
+        refused or failed, the note stays, says why, and the next click asks again."""
         refusal, client = self._dead_refusal, self._client
         if refusal is None or client is None:
             return  # answered, or the poller restarted, since this ask was queued
@@ -825,7 +825,7 @@ class MonitorPanel(QWidget):
     def _on_poll_idp_step_up(self, message: str) -> None:
         """The poller's dead-letter read was refused for a step-up only the identity provider
         can give, which this harness cannot ask for (BACKLOG #8525). It is noted above the table
-        like a password refusal, and no visit to the tab asks for anything."""
+        like a password refusal, and no click on the tab asks for anything."""
         if not self._from_current_poller():
             return
         self._dead_refusal = None
