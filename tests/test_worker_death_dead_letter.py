@@ -22,7 +22,7 @@ import time
 import types
 from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -608,7 +608,7 @@ class _SendingConnector:
 
 
 async def _batch_of_three(
-    runner: RegistryRunner, store: MessageStore, kill_step: str
+    runner: RegistryRunner, store: MessageStore, kill_step: Literal["member", "send"]
 ) -> tuple[str, str, str]:
     """Three outbound rows on lane ``OB``, the middle one a killer. ``kill_step`` is ``"member"``
     for a death in that member's own re-attach step, or ``"send"`` for a death in the envelope's

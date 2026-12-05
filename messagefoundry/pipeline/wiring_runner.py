@@ -13037,7 +13037,6 @@ class RegistryRunner:
         its count and pinning the extras' line to positions the schedule never emits."""
         fence = self._repend_fence()  # #1611: before the extras are claimed
         batch = _BatchPass([head])
-        members = batch.items
         try:
             return await self._deliver_coalesced_batch(name, cfg, batch)
         except Exception:
@@ -13047,7 +13046,7 @@ class RegistryRunner:
             # would re-pend rows that legitimately completed. ``reschedule_claimed`` being
             # ``status='inflight'``-guarded is what makes this safe over a PARTIALLY resolved set —
             # it is not a licence to run the re-pend unconditionally.
-            extras = [it.id for it in members[1:]]
+            extras = [it.id for it in batch.items[1:]]
             if extras_out is not None:
                 extras_out.extend(extras)  # the caller's re-pend owns them now
             # The batch's fault is re-raised however the hold on the extras ended; one that did not
@@ -13094,7 +13093,7 @@ class RegistryRunner:
             # recovery re-pends them; the charge pages the stopped lane and dead-letters the
             # charged row at the lane's cap.
             if extras_out is not None:
-                extras_out.extend(it.id for it in members[1:])
+                extras_out.extend(it.id for it in batch.items[1:])
             if _kills_the_worker(exc):
                 await self._record_worker_death("delivery", name, batch.running(), exc)
             raise
@@ -13355,8 +13354,7 @@ class RegistryRunner:
             # The member whose re-attach raised it; otherwise the send raised it, which only
             # happens with a member kept, and the envelope's head stands for it, as it did before
             # members were named.
-            current = batch.current
-            blamed = current if current is not None else (ids[0] if ids else head.id)
+            blamed = batch.current if batch.current is not None else (ids[0] if ids else head.id)
             self._note_lane_unhealthy(name, blamed, exc)
         except Exception as exc:
             # A framing error (unparseable/non-HL7 head) or an internal/code error — NOT the partner's
