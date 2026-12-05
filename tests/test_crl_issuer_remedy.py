@@ -30,8 +30,8 @@ _DAY = datetime.timedelta(days=1)
 
 #: The remedy sentence, pinned as the refusal prints it.
 _REMEDY = (
-    "The CRL's issuer name does not parse: reissue the CRL with an issuer name whose values use a "
-    "string type that allows them, such as UTF8String"
+    "The CRL's issuer name does not parse: reissue the CRL with an issuer name whose every value "
+    "is a valid string of a type that allows it, such as a UTF8String holding valid UTF-8"
 )
 
 
@@ -81,9 +81,9 @@ def test_an_unparseable_issuer_refusal_names_the_remedy(kind: _ASN1Type, raw: by
 
 def test_a_start_refusal_carries_the_remedy_after_the_setting() -> None:
     """The judgment a start and a reload share leads the same text with the setting it names."""
-    pem = _crl_pem(_ASN1Type.T61String, b"a\xe9b")
+    crl = _crl_pem(_ASN1Type.T61String, b"a\xe9b")
     with pytest.raises(ValueError) as refused:
-        judge_crl_bytes(pem, label="[tls].crl_file", now=time.time())
+        judge_crl_bytes(crl, label="[tls].crl_file", now=time.time())
     text = str(refused.value)
     assert text.startswith("[tls].crl_file: CRL block 1 of 1 cannot be judged: "), text
     assert text.endswith(f". {_REMEDY}"), text
@@ -93,9 +93,33 @@ def test_another_refusal_does_not_name_the_issuer_remedy() -> None:
     """Only the issuer's parse takes the remedy. A delta CRL whose issuer is read only after the
     delta check is refused as a delta CRL first, with no issuer remedy, so the refusal reports the
     first fault the engine meets."""
-    pem = _crl_pem(_ASN1Type.T61String, b"a\xe9b", delta=True)
+    crl = _crl_pem(_ASN1Type.T61String, b"a\xe9b", delta=True)
     with pytest.raises(ValueError, match="it is a delta CRL") as refused:
-        judge_every_crl(pem, now=time.time(), refuse_unread_extensions=True)
+        judge_every_crl(crl, now=time.time(), refuse_unread_extensions=True)
+    assert _REMEDY not in str(refused.value), refused.value
+
+
+def test_a_name_fault_outside_the_issuer_does_not_name_the_issuer_remedy() -> None:
+    """The negative control for the load-time marker: a name in the authority key identifier whose
+    value fails as the issuer's would raises with the same ``cryptography`` location text, measured
+    on 50.0.2. It is read only after the load, so it takes no issuer remedy."""
+    stand_in = x509.Name(
+        [x509.NameAttribute(NameOID.COMMON_NAME, "aaa", _ASN1Type.PrintableString)]
+    )
+    akid = x509.AuthorityKeyIdentifier(None, [x509.DirectoryName(stand_in)], 1)
+    der = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Synthetic CA")]))
+        .last_update(_NOW - _DAY)
+        .next_update(_NOW + _DAY)
+        .add_extension(akid, critical=False)
+        .sign(ec.generate_private_key(ec.SECP256R1()), hashes.SHA256())
+        .public_bytes(serialization.Encoding.DER)
+    )
+    assert der.count(b"\x13\x03aaa") == 1
+    crl = pem(der.replace(b"\x13\x03aaa", b"\x13\x03a&b"), "X509 CRL")
+    with pytest.raises(ValueError, match="AttributeTypeValue::value") as refused:
+        judge_every_crl(crl, now=time.time(), refuse_unread_extensions=True)
     assert _REMEDY not in str(refused.value), refused.value
 
 
