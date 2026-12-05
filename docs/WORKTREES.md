@@ -742,6 +742,12 @@ pwsh -File scripts\worktree\install-daily-prune.ps1 -At 03:00                   
 pwsh -File scripts\worktree\install-daily-prune.ps1 -At 03:00 -Apply -RemoveFinishedClaudeWorktrees
 ```
 
+**Both scripts require pwsh 7.2 or later.** On an older pwsh, PowerShell refuses every mode of the
+installer, `-Json` and `-Uninstall` included, with its `#Requires` message naming the version. The
+remedy is to install pwsh 7.2 or later and run the installer from it again. A task registered earlier
+under pwsh 7.0 or 7.1 must be re-registered that way, or removed by hand with
+`Unregister-ScheduledTask`.
+
 **`-RemoveFinishedClaudeWorktrees` is the one opt-in that reaches `.claude/worktrees`** (owner request,
 2026-11-05). `prune-merged.ps1` still removes nothing there; it lists the trees that look finished under
 `REPORT-ONLY`, and its `-Json` carries them as `reportOnly` rows with `path`, `branch`, `idleHours`,
