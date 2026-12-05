@@ -325,7 +325,8 @@ package = "cross-spawn"
 # reds it. It does not see the bundle run any other way, such as under Node in a test leg on a
 # Windows runner; the absent-from-the-bundle reading above covers that. No fix applied: the
 # bundle cannot be rebuilt here.
-# ACCEPTANCE: recorded on the pull request that adds this entry.
+# ACCEPTANCE: decision d20261205T204918712-9a89de, decided by a Manager under the owner's
+# delegation of 2026-11-29, engine PR 3653.
 
 [[advisory]]
 id = "GHSA-w3gc-668g-rf8f"
@@ -372,7 +373,8 @@ package = "flatted"
 # slashRoot 5 there at v14.0.5, 0 at v9.0.0. Re-run in the gate test: setupIgnores,
 # childrenIgnored, absoluteChildren and slashRoot, with GlobSync and Toolkit already there. The
 # advisory needs glob code to run. No fix applied: the bundle cannot be rebuilt here.
-# ACCEPTANCE: recorded on the pull request that adds this entry.
+# ACCEPTANCE: decision d20261205T204918712-9a89de, decided by a Manager under the owner's
+# delegation of 2026-11-29, engine PR 3653.
 
 [[advisory]]
 id = "GHSA-c6wh-w8c3-cv3g"

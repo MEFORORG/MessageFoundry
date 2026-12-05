@@ -867,14 +867,18 @@ def test_the_scheduled_job_runs_the_live_audit() -> None:
 _CLA_ACTION = "cla-assistant-lite"
 
 
-#: GitHub-hosted Ubuntu runner labels. A self-hosted runner's label is not bound to an OS, so a
-#: custom ``ubuntu-something`` label does not count.
-_HOSTED_UBUNTU = re.compile(r"ubuntu-(?:latest|\d{2}\.\d{2})(?:-arm)?")
+#: The GitHub-hosted x64 Ubuntu runner labels this repository's workflows use, read from their
+#: ``runs-on:`` values on 2026-12-05. An allowlist, not a pattern, so a label shaped like a hosted
+#: one but not on it, such as a custom ``ubuntu-*`` label or a hosted label no workflow here uses,
+#: does not count. Add a label only when a workflow uses it and GitHub's list of hosted runner
+#: labels names it as x64 Ubuntu. The set reads labels only: it cannot tell a hosted runner from a
+#: self-hosted one registered with the same label, and does not claim to.
+_HOSTED_UBUNTU = frozenset({"ubuntu-latest", "ubuntu-24.04"})
 
 
 def _is_hosted_ubuntu_label(runs_on: object) -> bool:
-    """Whether a job's ``runs-on`` is one literal GitHub-hosted Ubuntu label."""
-    return isinstance(runs_on, str) and _HOSTED_UBUNTU.fullmatch(runs_on) is not None
+    """Whether a job's ``runs-on`` is one literal GitHub-hosted Ubuntu label on the allowlist."""
+    return isinstance(runs_on, str) and runs_on in _HOSTED_UBUNTU
 
 
 @pytest.mark.parametrize(
@@ -882,8 +886,15 @@ def _is_hosted_ubuntu_label(runs_on: object) -> bool:
     [
         ("ubuntu-latest", True),
         ("ubuntu-24.04", True),
-        ("ubuntu-24.04-arm", True),
+        ("ubuntu-latest-arm", False),
+        ("ubuntu-24.04-arm", False),
+        ("ubuntu-18.04", False),
+        ("ubuntu-99.99", False),
         ("windows-latest", False),
+        ("windows-2025", False),
+        ("macos-latest", False),
+        ("self-hosted", False),
+        ("linux", False),
         ("ubuntu-mefor-box", False),
         ("${{ matrix.os }}", False),
         ("ubuntu-${{ matrix.version }}", False),
@@ -895,8 +906,10 @@ def _is_hosted_ubuntu_label(runs_on: object) -> bool:
 def test_the_runner_check_refuses_what_it_cannot_read_as_ubuntu(
     runs_on: object, hosted: bool
 ) -> None:
-    """The control for the test below: its runner check reds on a Windows runner, a custom label,
-    and any form it cannot read as one GitHub-hosted Ubuntu label."""
+    """The control for the test below: its runner check reds on a Windows, macOS or self-hosted
+    label, a custom label, an ``ubuntu-*`` label not on the allowlist, whether GitHub hosts it
+    (``ubuntu-24.04-arm``, retired ``ubuntu-18.04``) or not, and any form it cannot read as one
+    label."""
     assert _is_hosted_ubuntu_label(runs_on) is hosted
 
 
@@ -912,26 +925,45 @@ def _step_uses(steps: object) -> list[str]:
     return [str(step.get("uses", "")) for step in steps if isinstance(step, dict)]
 
 
+def _named(base: Path, name: str) -> list[Path]:
+    """The entries of *base* that *name* names compared case-folded, as a Windows runner resolves
+    a local path."""
+    if name == "..":
+        return [base.parent]
+    if not base.is_dir():
+        return []
+    return [child for child in base.iterdir() if child.name.casefold() == name.casefold()]
+
+
 def _reaches_the_action(uses: str, root: Path, seen: frozenset[str] = frozenset()) -> bool:
     """Whether a ``uses:`` value is the vendored action, or a local action that reaches it.
 
     A local action is followed through its ``action.yml`` steps, at any path and any depth, so a
     composite wrapping the action counts wherever it lives. A mention anywhere in its metadata
-    text counts too: that false red only sends someone to redo the reading.
+    text counts too: that false red only sends someone to redo the reading. Paths and names are
+    compared case-folded, because a Windows runner resolves a local ``uses:`` path that way.
     """
-    if _CLA_ACTION in uses:
+    folded = uses.casefold()
+    if _CLA_ACTION in folded:
         return True
-    if not uses.startswith("./") or uses in seen:
+    if not folded.startswith("./") or folded in seen:
         return False
-    for meta in (root / uses[2:] / "action.yml", root / uses[2:] / "action.yaml"):
-        if meta.is_file():
-            if _CLA_ACTION in meta.read_text(encoding="utf-8"):
+    dirs = [root]
+    for part in uses[2:].split("/"):
+        if part not in ("", "."):
+            dirs = [hit for base in dirs for hit in _named(base, part)]
+    for directory in dirs:
+        for meta in [*_named(directory, "action.yml"), *_named(directory, "action.yaml")]:
+            if not meta.is_file():
+                continue
+            if _CLA_ACTION in meta.read_text(encoding="utf-8").casefold():
                 return True
             runs = (_yaml_of(meta) or {}).get("runs") or {}
-            return any(
-                _reaches_the_action(nested, root, seen | {uses})
+            if any(
+                _reaches_the_action(nested, root, seen | {folded})
                 for nested in _step_uses(runs.get("steps"))
-            )
+            ):
+                return True
     return False
 
 
@@ -957,9 +989,12 @@ def _plant(root: Path, relative: str, text: str) -> None:
 
 def test_the_action_finder_sees_a_second_user_and_a_wrapping_composite(tmp_path: Path) -> None:
     """The control for the test below, both ways. Its finder names a direct second user, a job that
-    reaches the action only through a composite outside .github/actions two levels down, and steps
-    written in flow style or through an alias. It does not name a job with no step, one using a
-    composite that does not reach the action, or one using two composites that call each other."""
+    reaches the action only through a composite outside .github/actions two levels down, steps
+    written in flow style or through an alias, a path through ``..``, and, as a Windows runner
+    resolves them, a path to the action, a composite directory or its metadata file cased
+    differently from the tree, and a differently cased mention in metadata. It does not name a job
+    with no step, one using a composite that does not reach the action, or one using two
+    composites that call each other."""
     _plant(
         tmp_path,
         ".github/workflows/a.yml",
@@ -976,7 +1011,20 @@ def test_the_action_finder_sees_a_second_user_and_a_wrapping_composite(tmp_path:
         "  flow:\n    runs-on: windows-latest\n    steps: [{uses: ./tools/outer}]\n"
         "  aliased:\n    runs-on: windows-latest\n    steps:\n      - uses: *wrap\n"
         "  unrelated:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/other\n"
-        "  cycle:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/ping\n",
+        "  cycle:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/ping\n"
+        "  cased:\n    runs-on: windows-latest\n    steps:\n"
+        "      - uses: ./.GitHub/Actions/CLA-Assistant-Lite\n"
+        "  cased_wrap:\n    runs-on: windows-latest\n    steps:\n      - uses: ./Tools/OUTER\n"
+        "  cased_meta:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/upper\n"
+        "  mention:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/mention\n"
+        "  dotdot:\n    runs-on: windows-latest\n    steps:\n"
+        "      - uses: ./tools/other/../outer\n",
+    )
+    _plant(tmp_path, "tools/upper/ACTION.YML", "runs:\n  steps:\n    - uses: ./tools/inner\n")
+    _plant(
+        tmp_path,
+        "tools/mention/action.yml",
+        "# Wraps CLA-Assistant-Lite.\nruns:\n  using: node20\n  main: index.js\n",
     )
     _plant(tmp_path, "tools/outer/action.yml", "runs:\n  steps:\n    - uses: ./tools/inner\n")
     _plant(
@@ -993,6 +1041,11 @@ def test_the_action_finder_sees_a_second_user_and_a_wrapping_composite(tmp_path:
         ("b.yaml", "wrapped"): "windows-latest",
         ("b.yaml", "flow"): "windows-latest",
         ("b.yaml", "aliased"): "windows-latest",
+        ("b.yaml", "cased"): "windows-latest",
+        ("b.yaml", "cased_wrap"): "windows-latest",
+        ("b.yaml", "cased_meta"): "windows-latest",
+        ("b.yaml", "mention"): "windows-latest",
+        ("b.yaml", "dotdot"): "windows-latest",
     }
 
 
