@@ -200,6 +200,8 @@ async def test_a_refused_respawn_is_logged_with_the_rows_it_leaves(
     runner._workers["OB"] = task
     with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
         runner._on_worker_done("OB", task)
+    # Every case logs the death at ERROR before any refusal, so the walk below reads a record.
+    assert len(caplog.records) >= 1
     left = [r for r in caplog.records if "no respawn" in r.getMessage()]
     assert task not in runner._held_rows_by_task
     if not refused:
