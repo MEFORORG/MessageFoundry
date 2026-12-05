@@ -647,6 +647,114 @@ def test_a_remedy_carries_a_hostile_name_as_one_literal(
     assert isinstance(hits, list) and all(h >= 1 for h in hits), got
 
 
+# --- a name ending in a dot or a space gets no remedy command ----------------------------------------
+
+# Remove-Item, Get-Item, fsutil and icacls read such a name as a sibling, such as the store's own
+# file, so a command naming it would act on the wrong file. The listing and the link reads are
+# stubbed: Windows APIs normalize such a name, so it exists here only in memory.
+_REMEDY_TOKENS = ("Remove-Item -LiteralPath", ".Delete()", "fsutil ", "icacls ")
+
+
+def _stubbed_problem(tmp_path: Path, leaf: str, kind: str) -> tuple[str, str]:
+    """The refusal for one stubbed item named $leaf, and that item's full path. "walked" puts a
+    file two folders down the walk, "junction" a folder link one down, and "fsutil" puts a plain
+    file in the data directory whose second name, outside it, is $leaf."""
+    data = tmp_path / "MessageFoundry"
+    data.mkdir()
+    sub = data / "sub"
+    hostile = {
+        "walked": sub / "x",
+        "junction": data / "x",
+        "fsutil": tmp_path / "elsewhere" / "x",
+    }[kind]
+    hostile_path = str(hostile.parent) + "\\" + leaf
+    stubs = {
+        "walked": "function Get-FileLinkState { 'unread' }",
+        "junction": "function Get-FileLinkState { 'unread' }",
+        "fsutil": "function Get-FileLinkState { 'hardlink' }; "
+        "function Get-FileLinkName { @($file.FullName, $hostile) }",
+    }[kind]
+    listing = {
+        "walked": (
+            "if ($LiteralPath -eq $data) { $folder } "
+            "elseif ($LiteralPath -eq $folder.FullName) { $file } "
+        ),
+        "junction": "if ($LiteralPath -eq $data) { $file } ",
+        "fsutil": "if ($LiteralPath -eq $data) { $file } ",
+    }[kind]
+    file_props = (
+        "@{ PSIsContainer = $true; Attributes = [System.IO.FileAttributes]'Directory, ReparsePoint';"
+        " LinkType = 'Junction'; FullName = $hostile }"
+        if kind == "junction"
+        else "@{ PSIsContainer = $false; Attributes = [System.IO.FileAttributes]'Normal';"
+        " LinkType = ''; FullName = $(if ($kind -eq 'fsutil') { Join-Path $data 'store.db' }"
+        " else { $hostile }) }"
+    )
+    body = (
+        f"  $data = {_psq(str(data))}\n"
+        + f"  $hostile = {_psq(hostile_path)}\n"
+        + f"  $kind = {_psq(kind)}\n"
+        + "  $folder = [pscustomobject]@{ PSIsContainer = $true; "
+        + f"Attributes = [System.IO.FileAttributes]'Directory'; LinkType = ''; FullName = {_psq(str(sub))} }}\n"
+        + f"  $file = [pscustomobject]{file_props}\n"
+        + "  $p = & {\n"
+        + f"    function Get-ChildItem {{ param($LiteralPath, [switch]$Force) {listing}}}\n"
+        + f"    {stubs}\n"
+        + "    [string](Get-DataDirProblem -Path $data -LogDir (Join-Path $data 'logs') -InstallRoot @())\n"
+        + "  }\n"
+        + "  [ordered]@{ p = $p } | ConvertTo-Json -Compress\n"
+    )
+    return str(_json(_DATA_FNS, body, tmp_path)["p"]), hostile_path
+
+
+@pytest.mark.parametrize(
+    ("leaf", "kind"),
+    [
+        ("messagefoundry.db.", "walked"),
+        ("messagefoundry.db ", "walked"),
+        ("logs.", "junction"),
+        ("messagefoundry.db.", "fsutil"),
+        ("messagefoundry.db ", "fsutil"),
+    ],
+)
+def test_a_name_ending_in_a_dot_or_a_space_is_refused_with_no_command(
+    tmp_path: Path, leaf: str, kind: str
+) -> None:
+    """A walked name, a nested one included, or a name fsutil lists, ending in a dot or a space is
+    refused with its own message, and no remedy command names it: following one would act on the
+    name Windows tools read instead, such as the store's own messagefoundry.db."""
+    got, hostile = _stubbed_problem(tmp_path, leaf, kind)
+    assert "ends in a dot or a space" in got, got
+    assert "different file" in got and "exact name" in got, got
+    assert hostile in got, got
+    for token in _REMEDY_TOKENS:
+        assert token not in got, (token, got)
+    assert not [line for line in got.splitlines() if line.startswith("    ")], got
+
+
+@pytest.mark.parametrize("kind", ["walked", "fsutil"])
+def test_an_ordinary_name_still_gets_its_remedy_command(tmp_path: Path, kind: str) -> None:
+    """The control for the refusal above: the same stubbed items under an ordinary name get the
+    remedy command they always had."""
+    got, hostile = _stubbed_problem(tmp_path, "messagefoundry.db", kind)
+    assert "ends in a dot or a space" not in got, got
+    line = {
+        "walked": f"    fsutil hardlink list '{hostile}'",
+        "fsutil": f"    Remove-Item -LiteralPath '{hostile}'",
+    }[kind]
+    assert line in got.splitlines(), got
+
+
+def test_the_post_lockdown_warning_gives_the_preflight_removal_and_no_cmd() -> None:
+    """In cmd a name holding an ampersand, a caret or a percent sign splits or rewrites the
+    command, so the warning gives the same removal the preflight refusals and SERVICE.md give."""
+    text = _text()
+    warn = text.index("The lockdown of '$DataDir' did not reach everything already in it")
+    block = text[warn : text.index("\n}\n", warn)]
+    assert "cmd /c" not in block, block
+    assert "(Get-Item -LiteralPath '<path>' -Force).Delete()" in block, block
+
+
 # --- Get-BroadAclResidue reads an unread ACL as unread (BACKLOG #6309) --------------------------------
 
 

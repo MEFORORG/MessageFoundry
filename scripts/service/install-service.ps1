@@ -1108,6 +1108,14 @@ function Get-DataDirProblem {
             $isLogDir = $child.PSIsContainer -and $logComparable -and
                 ((ConvertTo-ComparablePath $child.FullName) -eq $logComparable)
             $named = if ($isLogDir) { "the logs directory '$($child.FullName)'" } else { "'$($child.FullName)'" }
+            # Remove-Item, Get-Item, fsutil and icacls drop a trailing dot or space, so a command
+            # naming such an item would act on a sibling, such as the store's own file.
+            if ([System.IO.Path]::GetFileName($child.FullName) -match '[. ]$') {
+                return ("$named ends in a dot or a space. Windows tools read such a name as a " +
+                    "different file, so no command is given for it: one could act on another file, " +
+                    "such as the store's own. Rename or remove it with a tool that takes the exact " +
+                    "name, and re-run")
+            }
             # Each command a refusal prints sits on a line of its own, with the path as one
             # literal, so an administrator pasting it elevated runs that command and nothing a name
             # holds.
@@ -1155,6 +1163,15 @@ function Get-DataDirProblem {
                     $outside = @($names | Where-Object {
                             (Get-PathContainment -Path $_ -Root $Path) -ne "inside" })
                     if ($outside) {
+                        $odd = @($names | Where-Object { [System.IO.Path]::GetFileName($_) -match '[. ]$' })
+                        if ($odd) {
+                            return ("$named has a name outside the data directory (a hard link), and " +
+                                "its name '$($odd[0])' ends in a dot or a space. Windows tools read such " +
+                                "a name as a different file, so no command is given for its names: one " +
+                                "could act on another file, such as the store's own. Rename or remove " +
+                                "the name that was not made on purpose with a tool that takes the exact " +
+                                "name, and re-run")
+                        }
                         $removes = @($names | ForEach-Object {
                                 "    Remove-Item -LiteralPath $(ConvertTo-PowerShellLiteral $_)" }) -join "`n"
                         return ("$named has a name outside the data directory (a hard link), and its " +
@@ -4562,8 +4579,9 @@ if ($dataTreeProblems) {
     Write-Warning ("The lockdown of '$DataDir' did not reach everything already in it: " +
         ($dataTreeProblems -join '; ') + ". The engine's logs there can contain operational/PHI " +
         "detail (docs/PHI.md). Fix each by hand: remove a link itself, not what it points to, with " +
-        "'cmd /c rmdir <path>' for a folder link, never Remove-Item -Recurse. Delete a file only once " +
-        "'fsutil reparsepoint query <path>' names it a symbolic link, with 'cmd /c del <path>': a " +
+        "(Get-Item -LiteralPath '<path>' -Force).Delete() for a folder link, never Remove-Item -Recurse. " +
+        "Delete a file only once 'fsutil reparsepoint query <path>' names it a symbolic link, with " +
+        "(Get-Item -LiteralPath '<path>' -Force).Delete(): a " +
         "deduplicated, compressed or cloud file is a reparse point too, and holds data. An item whose " +
         "access list could not be changed or read may leave Administrators out: make Administrators " +
         "its owner with 'icacls <path> /L /setowner *S-1-5-32-544'. Then re-run.")
