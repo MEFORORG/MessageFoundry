@@ -12,6 +12,8 @@ Arms:
 2. ``AuditStore``'s methods take the parameters each shipped backend takes (BACKLOG #6688), so a
    caller typed against the protocol can use what every backend implements, ``expect_prev``
    included.
+3. ``get_user_by_directory_object_id`` describes ``set_user_federated_subject`` as that method
+   describes itself (BACKLOG #6689): an administrative bind, never one on first presentation.
 
 Reads source and signatures only; no store is opened.
 """
@@ -24,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from messagefoundry.store.base import AuditStore, Store
+from messagefoundry.store.base import AuditStore, AuthStore, Store
 from messagefoundry.store.postgres import PostgresStore
 from messagefoundry.store.queue_tag import _AuditSink
 from messagefoundry.store.sqlserver import SqlServerStore
@@ -108,3 +110,16 @@ def _a_store_is_a_queue_tag_audit_sink(store: Store) -> _AuditSink:
     """Type-level, read by mypy's tests leg: ``report_queue_tag_failure`` takes a sink whose
     ``record_audit`` has ``expect_prev``, and a ``Store`` must be one (BACKLOG #6688)."""
     return store
+
+
+def test_the_directory_id_read_does_not_say_the_federated_pair_binds_on_first_presentation() -> (
+    None
+):
+    """``set_user_federated_subject`` forbids bind-on-first-presentation (owner ruling 2026-09-06,
+    BACKLOG #1143); its sibling's docstring must not say it does it (BACKLOG #6689)."""
+    sibling = inspect.getdoc(AuthStore.get_user_by_directory_object_id) or ""
+    own = inspect.getdoc(AuthStore.set_user_federated_subject) or ""
+    assert "bind-on-first-presentation" in own, "premise: the bind's own docstring forbids it"
+    flat = " ".join(sibling.split()).lower()
+    assert "on first presentation" not in flat
+    assert "administrative bind" in flat

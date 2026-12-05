@@ -2590,14 +2590,16 @@ class AuthStore(Protocol):
         Written at account creation (``create_user``), never updated afterwards — the directory's id
         for an account does not change, and a *row* that needs a different one is a different account.
 
-        **IT DIVERGES FROM ITS FEDERATED SIBLING ON EXACTLY ONE POINT, and the difference is the
-        source of the claim, not a disagreement about strictness.** ``set_user_federated_subject``
-        binds ``(issuer, sub)`` on FIRST PRESENTATION (ADR 0142), because the engine never holds that
-        pair until an IdP presents it — there is no other moment at which a binding could be created.
-        The directory id is different in kind: the engine READS it itself, from its own service-account
-        search, at the instant the row is created. Because it is available at creation, an account
-        that lacks it was created without a directory read, and accepting one later would be accepting
-        it on the strength of a name — which is the thing being replaced.
+        **IT DIVERGES FROM ITS FEDERATED SIBLING ON EXACTLY ONE POINT, WHEN THE BINDING CAN BE
+        WRITTEN, and the difference is the source of the claim, not a disagreement about
+        strictness.** The engine never holds a federated ``(issuer, sub)`` pair until an IdP presents
+        it, so that binding cannot be written at creation: ``set_user_federated_subject`` writes it
+        later, as an administrative bind (``AuthService.bind_federated_subject``, BACKLOG #1143, ADR
+        0184), and a federated login never writes it. The directory id is different in kind: the
+        engine READS it itself, from its own service-account search, at the instant the row is
+        created. Because it is available at creation, an account that lacks it was created without a
+        directory read, and accepting one later would be accepting it on the strength of a name —
+        which is the thing being replaced. Neither binding is written by the login that presents it.
         """
         ...
 
