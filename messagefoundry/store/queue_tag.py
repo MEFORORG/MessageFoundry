@@ -777,11 +777,22 @@ async def report_queue_tag_failure(
     row's own value, JSON-encoded, kept as the evidence the WARNING and the alert leave out.
 
     The alert is raised first, so it waits on no audit write and survives that write's failure or
-    cancellation (BACKLOG #8264): the row is already dead-lettered. A row missing ``channel_id``,
-    which only the audit write reads, is logged as that write's failure with the frames of the
-    engine bug it is (``KeyError``, or ``IndexError`` for SQLite's row class), and nothing raises."""
+    cancellation (BACKLOG #8264): the row is already dead-lettered. An alert that raises an
+    ``Exception`` is logged once the audit write has run, so it cannot skip that write. A row
+    missing ``channel_id``, which only the audit write reads, is logged as that write's failure
+    with the frames of the engine bug it is (``KeyError``, or ``IndexError`` for SQLite's row
+    class), and nothing raises."""
     ref = str(row["id"])[:_ROW_REF_LEN]
-    alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
+    alert_failure: str | None = None
+    try:
+        alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
+    except Exception as exc:  # noqa: BLE001 -- a failed alert must not skip the audit row below
+        # The alert runs first, so an alert side that raises (a tag-failure hook, a logging
+        # filter) would otherwise skip the audit write and raise out of a report that must never
+        # raise (engine PR 3656 hold). It is logged only after the audit write, because a logging
+        # filter that broke the alert's WARNING could break this log line too. Only its text is
+        # kept: holding the error would keep its traceback, and the claim frame's locals, alive.
+        alert_failure = _failure_text(exc)
     try:
         detail = {"cause": _reported_cause(error), "queue_row": ref, "stage": row["stage"]}
         await store.record_audit(
@@ -791,23 +802,29 @@ async def report_queue_tag_failure(
             detail=json.dumps(detail, sort_keys=True),
         )
     except Exception as exc:  # noqa: BLE001 -- the dead-letter stands whatever the audit write does
-        # Class, an error code and, for the engine's own bug, its frames, as cell_tag's audit
-        # failure logs them; no message and no exc_info: the error's traceback and __context__
-        # reach the claim frame, whose locals can hold other rows' opened bodies, and a driver's
-        # text is not this function's to vouch for (BACKLOG #5884, #8264).
-        from messagefoundry.store.cell_tag import (  # noqa: PLC0415 -- it imports this module
-            error_code,
-            own_bug_frames,
-        )
-
         _log.error(
-            "the %s audit row for queue row %s could not be written (%s, code %s)%s",
+            "the %s audit row for queue row %s could not be written%s",
             QUEUE_TAG_FAILED_ACTION,
             ref,
-            type(exc).__name__,
-            error_code(exc),
-            own_bug_frames(exc),
+            _failure_text(exc),
         )
+    finally:
+        if alert_failure is not None:
+            _log.error("the alert for queue row %s could not be raised%s", ref, alert_failure)
+
+
+def _failure_text(exc: Exception) -> str:
+    """What a queue-tag report may log about its own failure ``exc``: its class, an error code
+    and, for the engine's own bug, its frames, as cell_tag's audit failure logs them. No message
+    and no exc_info: the error's traceback and __context__ reach the claim frame, whose locals can
+    hold other rows' opened bodies, and a driver's text is not this function's to vouch for
+    (BACKLOG #5884, #8264)."""
+    from messagefoundry.store.cell_tag import (  # noqa: PLC0415 -- it imports this module
+        error_code,
+        own_bug_frames,
+    )
+
+    return f" ({type(exc).__name__}, code {error_code(exc)}){own_bug_frames(exc)}"
 
 
 def _reported_cause(error: QueueTagError) -> QueueTagCause:

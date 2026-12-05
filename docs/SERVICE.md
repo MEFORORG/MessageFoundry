@@ -764,8 +764,12 @@ runner has one.
 **The engine admits one named account to a SQLite store in the data directory.** It writes one
 shared access list on the store's files, the same whichever of the service and the operator opens
 the store, only when the data directory grants SYSTEM, Administrators and at most one run-as
-account, in the shape the installer writes; anywhere else the store gets the fallback below. A `-AllowLocalSystem` install
-grants none. The run-as account is either a per-service virtual account, `NT SERVICE\<name>`, or
+account, in the shape the installer writes, and the engine reaches the store file through no link;
+anywhere else the store gets the fallback below. A `-AllowLocalSystem` install grants none. A store
+file reached through a link gets that fallback even inside such a directory: the file or a directory
+above it is a reparse point, at least a junction, a symbolic link or a mount point, or cannot be
+read. The engine logs a WARNING for a reparse point it finds, and none for a path it cannot read.
+The run-as account is either a per-service virtual account, `NT SERVICE\<name>`, or
 one account whose SID is machine- or domain-relative (`S-1-5-21-` plus three sub-authorities and
 the RID) and that Windows resolves to a user account with a RID of 1000 or more. A local user you
 create for the service and name with `-ServiceAccount` is such an account; a built-in one, such as
