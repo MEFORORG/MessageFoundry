@@ -52,6 +52,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import Protocol
 
+from messagefoundry.config.wiring import _type_name as _exc_type_name
 from messagefoundry.log_backoff import CONSECUTIVE, IN_THIS_RUN, FailureRun
 from messagefoundry.pipeline.alerts import AlertSink, LoggingAlertSink
 from messagefoundry.pipeline.phase_timing import (
@@ -1559,7 +1560,7 @@ class StageDispatcher:
                 "inconsistent)",
                 self._stage.value,
                 lane,
-                type(exc).__name__,
+                _exc_type_name(exc),
             )
 
     async def _run_lane(self, lane: str, items: list[OutboxItem]) -> None:

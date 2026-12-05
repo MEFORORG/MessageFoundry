@@ -611,13 +611,12 @@ async def test_a_pooled_death_holds_the_lane_it_stops(
     if stage == "ingress":
         await store.enqueue_ingress(channel_id="IB", raw=_hl7("KILL"))
         item, held = await _claim(store, "IB", Stage.INGRESS), ("inbound", "IB")
-        lane = "IB"
     else:
         runner._retry["OB"] = RetryPolicy(max_attempts=5)
         runner._destinations["OB"] = _KillingConnector()  # type: ignore[assignment]
         await _to_outbound(runner, store, _hl7("SEND"))
         item, held = await _claim(store, "OB", Stage.OUTBOUND), ("outbound", "OB")
-        lane = "OB"
+    lane = held[1]
     assert held not in runner._stop_held
     with pytest.raises(_Kill):
         await _driver(runner, "pooled", stage)(lane, item)

@@ -16015,7 +16015,6 @@ class RegistryRunner:
                 kind,
             )
             return
-        exhausted: FailOutcome | None = None  # an outbound row's mark_failed outcome
         try:
             if outbound:
                 cap = retry.max_attempts
@@ -16083,7 +16082,6 @@ class RegistryRunner:
                     return
                 dead = failed.dead > 0
                 deaths = item.attempts if dead else 0
-                exhausted = failed
             else:
                 counted = await self.store.record_worker_death(item.id, _WORKER_DEATH_LIMIT, error)
                 dead, deaths = counted.dead, counted.deaths
@@ -16112,12 +16110,11 @@ class RegistryRunner:
                 kind,
                 deaths,
             )
-            if exhausted is not None:
+            if outbound:
                 # The retry-cap line every other cap dead-letter writes (BACKLOG #3108, #8208).
                 self._note_retry_exhausted(
-                    name, _EngineCause.WORKER_DEATH, exhausted, message_id=item.message_id
+                    name, _EngineCause.WORKER_DEATH, failed, message_id=item.message_id
                 )
-            if outbound:
                 try:
                     await self._delivery_failure_alert_checks(name)
                 except Exception as fault:  # noqa: BLE001 - must not replace the death; see above
