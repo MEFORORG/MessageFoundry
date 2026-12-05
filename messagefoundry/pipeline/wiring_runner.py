@@ -8908,6 +8908,8 @@ class RegistryRunner:
         (status, DR parking and the dead-letter sweeps keep keying off the full outbound map)."""
         if not self._per_lane_delivery(name):
             return
+        if self._refuses_live_worker("delivery", name, self._workers.get(name)):
+            return
         out = self._dispatchers.get(Stage.OUTBOUND)
         held = None if out is None else out.phase(name)
         # `out is not None` is implied by `held is not None` and is spelled out so the hand-back below
@@ -9031,6 +9033,24 @@ class RegistryRunner:
         if held is not None:
             held.released.update(ids)
 
+    @staticmethod
+    def _refuses_live_worker(worker: str, name: str, current: asyncio.Task[None] | None) -> bool:
+        """Whether a spawn door must refuse because lane ``name`` already has a live ``worker``
+        task (vault BACKLOG #8252 items 14 and 22). Registering a new task over a live one would
+        orphan the old one still claiming beside it: two claimers on one lane, the per-lane FIFO
+        break ADR 0059's single serial writer forbids. Every caller tests the worker first today,
+        so this is the choke point's own refusal, as :meth:`_spawn_worker` refuses a lane the
+        dispatcher holds; a refusal rather than an ``assert``, which ``python -O`` strips."""
+        if current is None or current.done():
+            return False
+        log.error(
+            "%s worker %r is still running; refusing to spawn a second one over it (ADR 0059 "
+            "single consumer per lane). This is a bug in a spawn door; report it",
+            worker,
+            name,
+        )
+        return True
+
     def _take_dead_rows(self, old: asyncio.Task[None] | None) -> _HeldRows | None:
         """Take the held rows of ``old``, the worker a spawn is about to replace, when it died by an
         exception, for the replacement to re-pend before it claims. Every spawn door takes them, not
@@ -9078,9 +9098,10 @@ class RegistryRunner:
         lane's own cap applies. A death no row is charged with (one outside the per-item bodies, or
         one whose count the store failed to write) is counted per worker and lane in this start,
         and at :data:`_WORKER_DEATH_LIMIT` the dead task's rows are no longer re-pended: they stay
-        in flight for the next start's reset, and the replacement runs at once, as on main, which
-        respawned the worker and left the rows in flight. So such a death is retried at most that
-        many times in a start, never on an endless backoff.
+        in flight for the next start's reset, and the replacement runs after one worker backoff,
+        as on main, which respawned the worker and left the rows in flight, but without main's
+        tight respawn loop on a death that recurs. So such a death is retried at most that many
+        times in a start, never on an endless backoff.
 
         The write is a deferred one for a task that is gone, so it is gated as a retry is, not as
         a fault arm's first write: it is sent only while this node still leads under the lease the
@@ -9116,7 +9137,11 @@ class RegistryRunner:
                         _WORKER_DEATH_LIMIT,
                         len(dead.ids),
                     )
-                    await work(name)
+                    # The backoff a re-pend is followed by, so a death that recurs outside the
+                    # per-item body is respawned once per backoff, not in a tight loop (vault
+                    # BACKLOG #8252 item 27).
+                    if not await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
+                        await work(name)
                     return
             # Taken over by this task first, so a death during the re-pend hands the same rows on.
             held = self._held_rows()
@@ -9276,6 +9301,8 @@ class RegistryRunner:
         """Start the ``kind`` (router/transform) worker for one inbound connection. A worker it
         replaces that died has its held rows re-pended first (:meth:`_recover_then_run`)."""
         workers = self._inbound_worker_dict(kind)
+        if self._refuses_live_worker(kind, name, workers.get(name)):
+            return
         dead = self._take_dead_rows(workers.get(name))
         task = asyncio.create_task(
             self._after_start(

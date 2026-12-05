@@ -412,6 +412,9 @@ async def test_a_worker_that_returns_or_is_cancelled_hands_on_nothing(store: Mes
     taken = runner._take_dead_rows(tasks["raise"])
     assert taken is not None and taken.ids == ["row-1"]
     assert runner._take_dead_rows(tasks["raise"]) is None  # taken once
+    # The take removed the dead task's entry; the other two are the done-callback's to drop, and
+    # this test attaches none, so only they are left (vault BACKLOG #8252 item 12).
+    assert set(runner._held_rows_by_task) == {tasks["return"], tasks["cancel"]}
 
 
 @pytest.mark.parametrize("per_lane", [True, False])
@@ -711,3 +714,66 @@ async def test_a_death_after_a_row_is_handed_back_does_not_mark_it_failed(
         assert (row["status"], row["attempts"], row["last_error"]) == ("pending", 0, None)
     finally:
         await runner.stop()
+
+
+@pytest.mark.parametrize("kind", ["delivery", "router", "transform"])
+async def test_a_spawn_over_a_live_worker_is_refused(
+    tmp_path: Path, store: MessageStore, kind: str
+) -> None:
+    """A spawn door that reaches the lane while its worker is alive must not register a second
+    worker over it: the replaced task would keep claiming beside the new one, two claimers on one
+    lane, a per-lane FIFO break (vault BACKLOG #8252 items 14 and 22). Every caller tests the worker
+    first today, so the choke point refuses on its own, as it refuses a dispatcher-held lane. On the
+    code before this refusal the spawn replaces the live task in the map."""
+    runner = await _started(_registry(tmp_path), store, _Recorder())
+    try:
+        name = "OB" if kind == "delivery" else "IB"
+        workers = runner._workers if kind == "delivery" else runner._inbound_worker_dict(kind)
+        live = workers[name]
+        assert not live.done()
+        if kind == "delivery":
+            runner._spawn_worker(name)
+        else:
+            runner._spawn_inbound_worker(kind, name)
+        assert workers[name] is live
+        assert not live.done()
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_the_replacement_at_the_uncharged_cap_still_backs_off(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch, stopped: bool
+) -> None:
+    """At the cap of deaths no row was charged with, the dead task's rows are left in flight and
+    the replacement runs. It waits the worker backoff first, so a death that recurs outside the
+    per-item body is retried once per backoff rather than in a tight respawn loop, and a stop
+    during that wait runs nothing (vault BACKLOG #8252 item 27). On the code before this wait the
+    replacement runs at once."""
+    runner = RegistryRunner(
+        Registry(), store, claim_mode="per_lane", egress=EgressSettings(deny_by_default=False)
+    )
+    runner._uncharged_deaths[("router", "IB")] = LIMIT - 1
+    slept: list[float] = []
+
+    async def spy_sleep(delay: float) -> bool:
+        slept.append(delay)
+        return stopped
+
+    monkeypatch.setattr(runner, "_stop_or_sleep", spy_sleep)
+    reschedules: list[Any] = []
+
+    async def no_repend(*a: Any, **k: Any) -> Any:
+        reschedules.append(a)
+
+    monkeypatch.setattr(store, "reschedule_claimed", no_repend)
+    ran: list[tuple[str, list[float]]] = []
+
+    async def work(name: str) -> None:
+        ran.append((name, list(slept)))
+
+    await runner._recover_then_run("router", "IB", wiring_runner._HeldRows(["row-1"]), work)
+    assert runner._uncharged_deaths[("router", "IB")] == LIMIT
+    assert reschedules == []  # at the cap the rows are left in flight, not re-pended
+    assert slept == [wiring_runner._WORKER_ERROR_BACKOFF_SECONDS]
+    assert ran == ([] if stopped else [("IB", slept)])
