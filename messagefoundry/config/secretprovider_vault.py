@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
@@ -47,7 +46,11 @@ from messagefoundry.config.tls_policy import (
     vault_client_verify_kwargs,
     vault_hop_refusal_text,
 )
-from messagefoundry.engine_secrets import SecretsDirectoryError, secret_setting
+from messagefoundry.engine_secrets import (
+    SecretsDirectoryError,
+    secret_setting,
+    vault_token_unset,
+)
 
 if TYPE_CHECKING:
     from messagefoundry.config.settings import SecretsSettings
@@ -68,7 +71,8 @@ _VAULT_KV_CONNECTOR = "Vault KV secret provider"
 #
 # BACKLOG #2851: both are REQUIRED and always handed to hvac. Given None, hvac reads VAULT_ADDR,
 # VAULT_TOKEN and then ~/.vault-token, which in an operator's shell are the operator's own Vault and
-# token. So an unset or empty variable refuses, with the fixed text below, rather than fall back.
+# token. So an unset or empty variable refuses, with fixed text (the address's below, the
+# token's from engine_secrets.vault_token_unset), rather than fall back.
 # The twin of store/keyprovider_vault.py's.
 _ENV_ADDR = "MEFOR_SECRETS_VAULT_ADDR"
 _ENV_TOKEN = "MEFOR_SECRETS_VAULT_TOKEN"  # nosec B105 — the env-var NAME, not a token value
@@ -82,33 +86,19 @@ _ENV_KV_MOUNT = "MEFOR_SECRETS_VAULT_KV_MOUNT"
 #: not reach this hop yet.)
 _ENV_CA_FILE = "MEFOR_SECRETS_VAULT_CA_FILE"
 
-#: The refusals for an unset address or token: fixed text naming the variable, never a value. One
-#: text each, for the provider and ``check-privileges`` alike (BACKLOG #2851).
+#: The refusal for an unset address: fixed text naming the variable, never a value, for the
+#: provider and ``check-privileges`` alike (BACKLOG #2851). The token's is :func:`_token_unset`.
 _ADDR_UNSET = (
     f"{_ENV_ADDR} is not set or is empty, so the connector-secret Vault is not known. The engine "
     f"sends its token only to the address named there, never to VAULT_ADDR. Set it in the "
     f"service's environment, and run check-privileges with that environment"
 )
-_TOKEN_UNSET = (
-    f"{_ENV_TOKEN} is not set or is empty, in the secrets directory or the environment, so the "
-    f"connector-secret token is not known. The engine reads only the token named there, never "
-    f"VAULT_TOKEN or ~/.vault-token. Supply it to the service in one of those two places, and "
-    f"run check-privileges with the service's environment"
-)
-#: The Windows twin, as in ``store/keyprovider_vault.py``: on Windows the token goes in the
-#: secrets directory only, never in the service's environment (owner ruling 2026-10-01).
-_TOKEN_UNSET_WINDOWS = (
-    f"{_ENV_TOKEN} is not set or is empty, so the connector-secret token is not known. On "
-    f"Windows, supply it only as the file named {_ENV_TOKEN} in the secrets directory "
-    f"MEFOR_SECRETS_DIRECTORY names, never in the service's environment. The engine never reads "
-    f"VAULT_TOKEN or ~/.vault-token in its place. Run check-privileges with "
-    f"MEFOR_SECRETS_DIRECTORY set as the service has it"
-)
 
 
 def _token_unset(platform: str | None = None) -> str:
-    """The unset-token refusal for ``platform``, this process's when ``None``. Fixed text."""
-    return _TOKEN_UNSET_WINDOWS if (platform or sys.platform) == "win32" else _TOKEN_UNSET
+    """The unset-token refusal for ``platform``, this process's when ``None``. Fixed text, from
+    the builder both Vault hops share (BACKLOG #4800)."""
+    return vault_token_unset(_ENV_TOKEN, "connector-secret token", platform)
 
 
 #: Default field read from a KV secret when a reference omits ``#<field>``.
