@@ -67,6 +67,7 @@ def test_every_protocol_method_in_base_has_no_default_body() -> None:
     assert {"QueueStore", "AuditStore", "AuthStore", "Store"} <= {p.name for p in protocols}, (
         "premise: the scan finds the store protocols"
     )
+    assert len(protocols) >= 4
     concrete = [
         f"{cls.name}.{fn.name} (line {fn.lineno})"
         for cls in protocols
@@ -96,6 +97,7 @@ def _parameters(fn: object) -> list[tuple[str, str]]:
 @pytest.mark.parametrize("backend", _BACKENDS, ids=lambda c: c.__name__)
 def test_audit_store_methods_take_what_each_backend_takes(backend: type) -> None:
     methods = [n for n, f in vars(AuditStore).items() if callable(f) and not n.startswith("_")]
+    assert len(methods) >= 1
     assert "record_audit" in methods, "premise: the scan reads AuditStore's methods"
     drift = {
         name: sorted(set(_parameters(getattr(AuditStore, name))) ^ set(_parameters(impl)))
