@@ -2674,6 +2674,9 @@ class PipelineSettings(_Section):
     # exponential backoff (cap infra_fault_backoff_cap) 10 spans ~4 min of wall clock — a duration gate.
     # Also, under EITHER policy, the consecutive claimer deaths a lane's own dispatch may cause before
     # the dispatcher STOPs that lane (BACKLOG #2074): each death stalls the lane's siblings too.
+    # And, under EITHER policy, the per-lane workers' lane_stuck bound (BACKLOG #6785): that many
+    # faults with no progress, lasting as long as the pooled backoff takes to reach the count, so a
+    # retune moves the per-lane page too.
     infra_fault_stop_after: int = Field(default=10, ge=1)
     # Cap (seconds) on fix A's exponential head re-pend backoff (base = the dispatcher's 1s lane-error
     # backoff, doubling per consecutive zero-progress fault). ~60s keeps a recovered dependency picked
@@ -6206,7 +6209,8 @@ _ALERT_EVENT_TYPES = frozenset(
         "update_available",  # #30: a newer MessageFoundry version is pinned than is running (ADR 0026)
         "backup_failed",  # #60 (ADR 0049): a scheduled/on-demand DR backup failed (snapshot/encrypt/verify)
         # ADR 0070: a pooled lane is retrying a persistent infra fault forever (retry_forever), or is
-        # held retrying a failed re-pend of its claimed rows under it (BACKLOG #1611).
+        # held retrying a failed re-pend of its claimed rows under it (BACKLOG #1611); or a per-lane
+        # worker's faults made no progress past the same bound, under either policy (BACKLOG #6785).
         "lane_stuck",
         # BACKLOG #305 (ASVS 13.2.2): the store privilege preflight found the store principal
         # over-granted, or could not read it, at start.

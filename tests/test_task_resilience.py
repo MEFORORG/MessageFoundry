@@ -830,7 +830,7 @@ async def test_a_claimer_that_keeps_dying_backs_off_and_never_resets_to_an_immed
     try:
         await _until(lambda: d.respawns >= 7, timeout=5.0)
         respawn_delays = delays[2:]  # the first two are start()'s claimer and sweep
-        assert respawn_delays[0] == 0.0  # the first respawn is immediate, like per_lane
+        assert respawn_delays[0] == 0.0  # the first respawn is immediate
         assert respawn_delays[1:6] == [0.01, 0.02, 0.04, 0.04, 0.04], respawn_delays
         assert d.claimer_faults, "a claimer that keeps dying must keep reading degraded"
         # Every replacement released its predecessor's row before claiming it again: never more
@@ -1047,6 +1047,9 @@ async def test_a_dead_per_lane_worker_is_respawned_and_its_lane_delivers(
     AFTER start) and asserts the lane then does NOT deliver. That is what credits the respawn arm's
     delivery to the callback rather than to some other path that could move the lane."""
     caplog.set_level(logging.ERROR, logger=_RUNNER_LOGGER)
+    # A replacement backs off before it claims (vault BACKLOG #8252), so the backoff is kept well
+    # under the control arm's wait below, which then still separates the two arms.
+    monkeypatch.setattr(wiring_runner, "_WORKER_ERROR_BACKOFF_SECONDS", 0.05)
     store, runner, collector = await _start_runner(tmp_path, "per_lane")
     try:
         workers = getattr(runner, attr)

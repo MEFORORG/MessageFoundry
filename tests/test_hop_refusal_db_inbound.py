@@ -43,7 +43,7 @@ from messagefoundry.pipeline.wiring_runner import (
     check_mllp_tls_exposure,
     check_tcp_tls_exposure,
 )
-from messagefoundry.transports.base import DeliveryError
+from messagefoundry.transports.base import DeliveryError, NegativeAckError
 from messagefoundry.transports.database import (
     DatabaseDestination,
     DatabaseLookupExecutor,
@@ -55,6 +55,7 @@ from messagefoundry.transports.database import (
 )
 from messagefoundry.transports.db_endpoint import generic_hop_endpoint
 from tests.test_database_transport import _NO_MODE_REASON, _TLS_KEYWORDS_WITH_NO_MODE
+from tests.test_rawtcp_hop_refusal_stops_lane import _assert_config_fault
 
 SAMPLES_CONFIG = Path(__file__).resolve().parents[1] / "samples" / "config"
 
@@ -911,8 +912,26 @@ def test_generic_send_reasserts_at_the_byte_crossing() -> None:
         )
     assert refusing is not None
     dest._cleartext_guard = refusing
-    with pytest.raises(InsecureHopRefused):
+    # Raised classified, as the lane-stopping configuration fault (BACKLOG #8214 item 22).
+    with pytest.raises(NegativeAckError) as refused:
         asyncio.run(dest.send('{"x": 1}'))
+    _assert_config_fault(refused.value, "DATABASE")
+    assert dest._pool is None  # refused before anything was opened
+
+
+def test_weakened_send_refusal_is_classified(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The weakened-TLS tripwire at send (``_assert_send_hop``) raises the refusal as the same
+    lane-stopping configuration fault, before the pool is touched (BACKLOG #8214 item 22). The
+    destination is built attested, then loses the attestation, standing in for a build that
+    reached send() around the construction gate."""
+    monkeypatch.delenv("MEFOR_ALLOW_INSECURE_TLS", raising=False)
+    cfg = _db_dest(tls_hop_attested=True, tls_hop_attested_reason="mesh sidecar mTLS")
+    with active_hop_posture(PROD_PHI):
+        dest = DatabaseDestination(cfg)
+    dest._hop_attested = False
+    with pytest.raises(NegativeAckError) as refused:
+        asyncio.run(dest.send('{"x": 1}'))
+    _assert_config_fault(refused.value, "DATABASE")
     assert dest._pool is None  # refused before anything was opened
 
 

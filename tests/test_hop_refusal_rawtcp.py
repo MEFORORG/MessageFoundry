@@ -41,6 +41,7 @@ from messagefoundry.transports.mllp import InsecureHopGuard, MLLPDestination
 from messagefoundry.transports.remotefile import RemoteFileDestination, _anon_ftp_guard
 from messagefoundry.transports.tcp import TcpDestination
 from messagefoundry.transports.x12 import X12Destination
+from tests.test_rawtcp_hop_refusal_stops_lane import _assert_config_fault
 
 # The three postures. Only `enforcing` reaches the cleartext authority now (ADR 0153) — `is_phi` is
 # retained on HopPosture for the revocation / inbound-bind / verify-off gates, which still read it.
@@ -445,8 +446,12 @@ def test_tcp_and_x12_acceptance_is_transitional() -> None:
 
 
 #: The outbounds whose send raises the refusal classified, as a NegativeAckError (BACKLOG #5719,
-#: #5718).
-_CLASSIFIED = (MLLPDestination, X12Destination)
+#: #5718, and #8214 item 22 for the remote-file outbound).
+_CLASSIFIED: dict[type, str] = {
+    MLLPDestination: "MLLP",
+    X12Destination: "X12",
+    RemoteFileDestination: "REMOTEFILE",
+}
 
 
 def refuse_guard() -> InsecureHopGuard:
@@ -476,15 +481,17 @@ async def test_send_asserts_before_any_io(build_cfg, connector) -> None:
     # Build the connector OUTSIDE the stamped gate (constructs cleanly, guard.posture is None), then
     # swap in a REFUSE guard: send() must raise at the byte-crossing assertion BEFORE it opens any
     # socket / association / FTP connection (the remote host is never dialed — no network needed).
-    # MLLP and X12 raise the refusal classified, as a lane-stopping configuration fault whose cause
-    # is the refusal (BACKLOG #5719, #5718); tests/test_rawtcp_hop_refusal_stops_lane.py pins it.
+    # MLLP, X12 and the remote-file outbound raise the refusal classified, as a lane-stopping
+    # configuration fault whose cause is the refusal (BACKLOG #5719, #5718, #8214 item 22);
+    # tests/test_rawtcp_hop_refusal_stops_lane.py pins the lane stop for MLLP and X12.
     dest = connector(build_cfg(LOOPBACK))
     dest._hop_guard = refuse_guard()
-    classified = connector in _CLASSIFIED
-    with pytest.raises(NegativeAckError if classified else InsecureHopRefused) as refused:
+    label = _CLASSIFIED.get(connector)
+    with pytest.raises(InsecureHopRefused if label is None else NegativeAckError) as refused:
         await dest.send("MSH|^~\\&|A|B|C|D|20260101||ADT^A01|1|P|2.5\r")
-    if classified:
-        assert isinstance(refused.value.__cause__, InsecureHopRefused)
+    if label is not None:
+        assert isinstance(refused.value, NegativeAckError)
+        _assert_config_fault(refused.value, label)
 
 
 def test_assert_send_matrix() -> None:

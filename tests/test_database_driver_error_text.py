@@ -409,7 +409,8 @@ async def test_a_failed_build_records_no_driver_message(
         with caplog.at_level(logging.ERROR):
             failure = _AsyncpgDataError(_QUOTED_ARGUMENT)
             runner._record_failed("OB_SYNTHETIC", failure, kind="outbound")
-        reason = runner.outbound_failed("OB_SYNTHETIC")
+        # The record itself: the runner never started, so outbound_failed reports nothing.
+        reason = runner._failed_reason("outbound", "OB_SYNTHETIC")
     finally:
         await store.close()
     assert reason == "_AsyncpgDataError: [driver message withheld]"

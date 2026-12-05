@@ -1274,9 +1274,9 @@ async def test_a_connection_test_checks_the_ca_before_it_dials(
     engine = _engine(store)
     try:
         runner = await _start_like_serve(engine, cfg)
-        result = await _run_connection_test(runner, "OUT", "outbound")
+        result = await _run_connection_test(runner, "OUT", "out")
         assert (result.success, result.detail) == (False, _ANCHOR_REFUSED_DETAIL)
-        good = await _run_connection_test(runner, "OB_OK", "outbound")
+        good = await _run_connection_test(runner, "OB_OK", "out")
         assert good.detail != _ANCHOR_REFUSED_DETAIL
     finally:
         await engine.stop()
@@ -1470,7 +1470,7 @@ async def test_a_refused_check_on_a_failed_lane_does_not_let_the_next_reload_ski
         runner = await _start_like_serve(engine, cfg)
         assert "partner endpoint not ready" in runner.degraded_outbound()["OUT"]
         ca.write_bytes(_block(b"substitute"))
-        await _run_connection_test(runner, "OUT", "outbound")
+        await _run_connection_test(runner, "OUT", "out")
         for _ in range(2):
             with pytest.raises(WiringError, match=_PIN_MISMATCH):
                 await engine.reload_detail(cfg)

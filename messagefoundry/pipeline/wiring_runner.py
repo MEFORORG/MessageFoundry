@@ -39,11 +39,13 @@ from collections.abc import (
     Awaitable,
     Callable,
     Collection,
+    Coroutine,
     Iterable,
     Mapping,
     Sequence,
 )
 from concurrent.futures import CancelledError as FutureCancelledError
+from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
@@ -143,7 +145,7 @@ from messagefoundry.config.wiring import _type_name as _exc_type_name
 from messagefoundry.connection_events import CONNECTION_EVENT_KINDS
 from messagefoundry.connection_names import fhir_lookup_record_name, inbound_record_name
 from messagefoundry.fhirsearch import FhirSearchParams
-from messagefoundry.log_backoff import IN_THIS_RUN, FailureRun
+from messagefoundry.log_backoff import IN_THIS_RUN, FailureRun, is_emission
 from messagefoundry.logging_guard import LogSinkEvent
 from messagefoundry.logging_guard import active_guard as active_log_guard
 from messagefoundry.netaddr import (
@@ -684,7 +686,7 @@ class RunnerNotRunningError(RuntimeError):
     :class:`RunnerLeaseLostError` there (BACKLOG #5906).
 
     An inbound stop is not refused, and neither is an outbound stop while a teardown that raised or
-    was cancelled has left state behind (``has_residual_state``), or on a node that lost its lease:
+    was cancelled has left a lane behind (``_has_residual_lanes``), or on a node that lost its lease:
     either may still have a live listener or lane to take down, and the next start tears that
     state down again, pause records included. The connection control routes map this to 503, as
     they do a missing runner. The reload routes map :class:`RunnerLeaseLostError` themselves, in
@@ -829,31 +831,88 @@ class _WorkerFaultLog:
 
     A worker that RETURNS (a STOP, a halt, the runner stopping) takes an open run with it and writes
     no recovery line: the last record's count is then the last word, and it may be behind by up to
-    half the run. Mutable, one per worker task, touched only from that task."""
+    half the run. Mutable, one per worker task, touched only from that task.
 
-    __slots__ = ("_last_fault", "_name", "_repend_run", "_run", "_worker")
+    **A stuck lane pages once** (BACKLOG #6785), through ``on_stuck``, which the runner binds to
+    the ``lane_stuck`` alert. The except arm's re-pend undoes the claim's ``attempts`` increment,
+    so ``max_attempts`` never bounds a row whose handoff faults every pass, and these lines back
+    off; without the page nothing would tell an operator the lane is stuck. It does not count the
+    log run, which spans good passes: it counts a STREAK of faults and failed re-pends with no
+    pass that made progress between them, as the pooled ADR 0070 streak counts zero-progress
+    faults. A pass that resolved a row and then raised made progress, so its fault ends the
+    streak rather than adding to it. It pages once that streak reaches ``stuck_after`` AND has
+    lasted ``stuck_horizon`` seconds. An empty claim does not reset it, for the reason a run does
+    not close on one. The page re-arms on a pass that made progress, or when the run closes. A
+    page that raises is swallowed, since the worker must survive its own alert, and tried again
+    at the next fault. Its failures are logged on the 1st, 2nd, 4th ... failed page of the
+    streak, whatever the error's text, with the traceback, and one line once a page lands."""
 
-    def __init__(self, worker: str, name: str) -> None:
+    __slots__ = (
+        "_last_fault",
+        "_name",
+        "_on_stuck",
+        "_page_failures",
+        "_paged",
+        "_repend_run",
+        "_run",
+        "_streak",
+        "_streak_since",
+        "_stuck_after",
+        "_stuck_horizon",
+        "_worker",
+    )
+
+    def __init__(
+        self,
+        worker: str,
+        name: str,
+        *,
+        stuck_after: int | None = None,
+        stuck_horizon: float = 0.0,
+        on_stuck: Callable[[int], None] | None = None,
+    ) -> None:
         self._worker = worker
         self._name = name
         self._run = FailureRun()
         self._repend_run = FailureRun()
         self._last_fault = 0.0  # time.monotonic() of the last fault in either run
+        self._stuck_after = stuck_after
+        self._stuck_horizon = stuck_horizon
+        self._on_stuck = on_stuck
+        self._streak = 0  # faults and failed re-pends since the last pass that made progress
+        self._streak_since = 0.0  # time.monotonic() of the streak's first fault
+        self._paged = False  # this streak has paged
+        self._page_failures = 0  # this streak's pages that raised
 
-    def healthy(self) -> None:
-        """Call on an empty claim and at the end of a pass that raised nothing."""
+    def healthy(self, *, progressed: bool = False) -> None:
+        """Call on an empty claim, at the end of a pass that raised nothing, and after a pass
+        that resolved a row and then handed the rest back with no fault; ``progressed`` says the
+        pass resolved a row, which ends a stuck streak."""
+        if progressed:
+            self._end_streak()
         if (self._run.count or self._repend_run.count) and (
             time.monotonic() - self._last_fault >= _FAULT_RUN_QUIET_SECONDS
         ):
             self._close()
 
-    def failed(self, exc: BaseException, message: str) -> None:
+    def _end_streak(self) -> None:
+        self._streak = 0
+        self._paged = False
+        self._page_failures = 0
+
+    def failed(self, exc: BaseException, message: str, *, progressed: bool = False) -> None:
         """Call from the loop's ``except Exception`` arm, before the backoff. ``message`` is a
-        ``%``-format taking the lane name."""
+        ``%``-format taking the lane name. ``progressed`` says the pass resolved a row before it
+        raised: the fault is still logged, but it ends a stuck streak rather than adding to it, as
+        the pooled ADR 0070 streak resets on a fault with progress before it."""
         self._run = self._run.record(
             log, exc, message, self._name, count_label=_WORKER_RUN_COUNT, stacklevel=2
         )
         self._last_fault = time.monotonic()
+        if progressed:
+            self._end_streak()
+        else:
+            self._page_if_stuck()
 
     def repend_failed(self, exc: BaseException, message: str, *args: object) -> None:
         """The except arm's re-pend raised; see :meth:`RegistryRunner._repend_claimed_on_fault`."""
@@ -867,8 +926,48 @@ class _WorkerFaultLog:
             stacklevel=2,
         )
         self._last_fault = time.monotonic()
+        self._page_if_stuck()
+
+    def _page_if_stuck(self) -> None:
+        if self._streak == 0:
+            self._streak_since = self._last_fault
+        self._streak += 1
+        if (
+            self._paged
+            or self._on_stuck is None
+            or self._stuck_after is None
+            or self._streak < self._stuck_after
+            or self._last_fault - self._streak_since < self._stuck_horizon
+        ):
+            return
+        try:
+            self._on_stuck(self._streak)
+        except Exception:  # noqa: BLE001 -- an alert must not kill the worker holding the lane
+            # Tried again at the next fault, so a sink that fails once still pages. The line is
+            # throttled on this streak's count of failed pages, not on the error's text, so a
+            # sink whose message changes every call is not a traceback a second either.
+            self._page_failures += 1
+            if is_emission(self._page_failures):
+                log.warning(
+                    "%s worker %r: lane_stuck alert failed; trying again at the next fault "
+                    "(failed pages in this streak: %d)",
+                    self._worker,
+                    self._name,
+                    self._page_failures,
+                    exc_info=True,
+                )
+        else:
+            self._paged = True
+            if self._page_failures:
+                log.warning(
+                    "%s worker %r: lane_stuck alert sent after %d failed page(s)",
+                    self._worker,
+                    self._name,
+                    self._page_failures,
+                )
 
     def _close(self) -> None:
+        self._end_streak()
         # stacklevel 3: _close -> healthy() -> the worker loop, so the record names the loop.
         # WARNING, the level of the re-pend lines, so a site filtering there still sees the close.
         prefix = "%s worker %r: no fault for %.0f s,"
@@ -905,7 +1004,8 @@ _REFUSAL_LOG_WINDOW_SECONDS = 60.0
 _REFUSAL_LOG_MAX_LINES_PER_WINDOW = 100
 # Past this many (connection, code) pairs, a written line first forgets the pairs whose window has
 # closed and that hold no count. The next forget waits until the table doubles, so the cost stays
-# amortized when nothing can be forgotten.
+# amortized when nothing can be forgotten. A pair the cross-pair cap would add past this many is
+# not added: its rows go to one shared count instead.
 _REFUSAL_LOG_MAX_PAIRS = 4096
 
 
@@ -1002,6 +1102,7 @@ class _EngineCause(Enum):
 
     NO_CONNECTOR = "found no running connector"
     STORE_READ = "hit a store read fault before sending"
+    WORKER_DEATH = "killed its worker"
 
 
 #: How a permanent-refusal line ends, by whether the store wrote the dead-letter (BACKLOG #5724):
@@ -1041,6 +1142,22 @@ def _batch_dead_letter_tail(written: int, members: int) -> str:
     return f"{written} of them {_DEAD_LETTERED}, the rest already settled or gone"
 
 
+def _submit_to_loop[T](
+    coro: Coroutine[Any, Any, T],
+    loop: asyncio.AbstractEventLoop,
+    error: Callable[[str], Exception],
+    what: str,
+) -> ConcurrentFuture[T]:
+    """Schedule a lookup's ``coro`` on the engine ``loop`` from a Handler's worker thread. A loop
+    that closed under the Handler (a stop) schedules nothing: the coroutine is closed, so it is not
+    left never awaited, and ``error(what + ...)`` is raised, the lookup's own error class."""
+    try:
+        return asyncio.run_coroutine_threadsafe(coro, loop)
+    except RuntimeError as exc:
+        coro.close()
+        raise error(f"{what}: the engine loop is closed, so it never ran") from exc
+
+
 class _RefusalLog:
     """The WARNING a permanent refusal writes after the delivery worker dead-letters it, throttled per
     (connection, refusal code) (BACKLOG #3043). The key has a third field, ``exhausted``, below.
@@ -1073,6 +1190,11 @@ class _RefusalLog:
 
     All pairs together write at most :data:`_REFUSAL_LOG_MAX_LINES_PER_WINDOW` lines a window. A
     pair over that cap is counted as held, so a peer cycling its code cannot turn the throttle off.
+    Nor can it grow the table: when forgetting the pairs that carry nothing leaves
+    :data:`_REFUSAL_LOG_MAX_PAIRS` pairs or more, every pair whose window has closed is forgotten
+    too and its held rows move to one shared count (:meth:`_prune`), and a new pair that still
+    finds the table full has its rows counted there as well. The next line any pair writes reports
+    that count and resets it.
 
     Not :class:`messagefoundry.transports.admission.RefusalLog`: that one reports one running total
     across every key, counts one per call, and keeps no per-key count. This line has to say how many
@@ -1086,6 +1208,8 @@ class _RefusalLog:
         "_lines",
         "_lines_since",
         "_max_lines",
+        "_max_pairs",
+        "_overflow",
         "_prune_at",
         "_state",
         "_window",
@@ -1102,7 +1226,10 @@ class _RefusalLog:
         self._window = window
         self._clock = clock
         self._max_lines = max_lines
+        self._max_pairs = max_pairs
         self._prune_at = max_pairs
+        # Rows held while the table was full, reported on the next line any pair writes.
+        self._overflow = 0
         # (connection, code, exhausted) -> (when its last line was written, rows held back since then)
         self._state: dict[tuple[str, str | _EngineCause, bool], tuple[float, int]] = {}
         self._lines = 0  # lines written, across all pairs, since _lines_since
@@ -1138,15 +1265,25 @@ class _RefusalLog:
         if now - self._lines_since >= self._window:
             self._lines, self._lines_since = 0, now
         if now - last < self._window or self._lines >= self._max_lines:
+            if key not in self._state and len(self._state) >= self._max_pairs:
+                # Only the cross-pair cap adds a pair here, one per code a peer sends, and its
+                # count stays until that pair writes again or a prune moves it to the shared
+                # count. A table still full after the prune counts the rows in that one total,
+                # so a peer cycling its code cannot grow the table. The prune keeps its amortized
+                # schedule, so a table it could not shrink is not rescanned for every row.
+                if len(self._state) >= self._prune_at:
+                    self._prune(now)
+                if len(self._state) >= self._max_pairs:
+                    self._overflow += rows
+                    return
             # A pair held by the cross-pair cap keeps `last`, so its next line is not delayed.
             self._state[key] = (last, held + rows)
             return
         if len(self._state) >= self._prune_at:
-            # Forget only what carries nothing: a closed window AND no held count.
-            self._state = {
-                k: v for k, v in self._state.items() if v[1] or now - v[0] < self._window
-            }
-            self._prune_at = max(self._prune_at, 2 * len(self._state))
+            # This line reports the pair's own held rows, so the prune must not move them to the
+            # shared count as well; the pair is written back just below.
+            self._state.pop(key, None)
+            self._prune(now)
         self._lines += 1
         self._state[key] = (now, 0)
         like = "like it"
@@ -1157,9 +1294,35 @@ class _RefusalLog:
         if held:
             message += " (%d more row(s) %s %s on this connection since its last line)"
             args = (*args, held, "dead-lettered at the retry cap" if exhausted else "refused", like)
+        if self._overflow:
+            message += (
+                " (%d more row(s) refused or dead-lettered on any connection, counted together"
+                " because the table of pairs was full)"
+            )
+            args = (*args, self._overflow)
+            self._overflow = 0
         message += "; more %s in the next %.0f s are counted, not logged"
         args = (*args, like, self._window)
         log.warning(message, *args, stacklevel=stacklevel)
+
+    def _prune(self, now: float) -> None:
+        """Forget what carries nothing: a closed window AND no held count. If the table is still
+        full, a pair whose window has closed is forgotten too, and the count it held moves to the
+        one shared count, so no row goes uncounted and pairs that each wrote a line and then held
+        a row cannot grow the table forever. Only a line written in the last window keeps a pair
+        then, so what is left is bounded by the line cap. The next prune waits until the table
+        doubles from what is left, so the cost stays amortized when little can be forgotten, and
+        the threshold comes back down once the table shrinks."""
+        self._state = {k: v for k, v in self._state.items() if v[1] or now - v[0] < self._window}
+        if len(self._state) >= self._max_pairs:
+            kept: dict[tuple[str, str | _EngineCause, bool], tuple[float, int]] = {}
+            for key, (last, held) in self._state.items():
+                if now - last < self._window:
+                    kept[key] = (last, held)
+                else:
+                    self._overflow += held
+            self._state = kept
+        self._prune_at = max(self._max_pairs, 2 * len(self._state))
 
 
 # A queue_buildup alert re-fires at most this often per connection while the lane stays over threshold,
@@ -1540,16 +1703,17 @@ class TeardownReason(StrEnum):
     ``is_clustered()`` — and ``[cluster].enabled`` is rejected on SQLite at config load.
     DEMOTE — loss of leadership, racing a lease this node no longer holds. Dispatchers drain
     cooperatively BEFORE any hard cancel, and both phases are bounded. An inbound that cannot stop
-    inside the budget is ABANDONED — not awaited, and not cancelled. So is a lookup-executor close
-    (:meth:`_teardown_body`)."""
+    inside the budget is ABANDONED — not awaited, and not cancelled. So is a lookup-executor close,
+    and a destination connector close (:meth:`_teardown_body`, BACKLOG #6782)."""
 
     SHUTDOWN = "shutdown"
     DEMOTE = "demote"
 
 
-#: Share of the demotion budget given to the cooperative quiesce phase. Larger than the source
-#: share because quiesce overrun is the only one that can STRAND: a hard-cancelled serializer
-#: leaves rows INFLIGHT, whereas an abandoned listener is duplicate-direction.
+#: Share of the demotion budget given to the cooperative quiesce phase. The source phase gets the
+#: rest of the budget, and never less than the remaining share. Larger than that share because
+#: quiesce overrun is the only one that can STRAND: a hard-cancelled serializer leaves rows
+#: INFLIGHT, whereas an abandoned listener is duplicate-direction.
 _DEMOTE_QUIESCE_SHARE = 0.7
 #: Used only if a caller passes no budget. Equals the stock 10/20/30 derivation; unreachable single-node.
 _DEMOTE_BUDGET_FALLBACK_SECONDS = 4.5
@@ -1833,7 +1997,8 @@ def _records_worker_death(worker: str) -> Callable[[_ItemBody], _ItemBody]:
     before the exception goes on (vault BACKLOG #4607 step 6). Both claim modes reach these bodies,
     the per_lane loops directly and the pooled dispatcher through its ``_dispatch_*`` adapters. The
     concurrent transform run counts where a death leaves its loop, since it does not come through
-    :meth:`RegistryRunner._process_routed_item`. The exception is always re-raised. A per-lane
+    :meth:`RegistryRunner._process_routed_item`. The exception is re-raised, unless a cancellation
+    arrives while the death is being recorded, which then propagates in its place. A per-lane
     worker's supervisor then re-pends exactly the rows the dead task held and respawns it
     (:class:`_HeldRows`, :meth:`RegistryRunner._recover_then_run`). A pooled serializer is still not
     respawned; that half of #4607 stays held."""
@@ -1950,6 +2115,35 @@ class _HeldRows:
     charged: bool = False
     failed: set[str] = field(default_factory=set)
     released: set[str] = field(default_factory=set)
+
+
+@dataclass(eq=False)
+class _BatchPass:
+    """One coalesced-batch delivery pass (:meth:`RegistryRunner._process_delivery_batch`): the rows
+    it claimed, head first, and the outbox id of the member whose own step is running. The body
+    mutates both in place, so the pass's fault and death arms read what it held and where it was
+    when it raised.
+
+    ``current`` is set before each per-member step and cleared before a batch-wide one, so every
+    fault arm names the member a fault came from, by id and never by content, and names none when
+    the fault is the batch's (vault BACKLOG #5100). An arm a member's fault entered keeps that
+    member named while it runs.
+
+    ``lead`` is the envelope's head once the members that survived are known, and ``dying`` the
+    row a death leaving the body's steps is charged to: the member whose own step was running,
+    else ``lead`` for the envelope's encode or send. A death anywhere else, in the window's
+    claims, a fault arm or the refusals' write after them, leaves ``dying`` unset (vault BACKLOG
+    #8208 item 1)."""
+
+    items: list[OutboxItem]
+    current: str | None = None
+    lead: str | None = None
+    dying: str | None = None
+
+    def running(self) -> OutboxItem:
+        """The row a death in this pass is charged to: the one ``dying`` names, else the claimed
+        head."""
+        return next((it for it in self.items if it.id == self.dying), self.items[0])
 
 
 # Which direction's operator hold a STOPPED lane on each pooled stage belongs to. A RESPONSE lane is
@@ -2812,6 +3006,9 @@ class RegistryRunner:
         # than a field here — see that property for why the tier links to the process latch instead
         # of restating it.
         self._running = False
+        # A start() between its first lane record and ``_running`` (BACKLOG #6778): see
+        # :attr:`_reports_lanes`.
+        self._starting = False
         self._reload_lock = asyncio.Lock()  # serialize concurrent reloads
         # BACKLOG #2348: the post-reload stranded-row report runs detached, so a committed reload never
         # waits on (or is cancelled inside) its store reads. Held here so the task is not collected.
@@ -2856,6 +3053,21 @@ class RegistryRunner:
         return self._running and not self._coordinator.is_leader()
 
     @property
+    def _has_residual_lanes(self) -> bool:
+        """The lane half of :attr:`has_residual_state`: a listener, worker, destination or
+        dispatcher a teardown that did not complete left built, an inbound held out of a start
+        after its stop failed again included. What a stop on a stopped runner may still take down
+        (:class:`RunnerNotRunningError`), and what keeps the failed and filtered reads reporting
+        (:attr:`_reports_lanes`)."""
+        return bool(
+            self._sources
+            or self._held_out_sources
+            or self._workers
+            or self._destinations
+            or self._dispatchers
+        )
+
+    @property
     def has_residual_state(self) -> bool:
         """Anything still built after a teardown that did not complete (ADR 0157 D7).
 
@@ -2865,13 +3077,28 @@ class RegistryRunner:
         or an outside cancel). It ADDS ``_dispatchers`` because they are cleared early in teardown, before
         the destination ``aclose()`` / executor-shutdown awaits — so a cancel landing between those leaves
         ``_dispatchers`` populated while the other three are not.
+
+        It also names what the teardown releases after those awaits, so a cut there is not read as
+        a clean stop: the connection-event drainer, the in-flight and shard watch tasks, the fusing
+        executors (the teardown closes the synchronous handoff pool with them, so a pool a start
+        opened before it set either executor is not seen here), the sandbox sessions, the lookup
+        executor and a detached close still pending. A close a demotion abandoned is not counted:
+        the teardown holds it on purpose and never waits on it again.
+
+        A stop door and the failed and filtered reads use only the lanes
+        (:attr:`_has_residual_lanes`): the rest holds no lane for a stop to take down, and no
+        listener whose record is still current.
         """
         return bool(
-            self._sources
-            or self._held_out_sources
-            or self._workers
-            or self._destinations
-            or self._dispatchers
+            self._has_residual_lanes
+            or self._conn_event_drainer is not None
+            or self._inflight_watch is not None
+            or self._shard_watchdog is not None
+            or self._fuse_route_executor is not None
+            or self._fuse_transform_executor is not None
+            or self._sandbox_sessions
+            or self._lookup_executor is not None
+            or self._lookup_close_tasks
         )
 
     @property
@@ -3356,7 +3583,9 @@ class RegistryRunner:
         refusals whenever its caller could not supply those defaults, so this is the backstop that
         makes them unconditional — a graph that would serialise every concurrent caller behind one
         FIFO lane fails to start rather than degrading silently under load, and ADR 0031 isolates
-        that to this one connection.
+        that to this one connection. It also refuses a target the pooled OUTBOUND dispatcher still
+        drains, whatever ordering the target now declares (BACKLOG #6786), since that consumer is
+        sticky and blocks its head; only the runner knows it, so the offline check cannot.
         """
         if ic.spec.type is not ConnectorType.HTTP or not ic.spec.settings.get("reply_from"):
             return None
@@ -3372,16 +3601,44 @@ class RegistryRunner:
             env_values=self._env_values,
         )
         settings = ic.spec.settings
+        target = str(settings["reply_from"])
+        self._refuse_dispatcher_drained_reply_target(ic.name, target, self.registry)
         metrics = self._sync_reply_metrics.setdefault(ic.name, SyncReplyMetrics(ic.name))
         return SyncReplyResolverImpl(
             self.store,
             rendezvous,
-            destination=str(settings["reply_from"]),
+            destination=target,
             timeout=reply_seconds(settings, "reply_timeout"),
             content_type=str(settings.get("reply_content_type") or "passthrough"),
             on_timeout=str(settings.get("reply_on_timeout") or "504"),
             metrics=metrics,
         )
+
+    def _refuse_dispatcher_drained_reply_target(
+        self, inbound: str, target: str, registry: Registry
+    ) -> None:
+        """Refuse a ``reply_from`` whose target ``registry`` declares UNORDERED but the pooled
+        OUTBOUND dispatcher drains (BACKLOG #6786). :func:`check_http_sync_reply` reads the
+        DECLARED ordering, but under pooled a lane's consumer is sticky for the engine's life
+        (:meth:`_resolve_lane_consumer`): a lane that started FIFO stays on the dispatcher after a
+        reload declares it UNORDERED, and keeps head-of-line blocking, the outage the FIFO refusal
+        exists to stop. Only pooled records False; a lane nothing has resolved yet is decided from
+        its live ordering. A target still FIFO is left to the FIFO refusal, whose remedy is the
+        right one. Run by the runner's build check (:meth:`_build_check_call`), for the listeners
+        it would bind, and when a resolver is built; a lane handed back to the dispatcher later, by
+        :meth:`_spawn_worker`'s two-consumer refusal, is not refused for a listener already
+        serving."""
+        oc = registry.outbound.get(target)
+        if oc is None or self._worker_owned.get(target) is not False:
+            return
+        if (oc.ordering or self._ordering_default) is OrderingMode.UNORDERED:
+            raise WiringError(
+                f"inbound connection {inbound!r}: reply_from names {target!r}, which is still "
+                "drained by the pooled OUTBOUND dispatcher, so it blocks its head on failure "
+                "whatever ordering it now declares: a lane's consumer is decided once and kept "
+                "until the next engine start (ADR 0066 D4). Restart the engine so the lane, "
+                "declared ordering=UNORDERED, gets its own worker"
+            )
 
     def sync_reply_metrics(self) -> dict[str, SyncReplyMetrics]:
         """Per-inbound synchronous-reply counters, keyed by connection name (ADR 0154 D8).
@@ -3749,6 +4006,17 @@ class RegistryRunner:
         except Exception as exc:
             log.warning("could not close a lookup executor's pools: %s", type(exc).__name__)
 
+    @staticmethod
+    async def _close_destination_on_demote(name: str, connector: DestinationConnector) -> None:
+        """Close one destination connector in a DEMOTE teardown's detached task (BACKLOG #6782).
+        Broad, as :meth:`_close_lookup_executor` is, since nothing else retrieves its exception."""
+        try:
+            await connector.aclose()
+        except Exception as exc:  # noqa: BLE001 - a connector's close can fail in any way; logged
+            log.warning(
+                "demotion: outbound %r: closing its connector failed: %s", name, safe_exc(exc)
+            )
+
     def _run_lookup(
         self, connection: str, statement: str, params: Mapping[str, Any] | None
     ) -> list[dict[str, Any]]:
@@ -3761,8 +4029,11 @@ class RegistryRunner:
         loop = self._loop
         if executor is None or loop is None:  # only published when both exist; guard defensively
             raise DbLookupError("db_lookup is unavailable — no lookup connections are configured")
-        future = asyncio.run_coroutine_threadsafe(
-            executor.query(connection, statement, params), loop
+        future = _submit_to_loop(
+            executor.query(connection, statement, params),
+            loop,
+            DbLookupError,
+            f"db_lookup on {connection!r}",
         )
         # BACKLOG #2062, the twin of #1980's fhir_lookup arm: both escapes once reached the Handler
         # raw. A TimeoutError here is always the wait's, because query() turns every failure of its
@@ -3774,7 +4045,7 @@ class RegistryRunner:
         except TimeoutError as exc:
             reason = f"no result within {_LOOKUP_RESULT_TIMEOUT_SECONDS:g}s"
             raise DbLookupError(f"db_lookup on {connection!r}: {reason}") from exc
-        except FutureCancelledError as exc:  # an Exception, unlike asyncio's CancelledError
+        except FutureCancelledError as exc:  # the future's cancel, never this thread's
             raise DbLookupError(f"db_lookup on {connection!r}: the query was cancelled") from exc
 
     def _build_fhir_lookup_executor(
@@ -4051,11 +4322,20 @@ class RegistryRunner:
             raise FhirLookupError(
                 "fhir_lookup is unavailable — no FhirLookup connections are configured"
             )
-        future = asyncio.run_coroutine_threadsafe(executor.read(connection, query, params), loop)
+        future = _submit_to_loop(
+            executor.read(connection, query, params),
+            loop,
+            FhirLookupError,
+            f"fhir_lookup on {connection!r}",
+        )
         try:
             return future.result(_LOOKUP_RESULT_TIMEOUT_SECONDS)
         except TimeoutError as exc:
             timed_out = exc
+        except FutureCancelledError as exc:
+            # The loop cancelled the read, at a stop or a reload. Treated as the cancelled
+            # branch below treats it: nothing is marked abandoned on the connection.
+            raise FhirLookupError(f"fhir_lookup on {connection!r}: the read was cancelled") from exc
         # BACKLOG #1980: the wait bounds the WHOLE read, the SMART token mint plus the GET, and each
         # leg has its own 30 s default. No per-leg timeout can keep their sum under this wait, so a
         # hang in either leg lands here. Mapped so a Handler that catches FhirLookupError sees it.
@@ -4263,18 +4543,38 @@ class RegistryRunner:
         probe = getattr(connector, "waiting_for_reply", None)
         return bool(probe(time.monotonic())) if callable(probe) else False
 
+    @property
+    def _reports_lanes(self) -> bool:
+        """Whether the failed and filtered reads below report this runner's records: while it runs,
+        while a start is in progress (BACKLOG #6778), so a slow start does not show a lane that
+        already failed as stopped, and while a teardown that did not finish left a lane behind
+        (:attr:`_has_residual_lanes`), when a listener may still be live. A pool or task left with
+        no lane does not count. A start in progress also reports what an earlier run recorded for a
+        lane it has not yet built or bound again. A stopped runner, or an unwound start once its
+        teardown finished, keeps the records for its next start and reload, which read them, but
+        reports none of them, as
+        :meth:`degraded_fhir_lookups` reports none. The runner's own logic reads the records
+        directly, through :meth:`_failed_reason`."""
+        return self._running or self._starting or self._has_residual_lanes
+
+    def _failed_reason(self, kind: Direction, name: str) -> str | None:
+        line = self._failed.get((kind, name))
+        return None if line is None else line.reason
+
+    def _failed_of(self, kind: Direction) -> dict[str, str]:
+        return {name: line.reason for (k, name), line in self._failed.items() if k == kind}
+
     def inbound_failed(self, name: str) -> str | None:
         """The failure reason if the INBOUND of this name failed to build/bind at start, else ``None``
         (ADR 0031). A failed connection is isolated, not fatal: the engine starts the rest of the graph
-        and an operator recovers it (fix the cause, then reload or restart it)."""
-        line = self._failed.get(("inbound", name))
-        return None if line is None else line.reason
+        and an operator recovers it (fix the cause, then reload or restart it). ``None`` on a stopped
+        runner (:attr:`_reports_lanes`)."""
+        return self._failed_reason("inbound", name) if self._reports_lanes else None
 
     def outbound_failed(self, name: str) -> str | None:
         """The failure reason if the OUTBOUND of this name failed to build at start, else ``None``
         (ADR 0031) - the outbound half of :meth:`inbound_failed`."""
-        line = self._failed.get(("outbound", name))
-        return None if line is None else line.reason
+        return self._failed_reason("outbound", name) if self._reports_lanes else None
 
     def failed_on_store_fault(self, kind: Direction, name: str) -> bool:
         """Whether the ``kind`` lane ``name`` is recorded failed and its line records the store
@@ -4300,17 +4600,13 @@ class RegistryRunner:
 
     def degraded_inbound(self) -> dict[str, str]:
         """Snapshot of ``{inbound: reason}`` for INBOUND connections that failed to bind (ADR 0031).
-        Empty when every inbound came up."""
-        return {
-            name: line.reason for (kind, name), line in self._failed.items() if kind == "inbound"
-        }
+        Empty when every inbound came up, and on a stopped runner (:attr:`_reports_lanes`)."""
+        return self._failed_of("inbound") if self._reports_lanes else {}
 
     def degraded_outbound(self) -> dict[str, str]:
         """Snapshot of ``{outbound: reason}`` for OUTBOUND connections that failed to build (ADR 0031).
-        Empty when every outbound came up."""
-        return {
-            name: line.reason for (kind, name), line in self._failed.items() if kind == "outbound"
-        }
+        Empty when every outbound came up, and on a stopped runner (:attr:`_reports_lanes`)."""
+        return self._failed_of("outbound") if self._reports_lanes else {}
 
     def degraded_stages(self) -> dict[str, str]:
         """Snapshot of ``{stage: reason}`` for pooled pipeline stages with a claimer that died and has
@@ -4332,29 +4628,31 @@ class RegistryRunner:
         failed (ADR 0031) - it was deliberately not started; the two are surfaced as the distinct
         ``status:"filtered"`` vs ``status:"failed"`` so an operator can tell a parked DR feed from a
         broken one. A feed a passive standby parks can hold a failed record as well, for a CA
-        its start-time check refused, and then reads ``failed`` (vault BACKLOG #3263)."""
-        return self._filtered.get(("inbound", name))
+        its start-time check refused, and then reads ``failed`` (vault BACKLOG #3263). ``None`` on a
+        stopped runner (:attr:`_reports_lanes`); the marker itself is kept for the next start."""
+        return self._filtered.get(("inbound", name)) if self._reports_lanes else None
 
     def outbound_filtered(self, name: str) -> str | None:
         """The reason the DR run-profile parked this OUTBOUND, else ``None`` (#61, ADR 0048) - the
         outbound half of :meth:`inbound_filtered`."""
-        return self._filtered.get(("outbound", name))
+        return self._filtered.get(("outbound", name)) if self._reports_lanes else None
+
+    def _filtered_of(self, kind: Direction) -> dict[str, str]:
+        return {name: reason for (k, name), reason in self._filtered.items() if k == kind}
 
     def filtered_inbound(self) -> dict[str, str]:
         """Snapshot of ``{inbound: reason}`` for INBOUNDs the DR run-profile parked below the priority
         threshold (#61, ADR 0048). Empty unless a DR run-profile is active or the box is a passive
-        standby, which parks every inbound (vault BACKLOG #3140)."""
-        return {
-            name: reason for (kind, name), reason in self._filtered.items() if kind == "inbound"
-        }
+        standby, which parks every inbound (vault BACKLOG #3140), and on a stopped runner
+        (:attr:`_reports_lanes`)."""
+        return self._filtered_of("inbound") if self._reports_lanes else {}
 
     def filtered_outbound(self) -> dict[str, str]:
         """Snapshot of ``{outbound: reason}`` for OUTBOUNDs the DR run-profile parked below the priority
         threshold (#61, ADR 0048). Empty unless a DR run-profile is active or the box is a passive
-        standby, which parks every deployed outbound (vault BACKLOG #3262)."""
-        return {
-            name: reason for (kind, name), reason in self._filtered.items() if kind == "outbound"
-        }
+        standby, which parks every deployed outbound (vault BACKLOG #3262), and on a stopped runner
+        (:attr:`_reports_lanes`)."""
+        return self._filtered_of("outbound") if self._reports_lanes else {}
 
     def resolved_priority(self, name: str) -> Priority:
         """The connection's resolved DR / priority tier (#61, ADR 0048): its own ``priority=`` override,
@@ -4623,7 +4921,7 @@ class RegistryRunner:
         """What :meth:`restore_dr_intake` puts back: the DR thresholds, and which inbounds the
         profile parks. The engine reads it before a release parks intake (vault BACKLOG #3140)."""
         return DrIntakeState(
-            self._dr_threshold, self._dr_standby, frozenset(self.filtered_inbound())
+            self._dr_threshold, self._dr_standby, frozenset(self._filtered_of("inbound"))
         )
 
     def restore_dr_intake(self, state: DrIntakeState, marked: frozenset[str] = frozenset()) -> None:
@@ -4897,18 +5195,29 @@ class RegistryRunner:
             )
         return simulate
 
-    async def check_test_anchor(self, name: str) -> None:
+    def _test_halves(
+        self, name: str, direction: Literal["in", "out"] | None
+    ) -> tuple[InboundConnection | None, OutboundConnection | None]:
+        """The half of ``name`` a connection test reads. ``direction`` picks one half of a name
+        declared as both an inbound and an outbound; ``None`` keeps the inbound-first order."""
+        ic = self.registry.inbound.get(name) if direction in (None, "in") else None
+        oc = self.registry.outbound.get(name) if direction in (None, "out") else None
+        return ic, oc
+
+    async def check_test_anchor(
+        self, name: str, *, direction: Literal["in", "out"] | None = None
+    ) -> None:
         """Check the dialling CA a connection test is about to read (vault BACKLOG #2371). The route
         awaits it before :meth:`build_test_connector_off_loop`, so a test never dials
         with a CA the lane check would refuse. Raises :class:`WiringError` from the refusal, as
         that method wraps a build failure, so the route's anchor arm reports it. A store that
         stopped the check is neither a refusal nor a failed build, so it is raised through
         :func:`anchor_store_refusal`, for the route's store arm (vault BACKLOG #3746). The same
-        name order: an inbound wins over an outbound."""
+        name order: an inbound wins over an outbound, unless ``direction`` names the half
+        (:meth:`_test_halves`)."""
         if self._lane_anchor_check is None:
             return
-        ic = self.registry.inbound.get(name)
-        oc = self.registry.outbound.get(name)
+        ic, oc = self._test_halves(name, direction)
         try:
             if ic is not None:
                 if _inbound_lane_reads_ca(ic):
@@ -4926,7 +5235,9 @@ class RegistryRunner:
         except Exception as exc:
             raise WiringError(f"connector build failed: {exc}") from exc
 
-    def build_test_connector(self, name: str) -> tuple[str, SourceConnector | DestinationConnector]:
+    def build_test_connector(
+        self, name: str, *, direction: Literal["in", "out"] | None = None
+    ) -> tuple[str, SourceConnector | DestinationConnector]:
         """Build a **fresh** connector for the named connection so it can be reachability-tested —
         never the live one in ``_sources``/``_destinations`` (probing the live connector would disturb
         running traffic). Resolves ``env()`` and enforces the ``[egress]`` allowlist fail-closed, the
@@ -4940,17 +5251,20 @@ class RegistryRunner:
         the body passed a connector's own exception straight through, so
         :class:`~messagefoundry.transports.wincred.CredentialUnsupportedError` — a ``ValueError``, raised
         when a File connection carries ``credential_*`` on a non-Windows host — escaped the API's
-        ``except WiringError`` as an unhandled 500 (BACKLOG #1824)."""
-        direction, build = self._test_connector_build(name)
+        ``except WiringError`` as an unhandled 500 (BACKLOG #1824).
+
+        ``direction`` picks the half of a name declared as both an inbound and an outbound; ``None``
+        builds the inbound one (:meth:`_test_halves`)."""
+        side, build = self._test_connector_build(name, direction)
         # Stamped as the live builds are (_start_inbound_unsafe, _start_outbound), so each
         # posture-keyed cell decides as it does for the running connector. Unstamped, the
         # inbound CA check enforced under [security].enforcement = warn, and the test reported
         # a listener that was serving as failed (BACKLOG #1142).
         with active_hop_posture(self._hop_posture):
-            return direction, build()
+            return side, build()
 
     async def build_test_connector_off_loop(
-        self, name: str
+        self, name: str, *, direction: Literal["in", "out"] | None = None
     ) -> tuple[str, SourceConnector | DestinationConnector]:
         """:meth:`build_test_connector` for a caller on the event loop: the configuration is
         resolved here, on the loop, and only the build runs in a worker thread
@@ -4961,22 +5275,22 @@ class RegistryRunner:
         item 2). A build the executor never began runs on a thread of its own instead, or on
         the loop when that thread's start raises, as :func:`_build_off_loop` states (Lander
         hold 6730392844, item 3; BACKLOG #5747)."""
-        direction, build = self._test_connector_build(name)
+        side, build = self._test_connector_build(name, direction)
         try:
-            return direction, await _build_off_loop(self._hop_posture, build)
+            return side, await _build_off_loop(self._hop_posture, build)
         except WiringError:
             raise
         except Exception as exc:
             raise WiringError(f"connector build failed: {exc}") from exc
 
     def _test_connector_build(
-        self, name: str
+        self, name: str, direction: Literal["in", "out"] | None = None
     ) -> tuple[str, Callable[[], SourceConnector | DestinationConnector]]:
         """The direction of ``name`` and its build, with the configuration resolved now. The
         resolution and the build each raise :class:`WiringError` for every failure, and an unknown
-        name raises :class:`KeyError` (:meth:`build_test_connector`)."""
-        ic = self.registry.inbound.get(name)
-        oc = self.registry.outbound.get(name)
+        name, or a half ``direction`` names that it does not have, raises :class:`KeyError`
+        (:meth:`build_test_connector`)."""
+        ic, oc = self._test_halves(name, direction)
         try:
             if ic is not None:
                 source_cfg = _source_config(
@@ -5154,7 +5468,7 @@ class RegistryRunner:
         not cover intake, the ingress commit a listener makes. A listen source does not read
         ``leader_gate``, so a listener a start brings up after the lease drops keeps taking messages
         until ``Engine._stop_graph`` stops it, whether or not a successor has acquired."""
-        if not self._running and not (stop and self.has_residual_state):
+        if not self._running and not (stop and self._has_residual_lanes):
             raise RunnerNotRunningError(name)
         if not stop and not self._coordinator.is_leader():
             raise RunnerLeaseLostError(name)
@@ -5169,6 +5483,15 @@ class RegistryRunner:
             raise ShardLaneOwnershipError(
                 name, owner=self._destination_owner(name), shard=self.registry.shard_id
             )
+
+    def _require_startable_outbound(self, name: str) -> None:
+        """Refuse an outbound START for a name this runner does not hold (``KeyError``) or a
+        ``deployed=False`` lane (:class:`NotDeployedError`). The doors ask it before the DR
+        refusal and the #122 gate (BACKLOG #6780), and :meth:`_start_outbound_unsafe` asks it
+        too, for an internal caller."""
+        self._validate_outbound(name)
+        if not self._deployed(name, "outbound"):
+            raise NotDeployedError(name)
 
     async def start_outbound(self, name: str, *, hold_on_store_fault: bool = False) -> None:
         """RESUME delivery on one outbound connection (a no-op if neither paused nor STOPPED,
@@ -5199,10 +5522,16 @@ class RegistryRunner:
         refused start neither probes the log nor pages.
 
         ``hold_on_store_fault`` is the operator control route's alone: see
-        :meth:`_start_outbound_unsafe`, which raises for it (vault BACKLOG #3746)."""
+        :meth:`_start_outbound_unsafe`, which raises for it (vault BACKLOG #3746).
+
+        A name this runner holds no lane for raises ``KeyError`` on the engine shard that owns the
+        name (another raises :class:`ShardLaneOwnershipError` first), and a ``deployed=False``
+        lane :class:`NotDeployedError`, before that gate too (BACKLOG #6780): neither can start,
+        so asking the gate about one would probe and page for nothing."""
         async with self._reload_lock:
             self._require_owned_destination(name)
             self._require_running(name)
+            self._require_startable_outbound(name)
             self._refuse_dr_parked(name)
             if not self._outbound_start_permitted(name):
                 return
@@ -5218,10 +5547,15 @@ class RegistryRunner:
 
         Raises :class:`DrParkedError` for a lane the DR run-profile parks: it is already paused and
         holding its rows, and a stop would turn the engine's park into an operator pause that the
-        reload after a release could not lift (vault BACKLOG #3067)."""
+        reload after a release could not lift (vault BACKLOG #3067).
+
+        A name this runner holds no lane for raises ``KeyError`` before that refusal, on the engine
+        shard that owns the name (BACKLOG #6780). A stop of a ``deployed=False`` lane makes its
+        park the operator's, so the lane stays down after the reload that deploys it."""
         async with self._reload_lock:
             self._require_owned_destination(name)
             self._require_running(name, stop=True)
+            self._validate_outbound(name)
             self._refuse_dr_parked(name)
             self._stop_outbound_unsafe(name)
 
@@ -5241,8 +5575,8 @@ class RegistryRunner:
         **A restart that does not resume the lane leaves the engine's park as it found it.** The
         stop half makes any pause the operator's (:meth:`_stop_outbound_unsafe`), and a reload
         resumes only an ENGINE park. So a lane the engine had parked gets that park back whenever
-        it is still paused on the way out: the gate refused, the start raised (such as
-        ``NotDeployedError``), or the call was cancelled. Otherwise the reload that builds or
+        it is still paused on the way out: at least when the gate refused, the start raised, or
+        the call was cancelled. Otherwise the reload that builds or
         re-deploys it left it paused, and a held failed lane stopped paging. A lane the operator
         had stopped stays theirs, so no reload undoes the stop (vault BACKLOG #3263). Only the
         ``_gate_parked`` marker is put back: a calendar park the stop half drops is not.
@@ -5256,10 +5590,13 @@ class RegistryRunner:
         The run-state door is the exception to stop-first: a graph that is not running, or a node
         that lost its lease (:class:`RunnerLeaseLostError`), refuses the whole restart before the
         stop half, so the lane keeps the state it had. Delivery on such a node is already gated on
-        leadership, and its graph is coming down."""
+        leadership, and its graph is coming down. So does a name this runner holds no lane for,
+        on the engine shard that owns the name, and a ``deployed=False`` lane, which neither half
+        could start (BACKLOG #6780)."""
         async with self._reload_lock:
             self._require_owned_destination(name)
             self._require_running(name)
+            self._require_startable_outbound(name)
             self._refuse_dr_parked(name)
             engine_parked = name in self._gate_parked
             try:
@@ -5557,12 +5894,19 @@ class RegistryRunner:
                 self._record_failed(name, line, kind=direction, store_fault=_is_store_fault(exc))
 
     def engine_parked_outbounds(self) -> frozenset[str]:
-        """The outbounds the ENGINE holds down by design: those the DR run-profile parks, and those
-        an ``auto_start=False`` or ``deployed=False`` gate parks. Their PENDING rows cannot deliver
-        until a reload or an operator start lifts the park, so a drain that waits for the queue to
-        empty leaves them out (vault BACKLOG #3067). An OPERATOR pause is not included."""
+        """The outbounds the ENGINE holds down by design: those the DR run-profile parks, those
+        an ``auto_start=False`` gate parks, every ``deployed=False`` one, and those the calendar
+        parked (BACKLOG #6781). Their PENDING rows cannot deliver until a reload, a window open or
+        an operator start lifts the park, so a drain that waits for the queue to empty leaves them
+        out (vault BACKLOG #3067). An OPERATOR pause is not included, except on a lane that is not
+        deployed, which no start can lift. A calendar park is counted even while its window is
+        open and the scheduler has yet to resume it: a drain may then end a tick early, leaving
+        those rows queued and replayable, rather than wait out its bound on a lane something else
+        also holds down."""
         dr_parked = {n for (kind, n) in self._filtered if kind == "outbound"}
-        return frozenset(self._gate_parked | dr_parked)
+        undeployed = {n for n, oc in self.registry.outbound.items() if not oc.deployed}
+        calendar_parked = self._schedule_parked & self._outbound_paused
+        return frozenset(self._gate_parked | dr_parked | undeployed | calendar_parked)
 
     def _dr_park_outbound(self, name: str, *, live: bool) -> None:
         """Park a lane the DR run-profile leaves without a connector (vault BACKLOG #3067).
@@ -5573,6 +5917,9 @@ class RegistryRunner:
         that no longer parks the lane lifts it through :meth:`_unpark_outbound_lane`, and its
         reconcile then builds the connector. A lane an OPERATOR paused is left alone: it already
         holds its rows, and an engine park would let a later reload undo the operator's pause.
+        A lane the calendar parked is left alone too, and stays the calendar's: once the DR park
+        lifts, an in-window scheduler tick resumes it, or :meth:`_reconcile_schedulers` does if
+        its schedule is gone (vault BACKLOG #3067).
 
         A ``live`` lane may have a row in flight, so it is paused the cooperative way
         (:meth:`_stop_outbound_unsafe`), which reads quiesced only once that row resolves, and then
@@ -6166,9 +6513,7 @@ class RegistryRunner:
         REFUSES a ``deployed=False`` outbound (#233, ADR 0111) with :class:`NotDeployedError`: unlike
         ``auto_start=False`` — a boot gate an operator is *meant* to override at runtime — deploying a
         connection is a config change. There is no delivery worker to resume and no connector to build."""
-        self._validate_outbound(name)
-        if not self._deployed(name, "outbound"):
-            raise NotDeployedError(name)
+        self._require_startable_outbound(name)
         # DR-parked (#61, ADR 0048): there is no connector to build, so resuming would charge every
         # held row a failed attempt until a finite max_attempts dead-lettered it (vault BACKLOG #3067).
         self._refuse_dr_parked(name)
@@ -6556,7 +6901,7 @@ class RegistryRunner:
                 # Not gated on this runner's registry holding the outbound: a namesake a reload
                 # dropped here keeps draining, and can STOP, on the engine shard that owns it.
                 or not self._owns_destination(name)
-                or self.outbound_failed(name) is not None
+                or self._failed_reason("outbound", name) is not None
                 or self.outbound_stop_held(name)
                 or self.outbound_dr_failed(name)
                 or (
@@ -7148,10 +7493,13 @@ class RegistryRunner:
         when it raises, which is logged (BACKLOG #5704). Pausing is the fail-closed direction, so a
         lane whose owner cannot be read is paused rather than left delivering. A #122 halt that
         skipped such a lane left it unpaused, and it delivered again with no operator start once a
-        later probe cleared the latch, while its siblings waited for one. Read where a pause picks
-        its lanes: both halts (:meth:`_log_halt_lanes`, :meth:`_park_delivery_for_log_failure`) and
-        :meth:`_pause_pooled_outbound`. A lane another engine shard owns may be paused and alerted
-        here as a result; that is the cost of not leaving an unplaced lane delivering."""
+        later probe cleared the latch, while its siblings waited for one. Read at least where a
+        pause picks its lanes: both halts (:meth:`_log_halt_lanes`,
+        :meth:`_park_delivery_for_log_failure`) and :meth:`_pause_pooled_outbound`, and where a
+        closed-window reload hands an engine park to the calendar (:meth:`_reconcile_outbounds`),
+        where reading True keeps the lane paused (BACKLOG #8214 item 28). A lane another engine
+        shard owns may be paused and alerted here as a result; that is the cost of not leaving an
+        unplaced lane delivering."""
         try:
             return self._owns_destination(name)
         except Exception:
@@ -7668,7 +8016,8 @@ class RegistryRunner:
                 # False (the finally) but the built state survives. Building on top of it would leave
                 # orphaned listeners bound — and _start_inbound_unsafe's `if name in self._sources:
                 # return` would silently skip EVERY rebind — plus two dispatchers per stage claiming one
-                # lane, the per-lane FIFO hazard the single-consumer invariant exists to close.
+                # lane, the per-lane FIFO hazard the single-consumer invariant exists to close. The
+                # start would also replace a pool, executor or task the cut teardown left open.
                 # Idempotent, and structurally unreachable after a clean stop, so single-node never
                 # enters it. An inbound whose stop fails again is held out of this start rather than
                 # blocking it (:meth:`_teardown_residual_for_start`).
@@ -7760,6 +8109,9 @@ class RegistryRunner:
                         self._pooled_sweep_interval,
                     )
             fhir_lookup_isolated: dict[str, Exception] = {}  # vault BACKLOG #3008, alerted below
+            # BACKLOG #6778: report the lanes this start records failed or filtered as it goes,
+            # not only once _running is set at its end (:attr:`_reports_lanes`).
+            self._starting = True
             try:
                 # Per-connection fault isolation (ADR 0031): a single outbound build / inbound bind
                 # failure no longer aborts startup — it is recorded + alerted and the rest of the graph
@@ -7875,6 +8227,9 @@ class RegistryRunner:
                 # A truly fatal startup error (store / DB-lookup executor — NOT a single connection, which
                 # is isolated above) must not leave half the graph wired with _running still False:
                 # unwind everything we started so the listeners are released and a retry can rebind (M-8).
+                # Before the teardown: from here only a lane still built reports the records,
+                # through _has_residual_lanes, until the teardown takes it down.
+                self._starting = False
                 log.exception("wiring start failed; unwinding the partial start")
                 for lookup_name, lookup_exc in fhir_lookup_isolated.items():
                     # Vault BACKLOG #3008: logged, so a retry does not hide the refusal, but not
@@ -7908,6 +8263,10 @@ class RegistryRunner:
                         exc_info=unwind_exc,
                     )
                 raise
+            finally:
+                # A cancelled start too, which runs no teardown: any lane it built still reports
+                # through _has_residual_lanes until the next start tears it down.
+                self._starting = False
             self._running = True
             # Release the per-lane workers this start spawned (:meth:`_after_start`). After
             # _running, so a worker that dies on its first turn is respawned by its supervisor.
@@ -7947,8 +8306,8 @@ class RegistryRunner:
                     "DR standby is passive: %d inbound listener(s) left unbound and %d outbound(s) "
                     "parked with their rows held, until POST /dr/activate, which starts tier %s "
                     "and above",
-                    len(self.filtered_inbound()),
-                    len(self.filtered_outbound()),
+                    len(self._filtered_of("inbound")),
+                    len(self._filtered_of("outbound")),
                     self._dr_standby.value,
                 )
             if failed_lookups:
@@ -8578,9 +8937,10 @@ class RegistryRunner:
         _reload_lock) and idempotent — cleans up whatever is registered even if the runner never
         reached _running, so a half-started runner (review M-8) and a double stop() are both safe.
 
-        ``reason`` (ADR 0157 C6) selects the SOURCE + DISPATCHER phases and the bound on the
-        lookup-executor close wait (:meth:`_teardown_body` states it); every other phase, and
-        their order, is shared. Under SHUTDOWN the executed statements are the pre-ADR-0157 ones,
+        ``reason`` (ADR 0157 C6) selects the SOURCE + DISPATCHER phases, how the destination
+        connectors close, and the bound on the close wait (:meth:`_teardown_body` states it).
+        Under DEMOTE the destination closes run detached, alongside the phases after them, where
+        SHUTDOWN awaits each in turn before those phases. Every other phase is shared. Under SHUTDOWN the executed statements are the pre-ADR-0157 ones,
         except at least that the source stops now run concurrently and a failed one is raised once
         every stop has been joined (BACKLOG #1620); none is bounded or abandoned, except that a
         teardown cancelled from outside cuts them after a grace (ADR 0157 Amendment B).
@@ -8654,17 +9014,29 @@ class RegistryRunner:
             self._wake_all(Stage.INGRESS, Stage.ROUTED, Stage.RESPONSE, Stage.OUTBOUND)
         else:
             self._wake_worker_lanes()
+        # The quiesce and source phases share ONE deadline under DEMOTE (BACKLOG #6782): they used to
+        # take their shares in turn, and an unbounded destination close followed them. The source
+        # phase still gets at least its own share when the quiesce overruns, and the closes below
+        # get a bound of their own, so a source phase that runs to the deadline, as a listener
+        # draining its clients does, does not leave them none.
         if demote:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + budget
             # ADR 0157 Inc 5: DEMOTE INVERTS the ADR 0066 D3 order below, deliberately. Egress is the
             # split-brain-relevant action, so its budget must start NOW rather than after the source
             # phase. A listener staying up for those milliseconds is CORRECT under count-and-log (its
             # ACKed message is durable at the ingress stage, PENDING and never INFLIGHT, and the
             # successor drains it), and a listener wake into an already-cleared dispatcher is a verified
             # no-op (_wake_lane returns on `is None`) — which is what D3 exists to guarantee, and what
-            # makes the inversion safe.
-            await self._quiesce_workers_demote(budget * _DEMOTE_QUIESCE_SHARE)
-            await self._quiesce_dispatchers_demote(budget * _DEMOTE_QUIESCE_SHARE)
-            await self._stop_sources_demote(budget * (1.0 - _DEMOTE_QUIESCE_SHARE))
+            # makes the inversion safe. The worker and dispatcher quiesces run side by side under
+            # the one quiesce share: each NEVER raises, and they drain disjoint lanes.
+            await asyncio.gather(
+                self._quiesce_workers_demote(budget * _DEMOTE_QUIESCE_SHARE),
+                self._quiesce_dispatchers_demote(budget * _DEMOTE_QUIESCE_SHARE),
+            )
+            await self._stop_sources_demote(
+                max(deadline - loop.time(), budget * (1.0 - _DEMOTE_QUIESCE_SHARE))
+            )
         else:
             # BACKLOG #1620: concurrent, so N slow inbound stops cost one, not N. Deliberately NOT
             # bounded here: every stop is joined before the dispatchers stop (the ordering below)
@@ -8735,8 +9107,21 @@ class RegistryRunner:
             self._inflight_watch.cancel()
             await asyncio.gather(self._inflight_watch, return_exceptions=True)
             self._inflight_watch = None
-        for connector in self._destinations.values():
-            await connector.aclose()
+        if demote:
+            # Detached, and joined by the one bounded wait below with the lookup closes, so a
+            # destination close that hangs is abandoned with them rather than holding the
+            # teardown (BACKLOG #6782). SHUTDOWN closes them in turn, unbounded, as it always has.
+            # Dropped from the lane map at once, so a teardown that is cut before its clears, and
+            # the residual-state teardown after it, do not close the same connector twice.
+            closing = list(self._destinations.items())
+            self._destinations.clear()
+            for name, connector in closing:
+                self._track_detached_close(
+                    asyncio.create_task(self._close_destination_on_demote(name, connector))
+                )
+        else:
+            for connector in self._destinations.values():
+                await connector.aclose()
         # ADR 0071 B5: tear down the per-stage fusing executors + drop the dedicated synchronous handoff
         # pools — AFTER the dispatchers stopped (no fused hop can be submitted now) and BEFORE the lookup
         # executor closes. Run the shutdown OFF the loop (bounded), so a fused worker mid-COMMIT draining
@@ -8770,11 +9155,14 @@ class RegistryRunner:
         # close that raises is logged by its task rather than unwinding this sequence. Never
         # cancelled by the wait, since a cancelled close leaves its pools open; asyncio.wait, unlike
         # gather, does not cancel them if this teardown is itself cancelled. Under DEMOTE the wait
-        # takes the whole budget as its timeout (so the worst-case teardown is longer than the
-        # budget), and a timeout continues the sequence (ADR 0157: every DEMOTE bound is absorbed
-        # where it is set): the closes still pending are ABANDONED, held but never waited on again,
-        # so a flapping node does not spend each later budget on the same hung close. Under
-        # SHUTDOWN the wait is unbounded, as the live close always was, and an abandoned close is
+        # takes the whole budget as its timeout, and it covers the destination closes too (BACKLOG
+        # #6782). Several steps are not bounded by any DEMOTE timeout, at least the fusing-executor
+        # shutdown, the sandbox close, the worker cancel and the dispatcher stop, and the
+        # connection-event flush has its own grace, so the worst-case teardown is longer than the
+        # budget. A timeout continues the sequence (ADR 0157: every DEMOTE bound is absorbed where
+        # it is set): the closes still pending are ABANDONED, held but never waited on again, so a
+        # flapping node does not spend each later budget on the same hung close. Under SHUTDOWN
+        # the wait is unbounded, as the live close always was, and an abandoned close is
         # cancelled: it already outlived a budget, and waiting on it would wedge the stop.
         self._retire_lookup_executor(self._lookup_executor)
         self._lookup_executor = None
@@ -8793,8 +9181,9 @@ class RegistryRunner:
                 )
         if not demote and self._abandoned_lookup_closes:
             log.warning(
-                "teardown: cancelling %d detached task(s) a demotion abandoned; a sandbox session "
-                "close already running runs on, and one not yet started never runs",
+                "teardown: cancelling %d detached task(s) a demotion abandoned (lookup, sandbox "
+                "or outbound connector closes); a sandbox session close already running runs on, "
+                "and a close not yet started never runs",
                 len(self._abandoned_lookup_closes),
             )
             for _close_task in list(self._abandoned_lookup_closes):
@@ -8880,6 +9269,9 @@ class RegistryRunner:
         (status, DR parking and the dead-letter sweeps keep keying off the full outbound map)."""
         if not self._per_lane_delivery(name):
             return
+        old = self._workers.get(name)
+        if self._refuses_live_worker("delivery", name, old):
+            return
         out = self._dispatchers.get(Stage.OUTBOUND)
         held = None if out is None else out.phase(name)
         # `out is not None` is implied by `held is not None` and is spelled out so the hand-back below
@@ -8897,11 +9289,9 @@ class RegistryRunner:
             # dispatchers, so `held` is None there), and a no-op if it were: `_per_lane_delivery`
             # short-circuits on the mode before it reads this map.
             #
-            # It assumes the caller's usual `worker is None or worker.done()` guard holds, which every
-            # current call site applies. Handing back a lane whose worker is ALIVE would legitimise the
-            # dispatcher's claim on a lane already being drained, so that case wants the opposite
-            # answer; the guard is stated rather than re-tested here because no reachable path brings
-            # one.
+            # A lane whose worker is ALIVE never reaches here: handing it back would legitimise the
+            # dispatcher's claim on a lane already being drained, so the live-worker refusal above
+            # returns first.
             self._worker_owned[name] = False
             if name in self._outbound_paused:
                 # …and replay the pause onto the dispatcher, which was never told about it. A lane
@@ -8931,7 +9321,7 @@ class RegistryRunner:
                 self.registry.shard_id,
             )
             return
-        dead = self._take_dead_rows(self._workers.get(name))
+        dead = self._take_dead_rows(old)
         task = asyncio.create_task(
             self._after_start(
                 functools.partial(
@@ -8942,8 +9332,9 @@ class RegistryRunner:
         task.add_done_callback(functools.partial(self._on_worker_done, name))
         self._workers[name] = task
         # A fresh worker is what re-arms a lane whose worker a STOP returned, whichever door spawned
-        # it (an operator start, a reload), so the operator hold ends here. Every caller spawns only
-        # over a missing or finished worker, and a STOP records its hold before its worker returns.
+        # it (an operator start, a reload), so the operator hold ends here. A spawn happens only
+        # over a missing or finished worker (the refusal above), and a STOP records its hold before
+        # its worker returns.
         # Not while the #122 delivery halt holds: the new worker returns at the claim gate.
         if not self._delivery_halted:
             self._release_operator_hold(name, "outbound")
@@ -8952,22 +9343,56 @@ class RegistryRunner:
         """A delivery worker should only finish on shutdown — its loop swallows + backs off on
         errors. If one somehow dies while the engine is running, log and respawn so the destination
         keeps draining rather than silently stalling (review H-1). The respawn first re-pends the
-        rows the dead task held (:meth:`_recover_then_run`); a task that is not respawned here drops
-        its held-rows entry, and its rows stay in flight for the next start, as before."""
+        rows the dead task held (:meth:`_recover_then_run`). A respawn that is refused is logged
+        with the count of rows the dead task held, which stay in flight for the next start's reset
+        (vault BACKLOG #8252 items 3 and 33). Its record is dropped, not kept for a later spawn:
+        each refusal lasts the run, and a re-pend that late could re-pend another consumer's claim
+        of the same row. The death is named by its exception's type alone, with no text and no
+        traceback, which can carry the message (section 9; vault BACKLOG #8208 item 24), as
+        :meth:`_record_worker_death` logs it."""
         try:
             if self._stop.is_set() or not self._running or task.cancelled():
                 return  # expected shutdown / cancellation
-            if task.exception() is None:
+            exc = task.exception()
+            if exc is None:
                 return
             if self._workers.get(name) is task:  # still the registered worker (not mid-reconcile)
                 log.error(
-                    "delivery worker %r exited unexpectedly; respawning",
+                    "delivery worker %r exited unexpectedly; respawning (%s)",
                     name,
-                    exc_info=task.exception(),
+                    _exc_type_name(exc),
                 )
                 self._spawn_worker(name)
+                # A spawn that went ahead replaced the task; one still registered means the
+                # respawn was refused, at least for a dispatcher hand-back, another engine shard's
+                # lane or a lane no longer worker-drained.
+                if self._workers.get(name) is task:
+                    left = self._held_rows_by_task.get(task)
+                    log.warning(
+                        "delivery worker %r: no respawn, so the %d held row(s) the dead worker "
+                        "claimed (those still in flight) are left for the next start's reset",
+                        name,
+                        0 if left is None else len(left.ids),
+                    )
         finally:
             self._held_rows_by_task.pop(task, None)
+
+    def _refuses_live_worker(self, worker: str, name: str, task: asyncio.Task[None] | None) -> bool:
+        """Whether a spawn for lane ``name`` must be refused because its registered ``worker``
+        task is still alive (vault BACKLOG #8252 items 14 and 22). Every spawn door reaches the
+        spawn through here, the done-callback and a reload door among them, so two doors that both
+        read the lane's worker as dead across an await cannot put a second claimer on one lane,
+        the per-lane FIFO break (ADR 0059 for an inbound stage's serial writer, ADR 0073 for a
+        delivery lane). The live worker keeps the lane, as it had it."""
+        if task is None or task.done():
+            return False
+        log.warning(
+            "%s worker %r is still running; not spawning a second one over it (one claimer per "
+            "lane, ADR 0059 / ADR 0073)",
+            worker,
+            name,
+        )
+        return True
 
     def _held_rows(self) -> _HeldRows:
         """The current per-lane worker task's :class:`_HeldRows`, created on first use. A worker
@@ -9006,12 +9431,15 @@ class RegistryRunner:
         """Take the held rows of ``old``, the worker a spawn is about to replace, when it died by an
         exception, for the replacement to re-pend before it claims. Every spawn door takes them, not
         only the done-callback, so a start or reload that replaces a dead worker before its
-        callback runs cannot let the replacement claim past them. A worker that returned or was
-        cancelled gives none: a return has resolved or released its rows, or left them for
+        callback runs cannot let the replacement claim past them. A worker that died before it
+        held a row gives an empty record, so the replacement still knows it replaces a death and
+        backs off (vault BACKLOG #8252 item 10). A worker that returned or was cancelled gives
+        none: a return has resolved or released its rows, or left them for
         :meth:`_recover_stopped_worker_residue`, and only teardown cancels."""
         if old is None or not old.done() or old.cancelled() or old.exception() is None:
             return None
-        return self._held_rows_by_task.pop(old, None)
+        held = self._held_rows_by_task.pop(old, None)
+        return _HeldRows([]) if held is None else held
 
     async def _recover_then_run(
         self,
@@ -9037,21 +9465,29 @@ class RegistryRunner:
         rows this shard's worker claimed on a lane it owns. The re-pend is the fault arm's own
         hold-and-retry: a store fault is retried while this task holds the lane, so nothing claims
         past the rows and none is dropped. Its fence is the lease the dead task claimed under.
-        Only ``STOPPED`` returns without running the loop, leaving the rows for the next start's
-        reset; on every other end the loop runs, as the fault arm's caller goes on. The fault arm's
-        backoff follows a landed re-pend, since ``reschedule_claimed`` dates the rows that far ahead.
+        Only a stop returns without running the loop, a ``STOPPED`` re-pend or a stop during the
+        backoff below, leaving the rows for the next start's reset; on every other end the loop
+        runs, as the fault arm's caller goes on.
+
+        The worker backoff follows every death before the loop claims, whatever the recovery did
+        with the rows: after a landed re-pend, since ``reschedule_claimed`` dates the rows that far
+        ahead, and also when the dead task held nothing, when the cap below left its rows in
+        flight, and when this node no longer leads. So a death that recurs is retried at that pace,
+        never in a tight loop (vault BACKLOG #8252 items 10 and 27). A spawn that replaces no
+        death (``dead`` is ``None``) runs the loop at once.
 
         It composes with the worker-death cap: a dying ingress, routed or response row is counted
         in ``worker_deaths``, which ``reschedule_claimed`` does not touch, and dead-lettered at
         :data:`_WORKER_DEATH_LIMIT`, after which the guarded re-pend skips it. A dying outbound row
-        on a per-lane lane, a batch head included, is already re-pended by
+        on a per-lane lane, whichever batch member a death is charged to included, is already re-pended by
         :meth:`_record_worker_death` as a failed send, so its ``attempts`` count survives and the
         lane's own cap applies. A death no row is charged with (one outside the per-item bodies, or
         one whose count the store failed to write) is counted per worker and lane in this start,
         and at :data:`_WORKER_DEATH_LIMIT` the dead task's rows are no longer re-pended: they stay
-        in flight for the next start's reset, and the replacement runs at once, as on main, which
-        respawned the worker and left the rows in flight. So such a death is retried at most that
-        many times in a start, never on an endless backoff.
+        in flight for the next start's reset, and the replacement runs after the backoff (before
+        vault BACKLOG #8252 it ran at once). So the dead task's rows are
+        re-pended at most that many times in a start; the respawn itself goes on at the backoff's
+        pace, as the paragraph above says.
 
         The write is a deferred one for a task that is gone, so it is gated as a retry is, not as
         a fault arm's first write: it is sent only while this node still leads under the lease the
@@ -9060,63 +9496,68 @@ class RegistryRunner:
         or one that leads under another lease, or one that no longer reports ``is_leader``, sends
         nothing: the rows stay in flight for the leader's recovery, as
         :meth:`_release_tail_on_stop` leaves its tail on a node that lost leadership, and the
-        replacement runs at once. With ``NullCoordinator`` this node always leads and keeps no
-        epoch, so the re-pend is always sent."""
-        if dead is not None and dead.ids:
-            if dead.fence is not None and not dead.fence.may_write():
-                log.warning(
-                    "%s worker %r: this node no longer leads under the lease the dead worker "
-                    "claimed its %d held row(s) under; leaving them to the leader's recovery",
-                    worker,
-                    name,
-                    len(dead.ids),
-                )
-                await work(name)
-                return
-            if not dead.charged:
-                key = (worker, name)
-                count = self._uncharged_deaths[key] = self._uncharged_deaths.get(key, 0) + 1
-                if count >= _WORKER_DEATH_LIMIT:
-                    log.error(
-                        "%s worker %r: death %d this start that no row was charged with, the cap "
-                        "of %d; the dead worker's %d held row(s) are left in flight for the next "
-                        "start rather than re-pended",
-                        worker,
-                        name,
-                        count,
-                        _WORKER_DEATH_LIMIT,
-                        len(dead.ids),
-                    )
-                    await work(name)
-                    return
-            # Taken over by this task first, so a death during the re-pend hands the same rows on.
-            held = self._held_rows()
-            held.ids[:] = dead.ids
-            held.fence = dead.fence
-            log.warning(
-                "%s worker %r: re-pending the %d row(s) the dead worker held (those still in "
-                "flight) before the replacement claims",
-                worker,
-                name,
-                len(held.ids),
-            )
-            ended = await self._repend_claimed_on_fault(
-                worker,
-                name,
-                held.ids,
-                fence=dead.fence,
-                abandon=(lambda: not self._lane_may_deliver(name))
-                if worker == "delivery"
-                else None,
-            )
-            if ended is HoldResult.STOPPED:
+        replacement runs after the backoff. With ``NullCoordinator`` this node always leads and
+        keeps no epoch, so the re-pend is always sent."""
+        if dead is not None:
+            if await self._repend_dead_rows(worker, name, dead):
                 return  # stopped while holding them: they stay INFLIGHT for the next start
-            # Cleared on every other end, as each fault arm clears: the loop re-stamps the fence
-            # with its own lease, under which a later re-pend of these rows would pass unfenced.
-            held.ids.clear()
             if await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
                 return
         await work(name)
+
+    async def _repend_dead_rows(self, worker: str, name: str, dead: _HeldRows) -> bool:
+        """The re-pend half of :meth:`_recover_then_run`, which says when it re-pends and when it
+        leaves the rows in flight. Returns True only when a stop ended the re-pend's hold."""
+        if not dead.ids:
+            return False
+        if dead.fence is not None and not dead.fence.may_write():
+            log.warning(
+                "%s worker %r: this node no longer leads under the lease the dead worker "
+                "claimed its %d held row(s) under; leaving them to the leader's recovery",
+                worker,
+                name,
+                len(dead.ids),
+            )
+            return False
+        if not dead.charged:
+            key = (worker, name)
+            count = self._uncharged_deaths[key] = self._uncharged_deaths.get(key, 0) + 1
+            if count >= _WORKER_DEATH_LIMIT:
+                log.error(
+                    "%s worker %r: death %d this start that no row was charged with, the cap "
+                    "of %d; the dead worker's %d held row(s) are left in flight for the next "
+                    "start rather than re-pended",
+                    worker,
+                    name,
+                    count,
+                    _WORKER_DEATH_LIMIT,
+                    len(dead.ids),
+                )
+                return False
+        # Taken over by this task first, so a death during the re-pend hands the same rows on.
+        held = self._held_rows()
+        held.ids[:] = dead.ids
+        held.fence = dead.fence
+        log.warning(
+            "%s worker %r: re-pending the %d row(s) the dead worker held (those still in "
+            "flight) before the replacement claims",
+            worker,
+            name,
+            len(held.ids),
+        )
+        ended = await self._repend_claimed_on_fault(
+            worker,
+            name,
+            held.ids,
+            fence=dead.fence,
+            abandon=(lambda: not self._lane_may_deliver(name)) if worker == "delivery" else None,
+        )
+        if ended is HoldResult.STOPPED:
+            return True
+        # Cleared on every other end, as each fault arm clears: the loop re-stamps the fence
+        # with its own lease, under which a later re-pend of these rows would pass unfenced.
+        held.ids.clear()
+        return False
 
     async def _after_start(self, work: Callable[[], Awaitable[None]]) -> None:
         """Run a per-lane worker once start() has committed to running, or not at all if a stop
@@ -9203,9 +9644,13 @@ class RegistryRunner:
 
     def _spawn_inbound_worker(self, kind: str, name: str) -> None:
         """Start the ``kind`` (router/transform) worker for one inbound connection. A worker it
-        replaces that died has its held rows re-pended first (:meth:`_recover_then_run`)."""
+        replaces that died has its held rows re-pended first (:meth:`_recover_then_run`). One that
+        is still alive is never replaced (:meth:`_refuses_live_worker`)."""
         workers = self._inbound_worker_dict(kind)
-        dead = self._take_dead_rows(workers.get(name))
+        old = workers.get(name)
+        if self._refuses_live_worker(kind, name, old):
+            return
+        dead = self._take_dead_rows(old)
         task = asyncio.create_task(
             self._after_start(
                 functools.partial(
@@ -9221,18 +9666,20 @@ class RegistryRunner:
         on an unexpected error while running, respawn it so the inbound keeps processing (mirrors the
         delivery worker's supervisor). A STOP-policy halt returns normally (no exception) and is left
         down until a reload re-arms it. The respawn first re-pends the rows the dead task held
-        (:meth:`_recover_then_run`), as :meth:`_on_worker_done` says."""
+        (:meth:`_recover_then_run`), and names the death by type alone, as :meth:`_on_worker_done`
+        says."""
         try:
             if self._stop.is_set() or not self._running or task.cancelled():
                 return  # expected shutdown / cancellation
-            if task.exception() is None:
+            exc = task.exception()
+            if exc is None:
                 return  # normal return (e.g. STOP policy halted the lane) — not respawned
             if self._inbound_worker_dict(kind).get(name) is task:
                 log.error(
-                    "%s worker %r exited unexpectedly; respawning",
+                    "%s worker %r exited unexpectedly; respawning (%s)",
                     kind,
                     name,
-                    exc_info=task.exception(),
+                    _exc_type_name(exc),
                 )
                 self._spawn_inbound_worker(kind, name)
         finally:
@@ -9625,6 +10072,12 @@ class RegistryRunner:
         schedule clock through ``self`` when it runs."""
         binds = self.listener_bind_predicate(now=now)
         gated = frozenset(ic.name for ic in registry.inbound.values() if ic.deployed and binds(ic))
+        # BACKLOG #6786: only this runner knows a lane's sticky consumer, so the check is here,
+        # where a reload checks before its quiesce and a dry run checks the same graph.
+        for name in gated:
+            reply_from = registry.inbound[name].spec.settings.get("reply_from")
+            if registry.inbound[name].spec.type is ConnectorType.HTTP and reply_from:
+                self._refuse_dispatcher_drained_reply_target(name, str(reply_from), registry)
         return functools.partial(
             build_check_registry,
             registry,
@@ -9816,7 +10269,7 @@ class RegistryRunner:
             return "add"
         prior = old.outbound.get(name)
         if (
-            self.outbound_failed(name) is not None
+            self._failed_reason("outbound", name) is not None
             or name not in self._destinations
             or prior is None
             or prior.spec != oc.spec
@@ -9917,7 +10370,7 @@ class RegistryRunner:
                 # Not deployed outranks a DR park, so a door refuses it as not deployed.
                 self._filtered.pop(("outbound", name), None)
                 if not live:
-                    self._park_paused_or_idle_lane(name)
+                    self._park_unless_paused(name)
                 continue
             # Per-connection auto-start (#115): a reload must not RESURRECT a start-disabled lane. It had
             # no gate at all here, and in the DEFAULT pooled mode `live` below is keyed on the CONNECTOR
@@ -9936,7 +10389,7 @@ class RegistryRunner:
                     retired.append((name, stale))
                 self._failed.pop(("outbound", name), None)
                 self._dr_unbuilt.pop(name, None)
-                self._park_paused_or_idle_lane(name)
+                self._park_unless_paused(name)
                 # The DR park is recorded here too, as at start (_start_outbound), so the doors
                 # refuse a start the profile would not allow (vault BACKLOG #3067).
                 self._dr_filters_out(name, oc.priority, kind="outbound")
@@ -10054,13 +10507,17 @@ class RegistryRunner:
                 and not oc.schedule.is_active(self._schedule_clock())
                 and not self._dr_passive
                 and not self._below_dr_threshold(oc.priority)
+                and self._owns_for_pause(name)
             ):
                 # This reload would resume the lane, and its window is closed. So the park passes
                 # to the calendar and the lane stays paused (vault BACKLOG #3262). Lifting it
                 # here delivered held rows outside the window, until the scheduler's own stop
-                # got the reload lock. The scheduler starts the lane when its window opens. On an
-                # engine shard that does not own the lane the park stays: its calendar never runs
-                # the lane (_reconcile_schedule), and its dispatcher never holds it (ADR 0073).
+                # got the reload lock. The scheduler starts the lane when its window opens.
+                # Only on the engine shard that owns the lane: another's calendar never runs it
+                # (_reconcile_schedule), so the park would stay for good, and the pause would
+                # silence that engine shard's watchdog pages for it (_pages_suppressed). There the
+                # reload lifts the park, and its dispatcher still never holds the lane (ADR 0073,
+                # BACKLOG #8214 item 28). An ownership read that raises keeps the handoff.
                 self._gate_parked.discard(name)
                 self._schedule_parked.add(name)
             if self._leaves_passive_park(name, oc):
@@ -10229,16 +10686,21 @@ class RegistryRunner:
             name, RuntimeError("the reload built no connector for this lane"), kind="outbound"
         )
 
-    def _park_paused_or_idle_lane(self, name: str) -> None:
-        """Park a lane that is not live, for step 3's not-deployed and ``auto_start`` branches. A
-        lane an operator already stopped is only recorded as the engine's park: it keeps the
-        quiescence its stop left, since a send may still be in flight on its connector, which the
-        reload closes only once its swap commits (BACKLOG #5718, #5755). An idle lane is parked as
-        :meth:`_park_outbound_lane` parks one."""
-        if name in self._outbound_paused:
-            self._gate_parked.add(name)
-        else:
+    def _park_unless_paused(self, name: str) -> None:
+        """Park a lane that is not live, for step 3's not-deployed and ``auto_start`` branches.
+        A lane already paused keeps whoever paused it, and the quiescence its pause left, since a
+        send may still be in flight on its connector, which the reload closes only once its swap
+        commits (BACKLOG #5718, #5755). Marking an operator's stop as the engine's park let a
+        later reload that deploys the lane, or sets ``auto_start`` true, resume a lane the
+        operator had stopped (BACKLOG #6783). A lane the engine already parks keeps its marker, so
+        that reload still lifts it. So does a lane the operator door's store-fault hold paused,
+        which an operator START left down: it becomes the engine's park, as before #6783. A lane
+        a #122 halt paused cannot be told from an operator stop, and its recovery is an operator
+        start either way. An idle lane is parked as :meth:`_park_outbound_lane` parks one."""
+        if name not in self._outbound_paused:
             self._park_outbound_lane(name)
+        elif name in self._store_fault_held:
+            self._gate_parked.add(name)
 
     def _close_retired(
         self, retired: list[tuple[str, DestinationConnector]]
@@ -10304,7 +10766,8 @@ class RegistryRunner:
         The scope is a worker that returned normally, and nothing wider. A returned worker holds
         nothing, and each lane has one consumer (ADR 0059), so its INFLIGHT rows are residue. A LIVE
         worker's lane is never touched: ``reload`` stops no worker, so those rows may be mid-send.
-        A worker that RAISED is skipped because its done-callback respawns it. A cancelled one is
+        A worker that RAISED is skipped because its done-callback respawns it, or, where the
+        respawn is refused, logs the rows it leaves for the next start's reset. A cancelled one is
         skipped because only teardown cancels. The worker state is the discriminator; there is no
         age and no cutoff.
 
@@ -11904,6 +12367,34 @@ class RegistryRunner:
         change during the pass, not only during the re-pend, fences the retries."""
         return RependFence.capture(self._coordinator.is_leader, self._coordinator.current_epoch)
 
+    def _worker_fault_log(self, worker: str, name: str) -> _WorkerFaultLog:
+        """A per-lane worker's fault log, paging ``lane_stuck`` under either
+        ``infra_fault_policy`` (:class:`_WorkerFaultLog` says why) at the pooled ADR 0070 bound:
+        ``infra_fault_stop_after`` faults with no progress, lasting at least as long as the pooled
+        lane's capped backoff takes to reach that count. A per-lane worker retries every
+        :data:`_WORKER_ERROR_BACKOFF_SECONDS`, so the count alone would page a store blip of a few
+        seconds. The detail carries the worker, the claim mode and a count, never a row's content."""
+        mode, after = self._claim_mode, self._infra_fault_stop_after
+        horizon = sum(
+            _capped_backoff(_WORKER_ERROR_BACKOFF_SECONDS, i, self._infra_fault_backoff_cap)
+            for i in range(after - 1)
+        )
+
+        def page(failures: int) -> None:
+            self._alert_sink.lane_stuck(
+                name,
+                detail=(
+                    f"{worker} worker (claim_mode {mode}): {failures} faults or failed re-pends "
+                    f"with no progress over at least {horizon:.0f} s; the worker never stops on "
+                    "them, and a row it hands back keeps its attempts, so max_attempts does not "
+                    "bound it"
+                ),
+            )
+
+        return _WorkerFaultLog(
+            worker, name, stuck_after=after, stuck_horizon=horizon, on_stuck=page
+        )
+
     async def _repend_claimed_on_fault(
         self,
         worker: str,
@@ -11964,7 +12455,11 @@ class RegistryRunner:
         may pass its whole claimed batch without tracking which row died. ``reschedule_claimed`` also
         undoes the claim's ``attempts`` increment, as it always has here, so ``max_attempts`` does NOT
         bound a row whose handoff faults every pass: the lane stays head-of-line blocked on it, and
-        the in-flight watch and the worker's fault log are what show it.
+        the worker's fault log is what shows it, paging ``lane_stuck`` once a streak of
+        ``infra_fault_stop_after`` faults with no progress has lasted the pooled horizon
+        (:meth:`_worker_fault_log`, :class:`_WorkerFaultLog`, BACKLOG #6785). A fault that follows
+        a resolved row ends that streak, so on an UNORDERED lane a row that faults every pass
+        while other rows deliver is not paged by it.
 
         A failure is caught, never raised: a re-pend that raises inside an except arm would kill the
         worker with the rows still in flight, which is strictly worse than the retry. It is logged at
@@ -12162,8 +12657,9 @@ class RegistryRunner:
     def _lane_may_deliver(self, name: str) -> bool:
         """The two conditions :meth:`_delivery_worker`'s loop-top gates refuse a claim on (the #122
         halt and the pause), as one predicate for its per-item re-check (#2771), the pooled seam's
-        gates around its pacing wait (#5709) and the batch body's (#5706). A new loop-top
-        gate belongs here as well, or a claimed batch keeps sending under it. The pause is
+        gates around its pacing wait (#5709) and, through :meth:`_may_send`, the batch body's
+        (#5706, #8214 item 2). A new loop-top gate belongs here as well, or a claimed batch keeps
+        sending under it. The pause is
         :attr:`_outbound_paused`, which a schedule window or a DR park joins through the same
         outbound stop an operator's takes; nothing here reads either directly."""
         return not self._delivery_halted and name not in self._outbound_paused
@@ -12171,8 +12667,9 @@ class RegistryRunner:
     def _may_send(self, name: str) -> bool:
         """:meth:`_lane_may_deliver`, and this node still leads (the L1 check, which
         :meth:`_process_delivery_item` explains): the question asked of claimed rows right before a
-        send. A refusal resolves through :meth:`_refuse_claimed`. Synchronous; ``is_leader`` reads
-        cached state."""
+        send, and by the coalescing window before each further claim (BACKLOG #8214 item 2), so it
+        runs once per window iteration and must stay cheap. A refusal resolves through
+        :meth:`_refuse_claimed`. Synchronous; ``is_leader`` reads cached state."""
         return self._lane_may_deliver(name) and self._coordinator.is_leader()
 
     async def _delivery_worker(self, name: str) -> None:
@@ -12189,7 +12686,7 @@ class RegistryRunner:
         # pass appends, so the STOPPED tail slice below never sees them.
         holding = self._held_rows()  # #1611/#4607: what a respawn re-pends if this task dies
         claimed = holding.ids
-        faults = _WorkerFaultLog("delivery", name)  # #1844: backs off the except arm's traceback
+        faults = self._worker_fault_log("delivery", name)  # #1844, #6785: see the method
         while not self._stop.is_set():
             fence = holding.fence = self._repend_fence()  # #1611: the lease this pass claims under
             # #122 (ADR 0189) THE CLAIM GATE, per_lane half: the application log is unwritable and this
@@ -12213,6 +12710,7 @@ class RegistryRunner:
             if self._delivery_halted:
                 self._mark_outbound_quiesced(name)
                 return
+            progressed = False  # #6785: this pass resolved a row, so a later fault is no stuck lane
             try:
                 # Connection controls: loop-top operator-PAUSE gate, BEFORE the claim. When paused, signal
                 # quiescence (the <=1 in-flight _process_delivery_item below already finished on the prior
@@ -12316,8 +12814,10 @@ class RegistryRunner:
                     if outcome[0] is _ItemOutcome.STOPPED:
                         await self._release_tail_on_stop("delivery", name, claimed[i + 1 :])
                         return
+                    progressed = True
                 claimed.clear()  # #1844: resolved, before anything else in the pass can raise
-                faults.healthy()
+                # Not a pass whose per-item gate handed its whole claim back unsent.
+                faults.healthy(progressed=progressed)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -12325,7 +12825,11 @@ class RegistryRunner:
                 # full) must never kill the worker: that would silently stop THIS destination from
                 # draining while inbound keeps ACKing (review H-1). Log, back off, and keep going.
                 # #1844: log with a backoff, not a traceback per pass (see _WorkerFaultLog).
-                faults.failed(exc, "delivery worker %r: unexpected error; backing off and retrying")
+                faults.failed(
+                    exc,
+                    "delivery worker %r: unexpected error; backing off and retrying",
+                    progressed=progressed,
+                )
                 # #1611: surviving is not enough — hand the claimed row back (see the helper).
                 held = await self._repend_claimed_on_fault(
                     "delivery",
@@ -12551,7 +13055,7 @@ class RegistryRunner:
             # (vault BACKLOG #5147): :meth:`_hold_store_fault_claim`.
             if self._holds_store_fault_claim(name):
                 return _ItemOutcome.PROCESSED, await self._hold_store_fault_claim(name, [item.id])
-            failure = self.outbound_failed(name)
+            failure = self._failed_reason("outbound", name)
             detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
             failed = await self._mark_failed_and_arm(name, item.id, detail, retry)
             self._note_retry_exhausted(
@@ -12997,7 +13501,7 @@ class RegistryRunner:
         **Member ownership on a fault (BACKLOG #1579).** The coalesced members past the head are claimed
         *here*, and the caller's fault arm re-pends only the head it holds (the pooled dispatcher's
         T17 arm, or the per_lane worker's #1611 arm). So an exception escaping the body would leave
-        ``members[1:]`` INFLIGHT with **no recovery owner** — invisible to every claim path (all select
+        ``batch.items[1:]`` INFLIGHT with **no recovery owner** — invisible to every claim path (all select
         ``status='pending'``) and to ``pending_depth``, waiting for ``reset_stale_inflight`` at the next
         service start. The guard below hands the extras on and re-raises. It hands on **the extras
         only**: the head already has an owner in both claim modes, and re-pending it twice would be a
@@ -13009,9 +13513,9 @@ class RegistryRunner:
         write. Two writes for one failed pass would record twice on the worker's backoff, doubling
         its count and pinning the extras' line to positions the schedule never emits."""
         fence = self._repend_fence()  # #1611: before the extras are claimed
-        members: list[OutboxItem] = [head]
+        batch = _BatchPass([head])
         try:
-            return await self._deliver_coalesced_batch(name, cfg, members)
+            return await self._deliver_coalesced_batch(name, cfg, batch)
         except Exception:
             # EXCEPT, never FINALLY. Every normal return below has already resolved all N (done /
             # dead-lettered / re-pended failed) or handed them back (leadership lost, a pause, the
@@ -13019,7 +13523,7 @@ class RegistryRunner:
             # would re-pend rows that legitimately completed. ``reschedule_claimed`` being
             # ``status='inflight'``-guarded is what makes this safe over a PARTIALLY resolved set —
             # it is not a licence to run the re-pend unconditionally.
-            extras = [it.id for it in members[1:]]
+            extras = [it.id for it in batch.items[1:]]
             if extras_out is not None:
                 extras_out.extend(extras)  # the caller's re-pend owns them now
             # The batch's fault is re-raised however the hold on the extras ended; one that did not
@@ -13052,35 +13556,46 @@ class RegistryRunner:
                     )
             raise
         except BaseException as exc:
-            if extras_out is None:
-                raise  # the pooled serializer is not respawned; that half of #4607 is held
-            # A death on the per-lane path (#1611 step 2): the worker's arm never runs, but its
-            # respawn re-pends what this task held, so the extras go on the list too, and the head
-            # is charged with the death as the single-row body's wrapper charges it. Without that
-            # charge the respawn's reschedule_claimed undoes the head's attempts and a poison head
-            # is re-claimed forever. A cancellation or close appends harmlessly: it respawns nothing.
-            extras_out.extend(it.id for it in members[1:])
+            # A death is charged to the row :meth:`_BatchPass.running` names, as the single-row
+            # body's wrapper charges its row, in both claim modes (vault BACKLOG #8208 item 1).
+            # The extras and the charge are both read from ``batch``, so the
+            # charged row is always one this pass held. Charging the head for a tail member's death
+            # would dead-letter a valid head at the cap while the member that killed the worker
+            # kept being retried. On the per-lane path (#1611 step 2) the worker's arm never runs,
+            # but its respawn re-pends what this task held, so the extras go on the list too;
+            # without the charge the respawn's reschedule_claimed undoes the charged row's
+            # attempts and a poison row is re-claimed forever. A cancellation or close appends
+            # harmlessly: it respawns nothing. On the pooled path the serializer is not respawned
+            # (that half of #4607 is held), so the rows left in flight stay there until a store
+            # recovery re-pends them; the charge pages the stopped lane and dead-letters the
+            # charged row at the lane's cap.
+            if extras_out is not None:
+                extras_out.extend(it.id for it in batch.items[1:])
             if _kills_the_worker(exc):
-                await self._record_worker_death("delivery", name, head, exc)
+                await self._record_worker_death("delivery", name, batch.running(), exc)
             raise
 
     async def _deliver_coalesced_batch(
-        self, name: str, cfg: BatchConfig, items: list[OutboxItem]
+        self, name: str, cfg: BatchConfig, batch: _BatchPass
     ) -> tuple[_ItemOutcome, float | None]:
         """The body of :meth:`_process_delivery_batch` — split out ONLY so that method can wrap the whole
-        post-head region in the BACKLOG #1579 re-pend guard without re-indenting it. ``items`` is the
-        caller's list, seeded with the already-claimed head and appended to **in place** as the window
-        coalesces, so the guard can name the members this body claimed. Never call it directly: without
+        post-head region in the BACKLOG #1579 re-pend guard without re-indenting it. ``batch`` is the
+        caller's, its ``items`` seeded with the already-claimed head and appended to **in place** as the
+        window coalesces, and its ``current`` set as each member's own step runs, so the guard can name
+        the members this body claimed and the one a death came from. Never call it directly: without
         that wrapper a fault here strands every coalesced member."""
         retry = self._retry.get(name) or RetryPolicy()
+        items = batch.items
         head = items[0]
         # Deadline measured from the head's ingest time (ADR 0009, re-run-stable). created_at is now
         # projected by every outbound claim; fall back to now defensively (a slightly later window start).
         base = head.created_at if head.created_at is not None else time.time()
         deadline = base + cfg.max_wait_ms / 1000.0
         # BACKLOG #5706: an operator pause or the #122 halt ends the window too, so the window claims
-        # no further row under either; the gate below the loop hands back what it already holds.
-        while len(items) < cfg.max_count and self._lane_may_deliver(name):
+        # no further row under either; the gate below the loop hands back what it already holds. It
+        # asks the send's own gate, so a node that stopped leading claims no further row either
+        # (BACKLOG #8214 item 2).
+        while len(items) < cfg.max_count and self._may_send(name):
             more = await self.store.claim_next_fifo(name)
             if more is not None:
                 items.append(more)
@@ -13119,7 +13634,7 @@ class RegistryRunner:
         if connector is None:
             if self._holds_store_fault_claim(name):  # vault BACKLOG #5147
                 return _ItemOutcome.PROCESSED, await self._hold_store_fault_claim(name, ids)
-            failure = self.outbound_failed(name)
+            failure = self._failed_reason("outbound", name)
             detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
             failed = await self._mark_batch_failed_and_arm(name, ids, detail, retry)
             self._note_retry_exhausted(name, _EngineCause.NO_CONNECTOR, failed, batch=True)
@@ -13135,11 +13650,6 @@ class RegistryRunner:
         # separators, parsing the head where its MSH line alone does not hold them, is in
         # parsing/split.py, _head_separators (BACKLOG #5919).
         refused: list[_RefusedMember] = []
-        # The outbox id of the member whose own step is running, set before each per-member step and
-        # cleared before a batch-wide one, so every arm below names the member a fault came from,
-        # by id and never by content, and names none when the fault is the batch's (vault BACKLOG
-        # #5100).
-        current: str | None = None
         # Set by the lane gate inside the try; :meth:`_refuse_claimed` resolves the rows after it.
         gated = False
         try:
@@ -13161,14 +13671,14 @@ class RegistryRunner:
             hydrated: list[str] = []
             unhydratable: list[_RefusedMember] = []
             for it in items:
-                current = it.id
+                batch.current = it.id
                 try:
                     hydrated.append(await self._hydrate_payload(it.payload, it.message_id))
                 except NegativeAckError as exc:
                     unhydratable.append(self._refuse_alone_or_raise(it.id, exc))
                 else:
                     hydrated_items.append(it)
-            current = None
+            batch.current = None
             # ADR 0205 rule 1, per member: one member the frame cannot carry, or that holds more
             # than one message (ADR 0209), is dead-lettered alone and the rest batch, rather than
             # all N dying on one envelope offset. It runs before the shadow branch below, so a
@@ -13179,14 +13689,14 @@ class RegistryRunner:
                 kept: list[OutboxItem] = []
                 members: list[Message | str] = []
                 for it, payload in zip(hydrated_items, hydrated, strict=True):
-                    current = it.id
+                    batch.current = it.id
                     refusal = self._check_member_frame(connector, it.id, payload)
                     if refusal is None:
                         kept.append(it)
                         members.append(payload)
                     else:
                         unframeable.append(refusal)
-                current = None
+                batch.current = None
             else:
                 kept, members = hydrated_items, list[Message | str](hydrated)
             # A member whose short MSH-2 fills a delimiter with one it already uses cannot be
@@ -13220,8 +13730,9 @@ class RegistryRunner:
             ids = [it.id for it in kept]
             if kept:
                 first = kept[0]  # the envelope's head is the first member that survived
+                batch.lead = first.id
                 # The head's own fields: a non-HL7 head faults here, and it is this member's.
-                current = first.id
+                batch.current = first.id
                 # This read and encode_batch below each run in a thread (BACKLOG #5706). Both scale
                 # with the members' size, and on the event loop a large member would stall every
                 # lane, listener and the API while it was read. head_control_id reads MSH-10 as a
@@ -13233,7 +13744,7 @@ class RegistryRunner:
                 # encode_batch reads the HYDRATED head's MSH-1 and MSH-2 and frames every member in
                 # one call, so a fault inside it cannot be told apart by member; the send is the
                 # whole envelope's. Neither names one.
-                current = None
+                batch.current = None
                 envelope = await asyncio.to_thread(
                     encode_batch, members, control_id=control_id, timestamp=timestamp
                 )
@@ -13290,7 +13801,7 @@ class RegistryRunner:
                     self._note_lane_config_fault(name, ids[0], exc)
             else:
                 failed = await self._mark_batch_failed_and_arm(
-                    name, ids, _member_error(safe_exc(exc), current), retry
+                    name, ids, _member_error(safe_exc(exc), batch.current), retry
                 )
                 retry_until = failed.retry_at
                 self._note_retry_exhausted(name, exc, failed, batch=True)
@@ -13301,10 +13812,12 @@ class RegistryRunner:
             # internal-error arm below. The member named is the one whose read was running when
             # the store faulted, which says where, not that the member caused it.
             failed = await self._mark_batch_failed_and_arm(
-                name, ids, _member_error(str(exc), current, lead="store read during "), retry
+                name, ids, _member_error(str(exc), batch.current, lead="store read during "), retry
             )
             retry_until = failed.retry_at
-            self._note_store_read_fault(name, exc, len(ids), failed, member=_batch_member(current))
+            self._note_store_read_fault(
+                name, exc, len(ids), failed, member=_batch_member(batch.current)
+            )
             self._note_retry_exhausted(name, _EngineCause.STORE_READ, failed, batch=True)
             await self._delivery_failure_alert_checks(name)
         except DeliveryError as exc:
@@ -13313,7 +13826,7 @@ class RegistryRunner:
             if sending and self._connector_retired(name, connector):
                 return await self._release_retired(name, [it.id for it in items])
             failed = await self._mark_batch_failed_and_arm(
-                name, ids, _member_error(safe_exc(exc), current), retry
+                name, ids, _member_error(safe_exc(exc), batch.current), retry
             )
             retry_until = failed.retry_at
             self._note_retry_exhausted(name, exc, failed, batch=True)
@@ -13321,7 +13834,7 @@ class RegistryRunner:
             # The member whose re-attach raised it; otherwise the send raised it, which only
             # happens with a member kept, and the envelope's head stands for it, as it did before
             # members were named.
-            blamed = current if current is not None else (ids[0] if ids else head.id)
+            blamed = batch.current if batch.current is not None else (ids[0] if ids else head.id)
             self._note_lane_unhealthy(name, blamed, exc)
         except Exception as exc:
             # A framing error (unparseable/non-HL7 head) or an internal/code error — NOT the partner's
@@ -13337,7 +13850,7 @@ class RegistryRunner:
             # a reload retired raised is the reload's (BACKLOG #5718), as the single row.
             if sending and self._connector_retired(name, connector):
                 return await self._release_retired(name, [it.id for it in items])
-            member = _batch_member(current)
+            member = _batch_member(batch.current)
             if (
                 self._internal_error.get(name, self._internal_error_default)
                 is InternalErrorPolicy.STOP
@@ -13353,7 +13866,9 @@ class RegistryRunner:
                 )
                 failed = await self.store.mark_batch_failed(
                     ids,
-                    _member_error(f"internal error (connection stopped): {safe_exc(exc)}", current),
+                    _member_error(
+                        f"internal error (connection stopped): {safe_exc(exc)}", batch.current
+                    ),
                     retry,
                 )
                 self._note_marked_failed(ids)
@@ -13365,7 +13880,7 @@ class RegistryRunner:
                 return _ItemOutcome.STOPPED, None
             try:
                 written = await self.store.dead_letter_batch(
-                    ids, _member_error(f"internal error: {safe_exc(exc)}", current)
+                    ids, _member_error(f"internal error: {safe_exc(exc)}", batch.current)
                 )
             except BaseException as write_exc:
                 log.warning(  # as the single row: the internal error is still named
@@ -13386,6 +13901,12 @@ class RegistryRunner:
                 member,
                 _batch_dead_letter_tail(written, len(ids)),
             )
+        except BaseException:
+            # Only what leaves a step of the try itself reaches this arm, never what an arm above
+            # raises, so ``dying`` names a row only for a death in a member's own step or in the
+            # envelope's encode or send (vault BACKLOG #8208 item 1). Recorded, then re-raised.
+            batch.dying = batch.current if batch.current is not None else batch.lead
+            raise
         else:
             if gated:
                 # Every member, the refused ones too: none was resolved, and a re-run refuses them
@@ -13568,7 +14089,7 @@ class RegistryRunner:
         )
         holding = self._held_rows()  # #1611/#4607: what a respawn re-pends if this task dies
         claimed = holding.ids  # #1611: rows this loop claimed, for the except arm's re-pend
-        faults = _WorkerFaultLog("router", name)  # #1844: backs off the except arm's traceback
+        faults = self._worker_fault_log("router", name)  # #1844, #6785: see the method
         while not self._stop.is_set():
             fence = holding.fence = self._repend_fence()  # #1611: the lease this pass claims under
             # #122 (ADR 0162) THE CLAIM GATE: the application log is unwritable and this process has
@@ -13580,6 +14101,7 @@ class RegistryRunner:
             if self._inbound_log_halted(name):
                 woken = await self._wait_for_work(wait_ev)
                 continue
+            progressed = False  # #6785: see _delivery_worker
             try:
                 # FIFO per inbound: claim the due head (ingress rows never back off, so this is
                 # effectively the oldest pending row for this inbound). Under active-passive HA the graph
@@ -13609,6 +14131,7 @@ class RegistryRunner:
                     if outcome[0] is _ItemOutcome.STOPPED:
                         await self._release_tail_on_stop("router", name, claimed[i + 1 :])
                         return
+                    progressed = True
                 # #1844: resolved. Cleared BEFORE the buildup check, whose store reads can raise, so
                 # its fault does not re-pend rows this pass already handed off.
                 claimed.clear()
@@ -13620,7 +14143,7 @@ class RegistryRunner:
                     await self._maybe_alert_buildup(
                         name, stage=Stage.INGRESS.value, threshold=self._buildup_default
                     )
-                faults.healthy()
+                faults.healthy(progressed=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -13629,9 +14152,13 @@ class RegistryRunner:
                 # back off, and keep going (mirrors the delivery worker). #1844: with a backoff.
                 if isinstance(exc, RependWithoutFault):
                     _log_overtaken_repend("router", name)
+                    if progressed:  # no fault, but rows resolved before it: no stuck lane
+                        faults.healthy(progressed=True)
                 else:
                     faults.failed(
-                        exc, "router worker %r: unexpected error; backing off and retrying"
+                        exc,
+                        "router worker %r: unexpected error; backing off and retrying",
+                        progressed=progressed,
                     )
                 # #1611: surviving is not enough — hand the claimed row back (see the helper).
                 held = await self._repend_claimed_on_fault(
@@ -14011,7 +14538,7 @@ class RegistryRunner:
         )
         holding = self._held_rows()  # #1611/#4607: what a respawn re-pends if this task dies
         claimed = holding.ids  # #1611: the row this loop claimed, for the except arm's re-pend
-        faults = _WorkerFaultLog("response", name)  # #1844: backs off the except arm's traceback
+        faults = self._worker_fault_log("response", name)  # #1844, #6785: see the method
         while not self._stop.is_set():
             fence = holding.fence = self._repend_fence()  # #1611: the lease this pass claims under
             if self._inbound_log_halted(name):  # #122 (ADR 0162) — see _router_worker's gate
@@ -14055,7 +14582,7 @@ class RegistryRunner:
                 ):
                     last_buildup_check = now
                     await self._response_buildup_check(name)
-                faults.healthy()
+                faults.healthy(progressed=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -14308,12 +14835,13 @@ class RegistryRunner:
         wait_ev = self._lane_event(Stage.ROUTED, name) if self._per_lane_wake else self._routed_work
         holding = self._held_rows()  # #1611/#4607: what a respawn re-pends if this task dies
         claimed = holding.ids  # #1611: rows this loop claimed, for the except arm's re-pend
-        faults = _WorkerFaultLog("transform", name)  # #1844: backs off the except arm's traceback
+        faults = self._worker_fault_log("transform", name)  # #1844, #6785: see the method
         while not self._stop.is_set():
             fence = holding.fence = self._repend_fence()  # #1611: the lease this pass claims under
             if self._inbound_log_halted(name):  # #122 (ADR 0162) — see _router_worker's gate
                 woken = await self._wait_for_work(wait_ev)
                 continue
+            resolved: list[str] = []  # #6785: rows this pass resolved; see _delivery_worker
             try:
                 # FIFO per inbound at the routed stage. Under active-passive HA the graph runs on the
                 # leader ONLY, so a single node drains this lane. ADR 0058: single head when
@@ -14344,7 +14872,7 @@ class RegistryRunner:
                 # inbound), matching the old `for item in items` early return, unless a reload has
                 # voided a missing-inbound STOP by then (below).
                 self._transform_gone_stops.discard(name)  # only this batch's STOP may set it
-                if await self._process_routed_batch(name, items):
+                if await self._process_routed_batch(name, items, resolved=resolved):
                     released = await self._release_tail_on_stop("transform", name, claimed)
                     if not released and fence.may_write() and self._transform_stop_voidable(name):
                         # The STOP is void, but its one release failed. A store fault there must not
@@ -14378,7 +14906,7 @@ class RegistryRunner:
                     await self._maybe_alert_buildup(
                         name, stage=Stage.ROUTED.value, threshold=self._buildup_default
                     )
-                faults.healthy()
+                faults.healthy(progressed=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -14386,9 +14914,13 @@ class RegistryRunner:
                 # #1844: logged with a backoff, not a traceback per pass (see _WorkerFaultLog).
                 if isinstance(exc, RependWithoutFault):
                     _log_overtaken_repend("transform", name)
+                    if resolved:  # as the router worker's arm
+                        faults.healthy(progressed=True)
                 else:
                     faults.failed(
-                        exc, "transform worker %r: unexpected error; backing off and retrying"
+                        exc,
+                        "transform worker %r: unexpected error; backing off and retrying",
+                        progressed=bool(resolved),
                     )
                 # #1611: surviving is not enough — hand the claimed row back (see the helper).
                 held = await self._repend_claimed_on_fault(
@@ -14400,10 +14932,13 @@ class RegistryRunner:
                 if await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
                     return
 
-    async def _process_routed_batch(self, name: str, items: Sequence[OutboxItem]) -> bool:
+    async def _process_routed_batch(
+        self, name: str, items: Sequence[OutboxItem], *, resolved: list[str] | None = None
+    ) -> bool:
         """Process one claimed FIFO batch of routed rows; return ``True`` iff the lane must STOP (a STOP
         internal-error policy or a missing inbound), matching the worker loop's old ``for item in
-        items`` early return.
+        items`` early return. Each row that resolves is appended to ``resolved``, so a caller whose
+        batch raises part-way knows it made progress first (BACKLOG #6785).
 
         BACKLOG #214 — intra-message concurrent transform. When ``_transform_concurrency > 1`` (opt-in;
         default 1 → the exact sequential loop) and the batch holds a run of >= 2 sibling rows of ONE
@@ -14428,17 +14963,20 @@ class RegistryRunner:
         Server) path stays sequential: there transform + handoff are one off-loop write, so overlapping
         them would parallelize the WRITE. Default / single-row / fused / missing-inbound → the exact
         sequential ``_process_routed_item`` loop."""
+        done: list[str] = [] if resolved is None else resolved
         ic = self.registry.inbound.get(name)
         if self._transform_concurrency <= 1 or self._fusion_active or ic is None or len(items) < 2:
             for item in items:
                 if (await self._process_routed_item(name, item))[0] is _ItemOutcome.STOPPED:
                     return True
+                done.append(item.id)
             return False
         for run in _contiguous_by_message(items):
             if len(run) < 2:
                 # A lone row (no sibling to overlap) goes through the shared per-item path unchanged.
                 if (await self._process_routed_item(name, run[0]))[0] is _ItemOutcome.STOPPED:
                     return True
+                done.append(run[0].id)
                 continue
             # >= 2 sibling routed rows of one message: overlap the PURE transforms (bounded), then
             # apply the handoffs SERIALLY below. The cap doubles as the live-lookup fan-out guard.
@@ -14490,6 +15028,7 @@ class RegistryRunner:
                     raise
                 if applied[0] is _ItemOutcome.STOPPED:
                     return True
+                done.append(it.id)
         return False
 
     @_records_worker_death("transform")
@@ -15414,7 +15953,8 @@ class RegistryRunner:
         or a ``mark_batch_failed`` (``batch``) just dead-lettered at a finite ``max_attempts``
         (BACKLOG #3108). Before that item the store wrote DEAD with no log line at all. Call it AFTER
         that write, with what it returned. ``exc`` is the transient failure, or the
-        :class:`_EngineCause` when nothing was sent: no running connector, or a store read fault.
+        :class:`_EngineCause` when no peer raised one: no running connector, a store read fault, or
+        a row that killed its worker (:meth:`_record_worker_death`).
 
         The store reads the attempts and writes DEAD in one transaction, and its outcome says what
         it did (vault BACKLOG #3211). So the line names the row the store decided from and the
@@ -15817,7 +16357,7 @@ class RegistryRunner:
                 self._store_fault_hold_delay[name] = (line, step, deadline)
         # Recorded as the charging path records it, last_error and a 'failed' event per row, so a
         # held row's history still shows each hold; only the attempt is not spent.
-        failure = self.outbound_failed(name)
+        failure = self._failed_reason("outbound", name)
         detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
         await self.store.reschedule_claimed(ids, deadline, error=detail)
         self._note_released(ids)
@@ -15945,8 +16485,11 @@ class RegistryRunner:
         there until something re-pends it. On a per-lane lane that is the respawned worker, which
         re-pends exactly the rows the dead task held before it claims (:meth:`_recover_then_run`),
         so the row is re-claimed and counted again in-process, without a restart and without a
-        later row overtaking it. On a pooled lane it is ``reset_stale_inflight`` at the next start,
-        with the count kept, and the in-flight watch pages the row meanwhile.
+        later row overtaking it. On a pooled lane it is a store recovery, with the count kept, and
+        the in-flight watch pages the row meanwhile. At least these re-pend it: the next start's
+        ``reset_stale_inflight`` on a node that does not reclaim by lease, and on Postgres the
+        lease reclaim, which clustered Postgres runs in place of that reset, and which a claim on
+        the row's lane also runs first.
 
         **An outbound row** counts the death as a failed send under the lane's own retry policy
         (owner ruling 2026-11-11). Its count is the ``attempts`` the claim raised, which also holds
@@ -15970,14 +16513,18 @@ class RegistryRunner:
 
         **A pooled lane's serializer is not respawned**: that half of #4607 (its step 2) stays held
         for the owner, so its lane claims nothing until a restart. A death on a dispatcher-drained
-        lane that reaches this method fires ``connection_stopped``. Not every death there reaches
-        it: at least a death inside a dispatcher-drained batching outbound lane's
-        :meth:`_process_delivery_batch` is re-raised by that body's ``BaseException`` arm without
-        calling this method, so it fires no ``connection_stopped`` here and counts no death.
+        lane fires ``connection_stopped``. The lane is not held against the scheduler: no start
+        or reload re-arms a lane whose serializer died, so a hold would name a remedy that does not
+        work (vault BACKLOG #8208 item 2 stays open with #4607 step 2). A batching outbound lane's
+        death reaches this method from :meth:`_process_delivery_batch`'s ``BaseException`` arm,
+        charged to the member whose own step was running, to the envelope's head for a death in
+        its encode or send, and otherwise to the batch's claimed head, at least for the window's
+        claims and the fault arms' writes (:class:`_BatchPass`; vault BACKLOG #8208 item 1).
 
-        Never raises: the caller re-raises the death, and a store or alert fault here must not
-        replace it. Logs names, ids and the exception's type, never its text, which can carry the
-        message (section 9)."""
+        Raises nothing of its own: a store or alert fault here is logged by type and must not
+        replace the death, which the caller re-raises. A cancellation that arrives during one of
+        its awaits is not caught, so it propagates in place of the death. Logs names, ids and the
+        exception's type, never its text, which can carry the message (section 9)."""
         kind = _exc_type_name(exc)
         stage = Stage(item.stage)
         if self._drained_by_dispatcher(stage, name):
@@ -15987,8 +16534,12 @@ class RegistryRunner:
                     detail=f"{stage.value} serializer killed by {kind} on row {item.id}; "
                     "the lane resumes at the next start",
                 )
-            except Exception:  # noqa: BLE001 - an alert must not replace the death; see above
-                log.warning("alert sink raised on connection_stopped for %r", name)
+            except Exception as fault:  # noqa: BLE001 - an alert must not replace the death
+                log.warning(
+                    "alert sink raised on connection_stopped for %r (%s)",
+                    name,
+                    _exc_type_name(fault),
+                )
         error = f"{worker} worker killed by {kind}"
         outbound = stage is Stage.OUTBOUND
         retry = self._retry.get(name) or RetryPolicy()
@@ -16010,12 +16561,12 @@ class RegistryRunner:
                 cap = retry.max_attempts
                 below = cap is None or item.attempts < cap
                 if below and self._drained_by_dispatcher(stage, name):
-                    # The pooled serializer is not respawned (that half of #4607 is held), so the
-                    # row is left as it was for the next start.
+                    # The pooled serializer is not respawned (that half of #4607 is held), so
+                    # nothing is written here and the row waits for a store recovery.
                     log.error(
                         "%s worker %r: row %s (message %s) killed the worker with %s on attempt %d "
-                        "of %s; nothing written, so a row still in flight comes back at the next "
-                        "start",
+                        "of %s; nothing written, so a row still in flight stays there until a "
+                        "store recovery re-pends it, at least the next start's",
                         worker,
                         name,
                         item.id,
@@ -16050,9 +16601,10 @@ class RegistryRunner:
                 if failed.retry_at is not None:
                     # mark_failed took its retry branch. Its retry_at comes back even when the
                     # status term skipped a row already resolved (ADR 0157 Amendment A), so it
-                    # does not prove a re-pend, and the log does not claim one. A wake it arms
-                    # finds this row resolved and claims only the lane's other due rows, as for
-                    # the other _mark_failed_and_arm callers.
+                    # does not prove a re-pend, and the log does not claim one. Where the row was
+                    # still unresolved the branch re-pended it, and a wake it arms re-claims it
+                    # once due; where it was resolved, the wake claims only the lane's other due
+                    # rows, as for the other _mark_failed_and_arm callers.
                     log.error(
                         "%s worker %r: row %s (message %s) killed the worker with %s on attempt "
                         "%d of %s; %s, so mark_failed took its retry branch, which re-pends the "
@@ -16080,7 +16632,7 @@ class RegistryRunner:
             # No traceback: the fault's context is the death, whose text can carry the message.
             log.warning(
                 "%s worker %r: %s killed the worker on row %s and recording the death failed (%s); "
-                "the row is left as it was",
+                "the row is left as the failed write left it",
                 worker,
                 name,
                 kind,
@@ -16100,6 +16652,10 @@ class RegistryRunner:
                 deaths,
             )
             if outbound:
+                # The retry-cap line every other cap dead-letter writes (BACKLOG #3108, #8208).
+                self._note_retry_exhausted(
+                    name, _EngineCause.WORKER_DEATH, failed, message_id=item.message_id
+                )
                 try:
                     await self._delivery_failure_alert_checks(name)
                 except Exception as fault:  # noqa: BLE001 - must not replace the death; see above
@@ -16118,10 +16674,10 @@ class RegistryRunner:
             kind,
             f"death {deaths} of {_WORKER_DEATH_LIMIT}, so nothing else is written here: a row "
             "still in flight is re-pended by the respawned per-lane worker, or on a pooled lane "
-            "at the next start"
+            "by a store recovery, at least the next start's"
             if deaths
-            else "nothing written: the row was already resolved or gone, or the store's leader "
-            "fence refused the write",
+            else "nothing counted: the row was already resolved or gone, or the store's leader "
+            "fence refused the dead-letter, which re-pends the row if it was still in flight",
         )
 
     def _drained_by_dispatcher(self, stage: Stage, lane: str) -> bool:

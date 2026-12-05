@@ -1292,6 +1292,37 @@ async def test_a_demotion_and_a_pause_before_every_member_is_refused_writes_no_r
     assert await _attempts(store, mids) == [0, 0]
 
 
+async def test_a_demotion_mid_window_stops_claiming(
+    store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leadership is lost after the window has claimed one extra row, with no pause and no halt
+    (BACKLOG #8214 item 2). The window asks the same gate the send does, so a node that no longer
+    leads claims no further row, and releases what it holds for the new leader. The window is sized
+    to the queue, so a window that kept claiming would take every row and then close."""
+    mids = await _enqueue(store, 4)
+    runner = _runner(store)
+    rec = _Recorder()
+    _wire_batch(runner, rec, BatchConfig(max_count=4, max_wait_ms=60000))
+    head = await store.claim_next_fifo(DEST)
+    real_claim = store.claim_next_fifo
+    window_claims = 0
+
+    async def _claim_then_demote(name: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal window_claims
+        window_claims += 1
+        got = await real_claim(name, *args, **kwargs)
+        _demote(runner, monkeypatch)  # leadership goes inside the window
+        return got
+
+    monkeypatch.setattr(store, "claim_next_fifo", _claim_then_demote)
+    outcome, _ = await runner._process_delivery_batch(DEST, head, runner._batch[DEST])
+    assert window_claims == 1  # the window claimed one extra, then stopped claiming
+    assert rec.sent == []
+    assert outcome is wiring_runner._ItemOutcome.STOPPED
+    assert await _states(store, mids) == [QUEUED] * 4
+    assert await _attempts(store, mids) == [0, 0, 0, 0]
+
+
 async def test_a_halt_mid_window_on_a_demoted_node_with_no_connector_spends_no_attempt(
     store: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

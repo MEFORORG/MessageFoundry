@@ -377,7 +377,15 @@ class AlertSink(Protocol):
         retrying, look at the dependency" signal apart from a halted lane. ``name`` is the stage-lane
         label; ``detail`` is a PHI-free reason (stage + streak). Emitted by the ``StageDispatcher``.
         Under ``retry_forever`` it also fires for a serializer HOLDING its lane while the re-pend of
-        its claimed rows keeps failing (BACKLOG #1611), which the ADR 0070 streak cannot reach."""
+        its claimed rows keeps failing (BACKLOG #1611), which the ADR 0070 streak cannot reach.
+
+        It also fires, under either policy, for a **per-lane worker** (at least every worker under
+        ``claim_mode = per_lane``, and a pooled outbound lane's own delivery worker) whose faults
+        and failed re-pends reach ``infra_fault_stop_after`` with no progress between them, over at
+        least the pooled backoff's horizon for that count (BACKLOG #6785): such a worker has no STOP
+        path for the fault, so this page is its signal. A row that keeps faulting while other rows
+        on the same pass resolve (an UNORDERED lane) does not page, in per-lane or pooled mode. Once per streak; ``name`` is
+        then the worker's lane, an inbound or an outbound name."""
         ...
 
     def message_stall(self, name: str, *, oldest_age_seconds: float) -> None:
@@ -1246,7 +1254,8 @@ class LoggingAlertSink:
 
     def lane_stuck(self, name: str, *, detail: str) -> None:
         log.warning(
-            "ALERT lane_stuck: lane %r retrying a persistent infra fault (retry_forever): %s",
+            # The detail names the policy where it is one: a per-lane page fires under either.
+            "ALERT lane_stuck: lane %r retrying a persistent fault: %s",
             name,
             detail,
         )

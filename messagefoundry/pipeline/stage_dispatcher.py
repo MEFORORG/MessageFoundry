@@ -52,6 +52,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import Protocol
 
+from messagefoundry.config.wiring import _type_name as _exc_type_name
 from messagefoundry.log_backoff import CONSECUTIVE, IN_THIS_RUN, FailureRun
 from messagefoundry.pipeline.alerts import AlertSink, LoggingAlertSink
 from messagefoundry.pipeline.phase_timing import (
@@ -80,8 +81,9 @@ _CLAIM_ERROR_BACKOFF_SECONDS = 1.0
 # BACKLOG #1844: what a claimer's claim run counts. Not "consecutive": a claim that returns on a lock
 # timeout (#1270) does not close the run, so the run can span claims that returned.
 _CLAIM_RUN_COUNT = IN_THIS_RUN
-# BACKLOG #1609: claimer/sweep respawn pacing. The FIRST respawn is immediate, matching the per_lane
-# worker supervisors (wiring_runner._on_worker_done). A replacement that dies again before it has run
+# BACKLOG #1609: claimer/sweep respawn pacing. The FIRST respawn is immediate; a per_lane worker's
+# replacement instead waits wiring_runner._WORKER_ERROR_BACKOFF_SECONDS before it claims (vault
+# BACKLOG #8252, wiring_runner._recover_then_run). A replacement that dies again before it has run
 # cleanly (iterated, then kept running) for _RESPAWN_STABLE_SECONDS waits base * 2**(streak - 1),
 # capped, so a fault that kills every replacement at once backs off instead of spinning. The window is
 # measured from the first healthy iteration, never from the spawn, so a capped wait cannot pass it.
@@ -1544,7 +1546,10 @@ class StageDispatcher:
         """Supervise the serializer — the one otherwise-unsupervised task class. ``_run_lane`` pops
         ``_lane_tasks`` itself on the normal path; this is an idempotent safety net that also SURFACES a
         swallowed terminal-transition bug (the synchronous transition in ``_run_lane`` runs outside a
-        try, so a stray error there would otherwise vanish and wedge the lane in PROCESSING)."""
+        try, so a stray error there would otherwise vanish and wedge the lane in PROCESSING).
+
+        The exception is named by its type alone, with no text and no traceback, which can carry
+        the message the serializer was processing (section 9; vault BACKLOG #8208 item 24)."""
         if self._lane_tasks.get(lane) is task:
             self._lane_tasks.pop(lane, None)
         if task.cancelled() or self._stop.is_set():
@@ -1552,10 +1557,11 @@ class StageDispatcher:
         exc = task.exception()
         if exc is not None:
             log.error(
-                "StageDispatcher %s lane %s serializer task crashed (state may be inconsistent)",
+                "StageDispatcher %s lane %s serializer task crashed with %s (state may be "
+                "inconsistent)",
                 self._stage.value,
                 lane,
-                exc_info=exc,
+                _exc_type_name(exc),
             )
 
     async def _run_lane(self, lane: str, items: list[OutboxItem]) -> None:

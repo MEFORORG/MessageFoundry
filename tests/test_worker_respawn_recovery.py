@@ -411,7 +411,9 @@ async def test_a_worker_that_returns_or_is_cancelled_hands_on_nothing(store: Mes
     assert runner._take_dead_rows(tasks["cancel"]) is None
     taken = runner._take_dead_rows(tasks["raise"])
     assert taken is not None and taken.ids == ["row-1"]
-    assert runner._take_dead_rows(tasks["raise"]) is None  # taken once
+    assert tasks["raise"] not in runner._held_rows_by_task  # taken out of the map, not copied
+    again = runner._take_dead_rows(tasks["raise"])  # the rows are taken once; a death stays one
+    assert again is not None and again.ids == []
 
 
 @pytest.mark.parametrize("per_lane", [True, False])
@@ -421,12 +423,13 @@ async def test_a_death_inside_a_batch_hands_the_extras_to_the_respawn(
     """A batching outbound coalesces rows past the head inside its body. A death there skips the
     worker's fault arm, so the batch guard must put the extras in the worker's held list for the
     respawn to re-pend; otherwise they stay in flight while the next batch claims past them. The
-    pooled path (no ``extras_out``) is held: the death goes on and nothing is re-pended there. On
-    the code before this change the per-lane list stays empty."""
+    pooled path (no ``extras_out``, which only the pooled adapter passes, so the runner here is
+    pooled too) is held: the death goes on and, below the lane's cap, nothing is re-pended there.
+    On the code before this change the per-lane list stays empty."""
     runner = RegistryRunner(
         _registry(tmp_path),
         store,
-        claim_mode="per_lane",
+        claim_mode="per_lane" if per_lane else "pooled",
         egress=EgressSettings(deny_by_default=False),
     )
     for _ in range(3):
@@ -437,11 +440,11 @@ async def test_a_death_inside_a_batch_hands_the_extras_to_the_respawn(
     assert head is not None
     extras: list[str] = []
 
-    async def coalesce_then_die(name: str, cfg: Any, items: list[Any]) -> Any:
+    async def coalesce_then_die(name: str, cfg: Any, batch: Any) -> Any:
         for _ in range(2):
             more = await store.claim_next_fifo(name, now=2.0)
             assert more is not None
-            items.append(more)
+            batch.items.append(more)
             extras.append(more.id)
         raise _Kill
 
@@ -455,9 +458,10 @@ async def test_a_death_inside_a_batch_hands_the_extras_to_the_respawn(
             extras_out=held if per_lane else None,
         )
     assert held == ([head.id, *extras] if per_lane else [head.id])
-    # The extras are left for the respawn on the per-lane path. The head is charged with the death
-    # there, a failed send that re-pends it with its attempts kept, so a poison head reaches the
-    # lane's cap; the pooled half writes nothing.
+    # The extras are left for the respawn on the per-lane path. This death runs in no member's own
+    # step, so the head is charged with it there, a failed send that re-pends it with its attempts
+    # kept, so a poison head reaches the lane's cap; the pooled half writes nothing below the cap
+    # (vault BACKLOG #8208 item 1 charges the head there too, which dead-letters it only at the cap).
     assert await store.inflight_by_lane(stage=Stage.OUTBOUND.value) == {
         "OB": (2, 2.0) if per_lane else (3, 2.0)
     }
@@ -622,10 +626,10 @@ async def test_a_respawn_on_a_node_that_no_longer_leads_does_not_re_pend(
 ) -> None:
     """The dead task claimed its row leading under epoch 7. The respawn's re-pend is a deferred
     write for a task that is gone, so it is sent only while this node still leads under that
-    lease; otherwise the row stays in flight for the leader's recovery and the replacement runs at
-    once. ``still-leads`` is the positive control. On the code before this check ``demoted`` and
-    ``gate-first`` re-pend: ``RependFence.moved`` reads False when ``current_epoch`` is ``None`` or
-    unchanged, and the hold always sends its first write."""
+    lease; otherwise the row stays in flight for the leader's recovery and the replacement runs
+    after the backoff. ``still-leads`` is the positive control. On the code before this check
+    ``demoted`` and ``gate-first`` re-pend: ``RependFence.moved`` reads False when
+    ``current_epoch`` is ``None`` or unchanged, and the hold always sends its first write."""
     runner = RegistryRunner(
         Registry(), store, claim_mode="per_lane", egress=EgressSettings(deny_by_default=False)
     )

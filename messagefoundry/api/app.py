@@ -4873,7 +4873,9 @@ class _ConnectionTestRun(ConnectionTestResult):
     _reason: str | None = PrivateAttr(default=None)
 
 
-async def _run_connection_test(rr: RegistryRunner, name: str, direction: str) -> _ConnectionTestRun:
+async def _run_connection_test(
+    rr: RegistryRunner, name: str, direction: Literal["in", "out"]
+) -> _ConnectionTestRun:
     """Build a fresh connector for ``name`` and probe its reachability, never disturbing the live one.
     Reports a config (bad ``env()``/egress/settings) or connectivity failure in the result rather than
     raising — only an unexpected bug would 500. Closes the test connector afterward.
@@ -4910,7 +4912,9 @@ async def _run_connection_test(rr: RegistryRunner, name: str, direction: str) ->
     # The route has already enforced RBAC, so this can't disclose the not-deployed state to an
     # unauthorized caller. supported=False (not success=False): there is nothing here to probe, which
     # is a different answer from "probed and it failed" — it mirrors the not-testable listen-source case.
-    conn = rr.registry.inbound.get(name) or rr.registry.outbound.get(name)
+    # The half the route resolved, so a name that is both an inbound and an outbound is judged on
+    # the half under test.
+    conn = (rr.registry.inbound if direction == "in" else rr.registry.outbound).get(name)
     if conn is not None and not conn.deployed:
         return _result(
             supported=False,
@@ -4922,11 +4926,11 @@ async def _run_connection_test(rr: RegistryRunner, name: str, direction: str) ->
     checked = False
     try:
         # vault BACKLOG #2371: the dialling CA first, as a lane build checks it.
-        await rr.check_test_anchor(name)
+        await rr.check_test_anchor(name, direction=direction)
         checked = True
         # The build runs off the event loop: it can list folders and read files, such as a
         # DATABASE connector's sslcapath entries (engine PR 2815, hold F2).
-        _direction, connector = await rr.build_test_connector_off_loop(name)
+        _direction, connector = await rr.build_test_connector_off_loop(name, direction=direction)
     except WiringError as exc:
         # This catch is EXHAUSTIVE only because build_test_connector normalizes every build failure to
         # WiringError; it did not always, and the escape cost more than a 500. The credential route's
@@ -6616,13 +6620,18 @@ def create_app(
         return rr, None
 
     async def _guarded_direction(
-        engine: Engine, identity: Identity, name: str, client: str | None
+        engine: Engine,
+        identity: Identity,
+        name: str,
+        client: str | None,
+        *,
+        role: str | None = None,
     ) -> tuple[RegistryRunner, Literal["in", "out"]]:
         """The runner, and which side of its registry holds ``name``, through
-        :func:`_resolve_connection`. Only an unscoped caller gets 404 for an unknown name. With no
-        runner the scope is still checked first, so a scoped caller gets the 503 only for a name its
-        scope lists."""
-        rr, side = await _resolve_connection(engine, identity, name, client)
+        :func:`_resolve_connection`, ``role`` included. Only an unscoped caller gets 404 for an
+        unknown name. With no runner the scope is still checked first, so a scoped caller gets the
+        503 only for a name its scope lists."""
+        rr, side = await _resolve_connection(engine, identity, name, client, role=role)
         if rr is None:
             raise HTTPException(503, "engine not started")
         if side is None:
@@ -7066,15 +7075,22 @@ def create_app(
         request: Request,
         engine: Engine = Depends(_get_engine),
         identity: Identity = Depends(require_paced(Permission.CONNECTIONS_TEST)),
+        role: Literal["source", "destination"] | None = None,
     ) -> ConnectionTestResult:
         """Probe a connection's reachability (operability Tier 4) — builds a **fresh** connector
         (never the live one), honors the ``[egress]`` allowlist, and sends NO real data. Audited.
 
         Paced by the #193 per-actor floor (ASVS 2.4.2): the probe fires a **live outbound dial** (a
         reachability connect), so an unpaced actor could amplify it into an SSRF/port-scan sweep. It
-        draws from the same shared admin-write bucket as the other mutating flows."""
+        draws from the same shared admin-write bucket as the other mutating flows.
+
+        The ``role`` query parameter picks one half of a name declared as both an inbound and an
+        outbound, as the web console's controls do: ``source`` tests the inbound, ``destination``
+        the outbound. Without it the inbound half is tested."""
         # Scope before existence, so a scoped caller cannot probe for names (BACKLOG #2551).
-        rr, direction = await _guarded_direction(engine, identity, name, client_ip(request))
+        rr, direction = await _guarded_direction(
+            engine, identity, name, client_ip(request), role=role
+        )
         result = await _run_connection_test(rr, name, direction)
         actor, client = identity.username, client_ip(request)
         row = json.dumps(
@@ -7121,9 +7137,13 @@ def create_app(
         request: Request,
         engine: Engine = Depends(_get_engine),
         identity: Identity = Depends(require_paced(Permission.CONNECTIONS_TEST)),
+        role: Literal["source", "destination"] | None = None,
     ) -> ConnectionTestResult:
         """Probe a **File** endpoint's reachability **under its configured alternate Windows / UNC-share
         credential** (ADR 0132, #111) — the credentialed endpoint tester #111 asks for.
+
+        ``role`` picks one half of a name declared as both an inbound and an outbound, as on
+        ``POST /connections/{name}/test``; without it the inbound half is tested.
 
         Same RBAC + pacing + fresh-connector probe as ``POST /connections/{name}/test`` (the probe dials
         the share **under the impersonated identity**, sending no real data), but **400s unless** the
@@ -7135,7 +7155,9 @@ def create_app(
         # #2551) — so an out-of-scope channel-scoped caller gets a UNIFORM 403 whether the name is a
         # File endpoint with an alt credential (which would otherwise leak via the 400 below), any other
         # connection, or no connection at all. Matches the sibling /test and /metadata routes.
-        rr, direction = await _guarded_direction(engine, identity, name, client_ip(request))
+        rr, direction = await _guarded_direction(
+            engine, identity, name, client_ip(request), role=role
+        )
         conn = rr.registry.inbound[name] if direction == "in" else rr.registry.outbound[name]
         if (
             conn.spec.type is not ConnectorType.FILE
