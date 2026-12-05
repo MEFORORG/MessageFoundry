@@ -672,7 +672,7 @@ class RunnerNotRunningError(RuntimeError):
     :class:`RunnerLeaseLostError` there (BACKLOG #5906).
 
     An inbound stop is not refused, and neither is an outbound stop while a teardown that raised or
-    was cancelled has left state behind (``has_residual_state``), or on a node that lost its lease:
+    was cancelled has left a lane behind (``_has_residual_lanes``), or on a node that lost its lease:
     either may still have a live listener or lane to take down, and the next start tears that
     state down again, pause records included. The connection control routes map this to 503, as
     they do a missing runner. The reload routes map :class:`RunnerLeaseLostError` themselves, in
@@ -1078,8 +1078,11 @@ class _RefusalLog:
 
     All pairs together write at most :data:`_REFUSAL_LOG_MAX_LINES_PER_WINDOW` lines a window. A
     pair over that cap is counted as held, so a peer cycling its code cannot turn the throttle off.
-    Nor can it grow the table: once :data:`_REFUSAL_LOG_MAX_PAIRS` pairs are held, a new pair's rows
-    go to one shared count, which the next line any pair writes reports and resets.
+    Nor can it grow the table: when forgetting the pairs that carry nothing leaves
+    :data:`_REFUSAL_LOG_MAX_PAIRS` pairs or more, every pair whose window has closed is forgotten
+    too and its held rows move to one shared count (:meth:`_prune`), and a new pair that still
+    finds the table full has its rows counted there as well. The next line any pair writes reports
+    that count and resets it.
 
     Not :class:`messagefoundry.transports.admission.RefusalLog`: that one reports one running total
     across every key, counts one per call, and keeps no per-key count. This line has to say how many
@@ -1152,10 +1155,10 @@ class _RefusalLog:
         if now - last < self._window or self._lines >= self._max_lines:
             if key not in self._state and len(self._state) >= self._max_pairs:
                 # Only the cross-pair cap adds a pair here, one per code a peer sends, and its
-                # count stays until that pair writes again. Past the pair cap the rows are
-                # counted in one total instead, so a peer cycling its code cannot grow the table.
-                # The prune keeps its amortized schedule: a full table of held pairs frees
-                # nothing, so it is not rescanned for every row.
+                # count stays until that pair writes again or a prune moves it to the shared
+                # count. A table still full after the prune counts the rows in that one total,
+                # so a peer cycling its code cannot grow the table. The prune keeps its amortized
+                # schedule, so a table it could not shrink is not rescanned for every row.
                 if len(self._state) >= self._prune_at:
                     self._prune(now)
                 if len(self._state) >= self._max_pairs:
@@ -1188,10 +1191,22 @@ class _RefusalLog:
         log.warning(message, *args, stacklevel=stacklevel)
 
     def _prune(self, now: float) -> None:
-        """Forget only what carries nothing: a closed window AND no held count. The next prune
-        waits until the table doubles from what is left, so the cost stays amortized when little
-        can be forgotten, and the threshold comes back down once the table shrinks."""
+        """Forget what carries nothing: a closed window AND no held count. If the table is still
+        full, a pair whose window has closed is forgotten too, and the count it held moves to the
+        one shared count, so no row goes uncounted and pairs that each wrote a line and then held
+        a row cannot grow the table forever. Only a line written in the last window keeps a pair
+        then, so what is left is bounded by the line cap. The next prune waits until the table
+        doubles from what is left, so the cost stays amortized when little can be forgotten, and
+        the threshold comes back down once the table shrinks."""
         self._state = {k: v for k, v in self._state.items() if v[1] or now - v[0] < self._window}
+        if len(self._state) >= self._max_pairs:
+            kept: dict[tuple[str, str | _EngineCause, bool], tuple[float, int]] = {}
+            for key, (last, held) in self._state.items():
+                if now - last < self._window:
+                    kept[key] = (last, held)
+                else:
+                    self._overflow += held
+            self._state = kept
         self._prune_at = max(self._max_pairs, 2 * len(self._state))
 
 
@@ -2872,6 +2887,13 @@ class RegistryRunner:
         return self._running and not self._coordinator.is_leader()
 
     @property
+    def _has_residual_lanes(self) -> bool:
+        """The lane half of :attr:`has_residual_state`: a listener, worker, destination or
+        dispatcher a teardown that did not complete left built. What a stop on a stopped runner
+        may still take down (:class:`RunnerNotRunningError`)."""
+        return bool(self._sources or self._workers or self._destinations or self._dispatchers)
+
+    @property
     def has_residual_state(self) -> bool:
         """Anything still built after a teardown that did not complete (ADR 0157 D7).
 
@@ -2884,15 +2906,16 @@ class RegistryRunner:
 
         It also names what the teardown releases after those awaits, so a cut there is not read as
         a clean stop: the connection-event drainer, the in-flight and shard watch tasks, the fusing
-        executors and their synchronous handoff pool, the sandbox sessions, the lookup executor and
-        a detached close still pending. A close a demotion abandoned is not counted: the teardown
-        holds it on purpose and never waits on it again.
+        executors (the teardown closes the synchronous handoff pool with them, so a pool a start
+        opened before it set either executor is not seen here), the sandbox sessions, the lookup
+        executor and a detached close still pending. A close a demotion abandoned is not counted:
+        the teardown holds it on purpose and never waits on it again.
+
+        A stop door reads only the lanes (:attr:`_has_residual_lanes`): the rest holds no lane
+        for a stop to take down.
         """
         return bool(
-            self._sources
-            or self._workers
-            or self._destinations
-            or self._dispatchers
+            self._has_residual_lanes
             or self._conn_event_drainer is not None
             or self._inflight_watch is not None
             or self._shard_watchdog is not None
@@ -5145,7 +5168,7 @@ class RegistryRunner:
         not cover intake, the ingress commit a listener makes. A listen source does not read
         ``leader_gate``, so a listener a start brings up after the lease drops keeps taking messages
         until ``Engine._stop_graph`` stops it, whether or not a successor has acquired."""
-        if not self._running and not (stop and self.has_residual_state):
+        if not self._running and not (stop and self._has_residual_lanes):
             raise RunnerNotRunningError(name)
         if not stop and not self._coordinator.is_leader():
             raise RunnerLeaseLostError(name)

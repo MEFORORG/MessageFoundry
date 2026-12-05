@@ -7128,9 +7128,13 @@ def create_app(
         request: Request,
         engine: Engine = Depends(_get_engine),
         identity: Identity = Depends(require_paced(Permission.CONNECTIONS_TEST)),
+        role: Literal["source", "destination"] | None = None,
     ) -> ConnectionTestResult:
         """Probe a **File** endpoint's reachability **under its configured alternate Windows / UNC-share
         credential** (ADR 0132, #111) — the credentialed endpoint tester #111 asks for.
+
+        ``role`` picks one half of a name declared as both an inbound and an outbound, as on
+        ``POST /connections/{name}/test``; without it the inbound half is tested.
 
         Same RBAC + pacing + fresh-connector probe as ``POST /connections/{name}/test`` (the probe dials
         the share **under the impersonated identity**, sending no real data), but **400s unless** the
@@ -7142,7 +7146,9 @@ def create_app(
         # #2551) — so an out-of-scope channel-scoped caller gets a UNIFORM 403 whether the name is a
         # File endpoint with an alt credential (which would otherwise leak via the 400 below), any other
         # connection, or no connection at all. Matches the sibling /test and /metadata routes.
-        rr, direction = await _guarded_direction(engine, identity, name, client_ip(request))
+        rr, direction = await _guarded_direction(
+            engine, identity, name, client_ip(request), role=role
+        )
         conn = rr.registry.inbound[name] if direction == "in" else rr.registry.outbound[name]
         if (
             conn.spec.type is not ConnectorType.FILE

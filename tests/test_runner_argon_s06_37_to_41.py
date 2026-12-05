@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,13 @@ from messagefoundry.config.wiring import (
     Registry,
 )
 from messagefoundry.pipeline import Engine, wiring_runner
-from messagefoundry.pipeline.wiring_runner import FailedLine, RegistryRunner, _RefusalLog
+from messagefoundry.pipeline.wiring_runner import (
+    FailedLine,
+    RegistryRunner,
+    RunnerNotRunningError,
+    _RefusalLog,
+)
+from messagefoundry.transports import wincred
 from messagefoundry.transports.base import NegativeAckError
 
 # --- the refusal log's pair table stays bounded ----------------------------------------------
@@ -55,6 +62,35 @@ def test_refusal_log_bounds_pairs_held_by_the_line_cap(caplog: pytest.LogCapture
     overflow = 1000 - held_in_table
     assert overflow > 0
     assert f"{overflow} more row(s)" in caplog.text
+
+
+def test_refusal_log_bounds_pairs_that_wrote_a_line_then_held_a_row(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A peer that sends each code twice writes one line per code and then holds one row on it.
+    Under the line cap, so every pair is added by a written line, not by the cap. The table must
+    stay bounded across windows, and every held row is still counted: reported on a line, held by
+    its pair, or held in the shared count."""
+    now = [0.0]
+    refusals = _RefusalLog(window=60.0, clock=lambda: now[0], max_lines=100, max_pairs=8)
+    with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
+        for i in range(1000):
+            now[0] = float(i)
+            refusals.warning("OB", _refusal(f"c{i}"), 1, "refused")
+            refusals.warning("OB", _refusal(f"c{i}"), 1, "refused")
+    assert len(refusals._state) <= 200
+    reported = sum(int(n) for n in re.findall(r"\((\d+) more row\(s\)", caplog.text))
+    held_in_table = sum(held for _last, held in refusals._state.values())
+    assert reported + held_in_table + refusals._overflow == 1000
+
+
+def test_a_stop_door_refuses_a_stopped_runner_left_only_a_pool() -> None:
+    """Only a lane left behind lets a stop through on a stopped runner: a pool or a task a cut
+    teardown left has no lane for the stop to take down."""
+    runner = _bare_runner(_lookup_executor=object())
+    assert runner.has_residual_state
+    with pytest.raises(RunnerNotRunningError):
+        runner._require_running("OB", stop=True)
 
 
 def test_refusal_log_keeps_per_pair_counts_below_the_pair_cap() -> None:
@@ -261,3 +297,39 @@ async def test_connection_test_route_reaches_the_outbound_half_of_a_dual_role_na
     assert outbound.status_code == 200, outbound.text
     assert outbound.json()["direction"] == "out"
     assert outbound.json()["supported"] is True
+
+
+async def test_credential_test_route_reaches_the_outbound_half_of_a_dual_role_name(
+    engine: Engine,
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The credential probe takes the same ``role`` as the plain one: a File outbound carrying the
+    credential behind an MLLP inbound of the same name is reachable."""
+    monkeypatch.setattr(wincred, "is_supported", lambda: False)  # a fixed build refusal, any host
+    reg = Registry()
+    reg.add_inbound(
+        InboundConnection("DUAL", ConnectionSpec(ConnectorType.MLLP, {"port": 2575}), router="r")
+    )
+    reg.add_outbound(
+        OutboundConnection(
+            "DUAL",
+            ConnectionSpec(
+                ConnectorType.FILE,
+                {
+                    "directory": str(tmp_path / "share"),
+                    "credential_username": "svc",
+                    "credential_password": "pw",
+                },
+            ),
+        )
+    )
+    engine.add_registry(reg)
+    inbound = await client.post("/connections/DUAL/test-credential")
+    assert inbound.status_code == 400, inbound.text  # the MLLP inbound has no credential
+    outbound = await client.post(
+        "/connections/DUAL/test-credential", params={"role": "destination"}
+    )
+    assert outbound.status_code == 200, outbound.text
+    assert outbound.json()["direction"] == "out"

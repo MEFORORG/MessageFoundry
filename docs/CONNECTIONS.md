@@ -695,7 +695,10 @@ Two read/diagnostic endpoints back the console's connection view (auth + per-cha
   (MLLP/TCP/X12/HTTP/DICOM SCP), a Timer, or an internal `Loopback()`/`PassThrough()` inbound reports
   `supported=false` (nothing external to probe), and a `401/403` from an HTTP endpoint is a *failure*
   (bad credentials), not a pass. A probe never sends data, but a File/RemoteFile probe may create the
-  target directory, exactly as a real delivery would.
+  target directory, exactly as a real delivery would. A name declared as both an inbound and an
+  outbound is probed on its inbound half unless the request adds `?role=destination`, which probes
+  the outbound half (`?role=source` names the inbound); `POST /connections/{name}/test-credential`
+  takes the same `role`.
 
 > **At-least-once / duplicates:** an outbound delivery that is sent but whose ACK is lost
 > (peer closes or times out after receiving) is retried, so the receiver may see a duplicate.
