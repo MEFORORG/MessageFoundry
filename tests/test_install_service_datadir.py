@@ -745,6 +745,75 @@ def test_an_ordinary_name_still_gets_its_remedy_command(tmp_path: Path, kind: st
     assert line in got.splitlines(), got
 
 
+# The real Get-FileLinkName, with fsutil stubbed: the script calls fsutil by its full path under
+# the system directory, so an alias of that path names a stub function, on both hosts. The stub
+# sets $LASTEXITCODE, which Get-FileLinkName reads, and emits each listed name with a CRLF ending.
+_FSUTIL_STUB = (
+    "    function Invoke-StubFsutil { $global:LASTEXITCODE = 0; foreach ($l in $lines) { $l } }\n"
+    "    Set-Alias -Name (Join-Path ([Environment]::SystemDirectory) 'fsutil.exe')"
+    " -Value Invoke-StubFsutil\n"
+)
+
+
+def _fsutil_lines(paths: list[str]) -> str:
+    """A PowerShell array of fsutil hardlink list lines for $paths: each name from the volume's
+    root, ending in CRLF, with an empty line and a bare line ending among them."""
+    items = ['""', '"`r`n"']
+    items += [_psq("\\" + str(Path(p).relative_to(Path(p).anchor))) + ' + "`r`n"' for p in paths]
+    return "@(" + ", ".join(items) + ")"
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_link_names_keep_a_listed_trailing_space_or_dot(tmp_path: Path, host: str) -> None:
+    """Get-FileLinkName removes only each fsutil line's ending, so a name ending in a space or a
+    dot reaches the dot-or-space check as fsutil listed it, and an ordinary name is unchanged."""
+    base = tmp_path / "links"
+    names = [str(base / "plain.db"), str(base / "space.db "), str(base / "dot.db.")]
+    body = (
+        f"  $lines = {_fsutil_lines(names)}\n"
+        + "  $got = & {\n"
+        + _FSUTIL_STUB
+        + f"    @(Get-FileLinkName -Path {_psq(names[0])})\n"
+        + "  }\n"
+        + "  [ordered]@{ names = @($got) } | ConvertTo-Json -Compress\n"
+    )
+    got = _json(["Get-FileLinkName"], body, tmp_path, host)
+    assert got["names"] == names, got
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_a_trailing_space_name_fsutil_lists_is_refused_with_no_command(
+    tmp_path: Path, host: str
+) -> None:
+    """End to end through the real Get-FileLinkName: a second name fsutil lists, outside the data
+    directory and ending in a space, is refused with the dot-or-space message and no command."""
+    data = tmp_path / "MessageFoundry"
+    data.mkdir()
+    store = str(data / "store.db")
+    hostile = str(tmp_path / "elsewhere") + "\\messagefoundry.db "
+    body = (
+        f"  $data = {_psq(str(data))}\n"
+        + f"  $lines = {_fsutil_lines([store, hostile])}\n"
+        + "  $file = [pscustomobject]@{ PSIsContainer = $false; "
+        + "Attributes = [System.IO.FileAttributes]'Normal'; LinkType = ''; "
+        + f"FullName = {_psq(store)} }}\n"
+        + "  $p = & {\n"
+        + "    function Get-ChildItem { param($LiteralPath, [switch]$Force) "
+        + "if ($LiteralPath -eq $data) { $file } }\n"
+        + "    function Get-FileLinkState { 'hardlink' }\n"
+        + _FSUTIL_STUB
+        + "    [string](Get-DataDirProblem -Path $data -LogDir (Join-Path $data 'logs') -InstallRoot @())\n"
+        + "  }\n"
+        + "  [ordered]@{ p = $p } | ConvertTo-Json -Compress\n"
+    )
+    got = str(_json(_DATA_FNS, body, tmp_path, host)["p"])
+    assert "ends in a dot or a space" in got, got
+    assert f"'{hostile}'" in got, got
+    for token in _REMEDY_TOKENS:
+        assert token not in got, (token, got)
+    assert not [line for line in got.splitlines() if line.startswith("    ")], got
+
+
 def test_the_post_lockdown_warning_gives_the_preflight_removal_and_no_cmd() -> None:
     """In cmd a name holding an ampersand, a caret or a percent sign splits or rewrites the
     command, so the warning gives the same removal the preflight refusals and SERVICE.md give."""

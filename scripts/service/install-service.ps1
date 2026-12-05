@@ -952,7 +952,9 @@ function Get-FileLinkName {
     } catch {
         return $null
     }
-    return @($lines | ForEach-Object { $volume.TrimEnd('\') + '\' + "$_".Trim().TrimStart('\') })
+    # Only the line ending is removed: a name's own trailing space or dot is kept, so the
+    # dot-or-space check in Get-DataDirProblem sees the name fsutil listed.
+    return @($lines | ForEach-Object { $volume.TrimEnd('\') + '\' + "$_".TrimEnd("`r", "`n").TrimStart().TrimStart('\') })
 }
 
 function ConvertTo-PowerShellLiteral {
