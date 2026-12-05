@@ -4630,11 +4630,30 @@ class RegistryRunner:
 
         ``marked`` names the inbounds the release's park marked (:meth:`park_intake`). Their marks
         are cleared, since the box is active again and the release no longer wants them down, so
-        an alert rule's restart is not refused for one (:meth:`inbound_stop_cut`)."""
+        an alert rule's restart is not refused for one (:meth:`inbound_stop_cut`). One still held
+        out is recorded failed again, with its alert (:meth:`alert_held_out_park_stops`)."""
         self._dr_threshold = state.threshold
         self._dr_standby = state.standby
         self._cut_stops.difference_update(marked)
         self._rewrite_inbound_parks(state.parked)
+        self.alert_held_out_park_stops(marked)
+
+    def alert_held_out_park_stops(self, names: Iterable[str]) -> None:
+        """Record each of ``names`` still held out failed (:meth:`_record_failed`), with its
+        ``connection_stopped`` alert, once a DR park's mark on it is cleared or abandoned. A park
+        stop cut by a cancel is logged at WARNING with no alert, since that stop wanted the
+        inbound down. Once nothing wants it down, it is an inbound left down that wants to be up,
+        so it alerts like any other (ADR 0157 Amendment E), or nothing would restart it."""
+        for name in sorted(names):
+            if name in self._held_out_sources:
+                self._record_failed(
+                    name,
+                    RuntimeError(
+                        f"inbound {name!r}: a DR park's stop() did not complete, so its listener "
+                        "may still be live and it is held out; stop or restart it to retry that stop"
+                    ),
+                    kind="inbound",
+                )
 
     def listening_inbounds(self) -> frozenset[str]:
         """The inbounds whose listener is bound now."""

@@ -420,7 +420,8 @@ in-flight rows stranded.
 > those are when the attempt begins, so a listener an operator starts during the attempt is
 > unbound with the rest. An error in the unbind is logged, and a second cancellation stops it.
 > A reload does not unbind an inbound whose stop failed, since it never binds over one: the
-> remedy, as its alert says, is to stop or restart that inbound, which retries its stop.
+> remedy, as its failed record in the connection's status says, is to stop or restart that
+> inbound, which retries its stop.
 >
 > **A release is complete once its `dr.release` row is written.** The engine turns the profile
 > off and returns with no await in between, and the coordinator records the hand-back. Closing

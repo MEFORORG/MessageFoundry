@@ -1608,13 +1608,21 @@ class Engine:
                 # waits out such a reload that is still binding. The outbound sessions the
                 # attempt opened are closed too, as after a release. A second cancellation
                 # stops this, which is the caller insisting, as in the runner's reload rollback.
+                # The marks this park sets are abandoned, so a stop of it cut by a cancel, which
+                # logs at WARNING only, is recorded failed with its alert here, even when the
+                # park itself is cut.
+                parked: set[str] = set()
                 try:
-                    await rr.park_intake(standby, keep=listening, unbind_past_failure=True)
+                    await rr.park_intake(
+                        standby, keep=listening, unbind_past_failure=True, marked=parked
+                    )
                 except Exception:
                     log.exception(
                         "DR activation failed, and unbinding the listeners it had bound failed "
                         "too; stop or restart each inbound left bound, which retries its stop"
                     )
+                finally:
+                    rr.alert_held_out_park_stops(parked)
                 try:
                     await rr.close_passive_connectors()
                 except Exception:
