@@ -4290,7 +4290,10 @@ class RegistryRunner:
         this of any failure; the outbound build's guard asks it only of a :class:`TrustAnchorError`.
         What replaces what is stated once, in docs/SECURITY.md, in the paragraph *The same store
         fault would not read as a refused anchor*. The class is a flag, never the line's text, which
-        varies."""
+        varies. A cut stop's WARNING line raised no alert, so it is never a repeat: the next failure
+        of that held-out inbound alerts, once (ADR 0157 Amendment E)."""
+        if kind == "inbound" and name in self._cut_unalerted:
+            return False
         line = self._failed.get((kind, name))
         return line is not None and line.store_fault == _is_store_fault(exc)
 
@@ -6893,7 +6896,11 @@ class RegistryRunner:
             self._cut_stops.add(name)
         elif wants_down is False:
             self._cut_stops.discard(name)
-        if ("inbound", name) not in self._failed:
+        # A cut stop's WARNING record raised no alert, so a caller that does not want the inbound
+        # down alerts over it, once (ADR 0157 Amendment E).
+        if ("inbound", name) not in self._failed or (
+            wants_down is not True and name in self._cut_unalerted
+        ):
             # The text, not the stop's own error, which may quote a partner's file name; the
             # caller gets that error, or the cancel.
             self._record_failed(
@@ -7080,6 +7087,8 @@ class RegistryRunner:
                     # fail-closed halt, so a partial stop is strictly better than an abandoned one.
                     log.exception("log-failure stop: inbound %r did not stop cleanly", name)
             self._pause_delivery_lanes(outbounds)
+        # Each inbound alerts below, so a park's clear or a later failure need not alert it again.
+        self._cut_unalerted.difference_update(inbounds)
         for name in inbounds + outbounds:
             try:
                 # ADR 0014's connection_stopped reports a stop but was never DRIVEN by a log-write
@@ -10721,10 +10730,12 @@ class RegistryRunner:
                     ):
                         continue
                     # BACKLOG #4684: a source held out after its stop failed may still be live, so
-                    # it is not bound over and keeps its failed record, recorded here if a cut stop
-                    # left none; a stop or restart of that inbound retries the stop.
+                    # it is not bound over and keeps its failed record, recorded here, with its alert,
+                    # if a cut stop left none or left only its WARNING line; a stop or restart of
+                    # that inbound retries the stop.
                     if ic.name in self._held_out_sources:
-                        if ("inbound", ic.name) not in self._failed:
+                        unrecorded = ("inbound", ic.name) not in self._failed
+                        if unrecorded or ic.name in self._cut_unalerted:
                             self._record_failed(
                                 ic.name, InboundHeldOutError(ic.name), kind="inbound"
                             )

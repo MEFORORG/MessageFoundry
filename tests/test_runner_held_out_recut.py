@@ -382,6 +382,32 @@ async def test_a_cut_restart_stop_still_alerts(store: MessageStore, tmp_path: Pa
         await real.stop()
 
 
+@pytest.mark.parametrize("restart_cut", [False, True], ids=["restart-fails", "restart-cut"])
+async def test_a_cut_operator_stop_then_a_failed_restart_alerts_once(
+    store: MessageStore, tmp_path: Path, restart_cut: bool
+) -> None:
+    """Hold 0b7dae0 item 1: an operator stop cut by a cancel is recorded at WARNING with no alert.
+    A restart then wants the inbound up, and its stop half failed or was cut, but the WARNING
+    record stood, so the held-out inbound was never alerted."""
+    runner, sink = _alerting_runner(store, tmp_path)
+    stuck, real = await _held_out_by_a_failed_stop(runner)
+    stuck.cancel = True
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await runner.stop_inbound("IB")
+        assert [name for name, _detail in sink.stopped].count("IB") == 0
+        stuck.cancel = restart_cut
+        with pytest.raises(asyncio.CancelledError if restart_cut else OSError):
+            await runner.restart_inbound("IB", operator=True)
+        assert not runner.inbound_running("IB")
+        assert [name for name, _detail in sink.stopped].count("IB") == 1
+    finally:
+        stuck.cancel = False
+        stuck.fail = False
+        await runner.stop()
+        await real.stop()
+
+
 async def test_a_failed_operator_stop_is_not_undone_by_an_alert_rule_restart(
     store: MessageStore, tmp_path: Path
 ) -> None:
@@ -468,7 +494,7 @@ async def test_a_cut_dr_release_stop_alerts_once_its_mark_is_cleared(tmp_path: P
             await eng._dr_release_drain()
         assert not runner.inbound_running("IB_T_ADT")
         assert not runner.inbound_stop_cut("IB_T_ADT")
-        assert any(name == "IB_T_ADT" for name, _detail in sink.stopped)
+        assert [name for name, _detail in sink.stopped].count("IB_T_ADT") == 1
     finally:
         stuck.cancel = False
         stuck.fail = False
