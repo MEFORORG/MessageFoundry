@@ -1075,9 +1075,9 @@ class QueueStore(StoreLifecycle, Protocol):
         commit (ADR 0157 Amendment C). On Postgres and SQL Server that dead-letter takes the
         fail-open resolve fence (ADR 0157 C1, C2); a fenced rejection rolls the whole transaction
         back, increment included, and re-pends a row still in flight (C3). The count loses that
-        death and nothing raises it again, though the runner's ERROR line and the fence's WARNING
-        and ``fenced_writes`` count still record it. So a row whose dead-letter is fenced needs
-        more deaths than ``cap`` before a dead-letter lands.
+        death, and no later write adds it back, though at least the runner's ERROR line and the
+        fence's WARNING and ``fenced_writes`` count still record it. So a row whose dead-letter is
+        fenced needs more deaths than ``cap`` before a dead-letter lands.
 
         "Every time" therefore means across passes that each claimed the row anew: after a restart,
         or a Postgres lease reclaim, or, on a lane a per_lane worker drains, a respawn: the runner

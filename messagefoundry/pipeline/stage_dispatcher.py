@@ -46,12 +46,15 @@ import asyncio
 import functools
 import logging
 import time
+import traceback
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
+from pathlib import Path
 from typing import Protocol
 
+from messagefoundry.config.wiring import _type_name
 from messagefoundry.log_backoff import CONSECUTIVE, IN_THIS_RUN, FailureRun
 from messagefoundry.pipeline.alerts import AlertSink, LoggingAlertSink
 from messagefoundry.pipeline.phase_timing import (
@@ -65,6 +68,19 @@ from messagefoundry.store import ClaimedHeads, OutboxItem, QueueStore, Stage
 from messagefoundry.store.queue_tag import QueueOpenFault
 
 log = logging.getLogger(__name__)
+
+
+def task_death_text(exc: BaseException) -> str:
+    """What a supervisor logs for a task that died by ``exc``: its type, and the file, line and
+    function of the frame that raised it. Never its text or a traceback, which can carry the
+    message (section 9; vault BACKLOG #8208 item 24). A file name and a line number are layout,
+    not data."""
+    where = ""
+    for frame, lineno in traceback.walk_tb(exc.__traceback__):
+        code = frame.f_code
+        where = f" at {Path(code.co_filename).name}:{lineno} in {code.co_name}"
+    return f"{_type_name(exc)}{where}"
+
 
 # Per-lane re-arm delay after an UNEXPECTED serializer exception — parity with the runner's worker
 # backoff (wiring_runner._WORKER_ERROR_BACKOFF_SECONDS). Only the faulting lane pauses; siblings and
@@ -1552,10 +1568,10 @@ class StageDispatcher:
         exc = task.exception()
         if exc is not None:
             log.error(
-                "StageDispatcher %s lane %s serializer task crashed (state may be inconsistent)",
+                "StageDispatcher %s lane %s serializer task crashed (state may be inconsistent): %s",
                 self._stage.value,
                 lane,
-                exc_info=exc,
+                task_death_text(exc),
             )
 
     async def _run_lane(self, lane: str, items: list[OutboxItem]) -> None:

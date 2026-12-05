@@ -421,8 +421,9 @@ async def test_a_death_inside_a_batch_hands_the_extras_to_the_respawn(
     """A batching outbound coalesces rows past the head inside its body. A death there skips the
     worker's fault arm, so the batch guard must put the extras in the worker's held list for the
     respawn to re-pend; otherwise they stay in flight while the next batch claims past them. The
-    pooled path (no ``extras_out``) is held: the death goes on and nothing is re-pended there. On
-    the code before this change the per-lane list stays empty."""
+    pooled path (no ``extras_out``) respawns nothing, so its extras stay in flight for the next
+    start; its head is still charged with the death (vault BACKLOG #8208 item 1). On the code
+    before this change the per-lane list stays empty."""
     runner = RegistryRunner(
         _registry(tmp_path),
         store,
@@ -455,18 +456,14 @@ async def test_a_death_inside_a_batch_hands_the_extras_to_the_respawn(
             extras_out=held if per_lane else None,
         )
     assert held == ([head.id, *extras] if per_lane else [head.id])
-    # The extras are left for the respawn on the per-lane path. The head is charged with the death
-    # there, a failed send that re-pends it with its attempts kept, so a poison head reaches the
-    # lane's cap; the pooled half writes nothing.
-    assert await store.inflight_by_lane(stage=Stage.OUTBOUND.value) == {
-        "OB": (2, 2.0) if per_lane else (3, 2.0)
-    }
+    # The extras are left in flight: for the respawn on the per-lane path, for the next start on
+    # the pooled one. The head is charged with the death on both, a failed send that re-pends it
+    # with its attempts kept, so a poison head reaches the lane's cap.
+    assert await store.inflight_by_lane(stage=Stage.OUTBOUND.value) == {"OB": (2, 2.0)}
     cur = await store._db.execute("SELECT status, attempts FROM queue WHERE id=?", (head.id,))
     row = await cur.fetchone()
     assert row is not None
-    assert (str(row["status"]), int(row["attempts"])) == (
-        ("pending", 1) if per_lane else ("inflight", 1)
-    )
+    assert (str(row["status"]), int(row["attempts"])) == ("pending", 1)
 
 
 async def test_a_repeated_death_no_row_is_charged_with_stops_re_pending_at_the_cap(

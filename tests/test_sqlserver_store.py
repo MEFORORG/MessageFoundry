@@ -8036,14 +8036,16 @@ async def _ss_death_row(store, row_id: str) -> tuple[str, int, int]:
 async def test_record_worker_death_counts_then_dead_letters_at_the_cap(store) -> None:
     mid = await store.enqueue_ingress(channel_id="IB", raw=RAW, now=100.0)
     for death in (1, 2, 3):
-        # Past the recovery below, which re-pends the row due at its own now (300).
-        item = await store.claim_next_fifo("IB", now=400.0, stage=Stage.INGRESS.value)
+        # The clock only moves forward: each claim at 200, 400, 600 follows the recovery before
+        # it, which re-pends the row due at its own now, 100 after the claim it recovers.
+        claimed_at = 200.0 * death
+        item = await store.claim_next_fifo("IB", now=claimed_at, stage=Stage.INGRESS.value)
         assert item is not None and item.message_id == mid
         counted = await store.record_worker_death(item.id, 3, "router worker killed by _Kill")
         assert (counted.deaths, counted.dead) == (death, death == 3)
         if death < 3:
             assert await _ss_death_row(store, item.id) == ("inflight", death, death)
-            await store.reset_stale_inflight(now=300.0)
+            await store.reset_stale_inflight(now=claimed_at + 100.0)
     assert await _ss_death_row(store, item.id) == ("dead", 3, 3)
     msg = await store.get_message(mid)
     assert msg is not None and msg["status"] == MessageStatus.ERROR.value
