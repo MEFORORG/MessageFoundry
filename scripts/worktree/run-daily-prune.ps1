@@ -182,8 +182,11 @@ $runClock = [System.Diagnostics.Stopwatch]::StartNew()
 # the comment there says what that leaves.
 $runStartUtc = [DateTime]::UtcNow
 # Every progress line goes through progress-writer.ps1's queue: this thread only enqueues, and one
-# background writer puts the lines on the console, so a blocked console write (a QuickEdit selection)
-# can never hold the deadline kill or the log's last lines. Exit-Run gives the writer at most 2 s.
+# background writer puts the lines on the console, so a blocked progress line (a QuickEdit selection)
+# cannot hold the deadline kill or the log's last lines. Exit-Run gives the writer at most 2 s. Not
+# progress, and still written on this thread as on origin/main: the Write-Error calls in the bounded
+# run's kill-failed finally, the trap, the step refusal before the prune, and Exit-Run's fallback when
+# the log cannot take the exit line.
 $progressWriterOwned = Start-ProgressWriter
 # A progress write NEVER throws: under ErrorActionPreference Stop a failed write would reach the trap,
 # which can change the exit code, skip the step, or lose a row's log line. Every failure here is
@@ -318,9 +321,12 @@ function Start-ChildProgressEcho([string]$Path) {
     catch { $null = $_; $null }
 }
 
-# Stops the echo. -Quiet stops it with no further echo and does not wait. Otherwise the echo makes one
-# last read, queues what it holds, and is waited on for at most -WaitMs. An echo still running then is
-# asked to stop and left; its thread does not hold the process open. Never throws.
+# Stops the echo. -Quiet stops it with no further echo. Otherwise the echo makes one last read, queues
+# what it holds, and is waited on for at most -WaitMs. On the -Quiet path, and on that wait timing out,
+# the echo is asked to stop and waited on for at most 500 ms more, then disposed: a runspace whose
+# pipeline is still running holds the pwsh process open at exit (progress-writer.ps1's header), so it
+# is never left running. The echo checks its stop flag at least every 250 ms and writes nothing to the
+# console, so it ends well inside that wait. Never throws.
 function Stop-ChildProgressEcho([pscustomobject]$Echo, [switch]$Quiet, [int]$WaitMs = 2000) {
     if ($null -eq $Echo) { return }
     try {
@@ -329,9 +335,12 @@ function Stop-ChildProgressEcho([pscustomobject]$Echo, [switch]$Quiet, [int]$Wai
         $null = $Echo.Sync.Wake.Set()
         if (-not $Quiet -and $Echo.Async.AsyncWaitHandle.WaitOne($WaitMs)) {
             try { $null = $Echo.PS.EndInvoke($Echo.Async) } catch { $null = $_ }
-            $Echo.PS.Dispose()
         }
-        else { $null = $Echo.PS.BeginStop($null, $null) }
+        else {
+            $null = $Echo.PS.BeginStop($null, $null)
+            $null = $Echo.Async.AsyncWaitHandle.WaitOne(500)
+        }
+        $Echo.PS.Dispose()
     }
     catch { $null = $_ }
 }

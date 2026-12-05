@@ -804,10 +804,13 @@ ends with the elapsed time: the runner's phase starts and ends, and the lines `p
 `finished-worktree-removal.ps1` print, a running count every 50 trees and one line per tree removed
 or refused. The runner echoes the child's lines as they arrive, under a deadline too, and keeps them
 out of the log. Every progress line in the runner and the finished step is queued for one background
-writer ([`progress-writer.ps1`](../scripts/worktree/progress-writer.ps1)), so a console write that
+writer ([`progress-writer.ps1`](../scripts/worktree/progress-writer.ps1)), so a progress line that
 blocks, such as one under a QuickEdit selection in the task's console, cannot hold the deadline kill
 or the log's last lines; at exit the writer gets at most 2 s and is then abandoned, so lines it had
-not written by then never reach the console.
+not written by then never reach the console. If the writer cannot be compiled, progress is dropped and
+the run goes on. Not progress, and still written on the main thread as on origin/main: the
+`Write-Error` calls in the bounded run's kill-failed cleanup, the trap, the step refusal before the
+prune, and the exit-line fallback when the log cannot take the exit line.
 A progress write that fails is swallowed and changes nothing the run does or records.
 The log changed in at least three ways with the single scan: the listed line ends `(prune exit N)`
 where it said `(listing exit N)`, the listing run's `  stderr: ` lines are gone with that run, and the

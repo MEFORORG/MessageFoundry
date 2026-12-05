@@ -1212,6 +1212,60 @@ def test_the_runner_exits_while_the_progress_writer_is_blocked(
 
 @requires_windows
 @DEADLINES
+def test_the_runner_completes_when_the_writer_cannot_be_compiled(
+    tmp_path: Path, deadline: list[str]
+) -> None:
+    """A refused or failed Add-Type leaves the writer type absent: progress is dropped and the run
+    completes with its own exit code and exit line. The control proves the broken copy really leaves
+    the type absent."""
+    runner, log_dir, env = copy_runner(tmp_path, PROGRESS_PRUNE_STUB)
+    broken = runner.parent / PROGRESS_WRITER.name
+    source = broken.read_text(encoding="utf-8")
+    marker = "public sealed class ProgressWriter"
+    assert marker in source
+    broken.write_text(
+        source.replace(marker, "public sealed class ProgressWriter : NoSuchBase"), "utf-8"
+    )
+
+    control = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            f". '{broken}'; if ('MessageFoundryWorktree.ProgressWriter' -as [type]) {{ 'present' }} "
+            "else { 'absent' }; Write-QueuedProgress 'dropped'; Start-ProgressWriter",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        cwd=tmp_path,
+        check=False,
+    )
+    assert control.returncode == 0, control.stdout + control.stderr
+    assert control.stdout.split() == ["absent", "False"], control.stdout + control.stderr
+
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(runner), "-LogDir", str(log_dir)]
+        + ["-RepoRoot", str(tmp_path), *deadline],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        cwd=tmp_path,
+        check=False,
+    )
+    text = read_log(log_dir)
+    assert text is not None, proc.stdout + proc.stderr
+    assert re.match(r"=== exit 0 \(OK\)", text.splitlines()[-1]), text
+    assert "stub stdout" in text.splitlines(), text
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[progress]" not in proc.stderr, proc.stderr
+
+
+@requires_windows
+@DEADLINES
 def test_progress_lines_reach_the_console_and_stay_out_of_the_log(
     tmp_path: Path, deadline: list[str]
 ) -> None:

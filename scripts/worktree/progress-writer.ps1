@@ -19,13 +19,19 @@
     stopped before Exit-Run), would hang the process. A background thread running no PowerShell does
     not hold it open.
 
+    If the writer cannot be compiled, Add-Type's failure is swallowed, no writer starts, and progress
+    is dropped: the run never fails because of progress output.
+
     Dot-sourcing it twice in one scope (the runner, then the helper it loads) keeps the writer already
     running. Start-ProgressWriter says whether this call made the writer, so only its owner stops it.
     Every function here is display only and never throws.
 #>
 
+# A compile that fails or is refused leaves the type absent: the functions below then do nothing and
+# progress is dropped. The run must never fail because of progress output.
 if (-not ('MessageFoundryWorktree.ProgressWriter' -as [type])) {
-    Add-Type -TypeDefinition @'
+    try {
+    Add-Type -ErrorAction Stop -TypeDefinition @'
 using System;
 using System.Collections.Concurrent;
 using System.Threading;
@@ -73,6 +79,8 @@ namespace MessageFoundryWorktree
     }
 }
 '@
+    }
+    catch { $null = $_ }
 }
 
 if (-not (Get-Variable -Name ProgressWriter -Scope Script -ErrorAction Ignore)) { $script:ProgressWriter = $null }
@@ -80,6 +88,8 @@ if (-not (Get-Variable -Name ProgressWriter -Scope Script -ErrorAction Ignore)) 
 # Starts the writer. $true when this call made it, $false when one already exists or none could be made.
 function Start-ProgressWriter {
     if ($null -ne $script:ProgressWriter) { return $false }
+    # Not compiled: no writer, and every progress line is dropped.
+    if (-not ('MessageFoundryWorktree.ProgressWriter' -as [type])) { return $false }
     try {
         # Recorded before the thread starts, so Stop-ProgressWriter can find it even if Start throws.
         $script:ProgressWriter = [MessageFoundryWorktree.ProgressWriter]::new()
