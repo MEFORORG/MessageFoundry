@@ -1951,8 +1951,9 @@ class _ItemOutcome(Enum):
 #: :meth:`RegistryRunner._record_worker_death`.
 _WORKER_DEATH_LIMIT = 3
 
-#: The most group members :func:`_kills_the_worker` walks, the bound ``exception_chain`` uses.
-_DEATH_WALK_LIMIT = 1024
+#: The builtin descriptor. A config module's group class can override ``exceptions`` with a
+#: property; this reads the tuple the group was built with instead.
+_GROUP_MEMBERS: Final[Any] = BaseExceptionGroup.__dict__["exceptions"]
 
 _ItemBody = Callable[
     ["RegistryRunner", str, OutboxItem], Awaitable[tuple[_ItemOutcome, float | None]]
@@ -1970,29 +1971,26 @@ def _kills_the_worker(exc: BaseException) -> bool:
     A group is a death only where one of its members is: a group of stops is still a stop. The
     members are walked with a list, not by recursion, because this runs inside the callers'
     ``except`` arms, where a ``RecursionError`` from a deeply nested group would replace the death
-    (vault BACKLOG #8208 item 9). Each member is visited once, and past :data:`_DEATH_WALK_LIMIT`
-    members the walk stops, as ``exception_chain`` does: a class can override ``exceptions`` to
-    name the group itself or a new group on every read, and an unbounded walk of that would hold
-    the event loop. Stopping there counts a death, because the exception still ends the worker and
-    the walk found no stop that covers it."""
-    # Keyed by id and holding each member, so a member built on read and dropped cannot free its
-    # id for the next one to reuse, which would end the walk early as a false repeat.
-    seen: dict[int, BaseException] = {}
+    (vault BACKLOG #8208 item 9). The members are read through :data:`_GROUP_MEMBERS`, not the
+    ``exceptions`` attribute, which a class can override to name the group itself, build a new
+    group on every read, never end, or raise: any of those would hold the event loop or replace
+    the death. The builtin tuple is fixed when the group is built, so the walk is finite, and each
+    member is visited once, so a group that holds one subgroup many times is not walked again."""
+    # Ids stay unique: every member is held by the group being walked until this returns.
+    seen: set[int] = set()
     pending = [exc]
     while pending:
         current = pending.pop()
         if id(current) in seen:
             continue
-        if len(seen) >= _DEATH_WALK_LIMIT:
-            return True
-        seen[id(current)] = current
+        seen.add(id(current))
         if isinstance(
             current,
             (Exception, asyncio.CancelledError, GeneratorExit, KeyboardInterrupt, SystemExit),
         ):
             continue
         if isinstance(current, BaseExceptionGroup):
-            pending.extend(current.exceptions)
+            pending.extend(_GROUP_MEMBERS.__get__(current))
             continue
         return True
     return False
@@ -16167,10 +16165,10 @@ class RegistryRunner:
             # mark_failed returns the same empty outcome on both paths, so an outbound line names
             # both: the fence's re-pend goes through release_claimed, which gives the attempt back.
             else (
-                "no failed send or dead-letter was written: either the row was already resolved or "
-                "gone, and the claim's attempt still counts the death, or the store's leader fence "
-                "refused the write, which re-pends a row still in flight and gives back its "
-                "claim's attempt, so the death is not counted"
+                "no failed send or dead-letter was written: either the row was already resolved, "
+                "and its attempts still hold the claim's count of the death, or it was gone, or "
+                "the store's leader fence refused the write, which re-pends a row still in flight "
+                "and gives back its claim's attempt, so the death is not counted"
                 if outbound
                 else "the death was not counted: the row was already resolved or gone, or the "
                 "store's leader fence refused the write, which re-pends a row still in flight"

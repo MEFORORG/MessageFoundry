@@ -599,7 +599,10 @@ async def test_a_retry_branch_miss_leaves_a_resolved_row_and_claims_no_re_pend(
     assert "re-pended to retry" not in said[0]
 
 
-_MISS_RESOLVED = "either the row was already resolved or gone, and the claim's attempt still counts"
+_MISS_RESOLVED = (
+    "either the row was already resolved, and its attempts still hold the claim's count of the "
+    "death, or it was gone"
+)
 _MISS_FENCED = (
     "or the store's leader fence refused the write, which re-pends a row still in flight and "
     "gives back its claim's attempt, so the death is not counted"
@@ -706,7 +709,7 @@ def test_only_a_death_is_counted(exc: BaseException, counted: bool) -> None:
 
 
 class _SelfGroup(BaseExceptionGroup[BaseException]):
-    """A group whose members are itself: a class can override ``exceptions``."""
+    """A group whose members read as itself: a class can override ``exceptions``."""
 
     @property
     def exceptions(self) -> tuple[BaseException, ...]:
@@ -721,19 +724,52 @@ class _EndlessGroup(BaseExceptionGroup[BaseException]):
         return (_EndlessGroup("deeper", [SystemExit(0)]),)
 
 
+class _RaisingGroup(BaseExceptionGroup[BaseException]):
+    """A group whose ``exceptions`` raises, which would replace the death in the caller."""
+
+    @property
+    def exceptions(self) -> tuple[BaseException, ...]:
+        raise RuntimeError("no members")
+
+
+def _shared(depth: int) -> BaseExceptionGroup[BaseException]:
+    """Each level holds the one below twice: 2**depth paths through ``depth + 1`` groups."""
+    group: BaseExceptionGroup[BaseException] = BaseExceptionGroup("leaf", [SystemExit(0)])
+    for _ in range(depth):
+        group = BaseExceptionGroup("level", [group, group])
+    return group
+
+
 @pytest.mark.parametrize(
     ("exc", "counted"),
     [
         (_SelfGroup("loop", [SystemExit(0)]), False),
-        (_EndlessGroup("endless", [SystemExit(0)]), True),
+        (_SelfGroup("loop", [_Kill()]), True),
+        (_EndlessGroup("endless", [SystemExit(0)]), False),
+        (_EndlessGroup("endless", [_Kill()]), True),
+        (_RaisingGroup("raises", [SystemExit(0)]), False),
+        (_RaisingGroup("raises", [_Kill()]), True),
+        (_shared(100), False),
+        (BaseExceptionGroup("wide", [SystemExit(0), *(ValueError(i) for i in range(2000))]), False),
     ],
-    ids=["self-referencing", "endless"],
+    ids=[
+        "self-referencing",
+        "self-referencing-death",
+        "endless",
+        "endless-death",
+        "raising",
+        "raising-death",
+        "shared-subgroups",
+        "wide-control",
+    ],
 )
 def test_a_group_that_never_ends_is_walked_promptly(exc: BaseException, counted: bool) -> None:
-    """Vault BACKLOG #8208: the walk keeps a visited set and stops at a link cap, as
-    ``exception_chain`` does, so a group that names itself, or a new group on every read, cannot
-    hold the event loop inside a worker's ``except`` arm. Run off the test's thread, so the
-    unbounded walk this replaces fails the join rather than hanging the run."""
+    """Vault BACKLOG #8208: the walk reads the members the group was built with, not an overridden
+    ``exceptions``, so a group that names itself, builds a new group on every read, or raises
+    cannot hold the event loop or replace the death inside a worker's ``except`` arm, and is judged
+    by its real members. Each member is visited once, so shared subgroups are not walked again,
+    and a wide finite group of stops and faults is still not a death. Run off the test's thread,
+    so an unbounded walk fails the join rather than hanging the run."""
     out: list[bool] = []
     walk = threading.Thread(target=lambda: out.append(_kills_the_worker(exc)), daemon=True)
     walk.start()
