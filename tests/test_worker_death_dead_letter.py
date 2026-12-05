@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import threading
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
@@ -46,7 +47,7 @@ from messagefoundry.pipeline.wiring_runner import (
     _records_worker_death,
 )
 from messagefoundry.store import MessageStore, OutboxItem, OutboxStatus, Stage
-from messagefoundry.store.store import MessageStatus
+from messagefoundry.store.store import FailOutcome, MessageStatus
 from tests._store_audit import no_operator_audit
 
 FAR = time.time() + 10_000.0  # a claim clock past every backoff these tests write
@@ -598,6 +599,51 @@ async def test_a_retry_branch_miss_leaves_a_resolved_row_and_claims_no_re_pend(
     assert "re-pended to retry" not in said[0]
 
 
+_MISS_RESOLVED = "either the row was already resolved or gone, and the claim's attempt still counts"
+_MISS_FENCED = (
+    "or the store's leader fence refused the write, which re-pends a row still in flight and "
+    "gives back its claim's attempt, so the death is not counted"
+)
+
+
+@pytest.mark.parametrize("path", ["resolved", "fenced"])
+async def test_a_dead_letter_miss_says_what_happened_to_the_claims_attempt(
+    tmp_path: Path,
+    store: MessageStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    path: str,
+) -> None:
+    """Vault BACKLOG #8208: at the cap ``mark_failed`` writes nothing for a resolved or vanished
+    row, whose claim's attempt then still counts the death, and on Postgres and SQL Server its H1
+    fence re-pends a row still in flight through ``release_claimed``, which gives that attempt
+    back. Both return an empty :class:`FailOutcome`, so the line names both. The fenced arm stands
+    in for the server fence with the same ``release_claimed`` call, and reads the attempt given
+    back, which the earlier line said still counted."""
+    runner = _runner(_registry(tmp_path), store, "per_lane")
+    runner._retry["OB"] = RetryPolicy(max_attempts=1)
+    mid = await store.enqueue_message(channel_id="IB", raw=_hl7("FENCE"), deliveries=[("OB", "p")])
+    item = await _claim(store, "OB", Stage.OUTBOUND)
+    assert item.attempts == 1
+    if path == "resolved":
+        assert await store.mark_done(item.id)
+    else:
+
+        async def fenced(outbox_id: str, *args: Any, **kwargs: Any) -> FailOutcome:
+            await store.release_claimed([outbox_id])
+            return FailOutcome()
+
+        monkeypatch.setattr(store, "mark_failed", fenced)
+    with caplog.at_level("ERROR", logger=wiring_runner.log.name):
+        await runner._record_worker_death("delivery", "OB", item, _Kill())
+    expected = ("done", 1, 0) if path == "resolved" else ("pending", 0, 0)
+    assert await _row(store, mid, Stage.OUTBOUND) == expected
+    said = [r.getMessage() for r in caplog.records if str(item.id) in r.getMessage()]
+    assert len(said) == 1
+    assert _MISS_RESOLVED in said[0]
+    assert _MISS_FENCED in said[0]
+
+
 @pytest.mark.parametrize(
     "status", [OutboxStatus.DONE.value, OutboxStatus.DEAD.value, OutboxStatus.CANCELLED.value]
 )
@@ -657,6 +703,43 @@ def test_only_a_death_is_counted(exc: BaseException, counted: bool) -> None:
     reason that is not the row's; a cancellation is a stop or a teardown, and a closed coroutine
     cannot await the write. An ``Exception`` already takes the worker's own fault arm."""
     assert _kills_the_worker(exc) is counted
+
+
+class _SelfGroup(BaseExceptionGroup[BaseException]):
+    """A group whose members are itself: a class can override ``exceptions``."""
+
+    @property
+    def exceptions(self) -> tuple[BaseException, ...]:
+        return (self,)
+
+
+class _EndlessGroup(BaseExceptionGroup[BaseException]):
+    """A group whose member is a new group on every read, so no visited set ends the walk."""
+
+    @property
+    def exceptions(self) -> tuple[BaseException, ...]:
+        return (_EndlessGroup("deeper", [SystemExit(0)]),)
+
+
+@pytest.mark.parametrize(
+    ("exc", "counted"),
+    [
+        (_SelfGroup("loop", [SystemExit(0)]), False),
+        (_EndlessGroup("endless", [SystemExit(0)]), True),
+    ],
+    ids=["self-referencing", "endless"],
+)
+def test_a_group_that_never_ends_is_walked_promptly(exc: BaseException, counted: bool) -> None:
+    """Vault BACKLOG #8208: the walk keeps a visited set and stops at a link cap, as
+    ``exception_chain`` does, so a group that names itself, or a new group on every read, cannot
+    hold the event loop inside a worker's ``except`` arm. Run off the test's thread, so the
+    unbounded walk this replaces fails the join rather than hanging the run."""
+    out: list[bool] = []
+    walk = threading.Thread(target=lambda: out.append(_kills_the_worker(exc)), daemon=True)
+    walk.start()
+    walk.join(timeout=10)
+    assert not walk.is_alive(), "_kills_the_worker did not return"
+    assert out == [counted]
 
 
 @pytest.mark.parametrize(
