@@ -1076,8 +1076,39 @@ def test_a_deadline_kill_with_the_echo_running_still_logs_timed_out_and_the_exit
     assert timed_out[0] < len(lines) - 1, text
     assert "[progress] stub: tick 1" in proc.stderr.splitlines(), proc.stderr
     assert "[progress]" not in text, text
+    # The stop's own console line is held until Exit-Run has logged the exit line, then printed.
+    assert re.search(
+        r"^\[progress\] run-daily-prune: prune run: stopped, prune-merged\.ps1 was still running",
+        proc.stderr,
+        re.MULTILINE,
+    ), proc.stderr
     assert proc.returncode == 4, proc.stdout + proc.stderr
     assert not list((tmp_path / "logs").glob("prune-child-*")), "the logged output files were left"
+
+
+def test_a_deadline_stop_writes_no_console_line_before_the_exit_line() -> None:
+    """On a deadline stop a blocked console write before Exit-Run would lose the log's exit line, so
+    every progress line on a stop path is held (Write-StopProgress) and Exit-Run prints the held lines
+    only after it has written the exit line."""
+    src = RUNNER.read_text(encoding="utf-8")
+    exit_run = src[src.index("function Exit-Run(") :]
+    exit_run = exit_run[: exit_run.index("\n}\n")]
+    assert exit_run.index("Add-Content -LiteralPath $log") < exit_run.index(
+        "foreach ($held in @($deferredProgress)) { Write-RunProgress $held }"
+    )
+    for held in (
+        'Write-StopProgress "prune run: not started, $stopReason"',
+        'if ($stopReason) { Write-StopProgress "prune run: stopped, $stopReason" }',
+        'Write-StopProgress "finished step: skipped, $stopReason"',
+    ):
+        assert held in src, held
+    # No direct progress line names a stop.
+    direct = [
+        line.strip()
+        for line in src.splitlines()
+        if "Write-RunProgress" in line and ("stopReason" in line or "stopped" in line)
+    ]
+    assert direct == [], direct
 
 
 @requires_windows

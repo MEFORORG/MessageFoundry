@@ -190,6 +190,13 @@ function Write-RunProgress([string]$Text) {
     try { Write-ProgressText "$($PROGRESS_PREFIX)run-daily-prune: $Text (+$($runClock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture)) s)" }
     catch { $null = $_ }
 }
+# On a deadline stop no console line is written before Exit-Run has written the log's exit line: a
+# console write can block (a QuickEdit selection), and a blocked one there would lose the exit line.
+# Those progress lines are held here and printed by Exit-Run after it.
+$deferredProgress = [System.Collections.Generic.List[string]]::new()
+function Write-StopProgress([string]$Text) {
+    try { $script:deferredProgress.Add($Text) } catch { $null = $_ }
+}
 
 # Writes the exit line (while the log can be written), trims the log directory, and exits.
 function Exit-Run([int]$Code) {
@@ -200,7 +207,8 @@ function Exit-Run([int]$Code) {
     catch [System.Management.Automation.RuntimeException], [System.IO.IOException], [System.UnauthorizedAccessException] {
         Write-Error -Message "exit $Code ($meaning); the log could not take this line: $($_.Exception.Message)" -ErrorAction Continue
     }
-    # After the log's exit line, so the record is written first.
+    # After the log's exit line, so the record is written first: the held stop lines, then this one.
+    foreach ($held in @($deferredProgress)) { Write-RunProgress $held }
     Write-RunProgress "done, exit $Code ($(($meaning -split ' -- ')[0]))"
     # Keep the log directory bounded. -ErrorAction SilentlyContinue because a log a human has open must
     # not turn a successful prune into a failed task run.
@@ -514,7 +522,7 @@ try {
         $deadlineHit = $true
         "--- prune-merged.ps1 NOT STARTED, the run's deadline ($($deadlineText.Trim())) had passed ---" | Add-Content -LiteralPath $log
         $stopReason = "the run's deadline ($($deadlineText.Trim())) passed before the prune run"
-        Write-RunProgress "prune run: not started, $stopReason"
+        Write-StopProgress "prune run: not started, $stopReason"
     }
     else {
         # A marker on each side of the prune-merged.ps1 run, which prints nothing between its fetch line and
@@ -545,7 +553,8 @@ try {
             $code = $LASTEXITCODE
         }
         if (-not $stopReason) { "--- prune-merged.ps1 exit $code at $(Get-Date -Format 'HH:mm:ss') ---" | Add-Content -LiteralPath $log }
-        Write-RunProgress "prune run: $(if ($stopReason) { "stopped, $stopReason" } else { "done, exit $code" })"
+        if ($stopReason) { Write-StopProgress "prune run: stopped, $stopReason" }
+        else { Write-RunProgress "prune run: done, exit $code" }
     }
 
     if ($RemoveFinishedClaudeWorktrees) { "--- finished .claude/worktrees: mode=$mode ---" | Add-Content -LiteralPath $log }
@@ -559,7 +568,7 @@ try {
     if ($stopReason) {
         if ($RemoveFinishedClaudeWorktrees) {
             "=== finished .claude/worktrees: SKIPPED, $stopReason; no .claude/worktrees tree was attempted ===" | Add-Content -LiteralPath $log
-            Write-RunProgress "finished step: skipped, $stopReason"
+            Write-StopProgress "finished step: skipped, $stopReason"
         }
     }
     elseif ($RemoveFinishedClaudeWorktrees) {
