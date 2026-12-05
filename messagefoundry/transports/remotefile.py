@@ -917,7 +917,7 @@ def _ftps_ssl_context(
     # The label for the suite refusals below, naming the connection (BACKLOG #6102). The refusals
     # above carry their own wording.
     label = f"{hop_name_prefix(name)}remote-file (FTPS) connection"
-    harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
+    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
     # The connection's own tls_ciphers, else the approved AEAD default (BACKLOG #300), as the MLLP
     # and DICOM builders do (BACKLOG #6102). Then the assertion, after set_ciphers, as
     # tls_policy.apply_connection_tls_ciphers requires. It also runs after the client certificate

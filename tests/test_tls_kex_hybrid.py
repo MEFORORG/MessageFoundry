@@ -142,6 +142,16 @@ def _negotiated_group(output: str) -> str | None:
     return {"prime256v1": "secp256r1"}.get(curve, curve)
 
 
+def _assert_handshake_refused(output: str) -> None:
+    """A refused handshake, not any failure: ``s_client`` connected, ran a handshake, and reports
+    no cipher after a TLS alert. A lost port, a dead server or a refused ``-groups`` string fails
+    this rather than passing as a refusal."""
+    assert _negotiated_group(output) is None, output[-2000:]
+    assert re.search(r"^CONNECTED\(", output, re.MULTILINE), output[-2000:]
+    assert re.search(r"^New, \(NONE\), Cipher is \(NONE\)", output, re.MULTILINE), output[-2000:]
+    assert "alert" in output, output[-2000:]
+
+
 def _s_client(port: int, groups: str, version: str) -> str:
     """Handshake ``s_client`` offering exactly ``groups``; its whole output. ``s_client`` sends one
     HTTP request so the peer answers and closes, which ends it without reading a terminal."""
@@ -173,9 +183,7 @@ def _s_server(cert: Path, groups: str, version: str) -> Iterator[int]:
             f"-{version}",
             "-groups",
             groups,
-            # The engine's contexts carry OP_CIPHER_SERVER_PREFERENCE, which CPython sets on every
-            # context, so the server's own order decides inside a tuple. Without this flag the
-            # client's order would, and the test would measure a server no engine context runs.
+            # As CPython sets on every engine context (docs/PHI.md section 4 says what it changes).
             "-serverpref",
             "-www",
         ],
@@ -270,9 +278,10 @@ def test_the_engine_api_context_negotiates_a_hybrid_group_when_the_client_offers
         # The hybrid tuple outranks a classical key share: the reason for the "/".
         ("*X25519:X25519MLKEM768", "X25519MLKEM768"),
         ("*X25519:SecP384r1MLKEM1024", "SecP384r1MLKEM1024"),
-        # Inside the hybrid tuple the server's order wins (OP_CIPHER_SERVER_PREFERENCE), so a
-        # peer that prefers the P-384 hybrid but also offers X25519MLKEM768 gets X25519MLKEM768.
+        # Inside the hybrid tuple (docs/PHI.md section 4): no hybrid key share, the server's order;
+        # a key share for the P-384 hybrid, that group.
         ("*secp384r1:SecP384r1MLKEM1024:X25519MLKEM768", "X25519MLKEM768"),
+        ("*SecP384r1MLKEM1024:X25519MLKEM768", "SecP384r1MLKEM1024"),
         ("SecP256r1MLKEM768", "SecP256r1MLKEM768"),
         ("X25519", "X25519"),
         ("secp256r1", "secp256r1"),
@@ -297,7 +306,7 @@ def test_the_pin_as_a_server_refuses_a_client_with_only_finite_field_groups(
     that the harness reads a success."""
     with _s_server(p384_pair, APPROVED_KEX_GROUPS, "tls1_3") as port:
         refused = _s_client(port, "ffdhe2048:ffdhe3072", "tls1_3")
-    assert _negotiated_group(refused) is None, refused[-2000:]
+    _assert_handshake_refused(refused)
     with _s_server(p384_pair, "ffdhe2048", "tls1_3") as port:
         accepted = _s_client(port, "ffdhe2048:ffdhe3072", "tls1_3")
     assert _negotiated_group(accepted) == "ffdhe2048", accepted[-2000:]
@@ -353,4 +362,4 @@ def test_the_previous_list_could_not_reach_a_tls12_server_with_a_p521_certificat
     cert = _ecdsa_pair(tmp_path, ec.SECP521R1(), hashes.SHA512())
     with _s_server(cert, CLASSICAL_KEX_GROUPS, "tls1_2") as port:
         output = _s_client(port, _PREVIOUS_KEX_GROUPS, "tls1_2")
-    assert _negotiated_group(output) is None, output[-2000:]
+    _assert_handshake_refused(output)

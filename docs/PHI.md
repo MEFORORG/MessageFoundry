@@ -1774,15 +1774,17 @@ and `kex_groups_report`, which `GET /security/posture` returns as `kex_groups`.
   at a TLS 1.2 minimum would still negotiate 2048-bit finite-field DH with a server that offers only
   that suite (measured 2026-12-04 with `s_client` carrying the pin). It is not CNSA-compliant and
   does not claim to be: CNSA 1.0 permits only P-384 for ECDH, and the list also accepts `X25519`,
-  `secp256r1` and `secp521r1`. `SecP384r1MLKEM1024`, the CNSA-aligned hybrid, is negotiated with a
-  peer that offers it and not `X25519MLKEM768`. A peer that offers both gets `X25519MLKEM768`,
-  whatever its own order, because CPython sets `OP_CIPHER_SERVER_PREFERENCE` on every context and
-  the server's order then decides inside a tuple.
+  `secp256r1` and `secp521r1`. **Which group wins inside a tuple, as a server:** OpenSSL 3.5 takes
+  a group in the tuple the peer sent a key share for; failing that, the server's own order decides,
+  because CPython sets `OP_CIPHER_SERVER_PREFERENCE` on every context. So `SecP384r1MLKEM1024`, the
+  CNSA-aligned hybrid, is negotiated with a peer that sends its key share, or that offers it and
+  not `X25519MLKEM768`. A peer that lists both and sends no hybrid key share gets `X25519MLKEM768`.
+  Measured 2026-12-04 with `s_server -serverpref`, which is how `tests/test_tls_kex_hybrid.py` runs.
 - **On Python 3.14 the list is INERT and the groups are inherited.** `SSLContext.set_groups` is a
   Python 3.15 API, so `harden_kex_groups` pins nothing and returns `None`, and every built context
   keeps the linked OpenSSL's default group list. With OpenSSL 3.5 or later, and no host OpenSSL
-  configuration that changes that default, it negotiates `X25519MLKEM768` with a peer that offers
-  it. It refuses a peer that offers only `SecP384r1MLKEM1024` or only `SecP256r1MLKEM768`, which are
+  configuration that changes that default, a server context negotiates `X25519MLKEM768` with a
+  peer that offers it. It refuses a peer that offers only `SecP384r1MLKEM1024` or only `SecP256r1MLKEM768`, which are
   not in OpenSSL 3.5's default list. Measured 2026-12-04, CPython 3.14.7 / OpenSSL 3.5.7, against
   the engine's own API server context, the first by `tests/test_tls_kex_hybrid.py`. OpenSSL added
   the ML-KEM groups in 3.5, so with an older linked OpenSSL no hybrid group is offered or accepted.
@@ -1794,11 +1796,12 @@ and `kex_groups_report`, which `GET /security/posture` returns as `kex_groups`.
 - **On Python 3.15 the list is pinned.** Measured 2026-12-04 with the `openssl` 3.5.7 `s_server`
   and `s_client` carrying the exact string, since no interpreter here can pin it yet. As a server, it
   negotiates a hybrid group with any peer that offers one, even where the peer's key share is
-  classical, at the cost of one HelloRetryRequest; inside a tuple the server's order wins, as the
-  bullet above says. A classical-only peer negotiates a group it offers. A peer offering only `secp521r1` connects, which the
+  classical, at the cost of one HelloRetryRequest; inside a tuple, the bullet above says which group
+  wins. A classical-only peer negotiates a group it offers. A peer offering only `secp521r1` connects, which the
   previous list (`X25519:secp384r1:secp256r1`) refused. A peer offering only finite-field groups is
-  refused. As a client, it negotiates `X25519MLKEM768` with a hybrid-capable server and `X25519`
-  with an `X25519` server, both without a HelloRetryRequest; a server with only `secp256r1` or
+  refused. As a client it offers both key shares, so the server decides: it negotiated
+  `X25519MLKEM768` with a server that prefers a hybrid group, and `X25519` with an `X25519` server
+  or with a hybrid-capable server that prefers `X25519`, all without a HelloRetryRequest; a server with only `secp256r1` or
   `secp384r1` costs one, as it did under the previous list, and one with only `secp521r1` costs one
   where the previous list failed the handshake. At TLS 1.2 it reaches a server whose ECDSA
   certificate is on P-256, P-384 or P-521. The previous list failed every TLS 1.2 handshake with a

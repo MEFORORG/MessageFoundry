@@ -1979,7 +1979,7 @@ def _server_ssl_context(s: dict[str, Any], *, name: str = "") -> ssl.SSLContext 
             harden_crl_check(
                 ctx, str(crl), setting=f"inbound connection '{name}' tls_crl_file", chain=True
             )
-    harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
+    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
     # Narrow first, assert last, both spelled here -- do NOT fold them into one call; see
     # apply_connection_tls_ciphers. Unset (the default) narrows to the approved AEAD suites
     # (BACKLOG #300, the ADR 0188 amendment); set, to the operator's validated string.
@@ -2888,7 +2888,7 @@ def _client_ssl_context(
         # Parity with the SCP server context above: the wrap is checked, then loaded with the
         # empty-bytes callback as the backstop, so no client key reaches OpenSSL's TTY prompt.
         load_connection_cert_chain(ctx, cert, key, s.get("tls_key_password"))
-    harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
+    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
     # BACKLOG #3096: a suite refusal names the connection when the caller passed one, as the runner
     # does, so an operator with several DICOM destinations knows which one to fix.
     connector = f"DICOM destination {name!r}" if name else "DICOM destination"
