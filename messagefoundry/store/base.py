@@ -876,13 +876,18 @@ class QueueStore(StoreLifecycle, Protocol):
 
     async def require_rcsi_for_pooled(self) -> None:
         """Fail closed if this backend cannot guarantee the pooled claim's snapshot-read semantics
-        (ADR 0066 §3.3). **Default: a no-op** — SQLite's process-wide lock totally orders producers
-        and claimers (§3.5) and Postgres uses plain MVCC snapshots (§3.4), so neither has anything to
-        verify. Only the SQL Server backend overrides it to hard-verify ``READ_COMMITTED_SNAPSHOT`` is
-        ON and raise a :class:`RuntimeError` (with the DBA remediation statement) when it is OFF. The
-        runner ``await``s this unconditionally at pooled ``start()`` so no ``isinstance`` reach is
-        needed, and a raise always fails that start closed."""
-        return None
+        (ADR 0066 §3.3). The SQLite and Postgres backends implement it as an explicit no-op:
+        SQLite's process-wide lock totally orders producers and claimers (§3.5) and Postgres uses
+        plain MVCC snapshots (§3.4), so neither has anything to verify. The SQL Server backend
+        hard-verifies ``READ_COMMITTED_SNAPSHOT`` is ON and raises a :class:`RuntimeError` (with the
+        DBA remediation statement) when it is OFF. The runner ``await``s this unconditionally at
+        pooled ``start()`` so no ``isinstance`` reach is needed, and a raise always fails that start
+        closed.
+
+        **No default body here (BACKLOG #6005).** A backend that subclassed this protocol nominally
+        would inherit a default in silence and skip the check; with ``...``, mypy reports such a
+        subclass as abstract until it states its own answer."""
+        ...
 
     async def mark_done(
         self, outbox_id: str, now: float | None = None, *, reply_dropped: str | None = None
