@@ -163,6 +163,7 @@ from messagefoundry.parsing import (
     summarize,
     validate,
 )
+from messagefoundry.parsing._builtin_hl7 import escape_expansion_estimate
 from messagefoundry.parsing.binary import (
     Base64DelimiterError,
     CollidingDelimitersError,
@@ -1769,15 +1770,108 @@ class _IngressFields(NamedTuple):
     summary: str | None
 
 
+#: The widest control id and message type stored, in UTF-16 units: SQL Server's ``NVARCHAR(256)``
+#: and ``NVARCHAR(64)`` columns, the narrowest backend's, counted as it counts them (BACKLOG #5707,
+#: #8411). A wider value would fail the whole insert there, so it is stored as ``None`` instead.
+_CONTROL_ID_MAX_UNITS = 256
+_MESSAGE_TYPE_MAX_UNITS = 64
+
+#: The longest summary stored, in characters (BACKLOG #5707, #8411). ``\.inN\`` escapes can expand
+#: a summary far past its body, and a longer one is stored as ``None``, never cut. Also the most
+#: escape growth a summary is built with.
+_SUMMARY_MAX_CHARS = 4096
+
+#: The most raw characters, across the fields a summary is built from, that are unescaped to build
+#: one (BACKLOG #5707, #8411). Unescaping costs many times a leaf's length in memory before any cap
+#: can see the result, so a message over this is stored with no summary.
+_SUMMARY_MAX_SOURCE_CHARS = 16 * 1024
+
+#: The fields :func:`summarize` can read on any message type, measured whole.
+_SUMMARY_SOURCE_FIELDS = ("MSH-9", "PID-3", "PID-5", "ORC-2", "ORC-3", "OBR-2", "OBR-3")
+
+
+def _storable_label(value: str | None, limit: int, *, utf16: bool = False) -> str | None:
+    """``value``, or ``None`` when it is longer than ``limit`` or holds a NUL, which Postgres
+    refuses. ``utf16`` counts UTF-16 units, as SQL Server does. The plain length is read first, so
+    an oversized value is dropped with no scan or encode. The encode is strict on purpose: a lone
+    surrogate raises here rather than being stored."""
+    if value is None or len(value) > limit or "\x00" in value:
+        return None
+    if utf16 and len(value.encode("utf-16-le")) // 2 > limit:
+        return None
+    return value
+
+
+def _summary_affordable(peek: Peek) -> bool:
+    """Whether a summary of ``peek`` can be built within :data:`_SUMMARY_MAX_CHARS` of escape
+    growth, measured on raw text before anything is unescaped (BACKLOG #5707, #8411).
+
+    Not when a PID, ORC or OBR line is over :data:`_SUMMARY_MAX_SOURCE_CHARS` characters (a field
+    read splits its whole segment, at a cost set by the segment's field count, so a long segment is
+    refused from its unsplit line before that read), when the whole fields a summary can read total
+    more, or when their counted escapes could add more than :data:`_SUMMARY_MAX_CHARS`. A whole-field
+    read returns raw text and unescapes nothing, so this measure costs no expansion. It takes whole
+    fields and counts the order fields on every type, so a value the summary would not read can
+    still cost a row its summary."""
+    limit = _SUMMARY_MAX_SOURCE_CHARS
+    unsplit = peek.message["_lazy"]
+    if any(
+        len(unsplit.get(index, "")) > limit
+        for index, segment in enumerate(peek.message["segments"])
+        if segment["id"] in ("PID", "ORC", "OBR")
+    ):
+        return False
+    sources = [value for path in _SUMMARY_SOURCE_FIELDS if (value := peek.field(path))]
+    if sum(map(len, sources)) > limit:
+        return False
+    # The estimate takes the escape character from its text's first line, so the probe opens with
+    # the message's own MSH encoding characters.
+    start = peek.raw.find("MSH")
+    probe = "\r".join([peek.raw[start : start + 8], *sources])
+    return escape_expansion_estimate(probe, limit=_SUMMARY_MAX_CHARS) <= _SUMMARY_MAX_CHARS
+
+
 def _read_ingress_fields(peek: Peek) -> _IngressFields:
-    """Read every peek value the ingress commit needs, once, inside the caller's parse guard.
+    """Read every peek value the ingress commit needs, once, inside the caller's parse guard, each
+    behind the bound a store write and the memory before the ACK need (BACKLOG #5707, #8411).
 
     A field read on an accepted peek is not expected to raise. When one did (the blank-segment
     ``IndexError`` of BACKLOG #1594), the read sat between the parse guard and ``enqueue_ingress`` with
     no catch, so the message got no row and no NAK. Taking the reads here, where the caller already
     catches, turns any such fault into a recorded ``ERROR``.
+
+    A control id or type too wide for the narrowest store column (:data:`_CONTROL_ID_MAX_UNITS`,
+    :data:`_MESSAGE_TYPE_MAX_UNITS`) is ``None``, because on SQL Server it would fail the insert and
+    leave the message no row. The widths apply on every backend. The summary is not built when
+    :func:`_summary_affordable` says its unescape could cost more than its bounds, and one built over
+    :data:`_SUMMARY_MAX_CHARS` before its control escape is ``None``; that escape is passed the cap,
+    so a control past it is written as a placeholder rather than dropping the summary. The message
+    itself is accepted either way: these are labels, and none of them refuses a body.
     """
-    return _IngressFields(peek.control_id, peek.message_type, summarize(peek) or None)
+    cap = _SUMMARY_MAX_CHARS
+    summary = (
+        _storable_label(summarize(peek, limit=cap) or None, cap)
+        if _summary_affordable(peek)
+        else None
+    )
+    return _IngressFields(
+        _storable_label(peek.control_id, _CONTROL_ID_MAX_UNITS, utf16=True),
+        _storable_label(peek.message_type, _MESSAGE_TYPE_MAX_UNITS, utf16=True),
+        summary,
+    )
+
+
+def _refused_row_fields(ic: InboundConnection, peek: Peek | None) -> _IngressFields:
+    """:func:`_read_ingress_fields` for a refused body's ``ERROR`` row (BACKLOG #8411): the same
+    bounds, so a too-wide label cannot fail the insert that counts the refusal. A read that faults
+    stores no labels rather than no row, since the row is what counts the refusal."""
+    if peek is None:
+        return _IngressFields(None, None, None)
+    try:
+        return _read_ingress_fields(peek)
+    except PEEK_READ_FAULTS as exc:
+        _peek_read_fault(ic, exc)
+        return _IngressFields(None, None, None)
 
 
 def _peek_read_fault(ic: InboundConnection, exc: Exception) -> str:
@@ -3374,24 +3468,13 @@ class RegistryRunner:
         """Wake every stage worker now (e.g. after a replay re-queues rows at an unknown stage)."""
         self._wake_all(Stage.INGRESS, Stage.ROUTED, Stage.RESPONSE, Stage.OUTBOUND)
 
-    #: The longest injected summary stored, in characters (BACKLOG #5707). ``\.inN\`` escapes can
-    #: expand a summary far past its body, and a longer one is stored as ``None``, never cut. Also
-    #: the most escape growth an inject will unescape while building a summary.
-    _INJECT_SUMMARY_MAX_CHARS = 4096
-
-    #: The most raw characters, across the fields a summary is built from, that an inject will
-    #: unescape (BACKLOG #5707). Unescaping costs many times a leaf's length in memory before any
-    #: cap can see the result, so a message over this is stored with no summary.
-    _INJECT_SUMMARY_MAX_SOURCE_CHARS = 16 * 1024
-
     async def ingress_fields_for(
         self, channel_id: str, raw: str
     ) -> tuple[str | None, str | None, str | None]:
         """``(control_id, message_type, summary)`` for an operator-injected ``raw`` on ``channel_id``
-        (BACKLOG #5707): an HL7 inbound through its own :func:`peek_max_bytes` ceiling, reading the
-        three values :func:`_read_ingress_fields` reads but each behind its own bound, which that
-        helper's eager read could not honour; any other inbound as its content type with no control
-        id or summary.
+        (BACKLOG #5707): an HL7 inbound through its own :func:`peek_max_bytes` ceiling, read by
+        :func:`_read_ingress_fields` under the same bounds a listener's ingress commit reads under
+        (BACKLOG #8411); any other inbound as its content type with no control id or summary.
 
         This only labels a row and never refuses one, because the API's resubmission guard has
         already admitted the body. An unknown channel or an ``Exception`` raised here is three
@@ -3399,35 +3482,10 @@ class RegistryRunner:
         runs off the event loop, as that guard's does, because the body can be upload-sized.
 
         What this bounds is the label values, and nothing about the store write that follows, which
-        can still fail for its own reasons. A value is dropped to ``None`` when it is wider than
-        SQL Server's ``NVARCHAR(256)`` control id or ``NVARCHAR(64)`` type, counted in UTF-16 units
-        as it counts them; when it holds a NUL, which Postgres refuses (a summary no longer can,
-        since ``summarize`` escapes each control character a hex escape decodes, vault BACKLOG
-        #2823, so the check stays only as a backstop there); or when a summary is over
-        :attr:`_INJECT_SUMMARY_MAX_CHARS` before its control escape, which is passed that cap and
-        writes a placeholder per control where escaping would pass it. The widths apply on every backend, so an inject can store
-        ``None`` where a listener on SQLite or Postgres would keep a longer value.
-
-        Those checks see a summary only after it is built, so its memory bound is taken first, from
-        the raw text of the fields it can be built from for any message type. It is not built when
-        a PID, ORC or OBR line is over :attr:`_INJECT_SUMMARY_MAX_SOURCE_CHARS` characters, when
-        those fields total more, or when their counted escapes could add more than
-        :attr:`_INJECT_SUMMARY_MAX_CHARS`. The measure takes whole fields and counts the order
-        fields on every type, so a value the summary would not read can still cost a row its
-        summary."""
-        from messagefoundry.parsing._builtin_hl7 import escape_expansion_estimate
-
-        cap = self._INJECT_SUMMARY_MAX_CHARS
-
-        def storable(value: str | None, limit: int, *, utf16: bool = False) -> str | None:
-            # The plain length first: an oversized value is dropped with no scan or encode.
-            if value is None or len(value) > limit or "\x00" in value:
-                return None
-            # Strict on purpose: a lone surrogate raises here and stores no labels.
-            if utf16 and len(value.encode("utf-16-le")) // 2 > limit:
-                return None
-            return value
-
+        can still fail for its own reasons. :func:`_read_ingress_fields` says which value is dropped
+        to ``None`` and when a summary is not built. A NUL is checked there only as a backstop on a
+        summary, since ``summarize`` escapes each control character a hex escape decodes (vault
+        BACKLOG #2823)."""
         try:
             ic = self.registry.inbound.get(channel_id)
             if ic is None:
@@ -3436,43 +3494,8 @@ class RegistryRunner:
                 return None, ic.content_type.value, None
             ceiling = peek_max_bytes(ic)
 
-            def read() -> tuple[str | None, str | None, str | None]:
-                peek = Peek.parse(raw, max_bytes=ceiling)
-                # A whole-field read returns the raw text and unescapes nothing, so measuring the
-                # fields summarize() reads costs no expansion. The control id and type are such
-                # reads too, which is why only the summary needs this bound.
-                # Any field read splits its whole segment, at a cost set by the segment's field
-                # count, so a long segment is refused from its unsplit line before that read.
-                limit = self._INJECT_SUMMARY_MAX_SOURCE_CHARS
-                unsplit = peek.message["_lazy"]
-                read_summary = all(
-                    len(unsplit.get(index, "")) <= limit
-                    for index, segment in enumerate(peek.message["segments"])
-                    if segment["id"] in ("PID", "ORC", "OBR")
-                )
-                sources = (
-                    [
-                        value
-                        for path in ("MSH-9", "PID-3", "PID-5", "ORC-2", "ORC-3", "OBR-2", "OBR-3")
-                        if (value := peek.field(path))
-                    ]
-                    if read_summary
-                    else []
-                )
-                read_summary = read_summary and sum(map(len, sources)) <= limit
-                if read_summary:
-                    # The estimate takes the escape character from its text's first line, so the
-                    # probe opens with the message's own MSH encoding characters.
-                    start = peek.raw.find("MSH")
-                    probe = "\r".join([peek.raw[start : start + 8], *sources])
-                    read_summary = escape_expansion_estimate(probe, limit=cap) <= cap
-                return (
-                    storable(peek.control_id, 256, utf16=True),
-                    storable(peek.message_type, 64, utf16=True),
-                    # limit=cap holds the cap on the unescaped length: a summary whose control
-                    # escapes would lift it past the cap gets placeholders instead, and is kept.
-                    storable(summarize(peek, limit=cap) or None, cap) if read_summary else None,
-                )
+            def read() -> _IngressFields:
+                return _read_ingress_fields(Peek.parse(raw, max_bytes=ceiling))
 
             return await asyncio.to_thread(read)
         except Exception as exc:  # CancelledError is a BaseException, so a cancel still propagates
@@ -12296,8 +12319,8 @@ class RegistryRunner:
         """Record a body refused before ingress as ``ERROR``. Every refusal phase lands here, so every
         one is counted and logged (CLAUDE.md section 2). ``wire`` is the body as received and
         ``text`` its decoded form once the refusal came after the decode, else ``None``; a refusal
-        after the parse passes ``peek`` so the row carries the header fields an operator searches by.
-        The per-inbound refused-body allowance decides whether the whole body or its head is stored;
+        after the parse passes ``peek`` so the row carries the header fields an operator searches by,
+        under the ingress commit's own bounds (:func:`_refused_row_fields`). The per-inbound refused-body allowance decides whether the whole body or its head is stored;
         its length always is, and a digest keyed from the store's audit key whenever the store holds
         one in heap (vault BACKLOG #2608). The caller's ACK or NAK does not depend on it.
 
@@ -12316,6 +12339,7 @@ class RegistryRunner:
             cipher=self.store.cipher(),
             keep_whole=ic.name in self._refusals_kept_whole,
         )
+        labels = _refused_row_fields(ic, peek)
         return await self.store.record_received(
             channel_id=ic.name,
             raw=bounded.raw,
@@ -12325,10 +12349,10 @@ class RegistryRunner:
                 if kind is None
                 else with_refusal_note(f"[refusal kind: {kind.value}] ", bounded.error)
             ),
-            control_id=peek.control_id if peek is not None else None,
-            message_type=peek.message_type if peek is not None else message_type,
+            control_id=labels.control_id,
+            message_type=labels.message_type if peek is not None else message_type,
             source_type=ic.spec.type.value,
-            summary=(summarize(peek) or None) if peek is not None else None,
+            summary=labels.summary,
             metadata=bounded.metadata,
         )
 
