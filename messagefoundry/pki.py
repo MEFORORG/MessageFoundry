@@ -435,9 +435,9 @@ def judge_every_crl(
             try:
                 crl, nxt = _parse_first_crl(block)
             except ValueError as exc:
-                if _NAME_VALUE_AT_LOAD not in str(exc):
-                    raise
-                raise _issuer_refusal(exc) from exc
+                if _NAME_VALUE_AT_LOAD in str(exc):
+                    raise _issuer_refusal(exc) from exc
+                raise
             try:
                 extensions = _crl_extensions(crl)
             except _UNREAD_EXTENSIONS as exc:
@@ -479,10 +479,9 @@ def judge_every_crl(
                 issuer = name.rfc4514_string()
             except (ValueError, TypeError) as exc:
                 raise _issuer_refusal(exc) from exc
-            facts = _crl_facts(issuer, nxt, now)
             judged.append(
                 (
-                    facts,
+                    _crl_facts(issuer, nxt, now),
                     CrlBlock(
                         issuer=issuer,
                         issuer_key=_crl_issuer_key(name),

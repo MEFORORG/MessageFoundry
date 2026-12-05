@@ -81,6 +81,15 @@ def _bit_string_crl_pem() -> bytes:
     return _crl_pem(_ASN1Type.PrintableString, b"\x00aa", as_tag=_ASN1Type.BitString)
 
 
+def _assert_names_the_remedy(refused: pytest.ExceptionInfo[ValueError], lead: str = "") -> str:
+    """Assert the refusal is one block that cannot be judged, led by ``lead``, and ends in the
+    remedy; return its text."""
+    text = str(refused.value)
+    assert text.startswith(f"{lead}CRL block 1 of 1 cannot be judged: "), text
+    assert text.endswith(f". {_REMEDY}"), text
+    return text
+
+
 @pytest.mark.parametrize(
     ("kind", "raw"),
     [
@@ -99,9 +108,7 @@ def test_an_unparseable_issuer_refusal_names_the_remedy(kind: _ASN1Type, raw: by
     refused, as one block that cannot be judged, and the remedy follows the error."""
     with pytest.raises(ValueError) as refused:
         judge_every_crl(_crl_pem(kind, raw), now=time.time(), refuse_unread_extensions=True)
-    text = str(refused.value)
-    assert text.startswith("CRL block 1 of 1 cannot be judged: "), text
-    assert text.endswith(f". {_REMEDY}"), text
+    _assert_names_the_remedy(refused)
 
 
 def test_a_start_refusal_carries_the_remedy_after_the_setting() -> None:
@@ -109,9 +116,7 @@ def test_a_start_refusal_carries_the_remedy_after_the_setting() -> None:
     crl = _crl_pem(_ASN1Type.T61String, b"a\xe9b")
     with pytest.raises(ValueError) as refused:
         judge_crl_bytes(crl, label="[tls].crl_file", now=time.time())
-    text = str(refused.value)
-    assert text.startswith("[tls].crl_file: CRL block 1 of 1 cannot be judged: "), text
-    assert text.endswith(f". {_REMEDY}"), text
+    _assert_names_the_remedy(refused, "[tls].crl_file: ")
 
 
 def test_another_refusal_does_not_name_the_issuer_remedy() -> None:
@@ -158,9 +163,7 @@ def test_a_start_refuses_a_bit_string_issuer_with_the_label_and_the_remedy(tmp_p
         harden_crl_check(
             ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), str(crl), setting="[tls].crl_file"
         )
-    text = str(refused.value)
-    assert text.startswith(f"{label}: CRL block 1 of 1 cannot be judged: "), text
-    assert text.endswith(f". {_REMEDY}"), text
+    text = _assert_names_the_remedy(refused, f"{label}: ")
     # cryptography's own text ends in a full stop here, and the remedy joins it with one.
     assert ".." not in text, text
 
