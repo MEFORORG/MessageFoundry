@@ -3690,9 +3690,11 @@ class Engine:
 
         The one best-effort rule for every load: the start, an applied reload and a dry run all call
         it, so a bundle one of them tolerates cannot make another refuse (vault BACKLOG #2597).
-        OSError is an unreadable file; ValueError is a VCS head that is not UTF-8
-        (UnicodeDecodeError). Anything else, such as an ImportError of the fingerprint module, still
-        raises. The reason is a :func:`safe_exc` rendering, logged here at WARNING."""
+        OSError and ValueError are caught. A VCS head that cannot be read, is not UTF-8, or is not an
+        object id no longer raises either: since vault BACKLOG #5325 it reads as unknown provenance
+        and ``git_head`` is left out (BACKLOG #8269). Anything else, such as an ImportError of the
+        fingerprint module, still raises. The reason is a :func:`safe_exc` rendering, logged here
+        at WARNING."""
         if snapshot is not None:
             return await asyncio.to_thread(self.fingerprint_bundle_blocking, path, snapshot)
         return await asyncio.to_thread(self.fingerprint_bundle_blocking, path)

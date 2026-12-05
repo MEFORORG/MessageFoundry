@@ -417,6 +417,21 @@ def _confined_ref(ref: str) -> bool:
     )
 
 
+def _local_pointer(text: str) -> bool:
+    """Whether a ``.git`` file's ``gitdir:`` value or a ``commondir`` value names a path this reader
+    may open (BACKLOG #8269). The value is joined onto the checkout, and an absolute one replaces
+    it, so a file in an ancestor folder could point the engine's account anywhere. Refused,
+    lexically and before any path is resolved or opened: a value with two leading separators, which
+    on Windows is a UNC share the account would authenticate to (``\\\\host\\share``) or a device
+    namespace (``\\\\.\\pipe\\x``, ``\\\\?\\``), and on Windows a value with a part Windows reserves
+    (a device such as ``CON`` or ``NUL``; :func:`ntpath.isreserved`). A git worktree on a UNC share
+    is refused with them, and its ``git_head`` is left out. An absolute local path, as git writes
+    for a linked worktree, and a relative one are read as before."""
+    if text.replace("\\", "/").startswith("//"):
+        return False
+    return not (os.name == "nt" and ntpath.isreserved(text))
+
+
 def _read_capped(path: Path, limit: int) -> bytes | None:
     """The bytes of the git metadata file ``path``, or ``None`` when it is not a regular file or is
     longer than ``limit``. Read by :func:`~messagefoundry.auth.trust_anchors.read_if_regular`, so a
@@ -487,8 +502,14 @@ def _git_head(start: Path) -> str | None:
             if line is None:
                 return None
             if line.startswith("gitdir:"):
+                target = line[len("gitdir:") :].strip()
+                if not _local_pointer(target):
+                    _log.warning(
+                        "the .git file points where this reader refuses; git_head left out"
+                    )
+                    return None
                 try:
-                    pointed = (parent / line[len("gitdir:") :].strip()).resolve()
+                    pointed = (parent / target).resolve()
                 except (OSError, ValueError):
                     return None
                 git_dir = pointed if pointed.exists() else None
@@ -502,6 +523,9 @@ def _git_head(start: Path) -> str | None:
     if os.path.lexists(common_file):
         common_text = _read_git_text(common_file)
         if common_text is None:
+            return None
+        if not _local_pointer(common_text):
+            _log.warning("git commondir points where this reader refuses; git_head left out")
             return None
         try:
             common_root = (git_dir / common_text).resolve()
