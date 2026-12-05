@@ -2583,6 +2583,33 @@ then decides. The remedy says what the reload found for the CRL it reports (vaul
 `bad_signature` for a proof, and `unproven_signature` or `uncheckable_signature` short of it. *A start checks each CRL's
 signature too*, further down, says what counts as proof, and names cases that load.
 
+**A CRL whose issuer name `cryptography` cannot parse is refused (engine PR 3638 finding (a)).**
+Rule 1 refuses a CRL file a CRL setting names when any CRL in it does not parse, even where OpenSSL
+would load it. Which issuer values stop the parse depends on the `cryptography` version installed.
+At least these do. Before 51 as well, measured on the version `requirements.lock` pins: a value
+its string type does not allow, such as a PrintableString holding `&`, and a value in
+PrintableString, T61String, IA5String or VisibleString whose bytes are not valid UTF-8, such as a
+Latin-1 byte in a T61String. On `cryptography` 51 and later, also a NumericString holding a letter
+and an IA5String holding a non-ASCII character. A deploying site would see the file refused when a hop builds its TLS
+context, so that hop does not start with it. A running hop that holds a copy keeps it, so a
+revocation only the new file lists is not enforced until the file is fixed. A hop that builds a
+context for each connection, the PostgreSQL store at least, holds no copy, so each new connection
+after the file changed is refused. The refusal carries the text `<file>: CRL block <i> of <n>
+cannot be judged: <error>`. `<file>` is `<setting> ('<path>')`, the path as Python quotes it, or
+`CRL file '<path>'` where the refusal names no setting, as on a reload when the hops holding the
+file name it under different settings. `<error>` is `cryptography`'s own parse error text. On a
+reload the ERROR line reads `crl_reload: refused to apply the replaced CRL file to <count> running
+TLS context(s), which keep the copy they hold: <refusal>. Fix the file: the engine would refuse to
+start on it too`, where `<refusal>` is that text, and the `crl_reload_refused` alert described
+further down carries the remedy token `fix_file`. **The remedy is to have the CA reissue the CRL
+with an issuer name `cryptography` can parse: each value in a string type that allows it, such as
+a UTF8String.** Neither refusal names that remedy itself. OpenSSL finds a CRL's CA by the issuer
+name, so the reissued name must still be one OpenSSL takes for the CA certificate's subject. Where
+that subject carries the same value, reissue the CA certificate under a parseable name too: the
+same value can stop the engine reading that subject, and in a NumericString OpenSSL compares the
+type and the exact bytes (`_crl_issuer_key` in [`pki.py`](../messagefoundry/pki.py) models it), so
+it would not take a re-encoded CRL name for that CA.
+
 **The private copy is about the temporary directory, not the CRL.** The reload loads a private copy
 of the file, made in the engine's temporary directory. When it cannot make that copy, it refuses with
 `retry` and tries again every pass, so do not fix the file. A start makes the same copy on a hop
