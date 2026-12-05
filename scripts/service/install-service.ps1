@@ -935,6 +935,26 @@ function Get-FileLinkState {
     return "unread"
 }
 
+function Get-FileLinkName {
+    <#
+      Every name of the file $Path, as full paths, or $null when they cannot be read. fsutil
+      hardlink list prints each name from the volume's root, so the volume of $Path is put back in
+      front. Only a local NTFS volume answers, as Get-FileLinkState says.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $volume = [System.IO.Path]::GetPathRoot($Path)
+    if (-not $volume) { return $null }
+    $fsutil = Join-Path ([Environment]::SystemDirectory) "fsutil.exe"
+    try {
+        $global:LASTEXITCODE = $null
+        $lines = @(& $fsutil hardlink list $Path 2>$null | Where-Object { "$_".Trim() })
+        if ($LASTEXITCODE -ne 0 -or $lines.Count -eq 0) { return $null }
+    } catch {
+        return $null
+    }
+    return @($lines | ForEach-Object { $volume.TrimEnd('\') + '\' + "$_".Trim().TrimStart('\') })
+}
+
 function Get-DataDirProblem {
     <#
       Why $Path must not be the data directory, or "" when it may (BACKLOG #6309, #4594). Read
@@ -955,7 +975,8 @@ function Get-DataDirProblem {
           above it: the lockdown would land wherever it points.
         - Below an existing $Path: a junction, a link or a mounted folder, which the lockdown
           neither changes nor enters, so what it points at keeps its own access; a file with a
-          second name (hard link), whose access list every name shares; and a file whose name
+          name outside $Path (hard link), whose access list every name shares, which names that
+          name to remove (Get-FileLinkName); and a file whose name
           count cannot be read (Get-FileLinkState). The walk does not enter a link.
 
       NOT CAUGHT: at least the spellings ConvertTo-ComparablePath keeps apart, such as a
@@ -1082,10 +1103,23 @@ function Get-DataDirProblem {
             }
             switch (Get-FileLinkState -Path $child.FullName) {
                 "hardlink" {
-                    return ("$named has a second name (a hard link), and its access list, which every " +
-                        "name shares, would change with the lockdown. Check which name is the file's " +
-                        "own, remove this one with Remove-Item -LiteralPath ""$($child.FullName)"", " +
-                        "which leaves the other, and re-run")
+                    # Refused only for a name outside $Path, and that name is the one to remove: the
+                    # name the walk reached may be the live store's own (BACKLOG #6309).
+                    $names = Get-FileLinkName -Path $child.FullName
+                    if ($null -eq $names) {
+                        return ("$named has a second name (a hard link), and where its other names are " +
+                            "could not be read. Check that 'fsutil hardlink list ""$($child.FullName)""' " +
+                            "reads it, and re-run")
+                    }
+                    $outside = @($names | Where-Object {
+                            (Get-PathContainment -Path $_ -Root $Path) -ne "inside" })
+                    if ($outside) {
+                        $removes = ($outside | ForEach-Object { "Remove-Item -LiteralPath '$_'" }) -join ", then "
+                        return ("$named has a name outside the data directory (a hard link), and its " +
+                            "access list, which every name shares, would change with the lockdown. Remove " +
+                            "the name outside it with $removes, which leaves the file under its name in " +
+                            "the data directory, and re-run")
+                    }
                 }
                 "unread" {
                     return ("how many names $named has could not be read, so it cannot be shown not to " +
@@ -1130,7 +1164,11 @@ function Set-DataDirTreeAcl {
       $Path is not itself locked, since each reset item would then inherit what $Path still grants.
       Best-effort, like Set-SecureDataDirAcl: the caller warns.
     #>
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$LogDir, [string]$Account)
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$LogDir, [string]$Account,
+        # Filled with one "'item': NAME [SID]" per explicit grant the change removed, so the caller
+        # can name each one: a broad grant set on a feed's folder, or any explicit grant under the
+        # log directory, which /reset drops.
+        [System.Collections.Generic.List[string]]$Removed)
     $rootAcl = $null
     try { $rootAcl = Get-Acl -LiteralPath $Path -ErrorAction Stop } catch { }
     if ((-not $rootAcl) -or (-not $rootAcl.AreAccessRulesProtected) -or
@@ -1143,6 +1181,23 @@ function Set-DataDirTreeAcl {
     $ownerRights = "*S-1-3-4"
     $users = "*S-1-5-32-545"
     $logComparable = ConvertTo-ComparablePath $LogDir
+    # The explicit allow entries of an item, or $null when they cannot be read, so each grant the
+    # change takes away can be named (BACKLOG #6309). SYSTEM, Administrators and the account are
+    # granted again by the data directory, so losing an explicit copy of theirs is not named.
+    $explicitAllows = {
+        param([string]$Item)
+        try {
+            , @(Get-DaclEntry -Acl (Get-Acl -LiteralPath $Item -ErrorAction Stop) |
+                Where-Object { $_.Allow -and -not $_.Inherited })
+        } catch { $null }
+    }
+    $stillGranted = @("S-1-5-18", "S-1-5-32-544")
+    if ($Account) {
+        try {
+            $stillGranted += ([Security.Principal.NTAccount]$Account).Translate(
+                [Security.Principal.SecurityIdentifier]).Value
+        } catch { }
+    }
     $problems = @()
     $pending = New-Object System.Collections.Generic.Queue[object]
     $pending.Enqueue([pscustomobject]@{ Path = $Path; Role = "data" })
@@ -1184,6 +1239,7 @@ function Set-DataDirTreeAcl {
                     continue
                 }
             }
+            $before = & $explicitAllows $item
             $kept = @()
             if ($role -eq "log") { & icacls $item /L /reset | Out-Null }
             else {
@@ -1198,6 +1254,19 @@ function Set-DataDirTreeAcl {
             }
             if ($LASTEXITCODE -ne 0) {
                 $problems += "the access list of '$item' could not be changed (icacls exit $LASTEXITCODE)"
+            }
+            if ($null -ne $Removed) {
+                $after = & $explicitAllows $item
+                if ($null -eq $before -or $null -eq $after) {
+                    $Removed.Add("'$item': what it granted before or after could not be read")
+                } else {
+                    $afterSids = @($after | ForEach-Object { $_.Sid })
+                    foreach ($entry in $before) {
+                        if ($afterSids -contains $entry.Sid -or $stillGranted -contains $entry.Sid -or
+                                ($Account -and $entry.Name -eq $Account)) { continue }
+                        $Removed.Add("'$item': $($entry.Name) [$($entry.Sid)]")
+                    }
+                }
             }
             $residue = @(Get-BroadAclResidue -Path $item -Account $Account -AlsoAllow @($kept | ForEach-Object { $_.TrimStart('*') }))
             if ($residue) {
@@ -3807,9 +3876,9 @@ $DataNotWithin = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)},
     $(if ($env:ProgramData) { Join-Path $env:ProgramData "Microsoft" }))
 
 # The folders -DataDir may sit below but never be or hold: ProgramData, where it lives by default,
-# the profiles folder, and the checkout whose scripts administrators run elevated. A -Config held
-# by -DataDir is not refused: the service account would gain Modify over modules it runs as itself.
-$DataNotHolding = @($env:ProgramData, $(if ($env:PUBLIC) { Split-Path -Parent $env:PUBLIC }), $RepoRoot)
+# the profiles folder, the checkout whose scripts administrators run elevated, and -Config, whose
+# modules administrators also run, through check and dryrun, as well as the service.
+$DataNotHolding = @($env:ProgramData, $(if ($env:PUBLIC) { Split-Path -Parent $env:PUBLIC }), $RepoRoot, $Config)
 
 $dataProblem = Get-DataDirProblem -Path $DataDir -LogDir $LogDir -InstallRoot @($AppDirectory, $NssmDir, $(if ($BuildsInstall) { $DefaultInstallRoot }), $(if ($BuildsInstall -and $BasePython) { Split-Path -Parent $BasePython })) -NotHolding $DataNotHolding -NotWithin $DataNotWithin
 if ($dataProblem) { throw "-DataDir '$DataDir' cannot be the data directory: $dataProblem. Nothing was changed." }
@@ -4432,7 +4501,14 @@ if ($ServiceExisted) {
 # data dir (logs inherit) down to SYSTEM/Administrators/(service account) - not world-readable.
 Set-SecureDataDirAcl -Path $DataDir -Account $ServiceAccount
 # What was already below it, the log directory and its files included (BACKLOG #6309).
-$dataTreeProblems = @(Set-DataDirTreeAcl -Path $DataDir -LogDir $LogDir -Account $ServiceAccount)
+$dataTreeRemoved = New-Object System.Collections.Generic.List[string]
+$dataTreeProblems = @(Set-DataDirTreeAcl -Path $DataDir -LogDir $LogDir -Account $ServiceAccount -Removed $dataTreeRemoved)
+if ($dataTreeRemoved.Count -gt 0) {
+    Write-Warning ("The lockdown of '$DataDir' removed these grants from what was already in it: " +
+        ($dataTreeRemoved -join '; ') + ". A feed, partner or tool that relied on one has lost that " +
+        "access. Grant it again on the folder it needs, naming its own account rather than a broad " +
+        "group, and outside the logs directory, which the lockdown resets on every run.")
+}
 if ($dataTreeProblems) {
     Write-Warning ("The lockdown of '$DataDir' did not reach everything already in it: " +
         ($dataTreeProblems -join '; ') + ". The engine's logs there can contain operational/PHI " +

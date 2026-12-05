@@ -163,6 +163,24 @@ def test_a_custody_entry_the_reinstall_will_not_rewrite_is_not_left_unseen() -> 
     )
 
 
+def _reinstall_para() -> str:
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "SERVICE.md").read_text(encoding="utf-8")
+    start = doc.index("**A reinstall does not keep an earlier environment unseen**")
+    return doc[start : doc.index("\n\n", start)]
+
+
+def test_the_service_doc_says_when_the_custody_entry_is_counted() -> None:
+    para = _reinstall_para()
+    assert "are not counted" not in para, para
+    assert "[store].key_provider" in para and "'host'" in para, para
+
+
+def test_the_service_doc_says_an_unread_list_refuses_either_way() -> None:
+    para = _reinstall_para()
+    assert "with or without `-KeepServiceEnvironment`" in para, para
+    assert "could not read" in para and "NAME=value" in para, para
+
+
 def test_the_installer_refuses_a_kept_environment_before_anything_acts() -> None:
     text = _text()
     assert re.search(r"^\s*\[switch\]\$KeepServiceEnvironment,?\s*$", text, re.M)

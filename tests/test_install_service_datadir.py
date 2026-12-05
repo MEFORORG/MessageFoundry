@@ -48,6 +48,7 @@ _DATA_FNS = [
     *_PATH_FNS,
     "Get-ReparsePointAncestor",
     "Get-FileLinkState",
+    "Get-FileLinkName",
     "Get-DataDirProblem",
 ]
 _TREE_FNS = [
@@ -328,7 +329,34 @@ def test_a_hard_linked_file_in_the_data_directory_is_refused(tmp_path: Path) -> 
     (data / "logs" / "service.out.log").hardlink_to(outside)
     got = _problem(tmp_path, str(data), [str(tmp_path / "pf")])
     assert "hard link" in got and "service.out.log" in got, got
-    assert "Remove-Item -LiteralPath" in _remedy(got), got
+    remedy = _remedy(got)
+    # The name to remove is the one outside the data directory, never the data directory's own.
+    assert f"Remove-Item -LiteralPath '{outside}'" in remedy, got
+    assert f"Remove-Item -LiteralPath '{data / 'logs' / 'service.out.log'}'" not in got, got
+
+
+def test_a_hard_link_whose_names_all_stay_inside_is_not_refused(tmp_path: Path) -> None:
+    """A second name inside the data directory, such as one an interrupted restore left, shares
+    the access list only with the data directory's own file, so the lockdown reaches nothing else."""
+    data = tmp_path / "MessageFoundry"
+    data.mkdir()
+    (data / "store.db").write_text("x", encoding="utf-8")
+    (data / "store.db.staging").hardlink_to(data / "store.db")
+    assert _problem(tmp_path, str(data), [str(tmp_path / "pf")]) == ""
+
+
+def test_link_names_lists_every_name_of_a_file(tmp_path: Path) -> None:
+    one = tmp_path / "a.txt"
+    one.write_text("x", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "b.txt").hardlink_to(one)
+    body = (
+        f"  $res = [ordered]@{{ names = @(Get-FileLinkName -Path {_psq(str(one))}) }}\n"
+        "  $res | ConvertTo-Json -Compress\n"
+    )
+    got = _json(["Get-FileLinkName"], body, tmp_path)
+    names = sorted(str(n).lower() for n in got["names"])  # type: ignore[attr-defined]
+    assert names == sorted([str(one).lower(), str(tmp_path / "sub" / "b.txt").lower()]), got
 
 
 def test_a_file_whose_link_count_cannot_be_read_is_refused(tmp_path: Path) -> None:
@@ -421,6 +449,8 @@ def test_the_installer_keeps_the_data_directory_off_nssm_and_system_folders() ->
     assert held < call and within < call
     block = text[held : text.index("\n\n", held)]
     assert "$env:ProgramData" in block and "$RepoRoot" in block, block
+    # Administrators run the config through check and dryrun, so it is kept out like the checkout.
+    assert "$Config" in block and "is not refused" not in block, block
     block = text[within : text.index("\n\n", within)]
     for folder in ("$env:SystemRoot", "$env:ProgramFiles", "${env:ProgramFiles(x86)}"):
         assert folder in block, (folder, block)
@@ -616,6 +646,47 @@ def test_the_lockdown_keeps_the_grants_the_engine_sets_on_its_own_items(tmp_path
     assert "S-1-3-4" in got["spool"], got  # type: ignore[operator]
     assert "S-1-5-32-545" in got["cert"], got  # type: ignore[operator]
     assert got["problems"] == [], got
+
+
+def test_the_lockdown_names_every_grant_it_removes(tmp_path: Path) -> None:
+    """A broad grant an operator set on a feed's folder, or an explicit grant under logs, is
+    removed by the lockdown; a reinstall that reports success must still name each one."""
+    data = tmp_path / f"dd-{uuid.uuid4().hex[:8]}" / "MessageFoundry"
+    feed = data / "feed"
+    logs = data / "logs"
+    feed.mkdir(parents=True)
+    logs.mkdir()
+    log = logs / "service.out.log"
+    log.write_text("x", encoding="utf-8")
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $data = {_psq(str(data))}
+  try {{
+    & icacls {_psq(str(feed))} /inheritance:r /grant:r "${{me}}:(OI)(CI)F" "*S-1-5-11:(OI)(CI)M" | Out-Null
+    & icacls {_psq(str(log))} /grant "*S-1-5-32-545:R" | Out-Null
+    $null = & {{ Set-SecureDataDirAcl -Path $data -Account $me }} 3>&1
+    $removed = New-Object System.Collections.Generic.List[string]
+    $problems = @(Set-DataDirTreeAcl -Path $data -LogDir {_psq(str(logs))} -Account $me -Removed $removed)
+    [ordered]@{{ problems = $problems; removed = @($removed) }} | ConvertTo-Json -Compress
+  }} finally {{
+    & icacls (Split-Path -Parent $data) /inheritance:e /grant "${{me}}:(OI)(CI)F" /T /C | Out-Null
+  }}
+"""
+    got = _json(_TREE_FNS, body, tmp_path)
+    removed = [str(r) for r in got["removed"]]  # type: ignore[attr-defined]
+    assert any(str(feed) in r and "S-1-5-11" in r for r in removed), got
+    assert any(str(log) in r and "S-1-5-32-545" in r for r in removed), got
+    # Only what was lost: the account and the two administrators' groups are not named.
+    assert not any("S-1-5-18]" in r or "S-1-5-32-544]" in r for r in removed), got
+
+
+def test_the_installer_warns_with_the_grants_the_lockdown_removed() -> None:
+    text = _text()
+    call = text.index("Set-DataDirTreeAcl -Path $DataDir -LogDir $LogDir -Account $ServiceAccount")
+    line = text[call : text.index("\n", call)]
+    assert "-Removed $dataTreeRemoved" in line, line
+    warn = text.index("if ($dataTreeRemoved.Count -gt 0) {", call)
+    assert "Write-Warning" in text[warn : warn + 300]
 
 
 def test_the_installer_names_the_engines_certificate_as_the_engine_does() -> None:

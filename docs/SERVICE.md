@@ -216,10 +216,12 @@ installer checked.
 BACKLOG #6309, #4594), before it acts. It refuses at least a volume root, a path that is, is
 inside or holds the engine install root or `-NssmDir`, a path that is, is inside or holds the
 Windows folder, Program Files or ProgramData\Microsoft, a path that is or holds ProgramData itself,
-the users folder or the checkout the installer runs from, a path
+the users folder, the checkout the installer runs from or `-Config`, whose modules administrators
+also run through `check` and `dryrun`, a path
 that is a junction, a link or a mounted volume or has one above it, and, inside an existing
-directory, a junction or link, any other reparse point, a file with a second name (a hard link), or
-a file whose name count it cannot read. The count is read with `fsutil hardlink list`, which
+directory, a junction or link, any other reparse point, a file with a name outside the data
+directory (a hard link), whose remedy names that outside name to remove, or a file whose name count
+it cannot read. The count is read with `fsutil hardlink list`, which
 reads only a local NTFS volume, so keep the data directory on a local NTFS volume: on exFAT, FAT
 or a share every file reads as uncounted and the reinstall is refused. Each refusal names its own
 remedy. Remove a link itself,
@@ -239,7 +241,9 @@ list. It keeps two entries the engine sets on purpose: OWNER RIGHTS, which is ho
 reaches a folder it made owner-only, such as its log spool, and Users read on the engine's public
 API certificate (`api-generated-cert.pem` and its renewal copies), which the tray needs to pin it.
 It names, and leaves alone, a link, any other reparse point, a hard-linked file and a file whose
-name count it cannot read.
+name count it cannot read. It also warns with each explicit grant it removed, such as a broad
+grant an operator set on a feed's folder or any explicit grant under the log directory, so a
+reinstall that succeeds does not take a feed's access away unseen.
 
 Override any of them, e.g.:
 
@@ -571,10 +575,16 @@ installer reads the service's NSSM `AppEnvironmentExtra` and `AppEnvironment` li
 `Environment` value, and refuses when any of them holds a variable it did not write itself. It names
 each variable and prints no value. Remove the ones you no longer want in the registry, as
 [Start / stop / status](#start--stop--status) shows, or pass `-KeepServiceEnvironment` to keep them
-all; the installer still names each one. Its own `MEFOR_SECRETS_DIRECTORY` and
-`MEFOR_CUSTODY_DIRECTORY` entries are not counted. Any other entry is, at least a
+all; the installer still names each one. Its own `MEFOR_SECRETS_DIRECTORY` entry is not counted,
+since it rewrites it on every run. Its `MEFOR_CUSTODY_DIRECTORY` entry is not counted while
+`[store].key_provider` is `'host'`, when it rewrites that entry too; under any other provider it
+is counted, and refused without `-KeepServiceEnvironment`. Any other entry is, at least a
 `MEFOR_STORE_KEY_PROVIDER` or a `MEFOR_TLS_REVOCATION_ATTESTED` set there, so a reinstall that
-keeps one needs the switch.
+keeps one needs the switch. A list the installer could not read (one that is not text, or a key
+Administrators cannot read), or an entry that names no variable, refuses the reinstall
+with or without `-KeepServiceEnvironment`, since nobody chose to keep what it holds: let Administrators
+read the service's registry key, or rewrite the value as a list of NAME=value text with no unnamed
+entry, and re-run.
 
 > **WARNING: Upgrading from ≤ 0.2.5 → ≥ 0.2.6: tighten the config-dir ACLs first.** The config-directory
 > permission guard (SEC-003 / ADR 0036) did **not** exist in 0.2.5. From 0.2.6 on, `serve` refuses to
