@@ -55,7 +55,8 @@ def test_a_host_with_a_port_that_is_not_a_number_is_withheld() -> None:
         "https://usrname%253Atokhead/x",  # double-encoded ':' is not a host character
         "https://usrname%2540tokhead/x",  # double-encoded '@'
         "https://[v1.tokhead]/x",  # IPvFuture: not an IPv6 address
-        "https://tok~head/x",  # a character no host name holds
+        "https://tokhead~x/x",  # a character no host name holds
+        "https://partner.example.test\ttokhead/x",  # urlsplit deletes the tab and joins the two
     ],
 )
 def test_a_host_outside_the_host_grammar_is_withheld(url: str) -> None:
@@ -63,7 +64,6 @@ def test_a_host_outside_the_host_grammar_is_withheld(url: str) -> None:
     withheld only the shapes its deny list named and printed these verbatim."""
     assert url_host_label(url) == HOST_WITHHELD
     assert "tokhead" not in _redact_url(url)
-    assert "tok~head" not in _redact_url(url)
 
 
 @pytest.mark.parametrize(

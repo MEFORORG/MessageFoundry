@@ -117,6 +117,7 @@ from messagefoundry.transports.proxy_address import (
 from messagefoundry.transports.signing import MessageSigner, signer_from_destination
 from messagefoundry.urlscreen import (  # moved there for config's load check (#3533 item 14)
     _URL_CREDENTIAL_USE,
+    HTTP_DEFAULT_PORTS,
     _host_holds_encoded_colon,
     _split_or_refuse,
     refuse_url_credentials,
@@ -650,10 +651,11 @@ def _redact_url(url: str) -> str:
     """``scheme://host[:port]/path`` only — drops query/userinfo so a token or PHI in the query
     string never reaches a log line.
 
-    A port that is not a number is DROPPED, never echoed, and never raised (BACKLOG #1793). A password
-    holding an unencoded ``/`` makes ``urlsplit`` read its head as the port, and ``SplitResult.port``
-    raises a ``ValueError`` that quotes it. Every classified ``except`` arm calls this, so a raise here
-    would escape that arm unclassified, carrying the password head with it.
+    A port that is not a number is never echoed and never raised (BACKLOG #1793), and since vault
+    BACKLOG #4784 it withholds the host with it. A password holding an unencoded ``/`` makes
+    ``urlsplit`` read its head as the port, and ``SplitResult.port`` raises a ``ValueError`` that
+    quotes it. Every classified ``except`` arm calls this, so a raise here would escape that arm
+    unclassified, carrying the password head with it.
 
     An ``@`` after the authority WITHHOLDS the host, port and path (BACKLOG #2686). A password holding
     an unencoded ``/``, ``?`` or ``#`` ends the authority early, so the username is read as the host
@@ -664,22 +666,30 @@ def _redact_url(url: str) -> str:
     ``%40`` among them. A bracketed host, such as an IPv6 literal with its zone, is exempt from the
     ``:`` test, though not from the ``@`` one.
 
-    A URL ``urlsplit`` cannot parse renders as ``<redacted>`` alone: its ``ValueError`` quotes the
-    whole netloc. So does one whose scheme is not ``http`` or ``https``: with no ``//``, the text
-    before the first ``:`` is a user name read as the scheme (vault BACKLOG #4784)."""
-    try:
-        p = urllib.parse.urlsplit(url)
-    except ValueError:
-        return "<redacted>"
-    if p.scheme.lower() not in _PRINTED_SCHEMES:
+    A URL :func:`_split_for_render` refuses renders as ``<redacted>`` alone. So does one whose
+    scheme is not ``http`` or ``https``: with no ``//``, the text before the first ``:`` is a user
+    name read as the scheme (vault BACKLOG #4784)."""
+    p = _split_for_render(url)
+    if p is None or p.scheme.lower() not in HTTP_DEFAULT_PORTS:
         return "<redacted>"
     if _withholds_host(p):
         return f"{p.scheme}://<redacted>"
-    try:
-        port = f":{p.port}" if p.port else ""
-    except ValueError:
-        port = ""
+    # _withholds_host has already withheld a port that does not read as a number.
+    port = f":{p.port}" if p.port else ""
     return f"{p.scheme}://{p.hostname or ''}{port}{p.path}"
+
+
+def _split_for_render(url: str) -> urllib.parse.SplitResult | None:
+    """``url`` split for a render, or ``None`` when no part of it may be shown: ``urlsplit``
+    cannot parse it, and its ``ValueError`` quotes the whole netloc, or it holds a tab, CR or LF,
+    which ``urlsplit`` deletes, so a host it reads could have a credential joined onto it (vault
+    BACKLOG #4784)."""
+    if any(c in "\t\r\n" for c in url):
+        return None
+    try:
+        return urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
 
 
 def _host_hides_userinfo(p: urllib.parse.SplitResult) -> bool:
@@ -689,9 +699,6 @@ def _host_hides_userinfo(p: urllib.parse.SplitResult) -> bool:
     ``hostname`` is ``svc``. An IPv6 literal holds ``:``, so a bracketed host never counts for it."""
     return "@" in urllib.parse.unquote(p.netloc.rpartition("@")[2]) or _host_holds_encoded_colon(p)
 
-
-#: The schemes :func:`_redact_url` prints (vault BACKLOG #4784).
-_PRINTED_SCHEMES = frozenset({"http", "https"})
 
 #: A host name a render may print, as ``urlsplit`` lower-cases it: ASCII letters, digits, ``-``,
 #: ``.`` and ``_`` (vault BACKLOG #4784).
@@ -740,7 +747,7 @@ def _withholds_host(p: urllib.parse.SplitResult) -> bool:
 
 
 #: What :func:`url_host_label` prints in place of a host it must not print.
-HOST_WITHHELD = "(withheld: an '@' or encoded ':' in the URL may hide a credential)"
+HOST_WITHHELD = "(withheld: the URL may hide a credential where its host is read)"
 
 
 def url_host_label(url: str) -> str:
@@ -751,12 +758,12 @@ def url_host_label(url: str) -> str:
     :func:`refuse_url_credentials` has passed ``url``. That screen lets an ``@`` with no port, or
     one in a query after a real path, through: ``https://TOKENHEAD/TAIL@host`` and
     ``https://svc:12/a?b@host`` both pass it, and their ``hostname`` is the username or token
-    head. So any ``@`` after the authority withholds the host, an email in a query included."""
-    try:
-        p = urllib.parse.urlsplit(url)
-    except ValueError:
-        return HOST_WITHHELD
-    return HOST_WITHHELD if _withholds_host(p) else (p.hostname or "")
+    head. So any ``@`` after the authority withholds the host, an email in a query included.
+
+    Every refusal that names an HTTP-family hop prints this, never the raw host it decided on
+    (vault BACKLOG #4784)."""
+    p = _split_for_render(url)
+    return HOST_WITHHELD if p is None or _withholds_host(p) else (p.hostname or "")
 
 
 def url_scheme(
@@ -920,12 +927,7 @@ class InsecureHopGuard:
             host = hop_url_host(url, cell=self.cell)
         except ValueError:
             host = ""
-        # _redact_url splits the URL again, so it is skipped for a URL that would not split.
-        # The refusal names the label, never the raw host, which can be a credential's head
-        # (vault BACKLOG #4784).
-        self.assert_send(
-            host, _redact_url(url) if host else "", shown_host=url_host_label(url) if host else None
-        )
+        self.assert_send(host, _redact_url(url), shown_host=url_host_label(url))
 
     def assert_delivery_url(self, url: str, *, connector: str) -> None:
         """:meth:`assert_send_url` for a delivery, with the refusal classified (BACKLOG #2989).
@@ -1149,7 +1151,6 @@ def _refuse_off_box_cleartext(scheme: str, url: str, *, sends: str, connection: 
     cross."""
     if _off_box_cleartext_host(scheme, url) is None:
         return
-    # The label, never the raw host, which can be a credential's head (vault BACKLOG #4784).
     raise InsecureHopRefused(
         f"{hop_name_prefix(connection)}{_CLEARTEXT_CREDENTIAL_CELL}: sends {sends} over cleartext "
         f"http to {url_host_label(url)!r}; refused, with no escape. Neither tls_hop_attested nor "
@@ -1250,7 +1251,6 @@ def refuse_cleartext_egress(
     _, posture = _enforce_shipped_hop(
         host,
         cell="HTTP cleartext egress",
-        # The label, never the raw host, which can be a credential's head (vault BACKLOG #4784).
         message=(
             f"delivers its payload over cleartext http to a non-loopback host "
             f"({url_host_label(url)!r})"
@@ -1554,7 +1554,6 @@ def refuse_verify_off(
     _, posture = _enforce_shipped_hop(
         host,
         cell=cell,
-        # The label, never the raw host (vault BACKLOG #4784).
         message=(
             f"disables TLS certificate verification for non-loopback host {url_host_label(url)!r}"
         ),

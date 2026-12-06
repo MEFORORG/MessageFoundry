@@ -2474,14 +2474,12 @@ def _reads_as_prose_after_scheme(scheme: str, rest: str) -> bool:
     first = words[0]
     if len(first) > _PROSE_WORD_MAX or not (first.isascii() and first.isalpha()):
         return False
-    if scheme.lower() == "basic" and len(first) % 4 == 0:
-        try:
-            decoded = base64.b64decode(first, validate=True)
-        except binascii.Error:  # not base64 at all: an ordinary word
-            return True
-        if b":" in decoded:
-            return False
-    return True
+    if scheme.lower() != "basic":
+        return True
+    try:
+        return b":" not in base64.b64decode(first, validate=True)
+    except binascii.Error:  # not base64 at all, such as a length not a multiple of 4: a word
+        return True
 
 
 def _looks_like_a_credential_value(value: object) -> bool:
