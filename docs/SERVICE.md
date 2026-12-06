@@ -1156,18 +1156,27 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   A config file whose name count the installer cannot read is **refused** before anything is
   installed or changed, rather than skipped: the refusal names the file and the cause, with
   `fsutil hardlink list`'s exit code, and the remedy. A folder it cannot list is refused the same
-  way. The read covers the config dir and each start folder the lockdown clears at that point; a
-  start folder cleared only later, at the lock, is left unlocked and named in a warning. The count is read
+  way. The read covers the config dir and each start folder the lockdown clears at that point. The count is read
   with `fsutil hardlink list`, which reads only a local NTFS volume (the `-DataDir` refusal under
   *Install* says so), and a file whose access list leaves Administrators out reads the same. So
   the remedy is at least to keep the config dir on a local NTFS volume and, for such a file or
   folder, to make Administrators its owner and let them read it, elevated:
-  `takeown /F "<item>" /A`, then `icacls "<item>" /L /grant "*S-1-5-32-544:(R)"` for a file, or
-  `"*S-1-5-32-544:(OI)(CI)(R)"` for a folder, quoted so PowerShell does not run `(R)`. Both change
-  a hard-linked file under every name it has. A name with a part ending in a dot or a
-  space cannot be read by name at all, so its remedy is to rename or remove it. Then re-run the
-  install. A file whose count stops reading after the read is still skipped and named in a
-  warning by the lockdown.
+  `takeown /F '<item>' /A`, then `icacls '<item>' /L /grant '*S-1-5-32-544:(R)'` for a file, or
+  `'*S-1-5-32-544:(OI)(CI)(R)'` for a folder. Each is in single quotes, as the refusal prints it,
+  so PowerShell neither runs `(R)` nor expands a dollar sign in the path. Both change
+  a hard-linked file under every name it has, and neither clears an explicit deny entry on the
+  item, which still blocks the read: remove that entry first. A name with a part ending in a dot or a
+  space is not always refused: a folder so named is skipped by this read and its contents are left
+  unlocked, and a file so named beside one with the trimmed name is read as that file, so neither
+  is reset. Rename or remove every such name before running the lockdown. Then re-run the
+  install.
+  Two cases are left unlocked at the lock, each named in a warning, and then **fail the install**:
+  it runs its remaining steps, then ends with a failing exit code and an error that names each
+  item, says the rest of the config tree was locked and what state the service was left in, and
+  says to re-run. One is a start folder the lockdown clears only at the lock, after the install
+  has made its own folders, so the counts of its files were not read first. The other is a file
+  whose count read at the start but stops reading by the lock. A re-run is safe: it reconfigures
+  the service in place, locks again, and reads every count before it changes anything.
   A write grant the run-as account held below the dir becomes read, and
   is named in a warning too. It is **opt-in** because the config dir often lives inside a developer's repo
   where stripping inheritance is surprising — for production, point `-Config` at a dedicated

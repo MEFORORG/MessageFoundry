@@ -2109,6 +2109,134 @@ def test_lock_config_dir_refuses_an_unread_link_count_before_any_act(tmp_path: P
     assert "$UnlockedFolders +=" in text[skip : skip + 300], text[skip : skip + 300]
 
 
+# --- what the lock left unlocked unread FAILS the install (the Lander's second hold on PR 3648) ------
+# The preflight above reads the counts the lock will need. Two items still reach the lock unread: a
+# start folder the lock clears but the preflight did not walk, and a file whose count read at the
+# preflight but not at the lock. Each is left unlocked, so the install must not end in success.
+#
+# These tests RUN THE INSTALLER'S OWN TOP-LEVEL CODE from the config lock to its last line, cut out by
+# AST, with the variables the earlier steps set given here. Nothing before the lock runs, so nothing
+# registers, stops or alters a service: Get-Service is stubbed, and the only ACLs changed are on the
+# temporary tree a test makes.
+
+_SERVICE_STUB = r"""
+  function Get-Service {
+    [CmdletBinding()] param([string]$Name)
+    [pscustomobject]@{ Name = $Name; StartType = 'Automatic'; Status = 'Stopped' }
+  }
+"""
+
+
+def _lock_tail(setup: str, teardown: str = "") -> str:
+    """The harness body: ``setup`` sets the earlier steps' variables and stubs, then the installer's
+    top-level statements from ``$UnlockedFolders = @()`` to the end run, as dot-sourced script, so a
+    throw there ends this process with a failing exit, as it ends the installer's."""
+    return rf"""
+  $first = @($ast.EndBlock.Statements | Where-Object {{ $_.Extent.Text -eq '$UnlockedFolders = @()' }})
+  if ($first.Count -ne 1) {{ throw "CONTROL FAILED: the lock step was found $($first.Count) times" }}
+  $tail = $first[0].Extent.StartScriptPosition.GetFullScript().Substring($first[0].Extent.StartOffset)
+  $ServiceName = 'MeforTestNotARealService'
+  $SuppressCrashDumps = $false
+  $PythonExe = 'C:\nowhere\python.exe'
+  $AppParams = '-I -m messagefoundry serve'
+  $StdoutLog = 'C:\nowhere\out.log'
+  $StderrLog = 'C:\nowhere\err.log'
+  $DbPath = 'C:\nowhere\store\messagefoundry.db'
+  $DataDir = 'C:\nowhere'
+  $ListenHost = '127.0.0.1'
+  $Port = 8765
+  $LockConfigDir = $true
+  $LockKeepOut = @()
+  $LockNotWithin = @()
+{_SERVICE_STUB}
+{setup}
+  # The message is echoed on one marked line, free of the host's error layout, then thrown on.
+  try {{ . ([scriptblock]::Create($tail)) }}
+  catch {{ Write-Host ("INSTALL-ERROR: " + ($_.Exception.Message -replace '\s+', ' ')); throw }}
+  finally {{
+{teardown}
+  }}
+"""
+
+
+def _install_error(r: subprocess.CompletedProcess[str]) -> str:
+    """The installer's error, as the harness above marked it, or "" when it threw none."""
+    lines = [ln for ln in r.stdout.splitlines() if ln.startswith("INSTALL-ERROR: ")]
+    return lines[0].removeprefix("INSTALL-ERROR: ") if lines else ""
+
+
+def test_a_start_folder_cleared_only_at_the_lock_fails_the_install(tmp_path: Path) -> None:
+    """Case A: the settings folder clears Get-LockPathProblem at the lock but did not at the
+    preflight, so its counts were never read. It is left unlocked, and the install ends with a
+    failing exit and an error naming it, the rest locked, the service's state and the re-run. The
+    config dir itself is locked: the positive control that the lock pass ran."""
+    assert _SCRIPT is not None
+    settings = tmp_path / "settings"
+    settings.mkdir()
+    setup = rf"""
+  $Config = {_psq(str(tmp_path / "config"))}
+  $ServiceAccount = ''
+  $settings = {_psq(str(settings))}
+  $StartFolders = @([pscustomobject]@{{ Path = $settings; NotWithin = @(); OnlyFolders = $null }})
+  $LinkReadPaths = @($Config)
+  function Get-LockPathProblem {{ param($Path, $Holds, $NotWithin, $OnlyFolders) '' }}
+  function Set-SecureConfigAcl {{ param($Path, $Account) Write-Host "LOCKED <$Path>"; @() }}
+"""
+    r = _run(_extract(_SCRIPT, [], _lock_tail(setup)), tmp_path)
+    out = r.stdout + r.stderr
+    assert f"LOCKED <{tmp_path / 'config'}>" in r.stdout, f"CONTROL FAILED: no lock ran:\n{out}"
+    assert f"LOCKED <{settings}>" not in r.stdout, out
+    assert r.returncode != 0, f"the install reported success over an unlocked start folder:\n{out}"
+    assert "Installed 'MeforTestNotARealService'." not in r.stdout, out
+    err = _install_error(r)
+    assert "-LockConfigDir left unlocked the start folder" in err and str(settings) in err, out
+    assert "The rest of the config tree was locked." in err, err
+    assert "startup type Automatic and is Stopped" in err, err
+    assert "a re-run is safe" in err, err
+    # The per-item warning is kept.
+    assert "This installer did not lock" in " ".join(out.split()), out
+
+
+@_windows_only
+def test_a_file_whose_count_stops_reading_at_the_lock_fails_the_install(tmp_path: Path) -> None:
+    """Case B: mod.py's count read at the preflight (not run here) and stops reading at the lock,
+    stood in for by a Get-FileLinkState stub over the real lock on a temporary tree. The lock skips
+    and names it, and the install ends with a failing exit and an error naming it; inner.py, read as
+    one name, is not named: the control."""
+    assert _SCRIPT is not None
+    cfg = tmp_path / f"cfg-{uuid.uuid4().hex[:8]}" / "config"
+    (cfg / "sub").mkdir(parents=True)
+    (cfg / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (cfg / "sub" / "inner.py").write_text("Y = 2\n", encoding="utf-8")
+    setup = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $Config = {_psq(str(cfg))}
+  $ServiceAccount = $me
+  $StartFolders = @()
+  $LinkReadPaths = @($Config)
+  function Get-FileLinkState {{ param($Path) if ($Path -like '*mod.py') {{ 'unread' }} else {{ 'single' }} }}
+"""
+    # Put the tree back in reach so pytest can delete it, however the lock ended.
+    teardown = r"""
+    foreach ($p in @($Config, (Join-Path $Config 'sub'), (Join-Path $Config 'mod.py'),
+                     (Join-Path $Config 'sub\inner.py'))) {
+      & icacls $p /inheritance:e /grant "${me}:F" | Out-Null
+    }
+"""
+    r = _run(_extract(_SCRIPT, _CONFIG_ACL_FNS, _lock_tail(setup, teardown)), tmp_path)
+    out = r.stdout + r.stderr
+    assert r.returncode != 0, f"the install reported success over an unreset file:\n{out}"
+    assert "Installed 'MeforTestNotARealService'." not in r.stdout, out
+    err = _install_error(r)
+    assert "-LockConfigDir left unlocked the file" in err, out
+    assert str(cfg / "mod.py") in err and "inner.py" not in err, err
+    assert "The rest of the config tree was locked" in err, err
+    assert "startup type Automatic and is Stopped" in err and "a re-run is safe" in err, err
+    # The lock's own warning still names the file.
+    flat = " ".join(out.split())
+    assert "did not finish locking the config" in flat and "how many names" in flat, out
+
+
 @_windows_only
 def test_every_owner_in_the_config_tree_is_read_back(tmp_path: Path) -> None:
     """The guard refuses a dir or *.py whose owner it cannot trust, so an owner the lockdown could

@@ -2610,19 +2610,25 @@ function Get-ConfigLinkCountProblem {
       included, under an install that went on; the install refuses instead, naming the file, the
       cause with fsutil's exit code, and the remedy.
 
-      The walk skips what Reset-ConfigTreeAcl skips before it reads a count, and names itself: a
-      junction, a symbolic link, a folder reparse point (a mounted folder), and a file reparse point
-      whose link type reads empty or cannot be read; none is read or entered. A file gone since the
-      listing is skipped, and a file with a second name is left to that walk. A folder this walk
-      cannot list is refused too, since the files in it cannot be read here: the lock takes a
-      folder's owner before it lists it, so a file in it whose own access list leaves
+      The walk skips, without naming them, what Reset-ConfigTreeAcl skips and names before it reads
+      a count: a junction, a symbolic link, a folder reparse point (a mounted folder), and a file
+      reparse point whose link type reads empty or cannot be read; none is read or entered. A file
+      gone since the listing is skipped, and a file with a second name is left to that walk. A
+      folder this walk cannot list is refused too, since the files in it cannot be read here: the
+      lock takes a folder's owner before it lists it, so a file in it whose own access list leaves
       Administrators out would be reached unread and skipped. A folder gone since its parent was
       listed is skipped.
+
+      A NAME WITH A PART ENDING IN A DOT OR A SPACE IS NOT ALWAYS REFUSED. Windows tools drop the
+      trailing dot or space, so a folder so named is skipped by this read and its contents are left
+      unlocked, and a file so named beside one with the trimmed name is read as that file, so
+      neither is reset. Such a name is refused, with the rename remedy, only when reading it fails;
+      rename or remove every such name before running the lockdown.
     #>
     param([Parameter(Mandatory)][string]$Path)
     $fsutil = Join-Path ([Environment]::SystemDirectory) "fsutil.exe"
     # Windows tools drop a trailing dot or space from a name, so a command naming such an item would
-    # act on another one, and the item cannot be read by name at all: its remedy is a rename.
+    # act on another one: when its read fails, its remedy is a rename.
     $renameRemedy = ("A part of its path ends in a dot or a space, which Windows tools read as a " +
         "different name, so it cannot be read by name and no command is given: rename or remove it " +
         "with a tool that takes the exact name, and re-run")
@@ -2636,7 +2642,9 @@ function Get-ConfigLinkCountProblem {
         ("Keep the config directory on a local NTFS volume, which is the only kind fsutil reads. An " +
             "item whose access list leaves Administrators out reads the same: make Administrators its " +
             "owner and let them read it, elevated, with these commands, which change it under every " +
-            "name it has:`n" +
+            "name it has. Each is single-quoted, so a dollar sign in the path is not expanded when " +
+            "pasted. Neither clears an explicit deny entry on the item, which still blocks the read: " +
+            "remove that entry first:`n" +
             "    takeown /F $literal /A`n" +
             "    icacls $literal /L /grant '*S-1-5-32-544:$Rights'`n")
     }
@@ -4942,6 +4950,11 @@ if ($ServiceAccount) {
 # The folders `serve` checks at start besides -Config are listed in $StartFolders, before anything
 # acts.
 $UnlockedFolders = @()
+# What the lock left unlocked only because the preflight read above could not vouch for it: a start
+# folder that preflight did not walk, and a file whose name count read there but not at the lock.
+# Each is named in the warnings below and then fails the install at its end, since origin/main
+# locked or reset both and the install must not report success over them.
+$LockLeftUnread = @()
 if ($LockConfigDir) {
     $LockPaths = @($Config)
     foreach ($folder in $StartFolders) {
@@ -4952,6 +4965,9 @@ if ($LockConfigDir) {
             # Cleared only now, so its file name counts were not read before the install acted.
             $UnlockedFolders += ("'$($folder.Path)' (it could not be locked when the install began, so " +
                 "the name counts of its files were not read before anything acted; re-run to lock it)")
+            $LockLeftUnread += ("the start folder '$($folder.Path)', which could be locked only once " +
+                "this install had made its own folders, so the name counts of its files were not read " +
+                "before anything acted")
         }
         else { $LockPaths += $folder.Path }
     }
@@ -4960,6 +4976,14 @@ if ($LockConfigDir) {
     $ConfigLockProblems = @()
     foreach ($LockPath in @($LockPaths | Sort-Object { $_.TrimEnd('\').Length })) {
         $ConfigLockProblems += @(Set-SecureConfigAcl -Path $LockPath -Account $ServiceAccount)
+    }
+    # Reset-ConfigTreeAcl's own wording for a file it reads as "unread"; the preflight read every
+    # such count, so this one stopped reading between the two.
+    foreach ($lockProblem in @($ConfigLockProblems | Select-Object -Unique)) {
+        if ("$lockProblem" -match "^how many names '(.+)' has could not be read, so its own entries") {
+            $LockLeftUnread += ("the file '$($Matches[1])', whose name count read when the install " +
+                "began but not when it was locked, so its own access list was not reset")
+        }
     }
     if ($ConfigLockProblems) {
         # Read back, not assumed (BACKLOG #5562): the lockdown line would otherwise sit over a tree the
@@ -5020,6 +5044,29 @@ if ($SuppressCrashDumps) {
     Write-Host ("  Dumps  : WER crash-dump suppression NOT applied (pass -SuppressCrashDumps). The " +
         "engine suppresses what a process can suppress on its own, but if this host has WER LocalDumps " +
         "configured, a crash dump of the engine would contain plaintext PHI (docs/PHI.md).")
+}
+
+# -LockConfigDir left something unlocked that the preflight could not vouch for (above), so the
+# install does not report success: it ends here, with a failing exit, once every other step has run.
+if ($LockLeftUnread) {
+    $otherLockProblems = @($ConfigLockProblems | Where-Object {
+            "$_" -notmatch "^how many names '.+' has could not be read, so its own entries" })
+    $restOfTree = if ($otherLockProblems) {
+        "The rest of the config tree was locked, except for the problems the warning above names."
+    } else { "The rest of the config tree was locked." }
+    $serviceState = try {
+        $registered = @(Get-Service -Name $ServiceName -ErrorAction Stop) |
+            Where-Object { $_.Name -eq $ServiceName } | Select-Object -First 1
+        if ($registered) {
+            "'$ServiceName' is registered with startup type $($registered.StartType) and is " +
+                "$($registered.Status); this installer did not start it. Do not start it before a re-run finishes."
+        } else { "No service named exactly '$ServiceName' was found." }
+    } catch { "The state of '$ServiceName' could not be read ($($_.Exception.Message))." }
+    throw ("-LockConfigDir left unlocked " + ($LockLeftUnread -join "; ") + ". $restOfTree " +
+        "$serviceState Re-run this installer with the same arguments: a re-run is safe, since it " +
+        "reconfigures the service in place and locks the config again, and it reads every name count " +
+        "before it changes anything, so a count that still cannot be read is refused then with its " +
+        "cause and remedy (docs/SERVICE.md 'Lock down the config directory (CONFIG-2)').")
 }
 
 Write-Host ""
