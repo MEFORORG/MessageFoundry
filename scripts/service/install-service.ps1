@@ -2619,11 +2619,11 @@ function Get-ConfigLinkCountProblem {
       Administrators out would be reached unread and skipped. A folder gone since its parent was
       listed is skipped.
 
-      A NAME WITH A PART ENDING IN A DOT OR A SPACE IS NOT ALWAYS REFUSED. Windows tools drop the
-      trailing dot or space, so a folder so named is skipped by this read and its contents are left
-      unlocked, and a file so named beside one with the trimmed name is read, and reset, as that
-      file, so it is never reset itself. Such a name is refused, with the rename remedy, only when
-      reading it fails; rename or remove every such name before running the lockdown.
+      A file or folder below $Path whose name ends in a dot or a space is refused, as
+      Get-DataDirProblem refuses one, before its count is read and before the walk would enter it.
+      Windows tools drop the trailing dot or space, so the lock would skip such a folder and leave
+      its contents unlocked, and would read, and reset, such a file as the one with the trimmed
+      name. The remedy is a rename, and no command is printed for it.
     #>
     param([Parameter(Mandatory)][string]$Path)
     $fsutil = Join-Path ([Environment]::SystemDirectory) "fsutil.exe"
@@ -2666,6 +2666,14 @@ function Get-ConfigLinkCountProblem {
                 "in it could not be read. $remedy")
         }
         foreach ($child in $children) {
+            # Only the last part is tested: each folder below $Path was tested here before the walk
+            # entered it. Tested before the skips below, so a link so named is refused too.
+            if (Test-PathSegmentDotOrSpace ([System.IO.Path]::GetFileName($child.FullName))) {
+                return ("'$($child.FullName)' ends in a dot or a space. Windows tools read such a " +
+                    "name as a different item, so the lockdown would skip it or reset another item " +
+                    "in its place, and no command is given for it: rename or remove it with a tool " +
+                    "that takes the exact name, and re-run")
+            }
             if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
                 # Reset-ConfigTreeAcl's own skips: a folder reparse point, a link, and a file whose
                 # link type reads empty or throws. Any other file reparse point is read like a file.
@@ -4959,7 +4967,6 @@ $LockLeftUnread = @()
 # Reset-ConfigTreeAcl's own wording for a file it reads as "unread", and only that one; read here
 # and at the failure below, so the two cannot drift apart.
 $UnreadCountProblem = "^how many names '(.+)' has could not be read, so its own entries"
-$OtherUnlockedFolders = 0
 if ($LockConfigDir) {
     $LockPaths = @($Config)
     foreach ($folder in $StartFolders) {
@@ -4967,7 +4974,6 @@ if ($LockConfigDir) {
             -NotWithin (@($folder.NotWithin) + $LockNotWithin) -OnlyFolders $folder.OnlyFolders
         if ($problem) {
             $UnlockedFolders += "'$($folder.Path)' ($problem)"
-            $OtherUnlockedFolders++
         }
         elseif (-not @($LinkReadPaths | Where-Object {
                     # Read itself, or inside a folder the preflight walked, which read its counts too.
@@ -5059,10 +5065,6 @@ if ($SuppressCrashDumps) {
 # -LockConfigDir left something unlocked that the preflight could not vouch for (above), so the
 # install does not report success: it ends here, with a failing exit, once every other step has run.
 if ($LockLeftUnread) {
-    $otherLockProblems = @($ConfigLockProblems | Where-Object { "$_" -notmatch $UnreadCountProblem })
-    $restOfTree = if ($otherLockProblems -or $OtherUnlockedFolders) {
-        "The rest of the config tree was locked, except for what the warnings above name."
-    } else { "The rest of the config tree was locked." }
     # As every refusal after the registration does, so the service does not start at the next boot
     # over what was left unlocked; the re-run sets it back to start automatically.
     $disabled = Disable-RefusedService -ServiceName $ServiceName -Consequence "it does not start at the next boot over what was left unlocked"
@@ -5073,9 +5075,8 @@ if ($LockLeftUnread) {
             "the options that go only with it (-EngineWheelSha256, -RequirementsLock, " +
             "-RequirementsLockSha256, -BasePython and -Wheelhouse), and otherwise with the same arguments")
     } else { "Re-run this installer with the same arguments" }
-    throw ("-LockConfigDir left unlocked " + ($LockLeftUnread -join "; ") + ". $restOfTree " +
-        "$disabled ${rerun}: a re-run is safe, since it " +
-        "reconfigures the service in place and locks the config again. Before it changes anything " +
+    throw ("-LockConfigDir left unlocked " + ($LockLeftUnread -join "; ") + ". See the warnings " +
+        "above. $disabled ${rerun}: it reconfigures the service in place and locks the config again. Before it changes anything " +
         "it reads the name counts in -Config and in each start folder it can lock at that point, " +
         "so a count there that still cannot be read is refused then, with its cause and remedy " +
         "(docs/SERVICE.md 'Lock down the config directory (CONFIG-2)').")

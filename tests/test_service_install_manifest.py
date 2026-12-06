@@ -2040,6 +2040,87 @@ def test_the_link_count_read_names_only_an_unread_file(tmp_path: Path) -> None:
     assert got["clean"] == "", got
 
 
+# --- the link-count read refuses a name ending in a dot or a space, before anything acts -------------
+# Windows tools drop a trailing dot or space, so the lock would skip such a folder and leave its
+# contents unlocked, and would read, and reset, such a file as the one with the trimmed name. The
+# read refuses each, as Get-DataDirProblem does, with the rename remedy and no command (the Lander's
+# hold on PR 3648). The names are made for real under the \\?\ prefix, which takes a name as written.
+
+
+def _verbatim(path: Path) -> str:
+    return "\\\\?\\" + str(path)
+
+
+def _dotted_tree(tmp_path: Path, kind: str) -> tuple[Path, Path]:
+    """A config tree holding one item whose name ends in a dot or a space, and that item's path.
+    ``file``: a lone file ``notes.``; ``folder``: a folder ``sub.`` holding a file; ``beside``: a
+    file ``mod.py `` beside ``mod.py``, which Windows tools read in its place."""
+    cfg = _link_count_tree(tmp_path)
+    if kind == "file":
+        odd = cfg / "notes."
+        with open(_verbatim(odd), "w", encoding="utf-8") as fh:
+            fh.write("Z = 3\n")
+    elif kind == "folder":
+        odd = cfg / "sub."
+        os.mkdir(_verbatim(odd))
+        with open(_verbatim(odd / "inner.py"), "w", encoding="utf-8") as fh:
+            fh.write("W = 4\n")
+    else:
+        odd = cfg / "mod.py "
+        with open(_verbatim(odd), "w", encoding="utf-8") as fh:
+            fh.write("V = 5\n")
+    return cfg, odd
+
+
+def _remove_dotted(odd: Path) -> None:
+    """pytest's cleanup cannot remove a name Windows tools trim, so the test removes it by its
+    verbatim path."""
+    if os.path.isdir(_verbatim(odd)):
+        for name in os.listdir(_verbatim(odd)):
+            os.remove(_verbatim(odd / name))
+        os.rmdir(_verbatim(odd))
+    elif os.path.exists(_verbatim(odd)):
+        os.remove(_verbatim(odd))
+
+
+@_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+@pytest.mark.parametrize("kind", ["file", "folder", "beside"])
+def test_the_link_count_read_refuses_a_name_ending_in_a_dot_or_a_space(
+    tmp_path: Path, kind: str, host: str
+) -> None:
+    """A real file, a real folder, and a real file beside the one with the trimmed name, each
+    ending in a dot or a space, are refused by name with the rename remedy and no command, through
+    the real Get-FileLinkState. The same tree without that item is cleared: the control."""
+    script = _SCRIPT
+    assert script is not None
+    cfg, odd = _dotted_tree(tmp_path, kind)
+    body = (
+        f"  $p = Get-ConfigLinkCountProblem -Path {_psq(str(cfg))}\n"
+        + "  [ordered]@{ p = [string]$p } | ConvertTo-Json -Compress\n"
+    )
+
+    def read() -> str:
+        out = _ok(_extract(script, _LINK_COUNT_FNS, body), tmp_path, host)
+        return str(json.loads(out.strip().splitlines()[-1])["p"])
+
+    try:
+        assert os.path.exists(_verbatim(odd)), f"CONTROL FAILED: {odd!r} was not made"
+        got = read()
+    finally:
+        _remove_dotted(odd)
+    assert f"'{odd}' ends in a dot or a space" in got, got
+    # Refused by its name, before its count is read: a lone file was refused before this only when
+    # fsutil failed on the trimmed name, and a folder or a file beside its trimmed twin not at all.
+    assert "how many names" not in got, got
+    assert "different item" in got and "exact name" in got, got
+    assert not [line for line in got.splitlines() if line.startswith("    ")], got
+    for token in ("takeown", "icacls ", "fsutil hardlink list '"):
+        assert token not in got, (token, got)
+    clean = read()
+    assert clean == "", f"the tree without the odd name was refused: {clean}"
+
+
 _LINK_READ_CALL = "$linkCountProblem = Get-ConfigLinkCountProblem -Path $LinkReadPath"
 
 
@@ -2232,8 +2313,9 @@ def _start_folder_run(
 def test_a_start_folder_cleared_only_at_the_lock_fails_the_install(tmp_path: Path) -> None:
     """Case A: the settings folder clears Get-LockPathProblem at the lock but did not at the
     preflight, so its counts were never read. It is left unlocked, and the install ends with a
-    failing exit and an error naming it, the rest locked, the service set to Disabled and the
-    re-run. The config dir itself is locked: the positive control that the lock pass ran."""
+    failing exit and an error naming it, the service set to Disabled and the re-run. The error
+    says nothing about what else was locked. The config dir itself is locked: the positive control
+    that the lock pass ran."""
     r, settings = _start_folder_run(tmp_path, preflight_read=False)
     out = r.stdout + r.stderr
     assert f"LOCKED <{tmp_path / 'config'}>" in r.stdout, f"CONTROL FAILED: no lock ran:\n{out}"
@@ -2242,12 +2324,12 @@ def test_a_start_folder_cleared_only_at_the_lock_fails_the_install(tmp_path: Pat
     assert "Installed 'MeforTestNotARealService'." not in r.stdout, out
     err = _install_error(r)
     assert "-LockConfigDir left unlocked the start folder" in err and str(settings) in err, out
-    assert "The rest of the config tree was locked." in err, err
+    assert "rest of the config tree" not in err and "See the warnings above." in err, err
     assert "SET-SERVICE <MeforTestNotARealService> Disabled" in r.stdout, out
     assert "'MeforTestNotARealService' was set to Disabled" in err, err
-    assert "a re-run is safe" in err, err
+    assert "re-run is safe" not in err, err
     # A run that built no engine install is re-run as it was: the control for the test below.
-    assert "Re-run this installer with the same arguments: a re-run is safe" in err, err
+    assert "Re-run this installer with the same arguments: it reconfigures the service" in err, err
     assert "-EngineWheel" not in err, err
     # The per-item warning is kept.
     assert "This installer did not lock" in " ".join(out.split()), out
@@ -2259,7 +2341,7 @@ def test_the_failure_after_an_engine_build_says_to_leave_the_build_options_out(
 ) -> None:
     """A run that built the engine install with -EngineWheel cannot be re-run with the same
     arguments, since -EngineWheel refuses the root that now exists, and nor can one that keeps an
-    option that goes only with it. The error names each of them, and still says the re-run is safe."""
+    option that goes only with it. The error names each of them, and what the re-run does."""
     r, _ = _start_folder_run(tmp_path, preflight_read=False, builds_install=True)
     out = r.stdout + r.stderr
     assert f"LOCKED <{tmp_path / 'config'}>" in r.stdout, f"CONTROL FAILED: no lock ran:\n{out}"
@@ -2270,7 +2352,9 @@ def test_the_failure_after_an_engine_build_says_to_leave_the_build_options_out(
     assert "This run built the engine install with -EngineWheel" in err, err
     assert "Re-run this installer without -EngineWheel and the options" in err, err
     assert "Re-run this installer with the same arguments" not in err, err
-    assert "a re-run is safe" in err, err
+    assert (
+        "-Wheelhouse), and otherwise with the same arguments: it reconfigures the service" in err
+    ), err
     for option in (
         "-EngineWheelSha256",
         "-RequirementsLock,",
@@ -2286,13 +2370,14 @@ def test_the_failure_after_an_engine_build_says_to_leave_the_build_options_out(
 def test_the_failure_does_not_call_the_rest_locked_beside_another_unlocked_folder(
     tmp_path: Path,
 ) -> None:
-    """A second start folder refused for its own reason is unlocked too, so the error must not say
-    the rest of the tree was locked."""
+    """A second start folder refused for its own reason is unlocked too. The error names only what
+    it failed on and points at the warnings, which name the other folder."""
     r, _ = _start_folder_run(tmp_path, preflight_read=False, refused_folder=True)
     err = _install_error(r)
     assert r.returncode != 0 and "-LockConfigDir left unlocked the start folder" in err, r.stdout
-    assert "except for what the warnings above name" in err, err
-    assert "The rest of the config tree was locked." not in err, err
+    assert "See the warnings above." in err, err
+    assert "rest of the config tree" not in err, err
+    assert "This installer did not lock" in " ".join(r.stdout.split()), r.stdout
 
 
 @_windows_only
@@ -2346,9 +2431,9 @@ def test_a_file_whose_count_stops_reading_at_the_lock_fails_the_install(tmp_path
     err = _install_error(r)
     assert "-LockConfigDir left unlocked the file" in err, out
     assert str(cfg / "mod.py") in err and "inner.py" not in err, err
-    assert "The rest of the config tree was locked" in err, err
+    assert "rest of the config tree" not in err, err
     assert "'MeforTestNotARealService' was set to Disabled" in err, err
-    assert "a re-run is safe" in err, err
+    assert "re-run is safe" not in err, err
     # The lock's own warning still names the file.
     flat = " ".join(out.split())
     assert "did not finish locking the config" in flat and "how many names" in flat, out

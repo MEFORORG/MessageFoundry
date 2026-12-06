@@ -1156,7 +1156,10 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   A config file whose name count the installer cannot read is **refused** before anything is
   installed or changed, rather than skipped: the refusal names the file and the cause, with
   `fsutil hardlink list`'s exit code, and the remedy. A folder it cannot list is refused the same
-  way. The read covers the config dir and each start folder the lockdown clears at that point. The count is read
+  way. The read covers the config dir and each start folder the lockdown clears at that point. It
+  also refuses, the same way, a file or folder below them whose name ends in a dot or a space,
+  since Windows tools read such a name as another item. That refusal prints no command: rename or
+  remove the item with a tool that takes the exact name, then re-run. The count is read
   with `fsutil hardlink list`, which reads only a local NTFS volume (the `-DataDir` refusal under
   *Install* says so), and a file whose access list leaves Administrators out reads the same. So
   the remedy is at least to keep the config dir on a local NTFS volume and, for such a file or
@@ -1167,25 +1170,22 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   a hard-linked file under every name it has, and neither clears a deny entry on the item. An
   explicit deny entry can block the read: after `takeown`, remove it with `icacls /remove:d` and
   the account it names, then grant. An inherited deny entry is not removed by `icacls /remove:d`.
-  A name with a part ending in a dot or a
-  space is not always refused: a folder so named is skipped by this read and its contents are left
-  unlocked, and a file so named beside one with the trimmed name is read, and reset, as that file,
-  so it is never reset itself. Rename or remove every such name before running the lockdown. Then
-  re-run the install.
+  Then re-run the install.
   Two cases the lockdown leaves unlocked also **fail the install**. One is a start folder the lockdown clears only at the
   lock, not when the install began, and that no folder read then holds, so the counts of its
-  files were not read first. The other is a file whose count cannot be read at the lock, such as
-  one whose count read when the install began but stops reading by then. Each is named in
+  files were not read first. The other is a file whose count was read when the install began and
+  cannot be read at the lock. Each is named in
   a warning, and the install then runs its remaining steps and ends with a failing exit code and
-  an error that names each item, says whether the rest of the config tree was locked, sets the
+  an error that names each item, sets the
   service to Disabled (or says it could not) so it does not start at the next boot, and says to
-  re-run. A re-run is safe: it reconfigures the service in place, sets it to start automatically
+  re-run. The re-run reconfigures the service in place, sets it to start automatically
   again, and locks again, reading the counts in the config dir and in each start folder it can
   lock at that point before it changes anything. If the failed run built the engine install with
   `-EngineWheel`, leave `-EngineWheel` and the options that go only with it
   (`-EngineWheelSha256`, `-RequirementsLock`, `-RequirementsLockSha256`, `-BasePython` and
   `-Wheelhouse`) out of the re-run, since that install now exists and `-EngineWheel` refuses a
-  root that exists; the error says so on such a run.
+  root that exists; the error says so on such a run. A lockdown warning that is neither case does
+  not fail the install, so treat any warning as naming something left unlocked.
   A write grant the run-as account held below the dir becomes read, and
   is named in a warning too. It is **opt-in** because the config dir often lives inside a developer's repo
   where stripping inheritance is surprising — for production, point `-Config` at a dedicated
