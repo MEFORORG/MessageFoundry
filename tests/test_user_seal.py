@@ -19,7 +19,7 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import fields
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -28,7 +28,7 @@ from messagefoundry.auth.service import AUTHORITY_SEAL_FAILED_ACTION, AuthServic
 from messagefoundry.auth.tokens import hash_token, mint_token
 from messagefoundry.config.settings import AuthSettings
 from messagefoundry.store.crypto import generate_key, make_cipher
-from messagefoundry.store.row_seal import RowSealer
+from messagefoundry.store.row_seal import RowSealer, TransitRowSealer
 from messagefoundry.store.store import (
     PASSKEY_DIGEST_EXCLUDED,
     USER_SEAL_EXCLUDED,
@@ -40,6 +40,8 @@ from messagefoundry.store.store import (
     existing_roles_only,
     user_seal_ok,
 )
+from tests._enrolment_code_store_contract import _directory_account
+from tests._transit_seal_fake import FakeBackend
 from tests._user_seal_contract import (
     assert_user_columns,
     assert_user_record_round_trips,
@@ -172,6 +174,113 @@ def test_a_role_row_left_behind_by_a_deleted_role_is_dropped_not_written_back(
     assert kept.role_ids == ("operator", "viewer")
     assert kept.row == changed.row
     assert "dropped 1 role row" in caplog.text
+
+
+@pytest.mark.parametrize("keyless", [True, False], ids=["keyless", "keyed"])
+async def test_a_write_that_loses_a_race_to_another_process_reverts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keyless: bool
+) -> None:
+    """BACKLOG #4701 finding 6: another process must not commit between a sealed write's read and
+    its write. Keyless, such a commit was put back by the write; keyed, the compare on the seal
+    refused the write, which was lost. The other process is a stdlib connection of its own, which
+    holds SQLite's file locks as a second process does. Right after the host command's issue reads
+    the record, it raises the session epoch and locks the account, a revoke and a lockout, and
+    re-seals as a sealing writer would: an empty seal keyless, a new seal keyed. The issue must
+    land, and what the other process committed, if anything, must survive it."""
+    path = tmp_path / "race.db"
+    cipher = None if keyless else make_cipher(generate_key(), write_v2=True)
+    store = await MessageStore.open(path, cipher=cipher)
+    try:
+        user_id = await _directory_account(store, "race")
+        landed: list[bool] = []
+        read = store._read_user_record
+
+        async def read_then_interleave(uid: str, db: Any = None) -> UserAuthzRecord | None:
+            record = await read(uid, db)
+            if not landed:
+                other = sqlite3.connect(path, timeout=0)
+                try:
+                    other.execute(
+                        "UPDATE users SET session_epoch=session_epoch+41, locked_until=?,"
+                        " authz_seal=CASE WHEN authz_seal='' THEN '' ELSE authz_seal||'.new' END"
+                        " WHERE id=?",
+                        (9e9, uid),
+                    )
+                    other.commit()
+                    landed.append(True)
+                except sqlite3.OperationalError as exc:
+                    # Only a busy refusal is the lock; any other error means nothing interleaved.
+                    if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                        raise
+                    landed.append(False)
+                finally:
+                    other.close()
+            return record
+
+        monkeypatch.setattr(store, "_read_user_record", read_then_interleave)
+        issued = await store.issue_enrolment_code(
+            user_id, code_digest="0" * 64, expires_at=time.time() + 60, issuer_id=None
+        )
+        assert len(landed) == 1, "the interleaved write never ran: the test checks nothing"
+        assert issued is not None, "the issue was refused or lost"
+        conn = sqlite3.connect(path)
+        try:
+            epoch, locked_until = conn.execute(
+                "SELECT session_epoch, locked_until FROM users WHERE id=?", (user_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if landed[0]:
+            assert (epoch, locked_until) == (41, 9e9), "the write put the old values back"
+        else:
+            assert (epoch, locked_until) == (0, None)
+    finally:
+        await store.close()
+
+
+class _UnknownSealer:
+    """A sealer of a type ``_write_user`` was not written for: neither local nor Transit."""
+
+
+class _StopAtRead(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("make_sealer", "locks"),
+    [
+        (lambda: None, True),
+        (lambda: RowSealer(bytes(32)), True),
+        (lambda: cast(Any, _UnknownSealer()), True),
+        (lambda: TransitRowSealer(FakeBackend()), False),
+    ],
+    ids=["none", "local", "unknown", "transit"],
+)
+async def test_only_a_transit_sealer_skips_the_user_write_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_sealer: Any, locks: bool
+) -> None:
+    """BACKLOG #4701: which sealers take ``_USER_WRITE_LOCK`` (its comment says why). Seen at the
+    read: under ``_writer_guard`` the read runs inside a transaction only when the lock statement
+    opened one."""
+    from messagefoundry.store.store import _writer_guard
+
+    store = await MessageStore.open(tmp_path / "lock.db")
+    try:
+        store._row_sealer = make_sealer()
+        seen: list[bool] = []
+
+        async def read(uid: str, db: Any = None) -> UserAuthzRecord | None:
+            seen.append(store._db.in_transaction)
+            raise _StopAtRead
+
+        monkeypatch.setattr(store, "_read_user_record", read)
+        with pytest.raises(_StopAtRead):
+            async with _writer_guard(store._db, store._lock):
+                await store._write_user("u", lambda r: r)
+        assert seen == [locks]
+        assert not store._db.in_transaction
+    finally:
+        await store.close()
 
 
 async def test_the_user_row_matches_the_users_table(keyed: tuple[MessageStore, Path]) -> None:
@@ -507,6 +616,8 @@ _SEALING: dict[str, dict[str, frozenset[str]]] = {
     "store.py": {
         "_USER_INSERT": frozenset({"create_user"}),
         "_USER_RESEAL": frozenset({"_write_user"}),
+        # BACKLOG #4701: writes no row; it takes the write lock before _write_user's read.
+        "_USER_WRITE_LOCK": frozenset({"_write_user"}),
         "_USER_ROLE_INSERT": frozenset({"_insert_role_grants"}),
         "_WEBAUTHN_INSERT": frozenset({"add_webauthn_credential"}),
         # BACKLOG #3423: moves one passkey's hash through _write_passkeys, which re-seals.
@@ -650,6 +761,44 @@ def test_every_user_table_write_is_sealed_or_listed(module: str) -> None:
     assert {"update", "delete", "listed"} <= kinds, f"{module}: {kinds}"
     used = {n.id for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Name)}
     assert set(_SEALING[module]) <= used, f"{module}: {set(_SEALING[module]) - used}"
+
+
+def test_the_write_lock_statement_takes_the_lock_and_writes_no_row(tmp_path: Path) -> None:
+    """``_USER_WRITE_LOCK`` is listed beside the sealing statements because only ``_write_user``
+    may run it, but it seals nothing. Run as the store's writer runs it, it changes no row, leaves a
+    transaction open, and keeps another connection from writing until that transaction ends. The
+    negative control runs first: after a plain read, as a short writer's read runs without the
+    lock, another connection writes freely, which is the race the lock closes."""
+    from messagefoundry.store.store import _USER_WRITE_LOCK
+
+    path = tmp_path / "lock.db"
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE users (id TEXT PRIMARY KEY, session_epoch INTEGER)")
+        conn.execute("INSERT INTO users VALUES ('u', 0)")
+        conn.commit()
+        conn.execute("SELECT session_epoch FROM users WHERE id='u'").fetchone()
+        assert not conn.in_transaction
+        other = sqlite3.connect(path, timeout=0)
+        try:
+            other.execute("UPDATE users SET session_epoch=session_epoch")
+            other.commit()
+        finally:
+            other.close()
+        before = conn.total_changes
+        conn.execute(_USER_WRITE_LOCK)
+        assert conn.total_changes == before
+        assert conn.in_transaction
+        other = sqlite3.connect(path, timeout=0)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.execute("UPDATE users SET session_epoch=1")
+        finally:
+            other.close()
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def test_the_write_scan_catches_an_unsealed_write() -> None:

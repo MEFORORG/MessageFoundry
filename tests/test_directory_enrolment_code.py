@@ -98,6 +98,54 @@ def test_a_null_code_column_leaves_the_seal_as_it_was() -> None:
     assert not USER_SEAL_WHEN_SET & set(names)
 
 
+def test_a_seal_made_before_the_code_columns_still_verifies_while_they_are_null() -> None:
+    """Amendment A, the half that justifies the rule (BACKLOG #4701 finding 5): an account with
+    null code columns seals over exactly the fields a seal covered before ADR 0207, listed below
+    as they stood then, so a seal made then still verifies. A later column that would change every
+    existing seal fails here too."""
+    row = _row()
+    before = tuple((name, getattr(row, name)) for name in _SEALED_BEFORE_ADR_0207)
+    assert UserAuthzRecord(row=row).seal_fields() == (*before, ("roles", 0))
+
+
+#: The ``users`` fields a user seal covered before ADR 0207 added the code columns, in order.
+_SEALED_BEFORE_ADR_0207 = (
+    "id",
+    "username",
+    "auth_provider",
+    "display_name",
+    "email",
+    "notify_email",
+    "disabled",
+    "created_at",
+    "updated_at",
+    "last_login_at",
+    "password_hash",
+    "password_changed_at",
+    "must_change_password",
+    "failed_attempts",
+    "locked_until",
+    "channel_scope",
+    "totp_secret",
+    "totp_enabled",
+    "totp_enrolled_at",
+    "totp_recovery_codes",
+    "last_totp_step",
+    "oidc_issuer",
+    "oidc_subject",
+    "directory_object_id",
+    "password_claimed_at",
+    "channel_scope_source",
+    "lock_cycles",
+    "second_step_failed_attempts",
+    "second_step_locked_until",
+    "second_step_lock_cycles",
+    "password_generated",
+    "session_epoch",
+    "cred_digest",
+)
+
+
 def test_a_non_null_value_of_each_code_column_changes_the_seal() -> None:
     """Amendment A's pin: each code column, once set, enters the sealed fields, so a value planted
     outside the store fails the seal."""

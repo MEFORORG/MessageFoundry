@@ -3345,13 +3345,13 @@ class AuthStore(Protocol):
         reads the row, compares in Python, and writes with a compare on the seal it read. Whether a
         row changed after the read then writes nothing depends on the backend. Postgres and SQL
         Server also read the row under a lock held to the write (``FOR UPDATE``, ``UPDLOCK,
-        ROWLOCK``), so there it does, and the seal compare is a second guard. On SQLite the writer
-        lock holds the read and the write together within one process, but the read takes no lock
-        against ANOTHER process writing the same file. Across processes the only guard there is
-        the seal compare in the ``UPDATE``, and only under a row sealer: with one, a row changed in
-        any column after the read loses the compare, and the caller reads that as a miss. A
-        keyless store writes an empty seal on every row, so the compare always matches and nothing
-        stops another process's write landing between this read and this write."""
+        ROWLOCK``), so there it does, and the seal compare is a second guard. On SQLite, except
+        under a Transit sealer, the read runs after a statement that takes the database's write
+        lock, so no other process commits between this read and this write and the compare holds
+        there too; ``_USER_WRITE_LOCK`` in ``messagefoundry/store/store.py`` states what that lock
+        covers, when it waits and when it fails instead. Under a Transit sealer SQLite skips that
+        lock, and across processes the only guard is the seal compare in the ``UPDATE``: a row
+        changed in any column after the read loses it, and the caller reads that as a miss."""
         ...
 
     async def set_user_federated_subject(

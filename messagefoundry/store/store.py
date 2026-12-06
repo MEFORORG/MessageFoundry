@@ -228,6 +228,7 @@ from messagefoundry.store.row_seal import (
     RowSealError,
     RowSealKeyRetiredError,
     SealPager,
+    TransitRowSealer,
     TransitSealUnavailableError,
     cipher_bulk_call,
     cipher_call,
@@ -4399,6 +4400,32 @@ _USER_RESEAL: Final = (
     " enrolment_code_expires_at=?, enrolment_code_issuer=?, authz_seal=?"
     " WHERE id=? AND authz_seal=?"
 )
+#: SQLite only (BACKLOG #4701): a write that touches no row, run before ``_write_user``'s read. A
+#: short writer's read otherwise runs in autocommit, so another process, an engine beside a host
+#: command, can commit between the read and the write. On a store with no row sealer the compare on
+#: the seal then compares two empty seals and the write puts back every column that process
+#: changed; with a sealer the compare refuses the write, so it is lost. This statement takes the
+#: write lock first, and what it does turns on the transaction it runs in, at least: where nothing
+#: has read yet, no transaction open (it opens one) or a deferred ``BEGIN`` with no statement since,
+#: it waits for another process's writer up to ``busy_timeout``, then raises, as ``BEGIN
+#: IMMEDIATE`` does; where the transaction already holds the lock it changes nothing; in a deferred
+#: transaction that has already read, SQLite does not wait: it fails at once if another process
+#: holds the lock or committed since that read, as the write itself would. It covers the record
+#: ``_write_user`` reads, not a value its caller read before calling it. ``BEGIN`` itself stays in
+#: ``_writer_txn``.
+#:
+#: Only a :class:`TransitRowSealer` skips it, so this statement puts none of its Vault round trips
+#: under the file lock; a caller that already holds that lock still makes them under it, at least
+#: ``_write_passkeys`` after its own statement. Any other sealer takes it, a type added later
+#: included. Where a Transit sealer skips it, the write puts back nothing another sealing writer
+#: committed, but what it does instead turns on its caller, at least: under ``_writer_guard`` the
+#: read ran in autocommit, so the compare on the seal refuses the write, ``_write_user`` returns
+#: ``None``, and the write is lost; under a deferred ``_writer_txn`` that has read and not yet
+#: written, the write raises ``sqlite3.OperationalError`` at once, ``SQLITE_BUSY_SNAPSHOT`` where
+#: the other process committed since that read or ``SQLITE_BUSY`` where it holds the lock, and
+#: ``_writer_txn`` rolls back the caller's whole transaction. ADR 0207's section 6 note points here
+#: rather than restating this.
+_USER_WRITE_LOCK: Final = "UPDATE users SET session_epoch=session_epoch WHERE 0"
 _USER_ROLES_CLEAR: Final = "DELETE FROM user_roles WHERE user_id=?"
 _USER_ROLE_INSERT: Final = (
     "INSERT INTO user_roles (user_id, role_id, assigned_at, assigned_by) VALUES (?,?,?,?)"
@@ -5438,7 +5465,9 @@ def enrolment_code_issue(
 
 def enrolment_code_revoke(now: float) -> UserChange:
     """What ``revoke_enrolment_code`` writes: no code, only where one is held (expired or not), so a
-    revoke of nothing writes nothing and reports so."""
+    revoke of nothing writes nothing and answers ``False``. A ``False`` does not prove no code was
+    held: ADR 0207 Amendment A, *What this amendment changes in the build's cost*, names at least
+    two other cases that answer it, one of which can leave a code held."""
 
     def apply(r: UserAuthzRecord) -> UserAuthzRecord | None:
         if r.row.enrolment_code_digest is None:
@@ -21420,8 +21449,8 @@ class MessageStore:
         *,
         presealed: _PresealedUserWrite | None = None,
     ) -> UserAuthzRecord | None:
-        """The one writer of a user's sealed record (BACKLOG #2592). Call it inside a writer
-        transaction on ``self._db``.
+        """The one writer of a user's sealed record (BACKLOG #2592). Call it holding the writer
+        lock on ``self._db``, under :func:`_writer_txn` or :func:`_writer_guard`.
 
         Reads the row and its role rows, verifies the seal, applies ``change``, seals the result and
         writes every column with a compare on the seal it read, then rewrites the role rows when they
@@ -21437,7 +21466,19 @@ class MessageStore:
         writes nothing, when the record it read does not verify or cannot be checked:
         re-sealing it would turn a change made outside this helper into a sealed record. A change to
         the roles passes :func:`existing_roles_only` first, so it raises :class:`UnknownRoleError`,
-        writing nothing, for an added role id with no ``roles`` row."""
+        writing nothing, for an added role id with no ``roles`` row.
+
+        Except under a Transit sealer, it first takes SQLite's write lock (:data:`_USER_WRITE_LOCK`
+        says why and when). Under :func:`_writer_guard` that opens the transaction, so the caller
+        commits whether or not anything was written; a clean exit without a commit raises
+        :class:`UncommittedWriteError`."""
+        # Fail closed; see _USER_WRITE_LOCK (BACKLOG #4701).
+        if not isinstance(self._row_sealer, TransitRowSealer):
+            await self._db.execute(_USER_WRITE_LOCK)
+            if not self._db.in_transaction:
+                # The lock holds only inside the transaction sqlite3 opens before the statement; a
+                # connection in autocommit would release it at once (BACKLOG #4701).
+                raise RuntimeError("the user write lock opened no transaction")
         current = await self._read_user_record(user_id)
         if current is None:
             return None
@@ -21667,32 +21708,22 @@ class MessageStore:
         # BACKLOG #2290: `username=?` on the old name makes it a compare-and-set; AuthStore says why
         # a second refresh of the same row then writes nothing. The rest of this comment is about
         # the OTHER race, two rows wanting one name, which the compare does not touch.
-        # The NOT EXISTS clause makes a SEQUENTIALLY taken name a no-op instead of the IntegrityError
-        # that UNIQUE(username) would otherwise raise on a background pass.
+        # The guard is the taken-name SELECT below. It makes a SEQUENTIALLY taken name a no-op
+        # instead of the IntegrityError that UNIQUE(username) would otherwise raise on a background
+        # pass, and `self._lock` orders it against every other writer in this process.
         #
-        # ON THIS BACKEND THE GUARD DOES HOLD UNDER CONCURRENCY, unlike PostgreSQL and SQL Server --
-        # and the REASON is not the one an earlier version of this comment gave.
+        # ACROSS PROCESSES IT DOES NOT HOLD, at least for ADR 0037 engine shards sharing one file.
+        # The SELECT runs in autocommit under `_writer_guard`, before `_write_user` takes SQLite's
+        # write lock (`_USER_WRITE_LOCK` says what that lock covers), so two processes can each find
+        # the name free, and the second write would then raise IntegrityError rather than make the
+        # promised no-op, as on PostgreSQL and SQL Server.
         #
-        # MEASURED: 150 concurrent pairs / 300 calls, SEPARATE CONNECTIONS per call, zero exceptions
-        # and 150 clean UPDATE 0s. SQLite serialises WRITERS AT THE FILE LEVEL, so the losing side
-        # BLOCKS until the winner commits and then re-evaluates its NOT EXISTS against committed
-        # data -- which is exactly the no-op the guard promises. Compare postgres.py's copy: there the
-        # loser's snapshot predates the winner's commit, so its guard passes and the write raises.
+        # An earlier version of this comment said the guard held across processes. That rested on
+        # a measurement with separate connections in one process, taken while the guard was a NOT
+        # EXISTS inside the UPDATE itself; BACKLOG #2592 moved it into this separate read.
         #
-        # THE EARLIER COMMENT CREDITED `self._lock` AND SAID THE PROPERTY "would be lost the moment a
-        # second process shared the file". That was wrong, and wrong in the direction that invites
-        # damage: SQLite's locks are per-connection at the OS file level, so the guarantee SURVIVES
-        # the ADR 0037 engine-shard model (N processes, ONE store) rather than dying under it. An
-        # understated guarantee is an invitation to "fix" something that is not broken.
-        # (Caveat from the measurement: separate connections in ONE process, which models separate
-        # processes for SQLite's file locking but is not literally multi-process.)
-        #
-        # The residual is still absorbed at the call site (`_refresh_cached_username`) for every
-        # backend alike -- this store must not be the reason that handler looks unnecessary.
-        #
-        # BACKLOG #2592: the compare and the NOT EXISTS are now a read inside the same writer
-        # transaction, then the sealed write; the lock and SQLite's file-level writer lock still
-        # order it against every other writer as the comment above describes.
+        # The residual is absorbed at the call site (`_refresh_cached_username`) for every backend
+        # alike.
         #
         # BACKLOG #3018 step 7: ``audits`` are appended only when the write landed, before the one
         # commit, so a failed append rolls the rename back (AuthStore says why).

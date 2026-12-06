@@ -331,7 +331,16 @@ Context item 1, so none can call the issuing route.
   the change to what it read, and writes with a compare on the seal it read, so the conditions are
   judged on the record the write replaces. On a store with no row sealer that seal is empty and the
   compare guards nothing across processes, which is one reason the next item keeps the engine
-  stopped.
+  stopped. *(Recorded 2026-12-05, BACKLOG #4701: as built, `_write_user` writes every column from
+  the record it read, so on a keyless SQLite store a write that lost that race would have put back
+  every column a concurrent process changed, a revoke's session epoch or a lockout included.
+  SQLite's `_write_user` now takes the database's write lock before its read, so no other process
+  can commit between its read and its write. A Transit sealer, and only that type, skips that lock
+  and keeps the compare. When the lock waits, when it fails instead, and what a write that loses
+  the race does where the lock is skipped, are stated once, beside the lock statement,
+  `_USER_WRITE_LOCK` in `messagefoundry/store/store.py`. PostgreSQL and SQL Server already read the row under a row lock in the write's own
+  transaction (`FOR UPDATE`, `UPDLOCK`). This covers at least the record `_write_user` reads, not
+  a value its caller read before calling it. The decision above is kept as history.)*
 - **Whether it may run beside a live engine is not settled here.** That turns on whether a second
   process may append to the audit chain safely. Until the build shows it can, the command follows
   `admin-unlock`'s rule and runs with the engine stopped. That rule is documented in `admin-unlock`,
@@ -949,6 +958,13 @@ opens the store or writes, where the tree has a check.
   a serving engine".
 - **The residual, named.** An engine started after the probe is not seen, as `rotate-key`'s own
   docstring states. The probe narrows the window to the command's run; it does not close it.
+  *(Recorded 2026-12-05, BACKLOG #4701: in that window a SQLite write through `_write_user` no
+  longer puts back the other process's change to the record it reads, which a write on a keyless
+  store could have done. That does not mean every such write lands: in at least some cases, a
+  Transit sealer among them, a write can still be lost, or fail and roll back its caller's
+  transaction. `_USER_WRITE_LOCK` in `messagefoundry/store/store.py` states when, and section 6's
+  note says what the lock does not cover. The probe's purpose, not to mint a credential against a
+  store a serving engine is using, is unchanged.)*
 
 ### A5. The issuing Administrator learns when a code is spent
 
@@ -963,7 +979,12 @@ the code was used, or from where. **When a code is spent, the issuing Administra
   tell. `_write_user` returns the record after the change, where the issuer is already null, so the
   spend's change captures the issuer from the record `_write_user` read, in the same write, and
   never from a separate read before it, which a re-issue between the two would make name the wrong
-  Administrator.
+  Administrator. *(Recorded 2026-12-05, BACKLOG #4701: as built, in engine PR 2831, the capture is
+  read only once `_write_user` has returned a record. `EnrolmentCodeChange.outcome` answers
+  `None` when the write wrote nothing, a compare-guarded write that lost included, and otherwise an
+  `EnrolmentCodeOutcome` whose `issuer_id` is `None` for a host-command code. So no capture and a
+  null issuer are two different answers: the spent-notice step runs only on a captured outcome,
+  and writes the notice row only when its issuer is not null.)*
 - `auth.enrolment_code_used` does not name the issuer. Section 7 returns that row to the account
   that spent the code, and whoever spent it, an interceptor included, should not learn which
   Administrator issued it. Its client column records where the spend came from, as every audit
@@ -1025,7 +1046,23 @@ and on a store with a row sealer a code digest planted outside the store still f
 build pins that rule with a test that a non-null value of each column changes the seal. Every
 write that sets or clears them goes through `_write_user`: at least the code's issue, its spend,
 the TOTP fold, the revoke and the disable's clear. The issue, the spend and the fold are
-conditional sealed writes; the disable's clear is unconditional (section 3). The static scan in
+conditional sealed writes; the disable's clear is unconditional (section 3). *(Recorded
+2026-12-05, BACKLOG #4701: as built, the revoke is conditional too: it writes only where the
+account holds a code, expired or not, so a revoke of nothing writes nothing
+(`enrolment_code_revoke`). A `revoked` of false does not prove no code was held: the store
+answers the same at least where the account was gone by the write, and where a write under a
+Transit sealer lost to another process, which can leave a code held; `_USER_WRITE_LOCK` in
+`messagefoundry/store/store.py` states when that loss happens. The MFA reset's issue (section 5)
+is the same conditional issue as the route's and the host command's (`enrolment_code_issue`);
+where `admin_reset_mfa` attempts it and catches the refusal the reset stands, no code is shown,
+and the refusal is logged. It does not catch at least a Transit sealer's Outage or Unverifiable
+answer at the issue's write (`TransitSealUnavailableError`, `RowSealUnverifiableError`), which
+`_write_user` raises: that raises out of the reset after its factors are cleared, and the reset's
+notice to the account is not sent. A reset that read the account as disabled does not attempt the
+issue (section 5): no code is shown and nothing is logged for it. The rule above is pinned from both sides, in
+`tests/test_directory_enrolment_code.py`: a non-null value of each column changes the sealed
+fields, and while they are null the sealed fields are exactly those sealed before the columns
+existed.)* The static scan in
 `tests/test_user_seal.py` pins each `users` UPDATE written as SQL text in the store modules to the
 sealing writers. The host command gains the SQLite probe refusals and the non-database refusal (A4).
 **The begin routes' ceremony-budget draw, and the rest of the A1 table, belong to the build that
