@@ -98,16 +98,20 @@ async def test_a_leave_poll_asks_for_no_directory_and_survives_a_refusing_share(
     assert "/in/a.hl7" in client.files
 
 
-@pytest.mark.parametrize("after_read", ["move", "delete"])
-async def test_the_other_modes_still_ask_for_both_directories(
-    monkeypatch: pytest.MonkeyPatch, after_read: str
+@pytest.mark.parametrize(
+    ("after_read", "asked"),
+    [("move", ["/in/.processed", "/in/.error"]), ("delete", ["/in/.error"])],
+)
+async def test_the_other_modes_still_ask_for_the_directories_they_use(
+    monkeypatch: pytest.MonkeyPatch, after_read: str, asked: list[str]
 ) -> None:
-    """The control: only ``leave`` stopped asking."""
+    """The control: only ``leave`` stopped asking for both. ``delete`` never uses ``.processed``,
+    so it no longer asks for it either (BACKLOG #8349 item 9)."""
     client = _FakeClient(files={})
     src = _src(monkeypatch, client, after_read=after_read)
     src._handler = _RecordingHandler()
     await src._poll_once()
-    assert client.dirs == ["/in/.processed", "/in/.error"]
+    assert client.dirs == asked
 
 
 async def test_a_leave_reject_on_a_writable_share_still_reaches_the_error_dir(

@@ -198,6 +198,13 @@ SFTP_CHANNEL_READ_TIMEOUT_SECONDS = 120.0
 #: many the delivery fails transient, and its retry lists the directory again.
 PUBLISH_NAME_ATTEMPTS = 8
 
+#: How old, in seconds, the listing a remote poll's retry slot is judged on may grow before the
+#: slot lists the directory again, even with no retrieve begun since (BACKLOG #8349 item 1). A
+#: listing ages with elapsed time alone too: a slow ledger read, a quarantine move, a store call.
+#: One second keeps the gap a slot sees close to the one the poll's main pass sees, while a fast
+#: pass with no retrieve still lists only once. RemoteFileSource._retry_stuck states the rule.
+RELIST_AFTER_SECONDS = 1.0
+
 
 def _is_contained_name(name: object) -> bool:
     """True if ``name`` is a single, safe path component — a listing entry we may join onto the
@@ -3321,6 +3328,10 @@ class RemoteFileSource(SourceConnector):
         # (the _retry_stuck docstring names the cases). CORRECTED 2026-11-23 (BACKLOG #8349 item 1):
         # the clause after "since its listing" read "so a listing that aged with elapsed time alone
         # (...) is NOT taken again", which can read as that listing not being used.
+        # BACKLOG #8349 item 1's code: _retry_stuck now also lists again once its listing is
+        # RELIST_AFTER_SECONDS old, so "only" and the elapsed-time clause above no longer hold.
+        # They are kept word for word until the owner rules on that comment's wording; the
+        # _retry_stuck docstring states the rule as it now is.
         self._retrieves = 0
         # Opt-in at-start directory validation (#114, ADR 0031 amendment). Default off = the historical
         # run-time deferral (an unreachable remote dir is logged-and-retried each poll, never fails start).
@@ -3520,13 +3531,16 @@ class RemoteFileSource(SourceConnector):
     async def _poll_once(self) -> None:
         assert self._handler is not None
         # BACKLOG #5750: leave mode, meant for a read-only share, asks for no directory up front,
-        # because a refused look at the path would abort the poll before it listed anything.
-        if self._after_read != "leave":
+        # because a refused look at the path would abort the poll before it listed anything. Only
+        # move mode uses processed_subdir, so delete mode does not ask for it (BACKLOG #8349 item 9).
+        if self._after_read == "move":
             await asyncio.to_thread(self._client.ensure_dir, self._processed_dir)
+        if self._after_read != "leave":
             await asyncio.to_thread(self._client.ensure_dir, self._error_dir)
         self._error_dir_asked = False
+        # Timed from before the call, so a slow listing counts against its age, not for it.
+        listed_at = (self._retrieves, time.monotonic())
         entries = await asyncio.to_thread(self._client.list_entries, self._remote_dir)
-        listed_at = self._retrieves
         newly_recorded = 0  # #142: files marked processed THIS poll — gates one end-of-poll prune
         # Keyed so two entries that list one name never compare a None mtime with a str.
         listing = sorted(entries, key=lambda entry: (entry.name, entry.size))
@@ -3566,7 +3580,7 @@ class RemoteFileSource(SourceConnector):
         listing: list[_Listed],
         reached: int,
         due: dict[str, tuple[float, _Listed]],
-        listed_at: int,
+        listed_at: tuple[int, float],
     ) -> int:
         """Examine the remembered rejects due a retry, earliest due first, up to
         :meth:`_stuck_retry_allowance`, and return how many files that recorded in the ledger
@@ -3580,11 +3594,13 @@ class RemoteFileSource(SourceConnector):
         sighting, which must come from consecutive polls.
 
         Before each slot, the directory is listed again if a retrieve has begun since the last
-        listing (``listed_at`` is the retrieve count the poll's listing was taken at), on the main
-        pass or in an earlier slot, whether or not it disposed of a file, because a hand-off that
-        failed takes time too. A poll with no retrieve since its listing does not list again, and a
-        listing that has aged with elapsed time alone (a slow ledger read, a quarantine move, a store
-        call) is not covered. The
+        listing, on the main pass or in an earlier slot, whether or not it disposed of a file,
+        because a hand-off that failed takes time too, or if that listing is
+        :data:`RELIST_AFTER_SECONDS` old (BACKLOG #8349 item 1), since a listing also ages with
+        elapsed time alone (a slow ledger read, a quarantine move, a store call). ``listed_at`` is
+        the retrieve count and the monotonic time the poll's listing was taken at. A poll with
+        neither does not list again. What a slot's own ledger read takes is not covered, as it is
+        not for a file on the main pass. The
         size check (:meth:`_held_for_size`) cannot see a rewrite on a listing with no size, or one
         that keeps the length, and a moved time can show either. A slot that listing cannot judge,
         because it failed or no longer names the file, stays due and drops its sighting; so does
@@ -3605,7 +3621,9 @@ class RemoteFileSource(SourceConnector):
         for index, (_, slot) in enumerate(slots):
             if self._stop.is_set():
                 break
-            if self._retrieves != listed_at:
+            count, taken = listed_at
+            asked = time.monotonic()
+            if self._retrieves != count or asked - taken >= RELIST_AFTER_SECONDS:
                 try:
                     current = await asyncio.to_thread(self._client.list_entries, self._remote_dir)
                 except _RemoteError as exc:
@@ -3618,7 +3636,7 @@ class RemoteFileSource(SourceConnector):
                     for _, rest in slots[index:]:
                         self._settle_seen.pop(rest.name, None)
                     return recorded
-                listed_at = self._retrieves
+                listed_at = (self._retrieves, asked)  # timed from before the call, as the first
                 latest = {entry.name: entry for entry in current}
                 if self._stop.is_set():
                     break  # a stop landed during the listing: start no further download

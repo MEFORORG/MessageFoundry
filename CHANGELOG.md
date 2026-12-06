@@ -86,6 +86,12 @@ All notable changes to MessageFoundry are documented here. The format follows
   copy. A move now keeps the name while it is free, and otherwise adds a random suffix before the
   first dot. FTP checks a name with `SIZE`, so a server that refuses `SIZE` and replaces on `RNTO`
   can still replace one. (`BACKLOG #7023`)
+- **An SFTP or FTP inbound lists again before retrying a reject once its listing is a second old.**
+  A retry of a reject whose move to `error_subdir` failed was judged on the poll's own listing unless
+  a retrieve had begun since, so on a listing with no size a body rewritten during a slow ledger
+  read could be handed off cut short. An `after_read = "delete"` inbound no longer asks for
+  `processed_subdir`, which it never uses, so a share that refuses that check no longer stops its
+  poll. (`BACKLOG #8349`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
