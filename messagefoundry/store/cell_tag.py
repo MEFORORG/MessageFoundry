@@ -87,6 +87,7 @@ __all__ = [
     "audits_cell_tag",
     "dead_letter_on_cell_tag",
     "dead_letters_on_cell_tag",
+    "error_code",
     "is_row_tagged",
     "message_cell_aad",
     "open_listed_cell",
@@ -94,6 +95,7 @@ __all__ = [
     "open_message_record",
     "open_preset_criteria",
     "open_tagged_cell",
+    "own_bug_frames",
     "preset_criteria_aad",
     "refused_for_key",
     "report_cell_tag_failure",
@@ -809,10 +811,13 @@ def _alert(cipher: object, err: CellTagError) -> None:
 _OWN_BUGS: Final = (TypeError, AttributeError, NameError, KeyError, IndexError)
 
 
-def _frames(exc: BaseException) -> str:
-    """``exc``'s traceback frames as file, line and function, without its message or its chain,
-    which may carry a driver's text. No source line is read, so no file is opened on the event
-    loop."""
+def own_bug_frames(exc: BaseException) -> str:
+    """``exc``'s traceback frames as file, line and function when it is one of :data:`_OWN_BUGS`,
+    else ``""``: the suffix an audit write's refusal line adds, so a defect's site can be found
+    (BACKLOG #6697, #8264). Never its message or its chain, which may carry a driver's text. No
+    source line is read, so no file is opened on the event loop."""
+    if not isinstance(exc, _OWN_BUGS):
+        return ""
     return "\nTraceback (frames only):" + "".join(
         f"\n  {frame.f_code.co_filename}:{lineno} in {frame.f_code.co_name}"
         for frame, lineno in traceback.walk_tb(exc.__traceback__)
@@ -824,7 +829,7 @@ def _frames(exc: BaseException) -> str:
 _SQLITE_ERRORNAME: Final = re.compile(r"SQLITE_[A-Z_]{1,40}")
 
 
-def _error_code(exc: BaseException) -> str | None:
+def error_code(exc: BaseException) -> str | None:
     """The driver's SQLSTATE or SQLite error name for ``exc``, or ``None``. Never raises: the audit
     write's refusal is logged and swallowed, and a lookup that failed would escape that."""
     try:
@@ -895,8 +900,8 @@ async def report_cell_tag_failure(store: _AuditSink, err: CellTagError) -> None:
             err.column,
             err.row_ref,
             type(exc).__name__,
-            _error_code(exc),
-            _frames(exc) if isinstance(exc, _OWN_BUGS) else "",
+            error_code(exc),
+            own_bug_frames(exc),
         )
         return
     err.audited = True

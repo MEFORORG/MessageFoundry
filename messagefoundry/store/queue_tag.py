@@ -31,6 +31,7 @@ the ``body_ref`` column differ. So every deliverable row holds exactly one seale
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import time
@@ -80,6 +81,7 @@ __all__ = [
     "log_unopenable",
     "log_unopenable_write_failed",
     "open_queue_cell",
+    "queue_alert_table",
     "queue_payload_aad",
     "queue_row_aad",
     "report_queue_tag_failure",
@@ -289,12 +291,20 @@ QUEUE_TAG_CAUSES: Final[Mapping[QueueTagCause, str]] = MappingProxyType(
     }
 )
 
-#: The table name :func:`alert_queue_tag_failure` hands the cipher's tag-failure hook for a corrupt
-#: cell, so its alert takes its own ``integrity_drift`` subject and throttle key
-#: (``pipeline.alerts.QUEUE_CORRUPT_SUBJECT``), never the drift subject's (BACKLOG #5884). A corrupt
-#: cell inside the cooldown then cannot hold back a drift page, as ``cell_tag`` keys by class
-#: (BACKLOG #5650). A test pins the two spellings together.
-QUEUE_CORRUPT_ALERT_TABLE: Final = "queue-corrupt"
+
+def queue_alert_table(cause: QueueTagCause) -> str:
+    """The name :func:`alert_queue_tag_failure` hands the cipher's tag-failure hook for a refusal
+    with ``cause``: ``queue-<cause>``, which ``pipeline.alerts`` takes as the ``integrity_drift``
+    subject itself, so each cause alerts under its own subject and throttle key (BACKLOG #8264).
+    The notifier's cooldown is per subject, so a wave of one cause, such as Transit's ``unknown``
+    verdicts on every older row, cannot hold back another cause's page, a failed tag's above all.
+    ``tag`` gives ``queue-tag``, the drift subject as before, and ``corrupt`` gives
+    ``queue-corrupt`` (BACKLOG #5884); tests pin both to ``pipeline.alerts``' constants."""
+    return f"queue-{cause}"
+
+
+#: The name :func:`queue_alert_table` gives a corrupt cell (BACKLOG #5884).
+QUEUE_CORRUPT_ALERT_TABLE: Final = queue_alert_table("corrupt")
 
 
 class QueueTagError(CipherError):
@@ -321,6 +331,8 @@ class QueueTagError(CipherError):
     def __init__(self, message: str, *, cause: QueueTagCause | None = None) -> None:
         super().__init__(message)
         if cause is not None:
+            if cause not in QUEUE_TAG_CAUSES:  # its alert would have no words (BACKLOG #8264)
+                raise ValueError(f"cause {cause!r} is not one of QUEUE_TAG_CAUSES")
             # ``corrupt`` and ``drift`` must agree, or the alert's subject and words disagree.
             if (cause == "corrupt") == self.drift:
                 raise ValueError(f"cause {cause!r} contradicts {type(self).__name__}")
@@ -588,7 +600,8 @@ def _queue_cell_refusal(cipher: Cipher, stored: str, exc: CipherError) -> Cipher
             # Under a key this process holds, only a failed AEAD check means the cell was sealed
             # for another row. Any other refusal is the cell itself being unreadable.
             return CorruptQueueCellError(
-                "the queue row's payload is corrupt and cannot be read under the key it names"
+                "integrity: the queue row's payload is corrupt and cannot be read under the key it"
+                " names"
                 f" ({named}, {_refusal_code(exc, 'corrupt')})"
             )
         # Only a failed AEAD check says the tag failed; any other refusal here is from a cipher
@@ -701,7 +714,7 @@ def unopenable_log_text(exc: BaseException) -> str:
     A key service's silence keeps its text in at least the :class:`QueueOpenFault` a claim builds
     for it, which the T17 path logs at ERROR."""
     if isinstance(exc, QueueTagError):
-        return f"{type(exc).__name__} (cause {exc.cause})"
+        return f"{type(exc).__name__} (cause {_reported_cause(exc)})"
     return type(exc).__name__
 
 
@@ -760,33 +773,80 @@ async def report_queue_tag_failure(
     ``ERROR``. A caller whose dead-letter write raised reports the tag failure all the same, with
     ``outcome`` saying so (BACKLOG #5735). Names the row by a short id prefix and its stage, never
     a row value. An audit or alert failure is logged and swallowed: reporting must never undo the
-    dead-letter. The audit detail's ``cause`` is ``error.cause``, whose values
-    :data:`QUEUE_TAG_CAUSES` defines (BACKLOG #5884)."""
-    ref = str(row["id"])[:_ROW_REF_LEN]
-    stage = row["stage"]  # outside the try, so a missing column is not logged as the audit's
-    try:
-        await store.record_audit(
-            QUEUE_TAG_FAILED_ACTION,
-            actor="system",
-            channel_id=row["channel_id"],
-            detail=json.dumps(
-                {"cause": error.cause, "queue_row": ref, "stage": stage}, sort_keys=True
-            ),
-        )
-    except Exception as exc:  # noqa: BLE001 -- the dead-letter stands whatever the audit write does
-        # Class and an error code only, as cell_tag's audit failure, and no exc_info: the error's
-        # traceback and __context__ reach the claim frame, whose locals can hold other rows' opened
-        # bodies, and a driver's text is not this function's to vouch for (BACKLOG #5884).
-        from messagefoundry.store.cell_tag import _error_code  # noqa: PLC0415 -- it imports this
+    dead-letter. The audit detail's ``cause`` is :func:`_reported_cause`'s, one of
+    :data:`QUEUE_TAG_CAUSES` (BACKLOG #5884), the same the alert names, and its ``stage`` is the
+    row's own value, JSON-encoded, kept as the evidence the WARNING and the alert leave out.
 
-        _log.error(
-            "the %s audit row for queue row %s could not be written (%s, code %s)",
-            QUEUE_TAG_FAILED_ACTION,
-            ref,
-            type(exc).__name__,
-            _error_code(exc),
-        )
-    alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
+    The alert is raised first, so it waits on no audit write and survives that write's failure or
+    cancellation (BACKLOG #8264): the row is already dead-lettered. The audit write runs whatever
+    the alert raises: an ``Exception`` from the alert is logged once the audit write has run, and a
+    ``BaseException`` propagates after it. A row
+    missing ``channel_id``, which only the audit write reads, is logged as that write's failure
+    with the frames of the engine bug it is (``KeyError``, or ``IndexError`` for SQLite's row
+    class), and nothing raises."""
+    ref = str(row["id"])[:_ROW_REF_LEN]
+    alert_failure: str | None = None
+    try:
+        try:
+            alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
+        except Exception as exc:  # noqa: BLE001 -- a failed alert must not skip the audit row below
+            # The alert runs first, so an alert side that raises (a tag-failure hook, a logging
+            # filter) would otherwise skip the audit write and raise out of a report that must
+            # never raise (engine PR 3656 hold). It is logged only after the audit write, because a
+            # logging filter that broke the alert's WARNING could break this log line too. Only its
+            # text is kept: holding the error would keep its traceback, and the claim frame's
+            # locals, alive.
+            alert_failure = _failure_text(exc)
+    finally:
+        # The audit write runs in a finally so that a BaseException from the alert side
+        # (KeyboardInterrupt, SystemExit) still leaves the audit row, then propagates (engine
+        # PR 3656 second hold).
+        try:
+            detail = {"cause": _reported_cause(error), "queue_row": ref, "stage": row["stage"]}
+            await store.record_audit(
+                QUEUE_TAG_FAILED_ACTION,
+                actor="system",
+                channel_id=row["channel_id"],
+                detail=json.dumps(detail, sort_keys=True),
+            )
+        except Exception as exc:  # noqa: BLE001 -- the dead-letter stands whatever the audit does
+            _log.error(
+                "the %s audit row for queue row %s could not be written%s",
+                QUEUE_TAG_FAILED_ACTION,
+                ref,
+                _failure_text(exc),
+            )
+        finally:
+            if alert_failure is not None:
+                # A logging filter that raises here must neither make the report raise nor
+                # replace a CancelledError the audit write is propagating.
+                with contextlib.suppress(Exception):
+                    _log.error(
+                        "the alert for queue row %s could not be raised%s", ref, alert_failure
+                    )
+
+
+def _failure_text(exc: Exception) -> str:
+    """What a queue-tag report may log about its own failure ``exc``: its class, an error code
+    and, for the engine's own bug, its frames, as cell_tag's audit failure logs them. No message
+    and no exc_info: the error's traceback and __context__ reach the claim frame, whose locals can
+    hold other rows' opened bodies, and a driver's text is not this function's to vouch for
+    (BACKLOG #5884, #8264)."""
+    from messagefoundry.store.cell_tag import (  # noqa: PLC0415 -- it imports this module
+        error_code,
+        own_bug_frames,
+    )
+
+    return f" ({type(exc).__name__}, code {error_code(exc)}){own_bug_frames(exc)}"
+
+
+def _reported_cause(error: QueueTagError) -> QueueTagCause:
+    """``error.cause``, or ``unknown`` for a cause outside :data:`QUEUE_TAG_CAUSES`, which
+    :class:`QueueTagError` refuses to be built with but a later assignment can still set, an
+    unhashable value included. The WARNINGs, the audit detail and the alert all name this one
+    (BACKLOG #8264)."""
+    cause = error.cause
+    return cause if isinstance(cause, str) and cause in QUEUE_TAG_CAUSES else "unknown"
 
 
 def alert_queue_tag_failure(
@@ -798,14 +858,31 @@ def alert_queue_tag_failure(
     The audit-free form is for a read that runs inside a writer transaction (an operator resend's
     source), which cannot take the writer lock again; that read is refused, and ``outcome`` says
     so. Names the row by its stage and a short id prefix, never a row value. The reason says what
-    ``error.cause`` says, in :data:`QUEUE_TAG_CAUSES`'s words (BACKLOG #5884). A corrupt cell
-    (:class:`CorruptQueueCellError`) alerts under its own subject
-    (:data:`QUEUE_CORRUPT_ALERT_TABLE`). The WARNING and the alert carry none of the error's
-    text: the row's stage, a short id prefix, the cause's words and ``outcome``. Unlike the
-    tagged-cell path's WARNING, none of these is rate-limited. Never raises."""
+    ``error.cause`` says, in :data:`QUEUE_TAG_CAUSES`'s words (BACKLOG #5884), and each cause
+    alerts under its own subject (:func:`queue_alert_table`, BACKLOG #8264); a cause outside that
+    mapping, which :class:`QueueTagError` refuses to carry, is reported as ``unknown``. The WARNING
+    and the alert carry none of the error's text: the row's stage as :func:`_stage_label` names
+    it, a short id prefix, the cause's words and ``outcome``. Unlike the tagged-cell path's
+    WARNING, none of these is rate-limited. Never raises for the cause; a row missing ``id`` or
+    ``stage`` raises, as it did before."""
     ref = str(row["id"])[:_ROW_REF_LEN]
-    reason = f"a {row['stage']} queue row {QUEUE_TAG_CAUSES[error.cause]} and {outcome} (row {ref})"
+    cause = _reported_cause(error)
+    words = QUEUE_TAG_CAUSES[cause]
+    reason = f"a {_stage_label(row)} queue row {words} and {outcome} (row {ref})"
     _log.warning("%s", reason)
     report = getattr(cipher, "report_tag_failure", None)
     if callable(report):
-        report("queue" if error.drift else QUEUE_CORRUPT_ALERT_TABLE, reason)
+        report(queue_alert_table(cause), reason)
+
+
+def _stage_label(row: Any) -> str:
+    """``row``'s stage as a queue-tag report names it: the stage when it is a ``Stage`` value, else
+    ``unrecognised-stage``. A database writer chooses the column's text, and the report puts it
+    into a WARNING and an alert a notifier sends on (BACKLOG #8264); the audit detail keeps the
+    value itself, JSON-encoded."""
+    from messagefoundry.store.store import Stage  # noqa: PLC0415 -- store.store imports this module
+
+    stage = row["stage"]
+    stage = getattr(stage, "value", stage)  # a str-valued Enum member, as queue_payload_aad reads
+    known = isinstance(stage, str) and stage in {member.value for member in Stage}
+    return stage if known else "unrecognised-stage"

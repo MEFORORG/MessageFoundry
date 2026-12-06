@@ -333,8 +333,9 @@ def reads_audit_copies_in_the_log(identity: Identity) -> bool:
     """Whether ``identity`` may read the tee's audit copies in ``GET /logs/tail``.
 
     **The ruling reaches the general log** (Manager decision 2026-09-28): ``logs:view`` is held by
-    the built-in Operator, who lacks ``users:manage``, and the tee writes EVERY audit row into that
-    log, the lock rows included. Withholding only the lock rows there would not do: each copy carries
+    the built-in Operator, who lacks ``users:manage``, and the tee writes a copy of each audit row
+    it is handed into that log, the lock rows included (``docs/SECURITY.md`` names the committed
+    rows it is not handed). Withholding only the lock rows there would not do: each copy carries
     its ``row_id``, so the gaps would count the hidden rows. So a reader without ``users:manage``
     gets no audit copies from the log at all. It reads the trail, if it may, through ``GET /audit``,
     which applies :data:`HIDDEN_FROM_READERS_WITHOUT_USERS_MANAGE`."""

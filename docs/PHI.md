@@ -124,10 +124,14 @@ under a held key that the cipher refuses for any reason other than a failed AEAD
 corrupt, not drift. It is still dead-lettered or refused, alerted, and on a claim audited as
 `integrity.queue_tag_failed`, under its own alert subject, `queue-corrupt`; its WARNING is not
 rate-limited (BACKLOG #5884). Every value the audit detail's `cause` takes, and what each says, is
-defined once, in `QUEUE_TAG_CAUSES` in `store/queue_tag.py`. **A known gap:** at least a queue
-payload whose marker such a cipher cannot read, including a damaged v4 salt and a prior key not
-supplied, is dead-lettered with the cipher's own error. It gets no `integrity.queue_tag_failed`
-audit row and no alert. A failure on which Transit gave no verdict about the row is
+defined once, in `QUEUE_TAG_CAUSES` in `store/queue_tag.py`, and each cause alerts under its own
+subject, `queue_alert_table` there, so a wave of one cause does not hold back another's page
+(BACKLOG #8264). **A known gap, with at least two causes:** a queue payload is dead-lettered with
+the cipher's own error, and gets no `integrity.queue_tag_failed` audit row and no alert, when such
+a cipher cannot read its marker, a damaged v4 salt for example, and when its marker reads but names
+a key this process was not given, such as a retired key left out of the configured keys. The
+second stops once that key is supplied, not by reading the marker, and a row already
+dead-lettered under it stays dead until an operator replays it. A failure on which Transit gave no verdict about the row is
 no tag failure, and the claim does not dead-letter the row (BACKLOG #5765, #5735). Which failures
 are verdicts is stated once, in `_key_service_gave_no_verdict` in `store/queue_tag.py`. Only a row the pooled dispatcher claims through `claim_fifo_heads` takes the ADR 0070
 infra-fault path, so a fault that lasts there stops the lane with a `connection_stopped` alert

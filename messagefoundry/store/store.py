@@ -10333,11 +10333,11 @@ def _lookup_sid_type(sid: str) -> tuple[int | None, int]:
 
     A domain account's SID resolves through a domain controller, or through the LSA's lookup cache
     when none answers. On every failure the directory is refused as not hardened, and each store
-    file takes the fallback restricted by :func:`_secure_file` (see ADR 0163,
-    *Note (2026-11-05)*; decision d20261106T140017335-d24848). Why ERROR_NONE_MAPPED (1332) does
-    not prove the SID names no account, and what that fallback leaves on each file, are stated
-    once, in ADR 0163, *Note (2026-11-05)*, *Left open*. Nothing is logged here: the status goes
-    into the refusal, which the caller logs once, beside the directory it refused."""
+    file gets :func:`_secure_store_file`'s fallback, the :func:`_secure_file` rewrite that keeps
+    explicit entries (decision d20261106T140017335-d24848). Why ERROR_NONE_MAPPED (1332) does not
+    prove the SID names no account, and what that fallback leaves on each file, are stated once,
+    in ADR 0163, *Note (2026-11-05)*, *Left open*. Nothing is logged here: the status goes into
+    the refusal, which the caller logs once, beside the directory it refused."""
     if sys.platform != "win32":
         return None, 0
     import ctypes
@@ -20306,9 +20306,12 @@ class MessageStore:
         ambiently: a ContextVar was rejected because it leaks across ``asyncio.create_task`` boundaries
         and would stamp a live operator's address onto unrelated ``system`` rows.
 
-        After the row is durably committed, a **PHI-safe metadata copy** is teed off-box via
-        :func:`~messagefoundry.store.audit_tee.emit_audit_tee` (sec-offbox-log) so the audit trail
-        survives a host/DB compromise — the same shared redaction path used by every backend."""
+        After the row is durably committed, a **metadata copy** is teed off-box via
+        :func:`~messagefoundry.store.audit_tee.emit_audit_tee` (sec-offbox-log), the same shared
+        redaction path every backend uses, so the copies a collector receives survive a host/DB
+        compromise. That redaction is best-effort, so the copy is not PHI-free, and the tee itself
+        is best-effort: ``docs/SECURITY.md`` names the committed rows it misses (vault BACKLOG
+        #5234)."""
         now = time.time() if now is None else now
         async with _writer_guard(self._db, self._lock):
             appended = await self._append_audit_row(
