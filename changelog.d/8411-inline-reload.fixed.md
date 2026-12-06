@@ -4,4 +4,6 @@
   one whose Router met the reload already did. Where it cannot start again, for example because the
   reload removed its inbound, it takes the split path and its handler runs on the graph then served.
   An inline row whose Router chose no handler, or several, during a reload now starts again too,
-  rather than committing the replaced graph's decision. (`BACKLOG #8411`)
+  rather than committing the replaced graph's decision, and so does one whose replaced Router or
+  handler raised, rather than being dead-lettered or stopping its lane for that error.
+  (`BACKLOG #8411`)

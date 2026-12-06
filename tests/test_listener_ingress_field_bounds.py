@@ -101,6 +101,33 @@ def test_the_label_read_keeps_an_ordinary_summary() -> None:
     assert fields == ("MSG1", "ADT^A01", "MRN MRN1")
 
 
+def test_a_long_later_order_line_the_summary_never_splits_keeps_it() -> None:
+    # A field read splits only the first segment of an id, so a long second OBR costs nothing and
+    # must not cost the row its summary.
+    first_obr = "OBR|1|ORD1|ACC1"
+    body = (
+        "MSH|^~\\&|S|F|R|RF|20260101||ORU^R01|MSG1|P|2.5.1\r"
+        f"PID|1||MRN1\r{first_obr}\rOBR|2|ORD2|ACC2|{'Z' * 17_000}\r"
+    )
+    fields = wiring_runner._read_ingress_fields(Peek.parse(body))
+    assert fields.summary == "MRN MRN1 · Order ORD1 · Acc ACC1"
+
+
+def test_a_fault_in_the_summary_measure_costs_the_summary_not_the_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    peek = Peek.parse(_body())
+    real_field = Peek.field
+
+    def field(self: Peek, path: str) -> str | None:
+        if path == "ORC-2":
+            raise IndexError("synthetic")
+        return real_field(self, path)
+
+    monkeypatch.setattr(Peek, "field", field)
+    assert wiring_runner._read_ingress_fields(peek) == ("MSG1", "ADT^A01", None)
+
+
 @pytest.mark.parametrize("kind", [ConnectorType.MLLP, ConnectorType.HTTP], ids=["mllp", "http"])
 @pytest.mark.parametrize(
     ("control_id", "message_type", "expected"),

@@ -1807,22 +1807,27 @@ def _summary_affordable(peek: Peek) -> bool:
     """Whether a summary of ``peek`` can be built within :data:`_SUMMARY_MAX_CHARS` of escape
     growth, measured on raw text before anything is unescaped (BACKLOG #5707, #8411).
 
-    Not when a PID, ORC or OBR line is over :data:`_SUMMARY_MAX_SOURCE_CHARS` characters (a field
-    read splits its whole segment, at a cost set by the segment's field count, so a long segment is
-    refused from its unsplit line before that read), when the whole fields a summary can read total
-    more, or when their counted escapes could add more than :data:`_SUMMARY_MAX_CHARS`. A whole-field
-    read returns raw text and unescapes nothing, so this measure costs no expansion. It takes whole
-    fields and counts the order fields on every type, so a value the summary would not read can
-    still cost a row its summary."""
+    Not when the first PID, ORC or OBR line, the one a field read splits, is over
+    :data:`_SUMMARY_MAX_SOURCE_CHARS` characters (a field read splits its whole segment, at a cost
+    set by the segment's field count, so a long segment is refused from its unsplit line before that
+    read), when the whole fields a summary can read total more, or when their counted escapes could
+    add more than :data:`_SUMMARY_MAX_CHARS`. A whole-field read returns raw text and unescapes
+    nothing, so this measure costs no expansion. It takes whole fields and counts the order fields
+    on every type, so a value the summary would not read can still cost a row its summary. A read
+    that faults here means no summary: the measure is never a reason to refuse a body."""
     limit = _SUMMARY_MAX_SOURCE_CHARS
-    unsplit = peek.message["_lazy"]
-    if any(
-        len(unsplit.get(index, "")) > limit
-        for index, segment in enumerate(peek.message["segments"])
-        if segment["id"] in ("PID", "ORC", "OBR")
-    ):
+    try:
+        unsplit = peek.message["_lazy"]
+        first: set[str] = set()
+        for index, segment in enumerate(peek.message["segments"]):
+            sid = segment["id"]
+            if sid in ("PID", "ORC", "OBR") and sid not in first:
+                first.add(sid)
+                if len(unsplit.get(index, "")) > limit:
+                    return False
+        sources = [value for path in _SUMMARY_SOURCE_FIELDS if (value := peek.field(path))]
+    except PEEK_READ_FAULTS:
         return False
-    sources = [value for path in _SUMMARY_SOURCE_FIELDS if (value := peek.field(path))]
     if sum(map(len, sources)) > limit:
         return False
     # The estimate takes the escape character from its text's first line, so the probe opens with
@@ -1846,8 +1851,8 @@ def _read_ingress_fields(peek: Peek) -> _IngressFields:
     leave the message no row. The widths apply on every backend. The summary is not built when
     :func:`_summary_affordable` says its unescape could cost more than its bounds, and one built over
     :data:`_SUMMARY_MAX_CHARS` before its control escape is ``None``; that escape is passed the cap,
-    so a control past it is written as a placeholder rather than dropping the summary. The message
-    itself is accepted either way: these are labels, and none of them refuses a body.
+    so a control past it is written as a placeholder rather than dropping the summary. None of these
+    bounds refuses a body: a label it drops is stored as ``None`` and the message is accepted.
     """
     cap = _SUMMARY_MAX_CHARS
     summary = (
@@ -1867,15 +1872,20 @@ def _refused_row_fields(
 ) -> _IngressFields:
     """:func:`_read_ingress_fields` for a refused body's ``ERROR`` row (BACKLOG #8411): the same
     bounds, so a too-wide label cannot fail the insert that counts the refusal. With no ``peek`` the
-    row carries the caller's ``message_type`` only. A read that faults stores no labels rather than
-    no row, since the row is what counts the refusal."""
-    if peek is None:
-        return _IngressFields(None, message_type, None)
-    try:
-        return _read_ingress_fields(peek)
-    except PEEK_READ_FAULTS as exc:
-        _peek_read_fault(ic, exc)
-        return _IngressFields(None, None, None)
+    row carries the caller's ``message_type`` only, as it does when the read faults: the row is what
+    counts the refusal, so a fault costs the labels and never the row. Only the fault's type is
+    logged, as :func:`_peek_read_fault` does."""
+    if peek is not None:
+        try:
+            return _read_ingress_fields(peek)
+        except PEEK_READ_FAULTS as exc:
+            log.warning(
+                "inbound %r: reading the labels of a refused body raised %s; its ERROR row is "
+                "stored without them",
+                ic.name,
+                type(exc).__name__,
+            )
+    return _IngressFields(None, message_type, None)
 
 
 def _peek_read_fault(ic: InboundConnection, exc: Exception) -> str:
@@ -14273,8 +14283,10 @@ class RegistryRunner:
         return _ItemOutcome.PROCESSED, None
 
     #: How many times one ingress row may start again because a reload replaced the graph during its
-    #: Router (BACKLOG #5707). Past this the row finishes on the served graph without a recheck, so
-    #: a run of reloads cannot hold it, or the lane behind it, indefinitely.
+    #: Router (BACKLOG #5707) or its inline transform (BACKLOG #8411). Past this the row starts no
+    #: more: one whose Router met the reload finishes on the served graph, and one whose transform
+    #: met it takes the split path, so a run of reloads cannot hold it, or the lane behind it,
+    #: indefinitely.
     _INGRESS_RELOAD_REPASSES = 3
 
     def _ingress_row_restarts(
@@ -14300,8 +14312,8 @@ class RegistryRunner:
             return False
         if repass >= self._INGRESS_RELOAD_REPASSES:
             log.warning(
-                "router worker %r: %s met a reload on %d Router passes; finishing on the served "
-                "graph",
+                "router worker %r: %s met a reload on %d passes; it starts no more and finishes "
+                "on the served graph",
                 name,
                 item.id,
                 repass + 1,
@@ -14514,8 +14526,12 @@ class RegistryRunner:
             # Router code error (incl. an unknown handler name) OR — on the inline fast-path —
             # a transform_one failure (G1). Post-ACK, so no NAK — the global internal_error
             # policy decides (factored into _apply_router_internal_error, the single source of
-            # truth shared with the fused route branch; byte-identical).
-            return await self._apply_router_internal_error(name, item, exc)
+            # truth shared with the fused route branch; byte-identical). BACKLOG #8411: an inline
+            # row whose Router or transform raised on a graph a reload has since replaced starts
+            # again where #5707 lets it, so the replaced graph's error is not committed either.
+            if not (inline and self._ingress_row_restarts(name, item, registry, repass)):
+                return await self._apply_router_internal_error(name, item, exc)
+            restart = True
         if restart:
             # Outside the try, so a store fault in the next pass reaches the caller's fault arm and
             # is not read as a Router error. The undecorated body, so a worker death counts once.

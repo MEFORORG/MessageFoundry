@@ -199,7 +199,7 @@ async def _status(store: MessageStore, mid: str) -> str:
 
 
 async def _settled(
-    store: MessageStore, mid: str, timeout: float = 20.0, *, settle: set[str] = _TERMINAL
+    store: MessageStore, mid: str, timeout: float = 20.0, *, settle: frozenset[str] = frozenset()
 ) -> str:
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
@@ -492,7 +492,7 @@ async def test_a_reload_dropping_the_inbound_during_the_transform_commits_none_o
         await runner.reload(_without_inbound(_graph(tmp_path, _plain)))
         gate.release()
         # It takes the split path, whose routed row waits for the inbound like any other.
-        assert await _settled(store, mid, settle={MessageStatus.ROUTED.value}) == (
+        assert await _settled(store, mid, settle=frozenset({MessageStatus.ROUTED.value})) == (
             MessageStatus.ROUTED.value
         )
         cur = await store._db.execute(
@@ -501,6 +501,29 @@ async def test_a_reload_dropping_the_inbound_during_the_transform_commits_none_o
         row = await cur.fetchone()
         assert row is not None and row[0] == 0, "the replaced transform's output was committed"
         assert not (tmp_path / "out" / "XDROP1.hl7").exists()
+    finally:
+        gate.release()
+        await runner.stop()
+
+
+async def test_a_replaced_handlers_raise_during_a_reload_is_not_committed(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    gate = _Gate()
+
+    def raises(_msg: Message) -> Send:
+        gate.pause()
+        raise RuntimeError("the replaced handler's bug")
+
+    calls: list[str] = []
+    runner = await _start(_graph(tmp_path, _plain, handler=raises), store)
+    try:
+        mid = await _enqueue(runner, store, "RAISE1")
+        await gate.reached()
+        await runner.reload(_graph(tmp_path, _plain, handler=_counting_handler(calls)))
+        gate.release()
+        assert await _settled(store, mid) == MessageStatus.PROCESSED.value
+        assert calls == ["handle"]
     finally:
         gate.release()
         await runner.stop()
