@@ -155,6 +155,49 @@ def test_a_name_fault_outside_the_issuer_does_not_name_the_issuer_remedy() -> No
     assert _REMEDY not in str(refused.value), refused.value
 
 
+def test_a_load_fault_without_the_marker_does_not_name_the_issuer_remedy() -> None:
+    """The negative control for the load-time catch's condition: a block that fails to load for a
+    reason that does not name ``AttributeTypeValue::value`` leaves without the remedy. Red if that
+    catch adds the remedy to every load error."""
+    crl = pem(b"\x30\x03\x02\x01\x00", "X509 CRL")  # a DER SEQUENCE that is no CRL
+    with pytest.raises(ValueError, match="CRL block 1 of 1 cannot be judged: ") as refused:
+        judge_every_crl(crl, now=time.time(), refuse_unread_extensions=True)
+    assert _REMEDY not in str(refused.value), refused.value
+
+
+@pytest.mark.parametrize(
+    ("swapped", "error"),
+    [
+        pytest.param(b"\x14\x03a\xe9b", ValueError, id="t61-latin1-byte"),
+        pytest.param(b"\x03\x03\x00aa", TypeError, id="bit-string"),
+    ],
+)
+def test_an_akid_repeating_the_bad_issuer_value_leaves_without_the_remedy(
+    swapped: bytes, error: type[Exception]
+) -> None:
+    """What docs/CONFIGURATION.md says of a CRL whose authority key identifier repeats the issuer's
+    bad value: the engine reads that name first, so the refusal carries ``cryptography``'s error
+    alone, and for a BIT STRING it is a bare ``TypeError``, measured on 50.0.2. Red once the engine
+    names the remedy for it, when that paragraph needs changing."""
+    issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "aaa", _ASN1Type.PrintableString)])
+    akid = x509.AuthorityKeyIdentifier(None, [x509.DirectoryName(issuer)], 1)
+    der = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(issuer)
+        .last_update(_NOW - _DAY)
+        .next_update(_NOW + _DAY)
+        .add_extension(akid, critical=False)
+        .sign(ec.generate_private_key(ec.SECP256R1()), hashes.SHA256())
+        .public_bytes(serialization.Encoding.DER)
+    )
+    assert der.count(b"\x13\x03aaa") == 2
+    crl = pem(der.replace(b"\x13\x03aaa", swapped), "X509 CRL")
+    with pytest.raises(error) as refused:
+        judge_every_crl(crl, now=time.time(), refuse_unread_extensions=True)
+    assert type(refused.value) is error, refused.value
+    assert _REMEDY not in str(refused.value), refused.value
+
+
 def test_a_start_refuses_a_bit_string_issuer_with_the_label_and_the_remedy(tmp_path: Path) -> None:
     """Red before the fix: ``cryptography``'s ``TypeError`` left the start unlabelled and without
     the remedy. Through the start's own loader, on a file, as a CRL setting reaches it."""
