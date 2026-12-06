@@ -1173,15 +1173,15 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   re-run the install.
   Two cases the lockdown leaves unlocked also **fail the install**, where the skipped items above
   are named in a warning only. One is a start folder the lockdown clears only at the
-  lock, not when the install began, so the counts of its files were not read first. The other is
-  a file whose count read when the install began but stops reading by the lock. Each is named in
+  lock, not when the install began, and that no folder read then holds, so the counts of its
+  files were not read first. The other is a file whose count cannot be read at the lock, such as
+  one whose count read when the install began but stops reading by then. Each is named in
   a warning, and the install then runs its remaining steps and ends with a failing exit code and
   an error that names each item, says whether the rest of the config tree was locked, sets the
   service to Disabled (or says it could not) so it does not start at the next boot, and says to
   re-run. A re-run is safe: it reconfigures the service in place, sets it to start automatically
   again, and locks again, reading the counts in the config dir and in each start folder it can
-  lock at that point before it changes anything. A start folder the re-run names again is one it
-  still cannot lock; restrict it by hand.
+  lock at that point before it changes anything.
   A write grant the run-as account held below the dir becomes read, and
   is named in a warning too. It is **opt-in** because the config dir often lives inside a developer's repo
   where stripping inheritance is surprising — for production, point `-Config` at a dedicated
@@ -1381,8 +1381,8 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
     folder, and passes at least the checks below for `-Config`; it must also not be this checkout
     or a folder in it. A config repo with drop folders or a `.git` folder beside `-Config` is left
     alone. Any folder it leaves is named in a warning, and you restrict that folder yourself,
-    except one it cleared only at the lock, which fails the install and is locked by a re-run
-    (*Lock down the config directory (CONFIG-2)* above). It
+    except one it cleared only at the lock, which fails the install; a re-run locks it once its
+    own read clears it before anything acts (*Lock down the config directory (CONFIG-2)* above). It
     refuses outright a `-Config` that is, at least, a volume root, a junction, a folder under the
     Windows folder, or one holding the data directory, the checkout, the install, Program Files,
     ProgramData or the user profiles. These checks compare paths as written, so an 8.3 short name

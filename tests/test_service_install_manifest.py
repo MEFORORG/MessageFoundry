@@ -25,7 +25,9 @@ a directory. Those guards EXTRACT the named function from the .ps1 by PowerShell
 one function into an isolated scope, and RUN it -- the pattern
 ``tests/test_install_gate_allowlist_merge.py`` established for ``install-gate.ps1``, skipping when
 ``pwsh`` is absent the way ``tests/test_collision_gate.py`` does. Extracting one function runs no other
-line of the installer, so nothing here installs, downloads, or touches a service.
+line of the installer, so nothing here installs, downloads, or touches a service. ONE EXCEPTION: the
+lock-tail tests run the installer's top-level code from the config lock to its last line, with the
+service cmdlets stubbed; ``_lock_tail`` says what that code may reach.
 
 The static guards are kept alongside, because an executed FUNCTION says nothing about whether the
 script still CALLS it -- which is exactly the #1699 complaint about this file.
@@ -2104,9 +2106,9 @@ def test_lock_config_dir_refuses_an_unread_link_count_before_any_act(tmp_path: P
     guard = text[text.rindex("if ($LockConfigDir) {", 0, at) : at + 400]
     assert "throw (" in guard and "Nothing was" in guard, guard
     # A start folder the lock clears but the read did not walk is left unlocked, not locked unread.
-    skip = text.index("elseif ($LinkReadPaths -notcontains $folder.Path) {")
+    skip = text.index("elseif (-not @($LinkReadPaths | Where-Object {")
     assert skip < text.index("else { $LockPaths += $folder.Path }"), "the unread-folder skip moved"
-    assert "$UnlockedFolders +=" in text[skip : skip + 300], text[skip : skip + 300]
+    assert "$UnlockedFolders +=" in text[skip : skip + 600], text[skip : skip + 600]
 
 
 # --- what the lock left unlocked unread FAILS the install (the Lander's second hold on PR 3648) ------
@@ -2136,11 +2138,20 @@ _TAIL_FNS = ["Disable-RefusedService"]
 def _lock_tail(setup: str, teardown: str = "") -> str:
     """The harness body: ``setup`` sets the earlier steps' variables and stubs, then the installer's
     top-level statements from ``$UnlockedFolders = @()`` to the end run, as dot-sourced script, so a
-    throw there ends this process with a failing exit, as it ends the installer's."""
+    throw there ends this process with a failing exit, as it ends the installer's.
+
+    That code is the config lock, the warnings, the opt-in crash-dump step (off here) and the
+    printed next steps. A step added after the lock runs here too, so the harness refuses a tail
+    that names a command which registers or changes a service or the registry."""
     return rf"""
   $first = @($ast.EndBlock.Statements | Where-Object {{ $_.Extent.Text -eq '$UnlockedFolders = @()' }})
   if ($first.Count -ne 1) {{ throw "CONTROL FAILED: the lock step was found $($first.Count) times" }}
   $tail = $first[0].Extent.StartScriptPosition.GetFullScript().Substring($first[0].Extent.StartOffset)
+  $acting = @([scriptblock]::Create($tail).Ast.FindAll({{
+      $args[0] -is [System.Management.Automation.Language.CommandAst] }}, $true) |
+    ForEach-Object {{ $_.GetCommandName() }} | Where-Object {{
+      $_ -match '^(Invoke-Nssm|Set-ServiceImage|Set-ServiceAccount|New-Service|Remove-Service|Start-Service|Stop-Service|Restart-Service|Set-ItemProperty|New-ItemProperty|Remove-ItemProperty|sc|sc\.exe|nssm|nssm\.exe|reg|reg\.exe)$' }})
+  if ($acting) {{ throw "the lock tail now runs a service or registry command: $($acting -join ', ')" }}
   $ServiceName = 'MeforTestNotARealService'
   $SuppressCrashDumps = $false
   $PythonExe = 'C:\nowhere\python.exe'
@@ -2172,20 +2183,34 @@ def _install_error(r: subprocess.CompletedProcess[str]) -> str:
 
 
 def _start_folder_run(
-    tmp_path: Path, *, preflight_read: bool, problem: str = ""
+    tmp_path: Path, *, preflight_read: bool, problem: str = "", refused_folder: bool = False
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     """Run the tail with one start folder that Get-LockPathProblem clears at the lock, read by the
-    preflight or not, and a Set-SecureConfigAcl stub that returns ``problem`` for -Config."""
+    preflight or not, and a Set-SecureConfigAcl stub that returns ``problem`` for -Config. With
+    ``refused_folder``, a second start folder Get-LockPathProblem refuses at the lock."""
     assert _SCRIPT is not None
     settings = tmp_path / "settings"
     settings.mkdir()
+    values = tmp_path / "values"
     setup = rf"""
   $Config = {_psq(str(tmp_path / "config"))}
   $ServiceAccount = ''
   $settings = {_psq(str(settings))}
+  $values = {_psq(str(values))}
   $StartFolders = @([pscustomobject]@{{ Path = $settings; NotWithin = @(); OnlyFolders = $null }})
+  if (${"true" if refused_folder else "false"}) {{
+    $StartFolders += [pscustomobject]@{{ Path = $values; NotWithin = @(); OnlyFolders = $null }}
+  }}
+  # A start folder inside one the preflight read was read with it, though not named itself.
+  $nested = Join-Path $settings 'environments'
+  if (${"true" if preflight_read else "false"}) {{
+    $StartFolders += [pscustomobject]@{{ Path = $nested; NotWithin = @(); OnlyFolders = $null }}
+  }}
   $LinkReadPaths = @($Config{", $settings" if preflight_read else ""})
-  function Get-LockPathProblem {{ param($Path, $Holds, $NotWithin, $OnlyFolders) '' }}
+  function Get-LockPathProblem {{
+    param($Path, $Holds, $NotWithin, $OnlyFolders)
+    if ($Path -eq $values) {{ 'it holds other folders: .git' }} else {{ '' }}
+  }}
   function Set-SecureConfigAcl {{
     param($Path, $Account)
     Write-Host "LOCKED <$Path>"
@@ -2195,6 +2220,7 @@ def _start_folder_run(
     return _run(_extract(_SCRIPT, _TAIL_FNS, _lock_tail(setup)), tmp_path), settings
 
 
+@_windows_only
 def test_a_start_folder_cleared_only_at_the_lock_fails_the_install(tmp_path: Path) -> None:
     """Case A: the settings folder clears Get-LockPathProblem at the lock but did not at the
     preflight, so its counts were never read. It is left unlocked, and the install ends with a
@@ -2216,16 +2242,31 @@ def test_a_start_folder_cleared_only_at_the_lock_fails_the_install(tmp_path: Pat
     assert "This installer did not lock" in " ".join(out.split()), out
 
 
+@_windows_only
+def test_the_failure_does_not_call_the_rest_locked_beside_another_unlocked_folder(
+    tmp_path: Path,
+) -> None:
+    """A second start folder refused for its own reason is unlocked too, so the error must not say
+    the rest of the tree was locked."""
+    r, _ = _start_folder_run(tmp_path, preflight_read=False, refused_folder=True)
+    err = _install_error(r)
+    assert r.returncode != 0 and "-LockConfigDir left unlocked the start folder" in err, r.stdout
+    assert "except for what the warnings above name" in err, err
+    assert "The rest of the config tree was locked." not in err, err
+
+
+@_windows_only
 def test_a_start_folder_the_preflight_read_is_locked_and_the_install_succeeds(
     tmp_path: Path,
 ) -> None:
-    """NEGATIVE CONTROL for both cases: a start folder the preflight read is locked, and a lock
-    problem other than an unread count (a hard link here) still only warns, as before. The
-    install ends in success and leaves the service alone."""
+    """NEGATIVE CONTROL for both cases: a start folder the preflight read is locked, and so is one
+    inside it, which that read covered; a lock problem other than an unread count (a hard link
+    here) still only warns, as before. The install ends in success and leaves the service alone."""
     hard = "'C:\\x\\shared.py' has a hard link, so its own entries, which every name of it shares, were not reset"
     r, settings = _start_folder_run(tmp_path, preflight_read=True, problem=hard)
     out = r.stdout + r.stderr
     assert f"LOCKED <{settings}>" in r.stdout, out
+    assert f"LOCKED <{settings / 'environments'}>" in r.stdout, out
     assert "did not finish locking the config" in " ".join(out.split()), out
     assert r.returncode == 0, out
     assert "Installed 'MeforTestNotARealService'." in r.stdout, out

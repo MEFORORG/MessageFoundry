@@ -4968,7 +4968,10 @@ if ($LockConfigDir) {
             $UnlockedFolders += "'$($folder.Path)' ($problem)"
             $OtherUnlockedFolders++
         }
-        elseif ($LinkReadPaths -notcontains $folder.Path) {
+        elseif (-not @($LinkReadPaths | Where-Object {
+                    # Read itself, or inside a folder the preflight walked, which read its counts too.
+                    $_ -eq $folder.Path -or $folder.Path.TrimEnd('\').StartsWith(
+                        $_.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) })) {
             # Cleared only now, so its file name counts were not read before the install acted.
             $UnlockedFolders += ("'$($folder.Path)' (it could not be locked when the install began, so " +
                 "the name counts of its files were not read before anything acted; re-run to lock it)")
@@ -4987,8 +4990,8 @@ if ($LockConfigDir) {
     # The preflight read every such count, so this one stopped reading between the two.
     foreach ($lockProblem in @($ConfigLockProblems | Select-Object -Unique)) {
         if ("$lockProblem" -match $UnreadCountProblem) {
-            $LockLeftUnread += ("the file '$($Matches[1])', whose name count read when the install " +
-                "began but not when it was locked, so its own access list was not reset")
+            $LockLeftUnread += ("the file '$($Matches[1])', whose name count could not be read when " +
+                "it was locked, so its own access list was not reset")
         }
     }
     if ($ConfigLockProblems) {
@@ -5066,8 +5069,7 @@ if ($LockLeftUnread) {
         "$disabled Re-run this installer with the same arguments: a re-run is safe, since it " +
         "reconfigures the service in place and locks the config again. Before it changes anything " +
         "it reads the name counts in -Config and in each start folder it can lock at that point, " +
-        "so a count there that still cannot be read is refused then, with its cause and remedy. A " +
-        "start folder named here again is one it still cannot lock: restrict it by hand " +
+        "so a count there that still cannot be read is refused then, with its cause and remedy " +
         "(docs/SERVICE.md 'Lock down the config directory (CONFIG-2)').")
 }
 
