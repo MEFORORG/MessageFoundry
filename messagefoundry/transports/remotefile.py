@@ -3228,6 +3228,20 @@ class RemoteFileSource(SourceConnector):
         # BACKLOG #5750: retrieves whose length was not the listed size, by name, each with how many
         # polls in a row have not listed it. In memory only and never logged. See _held_for_size.
         self._size_held: dict[str, tuple[_HeldRead, int]] = {}
+        # BACKLOG #7022: Sftp() and Ftp() take min_age_seconds as a partial-write guard, and the poll
+        # never read it. A negative is refused as a typo, as the File source refuses one (#3151).
+        self._min_age_seconds: float = float_setting(
+            s.get("min_age_seconds", 0.0), knob="min_age_seconds", transport="REMOTEFILE source"
+        )
+        if self._min_age_seconds < 0:
+            raise ValueError(
+                "REMOTEFILE source min_age_seconds must be a number of seconds, zero or more "
+                "(value withheld)"
+            )
+        # The listed (size, mtime) each file showed when this poller first saw that version, with the
+        # monotonic time it did, keyed by name; each with how many polls in a row have not listed it.
+        # Empty while min_age_seconds is 0. In memory only and never logged. See _old_enough.
+        self._age_seen: dict[str, tuple[tuple[int, str | None, float], int]] = {}
         self._error_dir_asked = False  # this poll already asked for error_subdir (leave mode)
         # Retrieves begun, ever. _retry_stuck lists again only when this count has moved since its
         # listing, so a retry slot can be judged on a listing that aged with elapsed time alone
@@ -3614,10 +3628,14 @@ class RemoteFileSource(SourceConnector):
             # A retry the ledger holds is finished with, so it must stop taking a retry slot.
             self._stuck.pop(name, None)
             self._size_held.pop(name, None)
+            self._age_seen.pop(name, None)
             return _Step.FREE
         if forms is not None and self._stop.is_set():
             # A stop met during the ledger read: retrieve nothing the bound must then cut.
             return _Step.STOP
+        if not self._old_enough(entry):
+            # BACKLOG #7022: younger than min_age_seconds, so nothing is read, moved or charged.
+            return _Step.FREE
         if not self._settled(name, size, mtime):
             # BACKLOG #2071: first sighting, or the listed size or mtime changed since the last poll.
             # Nothing is read, moved or charged against the per-tick budget. A due retry settles
@@ -3776,6 +3794,8 @@ class RemoteFileSource(SourceConnector):
             return _Step.FREE
         self._stuck.pop(name, None)  # it passed every gate, so it is no longer a reject
         self._size_held.pop(name, None)
+        # A left file stays listed for good, so its age record would fill the bounded memory.
+        self._age_seen.pop(name, None)
         if stopped:
             # A stop arrived before the file's last message: the whole file stays, and the next
             # start hands it over again (at-least-once, as the File source does). The poll ends
@@ -3941,6 +3961,36 @@ class RemoteFileSource(SourceConnector):
         )
         return True
 
+    def _old_enough(self, entry: _Listed) -> bool:
+        """True when ``min_age_seconds`` is 0, or when this poller has seen ``entry`` listed at the
+        same size and listed modification time for at least ``min_age_seconds`` (BACKLOG #7022).
+        Otherwise remember the sighting and return False, so the file waits, unread and uncharged.
+
+        **The age is this engine's own, never the server's.** A listing need not carry a time (FTP
+        ``NLST``, an ``MLSD`` server without ``modify``), and where it does, the server's clock and
+        format are its own. So the window starts at the first poll that lists this version, by
+        :func:`time.monotonic`, and a listing that shows a new size or time starts it again. That
+        is never longer than the file's true age, so a file is never read sooner than the setting
+        asks, and is read up to one window late: at least after a start, every file already on the
+        share waits out a window. The times are compared as :func:`_same_listing` compares them.
+
+        **What it cannot see** is what the settle gate (:meth:`_settled`) cannot: a write that keeps
+        both the listed size and time, and on a listing with neither, any write at all, where the
+        window runs from the first sighting. A file it cannot remember once the memory holds
+        ``SETTLE_SEEN_MAX`` waits for room. Its record goes once the file is handed off or found in
+        the leave-mode ledger, and :meth:`_prune_memories` forgets one no longer listed."""
+        if self._min_age_seconds <= 0:
+            return True
+        now = time.monotonic()
+        seen = self._age_seen.get(entry.name)
+        if seen is not None:
+            size, mtime, since = seen[0]
+            if _same_listing(size, mtime, entry.size, entry.mtime):
+                return now - since >= self._min_age_seconds
+        if seen is not None or len(self._age_seen) < SETTLE_SEEN_MAX:
+            self._age_seen[entry.name] = ((entry.size, entry.mtime, now), 0)
+        return False
+
     def _settled(self, name: str, size: int, mtime: str | None) -> bool:
         """True when ``name`` lists at the same size and listed modification time as at the last
         poll that looked at it, which admits it for reading (BACKLOG #2071). Otherwise remember them
@@ -3993,15 +4043,16 @@ class RemoteFileSource(SourceConnector):
         return False
 
     def _prune_memories(self, listing: list[_Listed]) -> None:
-        """Forget a file in the settle, stuck-reject or size-hold memory once ``SETTLE_MISS_LIMIT``
-        polls in a row have not listed it (moved, deleted, renamed away), so each is bounded by the
-        poll directory. A file listed again has its count reset. A failed listing raises before this
-        runs, so it never counts as a miss."""
-        if self._settle_seen or self._stuck or self._size_held:
+        """Forget a file in the settle, stuck-reject, size-hold or age memory once
+        ``SETTLE_MISS_LIMIT`` polls in a row have not listed it (moved, deleted, renamed away), so
+        each is bounded by the poll directory. A file listed again has its count reset. A failed
+        listing raises before this runs, so it never counts as a miss."""
+        if self._settle_seen or self._stuck or self._size_held or self._age_seen:
             listed = {entry.name for entry in listing}
             _prune_unlisted(self._settle_seen, listed)
             _prune_unlisted(self._stuck, listed)
             _prune_unlisted(self._size_held, listed)
+            _prune_unlisted(self._age_seen, listed)
         if self._stuck_full_logged and len(self._stuck) <= SETTLE_SEEN_MAX // 2:
             self._stuck_full_logged = False  # drained: a memory that fills again is logged again
 

@@ -5853,7 +5853,7 @@ def Sftp(
     after_read: Literal[
         "move", "delete", "leave"
     ] = "move",  # inbound: "move" (to processed_subdir) | "delete" | "leave" (process in place, #142)
-    min_age_seconds: float = 0.0,  # inbound: skip files modified within this window (partial writes)
+    min_age_seconds: float = 0.0,  # inbound: wait until a file's listing is unchanged this long (#7022)
     max_file_bytes: int | None = 16 * 1024 * 1024,  # inbound: skip files over this (OOM guard)
     poll_max_files: int
     | None = 500,  # inbound: files ONE poll may take; the rest wait for the next poll (0/None = unlimited)
@@ -5984,7 +5984,7 @@ def Ftp(
     after_read: Literal[
         "move", "delete", "leave"
     ] = "move",  # inbound: "move" (to processed_subdir) | "delete" | "leave" (process in place, #142)
-    min_age_seconds: float = 0.0,  # inbound: skip files modified within this window (partial writes)
+    min_age_seconds: float = 0.0,  # inbound: wait until a file's listing is unchanged this long (#7022)
     max_file_bytes: int | None = 16 * 1024 * 1024,  # inbound: skip files over this (OOM guard)
     poll_max_files: int
     | None = 500,  # inbound: files ONE poll may take; the rest wait for the next poll (0/None = unlimited)

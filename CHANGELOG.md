@@ -73,6 +73,13 @@ All notable changes to MessageFoundry are documented here. The format follows
   true. `AlertRuleInfo` gained `id_withheld`, so a null id
   no longer means both "unlabelled" and "withheld". (`BACKLOG #6638`)
 
+### Fixed
+- **An SFTP or FTP inbound honours `min_age_seconds`.** `Sftp()` and `Ftp()` took the setting and
+  the poll never read it, so a file was read as soon as its listing settled. A file is now read only
+  once its listing has shown no change for that many seconds on the engine's own clock, so after a
+  start every file already on the share waits one window. A negative or non-numeric value is now
+  refused at build. (`BACKLOG #7022`)
+
 ## [0.5.3] — 2026-11-27 — Early Access
 
 This engine pairs with web console 0.5.3, which is published after it under its own
