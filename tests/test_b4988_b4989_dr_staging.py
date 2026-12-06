@@ -110,7 +110,7 @@ async def test_the_post_open_sweep_goes_by_the_lock_files_descriptor_not_a_path_
     data = (tmp_path / "data").absolute()
     ours = _abandoned(data, "mefor-backup-")
     _root_probe_answers_none(data, monkeypatch, first=None)
-    monkeypatch.setattr(dr_backup, "_fallback_root_owner", lambda root, process: None)
+    monkeypatch.setattr(dr_backup, "_fallback_root_owner", lambda root, process, **_: None)
     real_owner = dr_backup._owner_of
 
     def owner(path: Path) -> object | None:
@@ -151,14 +151,15 @@ def _probe_creation_fails_in(data: Path, monkeypatch: pytest.MonkeyPatch) -> lis
 async def test_a_full_volume_still_frees_a_killed_runs_leftover_before_space_refuses(
     tmp_path, monkeypatch, caplog
 ) -> None:
-    """On a volume a killed run filled, no probe can be created there. The early sweep goes by the
-    process's owner, which the staging root carries, as it did before the probe, so the leftover
-    goes before the space check and the run proceeds instead of refusing with `space`. The failed
-    probe is logged."""
+    """On a volume a killed run filled, no probe can be created there. On a volume not proven local
+    (BACKLOG #6633) the early sweep goes by the process's owner, which the staging root carries, as
+    it did before the probe, so the leftover goes before the space check and the run proceeds
+    instead of refusing with `space`. The failed probe is logged."""
     store, runner = await _store_and_runner(tmp_path, monkeypatch)
     data = (tmp_path / "data").absolute()
     dead = _abandoned(data, "mefor-backup-")
     refused = _probe_creation_fails_in(data, monkeypatch)
+    monkeypatch.setattr(dr_backup, "_volume_is_local", lambda fd, opened_as: False)
 
     class _Usage:
         def __init__(self, free: int) -> None:
@@ -168,22 +169,20 @@ async def test_a_full_volume_still_frees_a_killed_runs_leftover_before_space_ref
     monkeypatch.setattr(shutil, "disk_usage", lambda _path: _Usage(1 if dead.exists() else 1 << 40))
     dead_at_open = _exists_at_open(monkeypatch, dead)
     try:
-        with caplog.at_level(logging.WARNING, logger=dr_backup.__name__):
+        with caplog.at_level(logging.INFO, logger=dr_backup.__name__):
             result = await runner.run_once(now=1.0)
     finally:
         await store.close()
     assert result is not None and result.verify is not None and result.verify.ok
     assert refused  # the control: the probe really was refused
     assert dead_at_open[0] is False  # freed before this run's directory was opened
-    assert any(
-        r.levelno == logging.WARNING and "could not learn the owner" in r.getMessage()
-        for r in caplog.records
-    )
-    # The failed probe's own cause is logged, not swallowed.
-    assert any(
-        "owner probe in" in r.getMessage() and "No space left" in r.getMessage()
-        for r in caplog.records
-    )
+    # What the early sweep went by is logged, and the failed probe's own cause is logged once, not
+    # swallowed and not repeated (BACKLOG #6633 item 14).
+    assert any("early sweep goes by" in r.getMessage() for r in caplog.records)
+    probe_failures = [
+        r for r in caplog.records if r.levelno == logging.WARNING and "probe" in r.getMessage()
+    ]
+    assert len(probe_failures) == 1 and "No space left" in probe_failures[0].getMessage()
 
 
 async def test_a_short_run_whose_early_probe_answered_does_not_probe_again(
@@ -242,7 +241,8 @@ def test_the_probe_owner_comes_from_the_descriptor_not_a_later_path_read(
     monkeypatch.setattr(tempfile, "mkstemp", swapping_mkstemp)
     monkeypatch.setattr(dr_backup, "_owner_of", path_read)
     monkeypatch.setattr(dr_backup, "_owner_of_fd", fd_owner)
-    assert dr_backup._probe_owner(root) == os.geteuid()  # type: ignore[attr-defined,unused-ignore]
+    got = dr_backup._probe_owner(root, dr_backup._ListRefusedVolumes())
+    assert got == (os.geteuid(), False)  # type: ignore[attr-defined,unused-ignore]
     # The descriptor read the object the probe created, not what the name held afterwards.
     assert seen == created
     assert (root / "moved-away").stat().st_ino == created[0]
@@ -289,7 +289,7 @@ def test_the_windows_probe_owner_comes_from_the_handle_not_a_later_path_read(
     monkeypatch.setattr(dr_backup, "_owner_probe", swapping_probe)
     monkeypatch.setattr(dr_backup, "_owner_of", path_read)
     monkeypatch.setattr(dr_backup, "_owner_of_fd", fd_owner)
-    got = dr_backup._probe_owner(root)
+    got, _refused = dr_backup._probe_owner(root, dr_backup._ListRefusedVolumes())
     assert expected[0] is not None  # the control: the real owner could be read
     assert got == expected[0]
     assert got != "swapped-owner"
@@ -368,7 +368,7 @@ def test_a_windows_probe_whose_list_does_not_read_back_is_refused(tmp_path, monk
     answers its owner when the read-back is left alone."""
     root = tmp_path / "root"
     root.mkdir()
-    assert dr_backup._probe_owner(root) is not None  # the control
+    assert dr_backup._probe_owner(root, dr_backup._ListRefusedVolumes())[0] is not None  # control
     real_sddl = dr_backup._win_handle_sddl
 
     def inherited(handle: int, info: int) -> str | None:
@@ -376,7 +376,7 @@ def test_a_windows_probe_whose_list_does_not_read_back_is_refused(tmp_path, monk
         return None if got is None else got.replace("D:P", "D:AI") + "(A;ID;FA;;;WD)"
 
     monkeypatch.setattr(dr_backup, "_win_handle_sddl", inherited)
-    assert dr_backup._probe_owner(root) is None
+    assert dr_backup._probe_owner(root, dr_backup._ListRefusedVolumes())[0] is None
     assert list(root.iterdir()) == []  # the refused probe is gone with its handle
 
 
@@ -415,14 +415,18 @@ def test_the_fallback_reads_the_staging_roots_owner_from_a_descriptor(
 ) -> None:
     """``_fallback_root_owner`` reads the root's owner from a descriptor it opened, never by path:
     a path read here answers another owner, and the gate still passes on the real one. The
-    control: a root carrying another owner fails the gate."""
+    control: a root carrying another owner fails the gate. The gate applies on a volume not proven
+    local, as a share is (BACKLOG #6633), so the volume reads as one here."""
     root = tmp_path / "root"
     root.mkdir()
     owner = dr_backup._owner_of(root)
     assert owner is not None
+    monkeypatch.setattr(dr_backup, "_volume_is_local", lambda fd, opened_as: False)
     monkeypatch.setattr(dr_backup, "_owner_of", lambda path: "path-read-owner")
-    assert dr_backup._fallback_root_owner(root, owner) == owner
-    assert dr_backup._fallback_root_owner(root, "another-owner") is None
+    none = dr_backup._ListRefusedVolumes()
+    assert dr_backup._fallback_root_owner(root, owner, list_refused=False, refusals=none) == owner
+    got = dr_backup._fallback_root_owner(root, "another-owner", list_refused=False, refusals=none)
+    assert got is None
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows opens a link root as itself")
@@ -435,8 +439,10 @@ def test_the_windows_fallback_refuses_a_junction_root(tmp_path) -> None:
     _link_dir(target, link)
     owner = dr_backup._owner_of(target)
     assert owner is not None
-    assert dr_backup._fallback_root_owner(target, owner) == owner  # the control
-    assert dr_backup._fallback_root_owner(link, owner) is None
+    none = dr_backup._ListRefusedVolumes()
+    got = dr_backup._fallback_root_owner(target, owner, list_refused=False, refusals=none)
+    assert got == owner  # the control
+    assert dr_backup._fallback_root_owner(link, owner, list_refused=False, refusals=none) is None
 
 
 def test_a_leaked_probe_file_is_swept_and_a_nonempty_one_is_kept(tmp_path) -> None:
