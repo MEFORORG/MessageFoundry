@@ -198,11 +198,13 @@ async def _status(store: MessageStore, mid: str) -> str:
     return str(row["status"])
 
 
-async def _settled(store: MessageStore, mid: str, timeout: float = 20.0) -> str:
+async def _settled(
+    store: MessageStore, mid: str, timeout: float = 20.0, *, settle: set[str] = _TERMINAL
+) -> str:
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
         status = await _status(store, mid)
-        if status in _TERMINAL:
+        if status in settle | _TERMINAL:
             return status
         await asyncio.sleep(0.02)
     return await _status(store, mid)
@@ -490,11 +492,9 @@ async def test_a_reload_dropping_the_inbound_during_the_transform_commits_none_o
         await runner.reload(_without_inbound(_graph(tmp_path, _plain)))
         gate.release()
         # It takes the split path, whose routed row waits for the inbound like any other.
-        for _ in range(500):
-            if await _status(store, mid) != MessageStatus.RECEIVED.value:
-                break
-            await asyncio.sleep(0.02)
-        assert await _status(store, mid) == MessageStatus.ROUTED.value
+        assert await _settled(store, mid, settle={MessageStatus.ROUTED.value}) == (
+            MessageStatus.ROUTED.value
+        )
         cur = await store._db.execute(
             "SELECT COUNT(*) FROM queue WHERE stage = ?", (Stage.OUTBOUND.value,)
         )

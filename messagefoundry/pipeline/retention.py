@@ -48,6 +48,7 @@ from pathlib import Path
 from messagefoundry.config.settings import RetentionSettings, StoreBackend
 from messagefoundry.config.wiring import Registry
 from messagefoundry.parsing.compression import CompressionError, gzip_compress, gzip_decompress
+from messagefoundry.path_reach import is_absent
 from messagefoundry.pipeline.alerts import AlertSink, LoggingAlertSink
 from messagefoundry.pipeline.cluster import ClusterCoordinator, NullCoordinator
 from messagefoundry.redaction import safe_exc
@@ -444,17 +445,20 @@ def read_disk_floor(store_path: str, min_free_disk_mb: int) -> DiskFloorReading 
         # does not (an unmapped drive letter, a dead UNC share). Only a MISSING directory is walked
         # past (BACKLOG #8411): one whose stat fails another way may be a mount point, whose parent
         # is another volume, so that OSError leaves the read unmeasured. exists() would read it as
-        # missing, which is why stat() is called here.
+        # missing, which is why stat() is called here, and is_absent() tells a missing path from
+        # one that cannot be reached, which Windows can also report as FileNotFoundError.
         while True:
             try:
                 probe.stat()
-            except (FileNotFoundError, NotADirectoryError):
+            except OSError as exc:
+                if not (is_absent(exc) or isinstance(exc, NotADirectoryError)):
+                    raise  # the outer arm: unmeasured
                 if probe.parent == probe:
                     break
                 probe = probe.parent
-                continue
-            free = shutil.disk_usage(probe).free
-            break
+            else:
+                free = shutil.disk_usage(probe).free
+                break
     except OSError:
         log.debug("disk_usage failed for %s", probe, exc_info=True)
     return DiskFloorReading(probed=str(probe), free_bytes=free, floor_bytes=floor_bytes)

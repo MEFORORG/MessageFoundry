@@ -1797,7 +1797,8 @@ def _storable_label(value: str | None, limit: int, *, utf16: bool = False) -> st
     surrogate raises here rather than being stored."""
     if value is None or len(value) > limit or "\x00" in value:
         return None
-    if utf16 and len(value.encode("utf-16-le")) // 2 > limit:
+    # An ASCII value is one unit a character and holds no surrogate, so it needs no encode.
+    if utf16 and not value.isascii() and len(value.encode("utf-16-le")) // 2 > limit:
         return None
     return value
 
@@ -1861,12 +1862,15 @@ def _read_ingress_fields(peek: Peek) -> _IngressFields:
     )
 
 
-def _refused_row_fields(ic: InboundConnection, peek: Peek | None) -> _IngressFields:
+def _refused_row_fields(
+    ic: InboundConnection, peek: Peek | None, message_type: str | None
+) -> _IngressFields:
     """:func:`_read_ingress_fields` for a refused body's ``ERROR`` row (BACKLOG #8411): the same
-    bounds, so a too-wide label cannot fail the insert that counts the refusal. A read that faults
-    stores no labels rather than no row, since the row is what counts the refusal."""
+    bounds, so a too-wide label cannot fail the insert that counts the refusal. With no ``peek`` the
+    row carries the caller's ``message_type`` only. A read that faults stores no labels rather than
+    no row, since the row is what counts the refusal."""
     if peek is None:
-        return _IngressFields(None, None, None)
+        return _IngressFields(None, message_type, None)
     try:
         return _read_ingress_fields(peek)
     except PEEK_READ_FAULTS as exc:
@@ -12339,7 +12343,7 @@ class RegistryRunner:
             cipher=self.store.cipher(),
             keep_whole=ic.name in self._refusals_kept_whole,
         )
-        labels = _refused_row_fields(ic, peek)
+        labels = _refused_row_fields(ic, peek, message_type)
         return await self.store.record_received(
             channel_id=ic.name,
             raw=bounded.raw,
@@ -12350,7 +12354,7 @@ class RegistryRunner:
                 else with_refusal_note(f"[refusal kind: {kind.value}] ", bounded.error)
             ),
             control_id=labels.control_id,
-            message_type=labels.message_type if peek is not None else message_type,
+            message_type=labels.message_type,
             source_type=ic.spec.type.value,
             summary=labels.summary,
             metadata=bounded.metadata,
@@ -14464,9 +14468,9 @@ class RegistryRunner:
                 # from, so nothing of it is committed. The row starts again where #5707 lets it;
                 # otherwise (a dropped inbound, the pass cap, a stop or a closed log gate) it takes
                 # the split path, whose transform worker runs the handler on the graph then served.
-                if self.registry is not served:
+                stale = self.registry is not served
+                if stale:
                     restart = self._ingress_row_restarts(name, item, served, repass)
-                    deliveries_preview = []
                 # Split deliveries / pass-through / state exactly as the transform worker does.
                 deliveries = [(d.to, d.payload) for d in deliveries_preview if not d.is_passthrough]
                 pt_deliveries = [d for d in deliveries_preview if d.is_passthrough]
@@ -14492,7 +14496,8 @@ class RegistryRunner:
                 # case, and must be preserved regardless: store.handoff never runs the finalizer, so a
                 # zero-delivery message committed through it would strand non-terminal (G2).
                 if (
-                    deliveries
+                    not stale
+                    and deliveries
                     and not state_ops
                     and not pt_deliveries
                     and not meta_preview
