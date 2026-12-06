@@ -409,17 +409,24 @@ def _root_probe_answers_none(
     """The probe of ``data`` answers None for its ``first`` calls (every call when ``None``), as
     when it cannot be created there. The early sweep then goes by ``_fallback_root_owner`` (BACKLOG
     #4988). Returns the calls, one per probe of ``data``."""
-    real_probe = dr_backup._probe_owner
+    # `_probe_owner` answers through `_probe_owner_or_refusal`, so the real one is the fall-through
+    # for both, never the patched `_probe_owner`.
+    real_probe = dr_backup._probe_owner_or_refusal
     calls: list[Path] = []
 
-    def probe(root: Path | None) -> object | None:
+    def probe_or_refusal(root: Path | None) -> tuple[object | None, bool]:
+        # A None here is a probe that could not be created, never one refused for its access list.
         if root is not None and Path(root).absolute() == data:
             calls.append(root)
             if first is None or len(calls) <= first:
-                return None
+                return None, False
         return real_probe(root)
 
+    def probe(root: Path | None) -> object | None:
+        return probe_or_refusal(root)[0]
+
     monkeypatch.setattr(dr_backup, "_probe_owner", probe)
+    monkeypatch.setattr(dr_backup, "_probe_owner_or_refusal", probe_or_refusal)
     return calls
 
 

@@ -21,9 +21,11 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -279,6 +281,146 @@ def test_a_posix_platform_other_than_linux_proves_no_volume_local(tmp_path, monk
         assert dr_backup._volume_is_local(fd, tmp_path) is False
     finally:
         os.close(fd)
+
+
+# --- a probe refused for its access list keeps the root-owner gate --------------------------------
+#
+# The owner ruling covers a volume proven local. A Windows probe that was created but whose access
+# list did not read back as asked says the volume did not act as a local NTFS or ReFS volume does,
+# so the local-volume fallback must not run after it, whatever the volume read says.
+
+
+def _list_refused(message: str) -> OSError:
+    """The refusal a probe whose list did not read back raises. Plain ``OSError`` where the code
+    has no class for it, so the tests below run, and fail, against a tree that lacks one."""
+    kind = getattr(dr_backup, "_ProbeListRefused", OSError)
+    return cast(OSError, kind(message))
+
+
+def _probe_list_refused_in(data: Path, monkeypatch: pytest.MonkeyPatch) -> list[Path | None]:
+    """Every owner probe in ``data``, and in the OS temp dir (``root`` ``None``), is refused for its
+    access list. Returns the refused attempts."""
+    refused: list[Path | None] = []
+    real_probe = dr_backup._owner_probe
+
+    @contextlib.contextmanager
+    def probe(root: Path | None) -> Iterator[tuple[int, Path]]:
+        if root is None or Path(root).absolute() == data:
+            refused.append(root)
+            raise _list_refused("owner probe does not carry the protected access list")
+        with real_probe(root) as made:
+            yield made
+
+    monkeypatch.setattr(dr_backup, "_owner_probe", probe)
+    return refused
+
+
+def test_a_probe_refused_for_its_list_skips_the_local_fallback(tmp_path, monkeypatch) -> None:
+    root = (tmp_path / "root").absolute()
+    root.mkdir()
+    _root_owned_by_another(root, monkeypatch)
+    seen = _volume_reads(monkeypatch, local=True)
+    _local_entry_owner_is(monkeypatch, "new-entry-owner")
+    assert dr_backup._fallback_root_owner(root, "process-owner") == "new-entry-owner"  # control
+    seen.clear()
+    got = dr_backup._fallback_root_owner(root, "process-owner", list_refused=True)
+    assert got is None  # the root-owner gate, which this root fails
+    assert seen == []  # the volume was never asked
+    # The gate still passes where the root carries the process's owner, as before the ruling.
+    real = dr_backup._owner_of(tmp_path)
+    assert dr_backup._fallback_root_owner(tmp_path, real, list_refused=True) == real
+
+
+def test_the_probe_reports_a_list_refusal_apart_from_a_creation_failure(
+    tmp_path, monkeypatch
+) -> None:
+    data = (tmp_path / "data").absolute()
+    data.mkdir()
+    _probe_list_refused_in(data, monkeypatch)
+    assert dr_backup._probe_owner_or_refusal(data) == (None, True)
+    assert dr_backup._probe_owner(data) is None
+    other = (tmp_path / "other").absolute()
+    other.mkdir()
+    refused = _probe_creation_fails_in(other, monkeypatch)
+    assert dr_backup._probe_owner_or_refusal(other) == (None, False)
+    assert refused
+
+
+async def test_a_full_local_data_dir_whose_probe_is_refused_for_its_list_still_refuses_space(
+    tmp_path, monkeypatch
+) -> None:
+    """End to end: the default Windows install's case, but the probe in the data dir was created and
+    refused for its access list rather than failing to be created. The local-volume fallback does not
+    run, the root-owner gate stands, the early sweep is off, and the run refuses with kind `space`,
+    as on a share. The probe in the OS temp dir is refused the same way, so no sweep there takes
+    the leftover either on Windows."""
+    store, runner = await _store_and_runner(tmp_path, monkeypatch)
+    data = (tmp_path / "data").absolute()
+    dead = _abandoned(data, "mefor-backup-")
+    _root_owned_by_another(data, monkeypatch)
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _path: SimpleNamespace(free=1 if dead.exists() else 1 << 40),
+    )
+    refused = _probe_list_refused_in(data, monkeypatch)
+    _volume_reads(monkeypatch, local=True)
+    try:
+        with pytest.raises(dr_backup.BackupError) as caught:
+            await runner.run_once(now=1.0)
+    finally:
+        await store.close()
+    assert caught.value.kind == "space"
+    assert dead.exists()
+    assert data in [Path(r).absolute() for r in refused if r is not None]  # the control
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the OS temp dir's owner is a probe on Windows")
+def test_an_os_temp_probe_refused_for_its_list_reads_no_owner_without_a_write(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    _volume_reads(monkeypatch, local=True)
+    _local_entry_owner_is(monkeypatch, "new-entry-owner")
+    refused = _probe_list_refused_in((tmp_path / "unused").absolute(), monkeypatch)
+    assert dr_backup._process_owner() is None
+    assert refused == [None]  # the control: the OS temp dir's probe was the one refused
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows opens a link root as itself")
+def test_a_junction_os_temp_dir_is_refused_with_its_cause_logged(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    from tests.test_b2420_staging_truncate import _link_dir
+
+    target = (tmp_path / "target").absolute()
+    target.mkdir()
+    link = (tmp_path / "link").absolute()
+    _link_dir(target, link)
+    _volume_reads(monkeypatch, local=True)
+    _local_entry_owner_is(monkeypatch, "new-entry-owner")
+    assert dr_backup._local_owner_without_a_write(target) == "new-entry-owner"  # the control
+    with caplog.at_level(logging.WARNING, logger=dr_backup.__name__):
+        assert dr_backup._local_owner_without_a_write(link) is None
+    assert any(
+        r.levelno == logging.WARNING
+        and "link or junction" in r.getMessage()
+        and str(link) in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_an_os_temp_dir_with_no_owner_is_not_blamed_on_the_process_owner(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """The OS temp sweep's WARNING when no owner was learned does not say the process's owner could
+    not be read: on Windows a refused probe, a junction or a volume not proven local leads there."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with caplog.at_level(logging.WARNING, logger=dr_backup.__name__):
+        assert dr_backup._sweep_os_temp(None) == 0
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("is not swept" in m for m in messages)
+    assert not any("process's owner" in m for m in messages)
 
 
 # --- item 10: a staging directory's owner is read under its release mutex ------------------------

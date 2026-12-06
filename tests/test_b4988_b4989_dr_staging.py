@@ -110,7 +110,7 @@ async def test_the_post_open_sweep_goes_by_the_lock_files_descriptor_not_a_path_
     data = (tmp_path / "data").absolute()
     ours = _abandoned(data, "mefor-backup-")
     _root_probe_answers_none(data, monkeypatch, first=None)
-    monkeypatch.setattr(dr_backup, "_fallback_root_owner", lambda root, process: None)
+    monkeypatch.setattr(dr_backup, "_fallback_root_owner", lambda root, process, **_: None)
     real_owner = dr_backup._owner_of
 
     def owner(path: Path) -> object | None:
