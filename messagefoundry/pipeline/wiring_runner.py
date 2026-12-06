@@ -14281,9 +14281,9 @@ class RegistryRunner:
 
     #: How many times one ingress row may start again because a reload replaced the graph during its
     #: Router (BACKLOG #5707) or its inline transform (BACKLOG #8411). Past this the row starts no
-    #: more: one whose Router met the reload finishes on the served graph, and one whose transform
-    #: met it takes the split path, so a run of reloads cannot hold it, or the lane behind it,
-    #: indefinitely.
+    #: more: one whose Router or transform met the reload takes the split path, and one whose Router
+    #: raised on the replaced graph is routed one final time on the served graph with no recheck,
+    #: so a run of reloads cannot hold it, or the lane behind it, indefinitely.
     _INGRESS_RELOAD_REPASSES = 3
 
     def _ingress_row_restarts(
@@ -14296,28 +14296,96 @@ class RegistryRunner:
 
         Not when the reload removed this inbound: a restart would reach the missing-inbound STOP, and
         nothing re-arms a worker that stops while a later reload restores the inbound. A row whose
-        Router met that reload continues on the served graph, whose ``transform_one`` refuses a
-        handler or an outbound that graph no longer has; one whose transform met it, or met a reload
-        this refuses for another reason below, commits none of that transform's output and takes the
-        split path instead.
+        Router or transform met that reload, or met a reload this refuses for another reason below,
+        commits none of the inline path's output and takes the split path instead, because the
+        inline gates describe the replaced graph (BACKLOG #8411). A Router that RAISED on the
+        replaced graph has no decision to take there; :meth:`_settle_stale_router_raise` settles it.
 
         Nor when the engine is stopping or this inbound's log gate has closed: both are checked before
-        a claim, and a restart would otherwise run the Router again past them."""
+        a claim, and a restart would otherwise run the Router again past them.
+
+        The cap is logged once, on the pass that reaches it; the final pass past it says nothing."""
         if self.registry is read or name not in self.registry.inbound:
             return False
         if self._stop.is_set() or self._inbound_log_halted(name):
             return False
         if repass >= self._INGRESS_RELOAD_REPASSES:
-            log.warning(
-                "router worker %r: %s met a reload on %d passes; it starts no more and finishes "
-                "on the served graph",
-                name,
-                item.id,
-                repass + 1,
-            )
+            if repass == self._INGRESS_RELOAD_REPASSES:
+                log.warning(
+                    "router worker %r: %s met a reload on %d passes; it starts no more and finishes "
+                    "on the served graph",
+                    name,
+                    item.id,
+                    repass + 1,
+                )
             return False
         log.info("router worker %r: a reload replaced the graph; re-running %s", name, item.id)
         return True
+
+    async def _settle_stale_router_raise(
+        self, name: str, item: OutboxItem, exc: Exception, repass: int
+    ) -> tuple[_ItemOutcome, float | None] | None:
+        """Settle an inline row whose Router raised on a graph a reload replaced during it (BACKLOG
+        #8411). The raise is the replaced graph's, so it never takes the internal-error policy here,
+        whose STOP would hold for an operator a lane the reload changed. Returns ``None`` when the
+        row must be routed again on the served graph, which the caller does outside its ``try``;
+        otherwise the outcome, with the row already back in the queue and nothing committed.
+
+        * The reload removed this inbound: the row goes back with retry-forever and the worker
+          stops, as a row claimed after that reload does at the top of :meth:`_process_ingress_item`.
+        * The engine is stopping or this inbound's log gate has closed: the row goes back unrouted
+          with no attempt spent, and the worker stops. A Router may not run again past either.
+        * Otherwise it is routed again, within :data:`_INGRESS_RELOAD_REPASSES`. A row that has used
+          them is routed one final time with no recheck, so a raise on that pass takes the policy
+          even when another reload landed during it: that is what bounds a run of reloads.
+
+        Each branch but that final one logs one line naming what it did; the policy logs its own."""
+        cause = type(exc).__name__
+        if name not in self.registry.inbound:
+            log.info(
+                "router worker %r: %s raised %s on a graph a reload replaced, and the reload removed "
+                "the inbound; nothing committed, the row goes back to the queue until a reload "
+                "restores it",
+                name,
+                item.id,
+                cause,
+            )
+            # max_attempts=None is explicit, as at the top of _process_ingress_item (#1051).
+            await self.store.mark_failed(
+                item.id, "inbound not in registry", RetryPolicy(max_attempts=None)
+            )
+            return _ItemOutcome.STOPPED, None
+        if self._stop.is_set() or self._inbound_log_halted(name):
+            log.info(
+                "router worker %r: %s raised %s on a graph a reload replaced while the engine stops "
+                "or its log gate is closed; nothing committed, the row goes back to the queue "
+                "unrouted",
+                name,
+                item.id,
+                cause,
+            )
+            await self._release_tail_on_stop("router", name, [item.id])
+            return _ItemOutcome.STOPPED, None
+        if repass > self._INGRESS_RELOAD_REPASSES:
+            return await self._apply_router_internal_error(name, item, exc)
+        if repass == self._INGRESS_RELOAD_REPASSES:
+            log.warning(
+                "router worker %r: %s raised %s on a graph a reload replaced, on its pass %d; "
+                "nothing committed, routing it one final time on the served graph with no recheck",
+                name,
+                item.id,
+                cause,
+                repass + 1,
+            )
+        else:
+            log.info(
+                "router worker %r: %s raised %s on a graph a reload replaced; nothing committed, "
+                "routing it again on the served graph",
+                name,
+                item.id,
+                cause,
+            )
+        return None
 
     @_records_worker_death("router")
     async def _process_ingress_item(
@@ -14327,8 +14395,9 @@ class RegistryRunner:
         verbatim (ADR 0066, pure code motion) so the loop and the pooled dispatcher share it. Returns
         ``(outcome, retry_until)``: the ingress path never re-pends-with-backoff, so ``retry_until`` is
         always ``None`` (``(PROCESSED, None)`` where the loop advanced, ``(STOPPED, None)`` on a missing
-        inbound or the STOP internal-error policy — the body already ``mark_failed``'d / dead-lettered
-        the head per policy). The per_lane loop reads only ``outcome[0]``. Store errors propagate to the
+        inbound, the STOP internal-error policy, or a stale Router raise that may not run again
+        (:meth:`_settle_stale_router_raise`) — the body already ``mark_failed``'d, released or
+        dead-lettered the head). The per_lane loop reads only ``outcome[0]``. Store errors propagate to the
         caller's backoff. ``repass`` counts restarts after a reload (:meth:`_ingress_row_restarts`)."""
         registry = self.registry  # the graph `inline` below describes (BACKLOG #5707)
         ic = registry.inbound.get(name)
@@ -14436,9 +14505,11 @@ class RegistryRunner:
             # BACKLOG #5707: those gates describe `registry`, and a reload may have replaced it
             # during the Router, so such a row commits nothing here and starts again below. So does
             # an inline row whose Router chose no handler or several (BACKLOG #8411): its decision
-            # is the replaced graph's too.
+            # is the replaced graph's too. One that may not start again takes the split path, as a
+            # row whose transform met a reload does (BACKLOG #8411): the inline gates describe the
+            # replaced graph, so they do not admit a transform on the served one.
             restart = inline and self._ingress_row_restarts(name, item, registry, repass)
-            single_inline = inline and len(names) == 1
+            single_inline = inline and len(names) == 1 and self.registry is registry
             if single_inline and not restart:
                 # M-single held. Run the single handler's transform OFF the loop (G4: keep the
                 # to_thread hop — SEC-013), mirroring _transform_worker. No lookup ExitStack:
@@ -14525,23 +14596,28 @@ class RegistryRunner:
             # a transform_one failure (G1). Post-ACK, so no NAK — the global internal_error
             # policy decides (factored into _apply_router_internal_error, the single source of
             # truth shared with the fused route branch; byte-identical). BACKLOG #8411: an inline
-            # row whose Router or transform raised on a graph a reload has since replaced starts
-            # again where #5707 lets it, so the replaced graph's error is not committed either. One
-            # whose transform raised and may not start again takes the split path, as its output
-            # would have; a Router raise has no handlers to route, so it keeps the policy.
+            # row whose Router or transform raised on a graph a reload has since replaced never
+            # takes the policy for that raise. One whose transform raised starts again where #5707
+            # lets it, and otherwise takes the split path, as its output would have; a Router
+            # raise is settled by _settle_stale_router_raise.
             ran_on = registry if served is None else served
-            stale = inline and self.registry is not ran_on
-            if not stale:
+            if not inline or self.registry is ran_on:
                 return await self._apply_router_internal_error(name, item, exc)
-            log.info(
-                "router worker %r: %s raised %s on a graph a reload replaced; not committed",
-                name,
-                item.id,
-                type(exc).__name__,
-            )
-            restart = self._ingress_row_restarts(name, item, ran_on, repass)
-            if not restart and served is None:
-                return await self._apply_router_internal_error(name, item, exc)
+            if served is None:
+                settled = await self._settle_stale_router_raise(name, item, exc, repass)
+                if settled is not None:
+                    return settled
+                restart = True
+            else:
+                restart = self._ingress_row_restarts(name, item, served, repass)
+                log.info(
+                    "router worker %r: the inline transform of %s raised %s on a graph a reload "
+                    "replaced; nothing committed, %s",
+                    name,
+                    item.id,
+                    type(exc).__name__,
+                    "starting it again" if restart else "it takes the split path",
+                )
         if restart:
             # Outside the try, so a store fault in the next pass reaches the caller's fault arm and
             # is not read as a Router error. The undecorated body, so a worker death counts once.

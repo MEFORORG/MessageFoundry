@@ -268,9 +268,18 @@ async def test_a_row_behind_the_reloaded_row_is_delivered_after_it(
         await runner.stop()
 
 
-async def test_an_inbound_dropped_during_the_router_still_delivers(
+async def _routed_waiting(store: MessageStore, mid: str) -> None:
+    """The row took the split path: routed, and waiting for its inbound like any routed row."""
+    assert await _settled(store, mid, settle=frozenset({MessageStatus.ROUTED.value})) == (
+        MessageStatus.ROUTED.value
+    )
+
+
+async def test_an_inbound_dropped_during_the_router_takes_the_split_path(
     store: MessageStore, tmp_path: Path
 ) -> None:
+    """BACKLOG #8411: the inline gates describe the replaced graph, so the row is not transformed
+    inline on the served one; it is routed, and its routed row waits for the inbound."""
     gate = _Gate()
     runner = await _start(_graph(tmp_path, _gated(gate)), store)
     try:
@@ -278,8 +287,10 @@ async def test_an_inbound_dropped_during_the_router_still_delivers(
         await gate.reached()
         await runner.reload(_without_inbound(_graph(tmp_path, _plain)))
         gate.release()
-        assert await _settled(store, mid) == MessageStatus.PROCESSED.value
-        assert await _delivered(tmp_path, "DROP1")
+        await _routed_waiting(store, mid)
+        await asyncio.sleep(0.2)  # an inline commit, were there one, would land here
+        assert await _status(store, mid) == MessageStatus.ROUTED.value
+        assert not (tmp_path / "out" / "DROP1.hl7").exists()
     finally:
         gate.release()
         await runner.stop()
@@ -289,9 +300,9 @@ async def test_an_inbound_dropped_during_the_router_still_delivers(
 async def test_a_reload_dropping_the_feed_refuses_the_row(
     keep_handler: bool, store: MessageStore, tmp_path: Path
 ) -> None:
-    """The dropped-inbound case runs on the SERVED graph. Finishing it on the replaced graph was
-    measured to deliver the row to the outbound the reload removed, where this refuses it.
-    ``outbound-only`` keeps the handler, so it is the outbound check that refuses."""
+    """Finishing the row on the replaced graph was measured to deliver it to the outbound the
+    reload removed, where this refuses it. BACKLOG #8411: it is not dead-lettered either, as an
+    inline transform on the served graph did; it takes the split path and waits for its inbound."""
     gate = _Gate()
     runner = await _start(_graph(tmp_path, _gated(gate)), store)
     try:
@@ -302,7 +313,9 @@ async def test_a_reload_dropping_the_feed_refuses_the_row(
             after.add_handler("h", _deliver)
         await runner.reload(after)
         gate.release()
-        assert await _settled(store, mid) == MessageStatus.ERROR.value
+        await _routed_waiting(store, mid)
+        await asyncio.sleep(0.2)  # a dead-letter, were there one, would land here
+        assert await _status(store, mid) == MessageStatus.ROUTED.value
         cur = await store._db.execute(
             "SELECT COUNT(*) FROM queue WHERE stage = ?", (Stage.OUTBOUND.value,)
         )
@@ -329,7 +342,7 @@ async def test_reload_a_drops_reload_b_restores_leaves_no_stopped_lane(
             gate.release()
         else:
             gate.release()
-            assert await _settled(store, m1) == MessageStatus.PROCESSED.value
+            await _routed_waiting(store, m1)  # the split path, BACKLOG #8411
             await runner.reload(_graph(tmp_path, _plain))
         assert await _settled(store, m1) == MessageStatus.PROCESSED.value
         # The lane is alive: a later message on the restored inbound completes too.
@@ -576,4 +589,156 @@ async def test_a_stale_non_single_router_decision_is_not_committed(
         assert await _delivered(tmp_path, "STALE1")
     finally:
         gate.release()
+        await runner.stop()
+
+
+# --- BACKLOG #8411 hold repairs: a stale Router raise, and a refused restart's gates ---------------
+
+
+def _raising_router(gate: _Gate, raises: int) -> Callable[[Message], list[str]]:
+    """Held like ``_gated``; its first ``raises`` calls raise once released, as a replaced graph's
+    Router bug would."""
+
+    def route(_msg: Message) -> list[str]:
+        gate.pause()
+        if gate.calls <= raises:
+            raise RuntimeError("the replaced Router's bug")
+        return ["h"]
+
+    return route
+
+
+def _no_policy(runner: RegistryRunner) -> list[str]:
+    """Record every internal-error policy call, which a stale-graph raise must never reach."""
+    calls: list[str] = []
+    real = runner._apply_router_internal_error
+
+    async def recorded(name: str, item: Any, exc: Exception) -> Any:
+        calls.append(item.id)
+        return await real(name, item, exc)
+
+    runner._apply_router_internal_error = recorded  # type: ignore[method-assign]
+    return calls
+
+
+async def _ingress_row(store: MessageStore, mid: str) -> tuple[str, int] | None:
+    cur = await store._db.execute(
+        "SELECT status, attempts FROM queue WHERE message_id = ? AND stage = ?",
+        (mid, Stage.INGRESS.value),
+    )
+    row = await cur.fetchone()
+    return None if row is None else (str(row[0]), int(row[1]))
+
+
+async def _pending_ingress(store: MessageStore, mid: str) -> tuple[str, int] | None:
+    """The row's ingress state once it is back in the queue, or as it stands after the wait."""
+    for _ in range(250):
+        row = await _ingress_row(store, mid)
+        if row is not None and row[0] == "pending":
+            return row
+        await asyncio.sleep(0.02)
+    return await _ingress_row(store, mid)
+
+
+async def test_a_stale_router_raise_on_a_dropped_inbound_goes_back_to_the_queue(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """The reload removed the inbound, so the row may not start again. Its replaced Router's raise
+    is not the policy's: the row goes back to the queue, as a row claimed after the reload does,
+    and a reload restoring the inbound routes it."""
+    gate = _Gate()
+    runner = await _start(_graph(tmp_path, _raising_router(gate, raises=1)), store)
+    policy = _no_policy(runner)
+    try:
+        mid = await _enqueue(runner, store, "RDROP1")
+        await gate.reached()
+        await runner.reload(_without_inbound(_graph(tmp_path, _plain)))
+        gate.release()
+        row = await _pending_ingress(store, mid)
+        assert row is not None and row[0] == "pending", row
+        assert await _status(store, mid) != MessageStatus.ERROR.value
+        assert policy == []
+        await runner.reload(_graph(tmp_path, _plain))
+        assert await _settled(store, mid, timeout=30.0) == MessageStatus.PROCESSED.value
+        assert policy == []
+    finally:
+        gate.release()
+        await runner.stop()
+
+
+async def test_a_stale_router_raise_under_a_closed_log_gate_goes_back_unrouted(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _Gate()
+    runner = await _start(_graph(tmp_path, _raising_router(gate, raises=1)), store)
+    policy = _no_policy(runner)
+    halted: set[str] = set()
+    monkeypatch.setattr(runner, "_inbound_log_halted", lambda name: name in halted)
+    try:
+        mid = await _enqueue(runner, store, "RGATE1")
+        await gate.reached()
+        await runner.reload(_graph(tmp_path, _plain))
+        halted.add("file_in")
+        gate.release()
+        row = await _pending_ingress(store, mid)
+        assert row is not None and row[0] == "pending", row
+        assert row[1] == 0, "the hand-back spent an attempt"
+        assert await _status(store, mid) == MessageStatus.RECEIVED.value
+        assert policy == []
+    finally:
+        gate.release()
+        await runner.stop()
+
+
+async def test_a_stale_router_raise_at_the_reload_cap_routes_once_more(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Every capped pass's Router raises on a graph a reload replaced. None of those raises takes
+    the policy: the row is routed one final time on the served graph, whose Router succeeds."""
+    passes = RegistryRunner._INGRESS_RELOAD_REPASSES + 1
+    gate = _Gate(holds=passes)
+    route = _raising_router(gate, raises=passes)
+    runner = await _start(_graph(tmp_path, route), store)
+    policy = _no_policy(runner)
+    try:
+        mid = await _enqueue(runner, store, "RCAP1")
+        for _ in range(passes):
+            await gate.reached()
+            await runner.reload(_graph(tmp_path, route))
+            gate.release()
+        assert await _settled(store, mid) == MessageStatus.PROCESSED.value
+        assert gate.calls == passes + 1
+        assert policy == []
+    finally:
+        for _ in range(passes):
+            gate.release()
+        await runner.stop()
+
+
+async def test_a_refused_restart_does_not_run_the_served_graph_behind_the_old_gates(
+    store: MessageStore, tmp_path: Path, lookups: list[str]
+) -> None:
+    """The last reload lands at the cap, so the row may not start again, and its handler now calls
+    ``db_lookup``, which the old graph's inline gates never admitted. Run inline on the served graph
+    it had no lookup runner and was dead-lettered; the split path gives it one."""
+    passes = RegistryRunner._INGRESS_RELOAD_REPASSES + 1
+    gate = _Gate(holds=passes)
+    route = _gated(gate)
+    runner = await _start(_graph(tmp_path, route), store)
+    try:
+        mid = await _enqueue(runner, store, "GATES1")
+        for i in range(passes):
+            await gate.reached()
+            last = i == passes - 1
+            await runner.reload(
+                _graph(tmp_path, route, handler=_uses_lookup, with_lookup=True)
+                if last
+                else _graph(tmp_path, route)
+            )
+            gate.release()
+        assert await _settled(store, mid) == MessageStatus.PROCESSED.value
+        assert lookups == ["clarity"]
+    finally:
+        for _ in range(passes):
+            gate.release()
         await runner.stop()
