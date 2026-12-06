@@ -322,11 +322,47 @@ def test_an_ftp_rnto_refused_with_a_4xx_moves_on_to_the_next_name(
     assert _archived(share.files, "/in/.processed") == [_V1, _V2]
 
 
-def test_a_long_name_keeps_its_suffixed_archive_names_within_255_bytes() -> None:
-    stem = "é" * 125  # 250 bytes of UTF-8
-    names = _archive_names(f"/in/.processed/{stem}.hl7")
-    assert names[0] == f"/in/.processed/{stem}.hl7", "the plain name is tried as it is"
-    for name in names[1:]:
-        leaf = posixpath.basename(name)
+@pytest.mark.parametrize(
+    "name",
+    ["é" * 125 + ".hl7", "a." + "b" * 248 + ".hl7"],  # a long stem; a long first-dot tail
+)
+def test_a_long_name_keeps_its_suffixed_archive_names_within_255_bytes(name: str) -> None:
+    names = list(_archive_names(f"/in/.processed/{name}"))
+    assert names[0] == f"/in/.processed/{name}", "the plain name is tried as it is"
+    assert len(names) == PUBLISH_NAME_ATTEMPTS
+    for candidate in names[1:]:
+        leaf = posixpath.basename(candidate)
         assert len(leaf.encode()) <= 255
         assert leaf.endswith(".hl7")
+
+
+def test_an_sftp_archive_move_needs_no_hard_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OpenSSH serves the plain ``RENAME`` as ``link`` then ``unlink``, which Linux
+    ``fs.protected_hardlinks`` refuses for a partner's file; the archive move must not use it."""
+    share = _SftpShare({"/in/a.hl7": _V2, "/in/.processed/a.hl7": _V1})
+
+    def hard_link_refused(src: str, dst: str) -> None:
+        raise PermissionError(1, "synthetic protected_hardlinks refusal")
+
+    monkeypatch.setattr(share, "rename", hard_link_refused)
+    client = _sftp_client(monkeypatch, share)
+    assert client.dispose_unless_changed("/in/a.hl7", len(_V2), "/in/.processed/a.hl7") is None
+    assert _archived(share.files, "/in/.processed") == [_V1, _V2]
+
+
+def test_ftp_moves_on_when_rnto_onto_the_files_own_name_is_refused_and_listing_is_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that refuses ``SIZE``, refuses ``RNTO`` onto an existing name, and refuses a listing
+    of the archive: the move needs no listing to go on to a suffixed name."""
+    share = _FtpShare({"/in/a.hl7": _V2, "/in/.processed/a.hl7": _V1}, replaces=False)
+    share.dirs.add("/in/.processed")
+
+    def refused(*args: Any, **kwargs: Any) -> Any:
+        raise ftplib.error_perm("550 refused")
+
+    monkeypatch.setattr(share, "size", refused)
+    monkeypatch.setattr(share, "mlsd", refused)
+    client = _ftp_client(monkeypatch, share)
+    assert client.dispose_unless_changed("/in/a.hl7", len(_V2), "/in/.processed/a.hl7") is None
+    assert _archived(share.files, "/in/.processed") == [_V1, _V2]

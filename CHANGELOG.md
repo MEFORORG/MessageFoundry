@@ -79,14 +79,14 @@ All notable changes to MessageFoundry are documented here. The format follows
   once its listing has shown no change for that many seconds on the engine's own clock, so after a
   start every file already on the share waits one window. A negative or non-numeric value is now
   refused at build. (`BACKLOG #7022`)
-- **An SFTP or FTP inbound never replaces a file in `processed_subdir` or `error_subdir`.** A
-  recurring name, such as a daily `ADT.hl7`, was moved onto the copy archived the day before. An FTP
-  server that refuses `RNTO` onto an existing name left the new file in place, so it was handed off
-  again every second poll. A server that replaces, and SFTP's `posix_rename`, dropped the earlier
-  copy. A move now keeps the name while it is free, and otherwise adds a random suffix before the
-  first dot. On FTP both moves check a name with `SIZE` and need no right to list the archive
-  directory, so a server that refuses `SIZE` and replaces on `RNTO` can still replace one.
-  (`BACKLOG #7023`)
+- **An SFTP or FTP inbound checks for a file already in `processed_subdir` or `error_subdir`
+  before it moves one there.** A recurring name, such as a daily `ADT.hl7`, was moved onto the copy
+  archived the day before. An FTP server that refuses `RNTO` onto an existing name left the new file
+  in place, so it was handed off again every second poll. A server that replaces, and SFTP's
+  `posix_rename`, dropped the earlier copy. A move now keeps the name while the check finds it free,
+  and otherwise adds a random suffix before the first dot. Neither check is atomic, and a server
+  that refuses FTP `SIZE` and replaces on `RNTO` can still replace a copy;
+  [CONNECTIONS.md](docs/CONNECTIONS.md#remote-file--sftp--ftp) lists the cases. (`BACKLOG #7023`)
 - **An SFTP or FTP inbound lists again before retrying a reject once its listing is a second old.**
   A retry of a reject whose move to `error_subdir` failed was judged on the poll's own listing unless
   a retrieve had begun since, so on a listing with no size a body rewritten during a slow ledger

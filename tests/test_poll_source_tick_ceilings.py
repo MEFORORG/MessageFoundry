@@ -346,7 +346,12 @@ class _FakeRemoteClient(_RemoteClient):
         self.files[dst] = self.files.pop(src)
 
     def publish(self, src: str, candidates: Sequence[str]) -> str | None:
-        raise AssertionError("the poll path never publishes; only the destination does")
+        # The poll's quarantine move reaches here through _RemoteClient.archive (BACKLOG #7023).
+        for dst in candidates:
+            if dst not in self.files:
+                self.rename(src, dst)
+                return dst
+        return None
 
     def remove(self, path: str) -> None:
         self.files.pop(path, None)

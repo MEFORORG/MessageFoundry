@@ -96,7 +96,8 @@ async def test_a_fresh_listing_with_no_retrieve_since_lists_once_and_runs_the_sl
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Item 12: ``list_calls == 1`` alone holds for a poll with no slot too, so the slot must be
-    seen to run."""
+    seen to run. The age limit is lifted, so a slow runner cannot send the slot to list again."""
+    monkeypatch.setattr(remotefile, "RELIST_AFTER_SECONDS", 3600.0)
     client = _FakeClient(files={"/in/z.hl7": _BAD}, rename_exc=_REFUSED)
     src = _leave(monkeypatch, client)
     await src._poll_once()

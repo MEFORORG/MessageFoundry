@@ -80,7 +80,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from operator import itemgetter
 from pathlib import PurePath
 from types import MappingProxyType
@@ -555,7 +555,7 @@ def _sftp_publish(sftp: Any, src: str, candidates: Sequence[str]) -> str | None:
 
 
 def _publish_first(
-    candidates: Sequence[str],
+    candidates: Iterable[str],
     *,
     taken: Callable[[str, bool], bool],
     rename: Callable[[str], object],
@@ -597,28 +597,32 @@ def _utf8(text: str) -> bytes:
     return text.encode("utf-8", "surrogatepass")
 
 
-def _archive_names(dest: str) -> list[str]:
+def _archive_names(dest: str) -> Iterator[str]:
     """The names a poll's move into ``processed_subdir`` or ``error_subdir`` tries, in order
     (BACKLOG #7023): ``dest`` itself, then up to :data:`PUBLISH_NAME_ATTEMPTS` in all, each with a
     random 12-hex suffix before the first dot (``ADT-3f9c0a1b2c4d.hl7``), the place
     :meth:`RemoteFileDestination._unique` puts its counter. A move tries them through
-    :func:`_publish_first`, so it never replaces an entry. A random suffix, not a counter, because a
-    counter would have to list a directory that nothing prunes to find its next free number, and a
-    recurring name such as a daily ``ADT.hl7`` would walk further on every move.
+    :func:`_publish_first`, which skips a name it finds taken. A random suffix, not a counter,
+    because a counter would have to list a directory that nothing prunes to find its next free
+    number, and a recurring name such as a daily ``ADT.hl7`` would walk further on every move. Made
+    lazily, since a move almost always takes the first.
 
-    The stem is cut, at a character boundary, so a suffixed name stays within the common 255-byte
-    limit on one path component (``FILENAME_MAX_BYTES`` in the File transport says why 255); a
-    suffixed name that ran past it would fail on every move rather than count as taken."""
+    A suffixed name is cut, at a character boundary, to the common 255-byte limit on one path
+    component (``FILENAME_MAX_BYTES`` in the File transport says why 255): the stem first, and when
+    the part after the first dot alone is too long, the suffix goes before the last dot instead. A
+    suffixed name that ran past the limit would fail on every move rather than count as taken."""
+    yield dest
     directory, name = posixpath.split(dest)
     stem, dot, ext = name.partition(".")
     # surrogatepass: a name is the server's, so it need not be valid UTF-8 text.
     room = _ARCHIVE_NAME_MAX_BYTES - _ARCHIVE_SUFFIX_BYTES - len(_utf8(f"{dot}{ext}"))
+    if room < 0:
+        stem, dot, ext = name.rpartition(".") if "." in name else (name, "", "")
+        room = _ARCHIVE_NAME_MAX_BYTES - _ARCHIVE_SUFFIX_BYTES - len(_utf8(f"{dot}{ext}"))
     if len(_utf8(stem)) > room:
         stem = _utf8(stem)[: max(room, 0)].decode("utf-8", "ignore")
-    return [dest] + [
-        posixpath.join(directory, f"{stem}-{uuid.uuid4().hex[:12]}{dot}{ext}")
-        for _ in range(PUBLISH_NAME_ATTEMPTS - 1)
-    ]
+    for _ in range(PUBLISH_NAME_ATTEMPTS - 1):
+        yield posixpath.join(directory, f"{stem}-{uuid.uuid4().hex[:12]}{dot}{ext}")
 
 
 def _every_archive_name_taken() -> _RemoteError:
@@ -839,8 +843,8 @@ class _RemoteClient(abc.ABC):
     @abc.abstractmethod
     def rename(self, src: str, dst: str) -> None:
         """Rename ``src`` to ``dst``, replacing anything there: the ``overwrite = true`` publish. The
-        source's moves never replace (BACKLOG #7023); they go through :meth:`publish` and
-        :meth:`dispose_unless_changed`."""
+        source's moves check for a taken name first (BACKLOG #7023); they go through
+        :meth:`archive` and :meth:`dispose_unless_changed`."""
 
     @abc.abstractmethod
     def publish(self, src: str, candidates: Sequence[str]) -> str | None:
@@ -865,18 +869,20 @@ class _RemoteClient(abc.ABC):
         and leaves the file in place. A size the server cannot report does not block the disposal. The
         check and the rename or delete share one connection, so the gap between them stays small.
 
-        **The rename never replaces an entry (BACKLOG #7023).** It takes the first of
-        :func:`_archive_names` that nothing holds, through :func:`_publish_first`, and raises
-        :func:`_every_archive_name_taken` when none is free, leaving the file in place. Each client
-        says how far its check is atomic."""
+        **The rename does not knowingly replace an entry (BACKLOG #7023).** It takes the first of
+        :func:`_archive_names` the client's check finds free, through :func:`_publish_first`, and
+        raises :func:`_every_archive_name_taken` when none is, leaving the file in place. Each
+        client says how far its check is atomic and what it cannot see."""
 
     def archive(self, src: str, dest: str) -> None:
-        """Move ``src`` to ``dest`` with no size check, never replacing an entry, as
-        :meth:`dispose_unless_changed` moves (BACKLOG #7023): the source's quarantine move into
-        ``error_subdir``. Raises :func:`_every_archive_name_taken` when every name is taken. The
-        default is :meth:`publish` over :func:`_archive_names`; the FTP client overrides it, because
-        its :meth:`publish` lists the directory, and an archive is one nothing prunes."""
-        if self.publish(src, _archive_names(dest)) is None:
+        """Move ``src`` to ``dest`` with no size check, as :meth:`dispose_unless_changed` moves
+        (BACKLOG #7023): the source's quarantine move into ``error_subdir``. Raises
+        :func:`_every_archive_name_taken` when every name is taken. The default is :meth:`publish`
+        over :func:`_archive_names`. The FTP and SFTP clients override it with the move their
+        :meth:`dispose_unless_changed` makes: the FTP :meth:`publish` lists the directory, and an
+        archive is one nothing prunes, and the SFTP one uses the ``RENAME`` a hard-link guard can
+        refuse."""
+        if self.publish(src, list(_archive_names(dest))) is None:
             raise _every_archive_name_taken()
 
     @abc.abstractmethod
@@ -1562,19 +1568,19 @@ class _FtpClient(_RemoteClient):
 
         self._op(run)
 
-    @classmethod
-    def _archive_on(cls, ftp: ftplib.FTP, src: str, dest: str) -> None:
+    @staticmethod
+    def _archive_on(ftp: ftplib.FTP, src: str, dest: str) -> None:
         """Move ``src`` to the first of :func:`_archive_names` for ``dest`` that nothing holds, on
         ``ftp``, or raise :func:`_every_archive_name_taken` (BACKLOG #7023). The session must be in
         binary mode, where several servers alone answer ``SIZE``.
 
         **Not atomic on FTP**, for the reason :meth:`publish` gives. A name counts as taken when
-        ``SIZE`` answers for it: one round trip, where :meth:`publish` lists a directory, and an
-        archive is a directory nothing prunes, so it needs no right to list it either. So on a
-        server that refuses ``SIZE`` and replaces on ``RNTO``, a move onto a name already archived
-        still replaces it. As in :meth:`publish`, only a refused ``RNTO`` can be a collision, since
-        a refused ``RNFR`` means the file is gone; a listing confirms one, and the move goes on to
-        the next name."""
+        ``SIZE`` answers for it with a size: one round trip, and no listing, so the move needs no
+        right to list an archive nothing prunes. So on a server that refuses ``SIZE`` and replaces
+        on ``RNTO``, a move onto a name already archived still replaces it. A refused ``RNTO`` onto
+        the file's own name is taken as a collision, and the move goes on to a suffixed name; one
+        onto a suffixed name, which nothing holds in practice, is a real refusal and raises. A
+        refused ``RNFR`` means the file is gone, and raises too."""
         rnto_sent = False
 
         def rename(dst: str) -> None:
@@ -1588,19 +1594,12 @@ class _FtpClient(_RemoteClient):
             ftp.voidcmd(f"RNTO {dst}")
 
         def taken(dst: str, fresh: bool) -> bool:
-            if not fresh:
-                return _ftp_size(ftp, dst) is not None
-            directory, name = posixpath.split(dst)
+            if fresh:
+                return dst == dest  # see the docstring: only the file's own name can collide
             try:
-                listing = cls._names(ftp, directory)
-            except ftplib.error_perm as exc:
-                logger.warning(
-                    "REMOTEFILE could not list the archive directory to confirm a refused RNTO, "
-                    "so the refusal stands: %s",
-                    _fault_detail(exc),
-                )
-                return False
-            return name.casefold() in {n.casefold() for n in listing}
+                return _ftp_size(ftp, dst) is not None
+            except ftplib.error_temp:
+                return False  # some servers answer SIZE of a missing name with a 4xx
 
         published = _publish_first(
             _archive_names(dest),
@@ -2686,9 +2685,7 @@ class _SftpClient(_RemoteClient):
         self._op(lambda sftp: sftp.remove(path))
 
     def dispose_unless_changed(self, path: str, expected_size: int, dest: str | None) -> int | None:
-        """See :meth:`_RemoteClient.dispose_unless_changed`. The move is the plain ``RENAME`` with an
-        ``lstat`` first, as :meth:`publish` does and for its reasons, never ``posix_rename``, which
-        replaces (BACKLOG #7023)."""
+        """See :meth:`_RemoteClient.dispose_unless_changed`; the move is :meth:`_archive_on`."""
 
         def run(sftp: Any) -> int | None:
             current = _sftp_size(sftp.stat(path))
@@ -2696,11 +2693,39 @@ class _SftpClient(_RemoteClient):
                 return current
             if dest is None:
                 sftp.remove(path)
-            elif _sftp_publish(sftp, path, _archive_names(dest)) is None:
-                raise _every_archive_name_taken()
+            else:
+                self._archive_on(sftp, path, dest)
             return None
 
         return self._op(run)
+
+    def archive(self, src: str, dest: str) -> None:
+        """See :meth:`_RemoteClient.archive`; the move is :meth:`_archive_on`."""
+        self._op(lambda sftp: self._archive_on(sftp, src, dest))
+
+    @staticmethod
+    def _archive_on(sftp: Any, src: str, dest: str) -> None:
+        """Move ``src`` to the first of :func:`_archive_names` for ``dest`` that ``lstat`` shows
+        free, by ``posix_rename``, or raise :func:`_every_archive_name_taken` (BACKLOG #7023).
+
+        **Not atomic.** ``posix_rename`` replaces, so a name taken between the ``lstat`` and the
+        rename, one round trip, would be replaced. The plain ``RENAME`` :meth:`publish` uses would
+        refuse it, but OpenSSH serves that ``RENAME`` as ``link`` then ``unlink``, and under Linux
+        ``fs.protected_hardlinks`` a ``link`` to a partner's file the engine's account does not own
+        is refused, where ``rename(2)`` needs only the right to write the directory. A refused
+        archive move leaves the file to be handed off again on every later poll, so the move keeps
+        the ``rename(2)`` it had."""
+        if (
+            _publish_first(
+                _archive_names(dest),
+                taken=lambda dst, fresh: _sftp_exists(sftp, dst),
+                rename=lambda dst: sftp.posix_rename(src, dst),
+                refusals=(),
+                refused=lambda exc: False,
+            )
+            is None
+        ):
+            raise _every_archive_name_taken()
 
     def ensure_dir(self, remote_dir: str) -> bool:
         return self._op(lambda sftp: self._ensure(sftp, remote_dir))
@@ -3372,6 +3397,9 @@ class RemoteFileSource(SourceConnector):
         # monotonic time it did, keyed by name; each with how many polls in a row have not listed it.
         # Empty while min_age_seconds is 0. In memory only and never logged. See _old_enough.
         self._age_seen: dict[str, tuple[tuple[int, str | None, float], int]] = {}
+        # When the listing the poll is judging entries on returned, by time.monotonic(). The age
+        # gate reads it, so an entry is aged by its listing, not by when the pass reached it.
+        self._listed_time = 0.0
         self._error_dir_asked = False  # this poll already asked for error_subdir (leave mode)
         # Retrieves begun, ever. _retry_stuck lists again only when this count has moved since its
         # listing, so a retry slot can be judged on a listing that aged with elapsed time alone
@@ -3590,7 +3618,8 @@ class RemoteFileSource(SourceConnector):
         self._error_dir_asked = False
         entries = await asyncio.to_thread(self._client.list_entries, self._remote_dir)
         # Timed from when the listing returned (_retry_stuck says why).
-        listed_at = (self._retrieves, time.monotonic())
+        self._listed_time = time.monotonic()
+        listed_at = (self._retrieves, self._listed_time)
         newly_recorded = 0  # #142: files marked processed THIS poll — gates one end-of-poll prune
         # Keyed so two entries that list one name never compare a None mtime with a str.
         listing = sorted(entries, key=lambda entry: (entry.name, entry.size))
@@ -3690,7 +3719,8 @@ class RemoteFileSource(SourceConnector):
                     for _, rest in slots[index:]:
                         self._settle_seen.pop(rest.name, None)
                     return recorded
-                listed_at = (self._retrieves, time.monotonic())
+                self._listed_time = time.monotonic()
+                listed_at = (self._retrieves, self._listed_time)
                 latest = {entry.name: entry for entry in current}
                 if self._stop.is_set():
                     break  # a stop landed during the listing: start no further download
@@ -3778,6 +3808,9 @@ class RemoteFileSource(SourceConnector):
             return _Step.STOP
         if not self._old_enough(entry):
             # BACKLOG #7022: younger than min_age_seconds, so nothing is read, moved or charged.
+            if retry:
+                # As the settle gate below does, so it does not hold a retry slot on every poll.
+                self._delay_retry(name, STUCK_TRANSIENT_RETRY_SECONDS)
             return _Step.FREE
         if not self._settled(name, size, mtime):
             # BACKLOG #2071: first sighting, or the listed size or mtime changed since the last poll.
@@ -4108,11 +4141,14 @@ class RemoteFileSource(SourceConnector):
 
         **The age is this engine's own, never the server's.** A listing need not carry a time (FTP
         ``NLST``, an ``MLSD`` server without ``modify``), and where it does, the server's clock and
-        format are its own. So the window starts at the first poll that lists this version, by
-        :func:`time.monotonic`, and a listing that shows a new size or time starts it again. That
-        is never longer than the file's true age, so a file is never read sooner than the setting
-        asks, and is read up to one window late: at least after a start, every file already on the
-        share waits out a window. The times are compared as :func:`_same_listing` compares them.
+        format are its own. So the window runs, by :func:`time.monotonic`, from when the first
+        listing that shows this version returned to when the listing the poll is judging on
+        returned (``_listed_time``), however late a pass reaches the entry, and a listing that shows
+        a new size or time starts it again. So it measures how long the listings have shown the
+        file unchanged, which is not longer than the file's true age give or take one listing's
+        own duration, and a file is read up to one window late: at least after a start, every file
+        already on the share waits out a window. The times are compared as :func:`_same_listing`
+        compares them.
 
         **What it cannot see** is what the settle gate (:meth:`_settled`) cannot: a write that keeps
         both the listed size and time, and on a listing with neither, any write at all, where the
@@ -4121,7 +4157,7 @@ class RemoteFileSource(SourceConnector):
         the leave-mode ledger, and :meth:`_prune_memories` forgets one no longer listed."""
         if self._min_age_seconds <= 0:
             return True
-        now = time.monotonic()
+        now = self._listed_time  # aged by the listing, however late the pass reaches it
         seen = self._age_seen.get(entry.name)
         if seen is not None:
             size, mtime, since = seen[0]
@@ -4504,7 +4540,7 @@ class RemoteFileSource(SourceConnector):
         """Rename ``path`` into ``dest_dir``; return whether it moved. A failure is logged here, so a
         caller records a quarantine only for a file that left the poll directory (#1621).
 
-        It never replaces an entry (BACKLOG #7023): :meth:`_RemoteClient.archive` moves it under
+        It checks for a taken name first (BACKLOG #7023): :meth:`_RemoteClient.archive` moves it under
         ``name``, or under the first of :func:`_archive_names` still free, so a second reject of
         one name keeps the first. When every name is taken the file stays, and
         :meth:`_quarantine` remembers it."""
