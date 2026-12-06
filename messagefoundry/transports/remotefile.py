@@ -135,6 +135,7 @@ from messagefoundry.transports.base import (
     float_setting,
     intake_open,
     ledger_holds,
+    nonnegative_seconds,
     poll_interval,
     port_setting,
     positive_cap,
@@ -540,6 +541,19 @@ def _sftp_refused(sftp: Any, exc: Exception, src: str) -> bool:
     return _sftp_exists(sftp, src)
 
 
+def _sftp_publish(sftp: Any, src: str, candidates: Sequence[str]) -> str | None:
+    """:func:`_publish_first` on one SFTP session: an ``lstat`` first, then the plain ``RENAME``,
+    whose refusal :func:`_sftp_refused` judges. :meth:`_SftpClient.publish` and the source's
+    archive move (:meth:`_SftpClient.dispose_unless_changed`) share it."""
+    return _publish_first(
+        candidates,
+        taken=lambda dst, fresh: _sftp_exists(sftp, dst),
+        rename=lambda dst: sftp.rename(src, dst),
+        refusals=(OSError,),
+        refused=lambda exc: _sftp_refused(sftp, exc, src),
+    )
+
+
 def _publish_first(
     candidates: Sequence[str],
     *,
@@ -589,12 +603,11 @@ def _archive_names(dest: str) -> list[str]:
     ]
 
 
-def _every_archive_name_taken(protocol: str) -> _RemoteError:
+def _every_archive_name_taken() -> _RemoteError:
     """The transient fault a move raises when :func:`_archive_names` found every name taken, so the
     file stays where it is and the caller logs it. No name is quoted."""
     return _RemoteError(
-        f"{protocol} found all {PUBLISH_NAME_ATTEMPTS} archive names it tried taken, so the file "
-        "was not moved",
+        f"all {PUBLISH_NAME_ATTEMPTS} archive names tried were taken, so the file was not moved",
         permanent=False,
     )
 
@@ -1534,7 +1547,7 @@ class _FtpClient(_RemoteClient):
                 )
                 is None
             ):
-                raise _every_archive_name_taken("FTP")
+                raise _every_archive_name_taken()
             return None
 
         return self._op(run)
@@ -2607,16 +2620,7 @@ class _SftpClient(_RemoteClient):
         ``posix_rename``, since that would bring back the replace. Either site sets ``overwrite =
         true`` with a per-message filename."""
 
-        def run(sftp: Any) -> str | None:
-            return _publish_first(
-                candidates,
-                taken=lambda dst, fresh: _sftp_exists(sftp, dst),
-                rename=lambda dst: sftp.rename(src, dst),
-                refusals=(OSError,),
-                refused=lambda exc: _sftp_refused(sftp, exc, src),
-            )
-
-        return self._op(run)
+        return self._op(lambda sftp: _sftp_publish(sftp, src, candidates))
 
     def remove(self, path: str) -> None:
         self._op(lambda sftp: sftp.remove(path))
@@ -2632,17 +2636,8 @@ class _SftpClient(_RemoteClient):
                 return current
             if dest is None:
                 sftp.remove(path)
-            elif (
-                _publish_first(
-                    _archive_names(dest),
-                    taken=lambda dst, fresh: _sftp_exists(sftp, dst),
-                    rename=lambda dst: sftp.rename(path, dst),
-                    refusals=(OSError,),
-                    refused=lambda exc: _sftp_refused(sftp, exc, path),
-                )
-                is None
-            ):
-                raise _every_archive_name_taken("SFTP")
+            elif _sftp_publish(sftp, path, _archive_names(dest)) is None:
+                raise _every_archive_name_taken()
             return None
 
         return self._op(run)
@@ -3310,14 +3305,9 @@ class RemoteFileSource(SourceConnector):
         self._size_held: dict[str, tuple[_HeldRead, int]] = {}
         # BACKLOG #7022: Sftp() and Ftp() take min_age_seconds as a partial-write guard, and the poll
         # never read it. A negative is refused as a typo, as the File source refuses one (#3151).
-        self._min_age_seconds: float = float_setting(
+        self._min_age_seconds: float = nonnegative_seconds(
             s.get("min_age_seconds", 0.0), knob="min_age_seconds", transport="REMOTEFILE source"
         )
-        if self._min_age_seconds < 0:
-            raise ValueError(
-                "REMOTEFILE source min_age_seconds must be a number of seconds, zero or more "
-                "(value withheld)"
-            )
         # The listed (size, mtime) each file showed when this poller first saw that version, with the
         # monotonic time it did, keyed by name; each with how many polls in a row have not listed it.
         # Empty while min_age_seconds is 0. In memory only and never logged. See _old_enough.
@@ -3621,9 +3611,9 @@ class RemoteFileSource(SourceConnector):
         for index, (_, slot) in enumerate(slots):
             if self._stop.is_set():
                 break
-            count, taken = listed_at
+            listed_count, listed_time = listed_at
             asked = time.monotonic()
-            if self._retrieves != count or asked - taken >= RELIST_AFTER_SECONDS:
+            if self._retrieves != listed_count or asked - listed_time >= RELIST_AFTER_SECONDS:
                 try:
                     current = await asyncio.to_thread(self._client.list_entries, self._remote_dir)
                 except _RemoteError as exc:
@@ -3717,9 +3707,7 @@ class RemoteFileSource(SourceConnector):
             if key_mtime is None:
                 self._log_undetectable_skip(name, size, forms[0])
             # A retry the ledger holds is finished with, so it must stop taking a retry slot.
-            self._stuck.pop(name, None)
-            self._size_held.pop(name, None)
-            self._age_seen.pop(name, None)
+            self._finished_with(name)
             return _Step.FREE
         if forms is not None and self._stop.is_set():
             # A stop met during the ledger read: retrieve nothing the bound must then cut.
@@ -3883,10 +3871,7 @@ class RemoteFileSource(SourceConnector):
                 # the short wait, so the outage does not re-read it outside the retry slots.
                 self._delay_retry(name, STUCK_TRANSIENT_RETRY_SECONDS)
             return _Step.FREE
-        self._stuck.pop(name, None)  # it passed every gate, so it is no longer a reject
-        self._size_held.pop(name, None)
-        # A left file stays listed for good, so its age record would fill the bounded memory.
-        self._age_seen.pop(name, None)
+        self._finished_with(name)  # it passed every gate, so it is no longer a reject
         if stopped:
             # A stop arrived before the file's last message: the whole file stays, and the next
             # start hands it over again (at-least-once, as the File source does). The poll ends
@@ -4146,6 +4131,14 @@ class RemoteFileSource(SourceConnector):
             _prune_unlisted(self._age_seen, listed)
         if self._stuck_full_logged and len(self._stuck) <= SETTLE_SEEN_MAX // 2:
             self._stuck_full_logged = False  # drained: a memory that fills again is logged again
+
+    def _finished_with(self, name: str) -> None:
+        """Forget ``name`` in the stuck-reject, size-hold and age memories once the file is finished
+        with: handed off, found in the leave-mode ledger, or moved to ``error_subdir``. A left file
+        stays listed for good, so a record kept for it would hold its place in a bounded memory."""
+        self._stuck.pop(name, None)
+        self._size_held.pop(name, None)
+        self._age_seen.pop(name, None)
 
     def _stuck_retry_allowance(self) -> int:
         """How many remembered rejects one poll may examine again (BACKLOG #5750). One over it stays
@@ -4427,8 +4420,7 @@ class RemoteFileSource(SourceConnector):
                 )
         moved = await self._move(path, self._error_dir, name)
         if moved:
-            self._stuck.pop(name, None)
-            self._size_held.pop(name, None)
+            self._finished_with(name)
         else:
             self._remember_stuck(name, size, mtime)
         return moved
@@ -4458,7 +4450,7 @@ class RemoteFileSource(SourceConnector):
         else:
             if moved is not None:
                 return True
-            failure = f"all {PUBLISH_NAME_ATTEMPTS} names it tried were taken"
+            failure = str(_every_archive_name_taken())
         # A stuck file (locked / dest unwritable / every name taken) stays, and _quarantine
         # remembers it; log it.
         logger.warning("REMOTEFILE could not move %s to %s: %s", safe_name(name), dest_dir, failure)

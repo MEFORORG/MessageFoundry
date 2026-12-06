@@ -33,7 +33,7 @@ from tests.test_remotefile_readonly_leave import (
     _make_due,
     _retrieved,
 )
-from tests.test_remotefile_transport import _FakeClient, _FakeLedger, _RecordingHandler, _src
+from tests.test_remotefile_transport import _FakeClient
 
 _PARTIAL = b"MSH|^~\\&|PARTIAL"
 
@@ -184,8 +184,7 @@ class _RefusingProcessedDir(_FakeClient):
 async def test_a_delete_poll_asks_only_for_the_error_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     """Item 9. Red on the base: the refused ``.processed`` check aborts the poll."""
     client = _RefusingProcessedDir(files={"/in/a.hl7": _GOOD})
-    src = _src(monkeypatch, client, after_read="delete")
-    src._handler = _RecordingHandler()
+    src = _leave(monkeypatch, client, after_read="delete")
     for _ in range(2):
         await src._poll_once()
     assert src._handler.bodies == [_GOOD]
@@ -196,8 +195,6 @@ async def test_a_delete_poll_asks_only_for_the_error_dir(monkeypatch: pytest.Mon
 async def test_a_move_poll_still_asks_for_both_dirs(monkeypatch: pytest.MonkeyPatch) -> None:
     """The control for item 9: ``move`` uses ``.processed``, so it still asks for it."""
     client = _FakeClient(files={})
-    src = _src(monkeypatch, client, after_read="move")
-    src._handler = _RecordingHandler()
-    src.processed_ledger = _FakeLedger()
+    src = _leave(monkeypatch, client, after_read="move")
     await src._poll_once()
     assert client.dirs == ["/in/.processed", "/in/.error"]
