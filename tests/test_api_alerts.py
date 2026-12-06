@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from messagefoundry.api import create_app
+from messagefoundry.api.models import AlertInstanceInfo
 from messagefoundry.auth import Role
 from messagefoundry.auth.identity import ALL_CHANNELS
 from messagefoundry.auth.service import AuthService
@@ -393,7 +394,14 @@ async def test_the_suspend_route_drops_a_mute_whose_row_closed_while_it_wrote(
     async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
         r = await c.post(f"/alerts/{inst.id}/suspend", json={"minutes": 30})
     assert r.status_code == 200
-    assert r.json()["id"] == inst.id  # the body keeps its model either way
+    # The body keeps its model either way: the same fields, and the stored suspend's window.
+    stored = await engine.store.get_alert_instance(inst.id, allowed_channels=None)
+    assert stored is not None
+    body = r.json()
+    assert set(body) == set(AlertInstanceInfo.model_fields)
+    assert (body["id"], body["status"]) == (inst.id, stored.status)
+    assert stored.suspended_until is not None
+    assert body["suspended_until"] == stored.suspended_until
     assert ("connection_stopped:IB_A" in notifier._suspended) is not closes_meanwhile
     # A dropped mute must not read as one that took effect: the reply says so, and the drop is
     # logged at WARNING. An applied mute carries no header and logs no drop.

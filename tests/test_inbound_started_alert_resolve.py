@@ -1110,7 +1110,7 @@ async def test_a_suspend_written_while_its_row_closes_does_not_mute_the_next_inc
     since = sink.suspend_token()
     sink.connection_started("IB")
     await _settle(sink)
-    sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
+    assert not sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
     assert key not in sink._suspended
     queued = sink._queue.qsize()
     sink.connection_stopped("IB", detail="router halted")
@@ -1123,7 +1123,7 @@ async def test_a_suspend_written_while_an_operator_resolves_is_dropped() -> None
     sink = _primed(_FlakyResolve())
     since = sink.suspend_token()
     sink.forget("connection_stopped", "IB")  # the operator resolve route
-    sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
+    assert not sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
     assert key not in sink._suspended
     await _settle(sink)
 
@@ -1132,12 +1132,15 @@ async def test_a_suspend_read_after_the_close_or_for_another_key_is_kept() -> No
     sink = _primed(_FlakyResolve())
     since = sink.suspend_token()
     sink.forget("connection_stopped", "OTHER")
-    sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
+    assert sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
     assert "connection_stopped:IB" in sink._suspended
     sink.forget("connection_stopped", "IB")
     since = sink.suspend_token()
-    sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
+    assert sink.suspend("connection_stopped", "IB", until=time.time() + 3600, since=since)
     assert "connection_stopped:IB" in sink._suspended
+    # A caller with no token (since=None) is never dropped.
+    sink.forget("connection_stopped", "IB")
+    assert sink.suspend("connection_stopped", "IB", until=time.time() + 3600)
     await _settle(sink)
 
 
@@ -1152,9 +1155,10 @@ def test_the_closed_key_record_is_bounded_and_an_evicted_key_reads_as_closed(
     for name in ("A", "B", "C"):
         sink.forget("connection_stopped", name)
     assert list(sink._resolved_at) == ["connection_stopped:B", "connection_stopped:C"]
-    sink.suspend("connection_stopped", "A", until=time.time() + 3600, since=since)
+    assert not sink.suspend("connection_stopped", "A", until=time.time() + 3600, since=since)
     assert "connection_stopped:A" not in sink._suspended
-    sink.suspend("connection_stopped", "A", until=time.time() + 3600, since=sink.suspend_token())
+    token = sink.suspend_token()
+    assert sink.suspend("connection_stopped", "A", until=time.time() + 3600, since=token)
     assert "connection_stopped:A" in sink._suspended
 
 

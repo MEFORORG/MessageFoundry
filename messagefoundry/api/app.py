@@ -1538,7 +1538,8 @@ def _purge_target_refusal(rr: RegistryRunner | None, name: str) -> HTTPException
 
 #: The header ``POST /alerts/{id}/suspend`` adds when the running notifier dropped the in-memory
 #: mute (BACKLOG #4792): the stored suspend was written, but this process does not mute the key's
-#: re-alerts. Absent when the mute was applied or no notifier runs.
+#: re-alerts. Absent when the mute was applied, and when no notifier runs, so its absence alone
+#: does not show that a running notifier honors the suspend.
 SUSPEND_DROPPED_HEADER = "X-MessageFoundry-Suspend"
 SUSPEND_DROPPED_VALUE = "dropped-in-memory"
 
@@ -7842,9 +7843,10 @@ def create_app(
         at the window end (no timer). Durable in the store; the running notifier's suspend cache is
         updated so the mute takes effect immediately. Writes one metadata-only ``alert_suspend`` audit row
         (no message content). 404 if the id is unknown or already resolved. When the notifier drops the
-        in-memory mute because the key's row closed while the suspend was written (BACKLOG #4792), the
-        reply carries :data:`SUSPEND_DROPPED_HEADER`: the stored suspend stands, but this process does
-        not mute the key's re-alerts."""
+        in-memory mute (BACKLOG #4792), the reply carries :data:`SUSPEND_DROPPED_HEADER`: the stored
+        suspend stands, but this process does not mute the key's re-alerts. The drop does not prove
+        the row closed: the notifier's check is per key, so it can drop the mute of a row that is
+        still open (:meth:`NotifierAlertSink.suspend` says when), and a retry may then apply it."""
         # AC-7 (parity with ack/resolve): scope-check before mutating — an out-of-scope id is refused with
         # no state change and no audit row.
         await _require_alert_scope(engine, identity, alert_id)

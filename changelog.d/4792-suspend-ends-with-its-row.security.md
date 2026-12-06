@@ -8,4 +8,5 @@
   The check is per alert key, so it can also drop a suspend whose own row is still open; the
   stored suspend stands and a restart applies it again. When the route drops the mute, its reply
   carries the header `X-MessageFoundry-Suspend: dropped-in-memory`, and the drop is logged at
-  `WARNING`. (`BACKLOG #4792`)
+  `WARNING`. The web console's suspend button does not show the header, so there the `WARNING`
+  line is the record. (`BACKLOG #4792`)
