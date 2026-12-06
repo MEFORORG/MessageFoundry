@@ -1004,7 +1004,7 @@ def test_live_smoke_fails_on_nak() -> None:
 
 
 @pytest.mark.parametrize(("code", "meaning"), [("CE", "commit error"), ("CR", "commit reject")])
-def test_live_smoke_reports_an_enhanced_mode_commit_rejection(code: str, meaning: str) -> None:
+def test_live_smoke_reports_an_enhanced_mode_negative_commit_ack(code: str, meaning: str) -> None:
     # A CE or CR ACK parses; it is a negative acknowledgement, not an unparseable reply, and the
     # detail names the code.
     port = _serve_one(f"MSH|^~\\&|R|R|S|S|20260101||ACK|1|P|2.5.1\rMSA|{code}|1\r".encode())

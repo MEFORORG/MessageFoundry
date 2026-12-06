@@ -439,9 +439,9 @@ def smoke_live(
             f"engine NAK'd the message: MSA-1={code}",
         )
     if code in ("CE", "CR"):
-        # Enhanced-mode commit error (the engine's CE is AE's form: an internal error, retry later)
-        # or commit reject. The ACK parsed and is negative, so name it rather than fall through to
-        # the unparseable-reply text below.
+        # Enhanced-mode commit error (the engine's CE is AE's enhanced-mode form, not necessarily a
+        # rejection of the message) or commit reject. The ACK parsed and is negative, so name it
+        # rather than fall through to the unparseable-reply text below.
         meaning = "commit error" if code == "CE" else "commit reject"
         return CheckResult(
             "smoke.live",
