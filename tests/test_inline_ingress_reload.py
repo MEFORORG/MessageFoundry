@@ -694,6 +694,49 @@ async def test_a_stale_router_raise_under_a_closed_log_gate_goes_back_unrouted(
         await runner.stop()
 
 
+async def test_a_parked_stale_raise_keeps_its_batch_behind_it(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A per-lane worker claims two rows in one batch. The first is parked by a stale Router raise
+    under a closed gate; the second goes back behind it, unrouted, rather than being routed past."""
+    if _MODE["claim"] != "per_lane":
+        pytest.skip("the per-lane batch loop; a pooled dispatcher releases its own tail")
+    gate = _Gate()
+    runner = RegistryRunner(
+        _graph(tmp_path, _raising_router(gate, raises=1)),
+        store,
+        poll_interval=0.02,
+        claim_mode="per_lane",
+        fifo_claim_batch=2,
+        egress=EgressSettings(deny_by_default=False),
+    )
+    halted: set[str] = set()
+    monkeypatch.setattr(runner, "_inbound_log_halted", lambda name: name in halted)
+    first = await store.enqueue_ingress(
+        channel_id="file_in", raw=_hl7("BATCH1"), control_id="BATCH1", message_type="ADT^A01"
+    )
+    second = await store.enqueue_ingress(
+        channel_id="file_in", raw=_hl7("BATCH2"), control_id="BATCH2", message_type="ADT^A01"
+    )
+    await runner.start()
+    try:
+        await gate.reached()
+        await runner.reload(_graph(tmp_path, _plain))
+        halted.add("file_in")
+        gate.release()
+        assert await _pending_ingress(store, first) is not None
+        row = await _pending_ingress(store, second)
+        assert row is not None and row[0] == "pending", row
+        assert await _status(store, second) == MessageStatus.RECEIVED.value
+        halted.clear()
+        runner._wake_log_gated()
+        assert await _settled(store, first, timeout=30.0) == MessageStatus.PROCESSED.value
+        assert await _settled(store, second, timeout=30.0) == MessageStatus.PROCESSED.value
+    finally:
+        gate.release()
+        await runner.stop()
+
+
 async def test_a_stale_router_raise_at_the_reload_cap_routes_once_more(
     store: MessageStore, tmp_path: Path
 ) -> None:

@@ -14167,6 +14167,13 @@ class RegistryRunner:
                         await self._release_tail_on_stop("router", name, claimed[i + 1 :])
                         return
                     progressed = True
+                    if outcome[1] is not None:
+                        # BACKLOG #8411: the head went back to the queue with a backoff, so the rest
+                        # of the batch goes back too, behind it, rather than being routed past it.
+                        # A release that did not land leaves them in flight: return, as on a STOP.
+                        if not await self._release_tail_on_stop("router", name, claimed[i + 1 :]):
+                            return
+                        break
                 # #1844: resolved. Cleared BEFORE the buildup check, whose store reads can raise, so
                 # its fault does not re-pend rows this pass already handed off.
                 claimed.clear()
@@ -14322,6 +14329,16 @@ class RegistryRunner:
         log.info("router worker %r: a reload replaced the graph; re-running %s", name, item.id)
         return True
 
+    def _wake_ingress_at(self, name: str, at: float | None) -> float | None:
+        """Arm a one-shot wake of ``name``'s ingress lane just past ``at``, the backoff a stale
+        Router raise put its head behind, and hand ``at`` back (BACKLOG #8411). Only for a per-lane
+        worker on per-lane wake, which would otherwise wait out its idle backstop; the pooled
+        dispatcher parks on the returned deadline itself, as :meth:`_arm_retry` says for outbound."""
+        if at is not None and self._claim_mode != "pooled" and self._per_lane_wake:
+            delay = max(0.0, at - time.time()) + _RETRY_WAKE_SLACK_SECONDS
+            asyncio.get_running_loop().call_later(delay, self._wake_lane, Stage.INGRESS, name)
+        return at
+
     async def _settle_stale_router_raise(
         self, name: str, item: OutboxItem, exc: Exception, repass: int
     ) -> tuple[_ItemOutcome, float | None] | None:
@@ -14361,7 +14378,7 @@ class RegistryRunner:
                 item.id, "inbound not in registry", RetryPolicy(max_attempts=None)
             )
             if name in self.registry.inbound:
-                return _ItemOutcome.PROCESSED, failed.retry_at
+                return _ItemOutcome.PROCESSED, self._wake_ingress_at(name, failed.retry_at)
             return _ItemOutcome.STOPPED, None
         if self._stop.is_set() or self._inbound_log_halted(name):
             log.info(
@@ -14375,7 +14392,9 @@ class RegistryRunner:
             if not self._coordinator.is_leader():
                 await self.store.release_claimed([item.id])
                 return _ItemOutcome.STOPPED, None
-            return _ItemOutcome.PROCESSED, await self._park_claimed([item.id])
+            return _ItemOutcome.PROCESSED, self._wake_ingress_at(
+                name, await self._park_claimed([item.id])
+            )
         if repass > self._INGRESS_RELOAD_REPASSES:
             return await self._apply_router_internal_error(name, item, exc)
         if repass == self._INGRESS_RELOAD_REPASSES:
@@ -14619,16 +14638,16 @@ class RegistryRunner:
                     return settled
                 restart = True
             else:
-                # A restart logs its own line (_ingress_row_restarts), so only the split is logged.
+                # Logged either way, so the Handler's raise leaves its type in the log (R8).
                 restart = self._ingress_row_restarts(name, item, served, repass)
-                if not restart:
-                    log.info(
-                        "router worker %r: the inline transform of %s raised %s on a graph a "
-                        "reload replaced; nothing committed, it takes the split path",
-                        name,
-                        item.id,
-                        type(exc).__name__,
-                    )
+                log.info(
+                    "router worker %r: the inline transform of %s raised %s on a graph a reload "
+                    "replaced; nothing committed, %s",
+                    name,
+                    item.id,
+                    type(exc).__name__,
+                    "starting it again" if restart else "it takes the split path",
+                )
         if restart:
             # Outside the try, so a store fault in the next pass reaches the caller's fault arm and
             # is not read as a Router error. The undecorated body, so a worker death counts once.
