@@ -2610,50 +2610,80 @@ function Get-ConfigLinkCountProblem {
       included, under an install that went on; the install refuses instead, naming the file, the
       cause with fsutil's exit code, and the remedy.
 
-      The walk is Reset-ConfigTreeAcl's: a junction, link, mounted folder or file reparse point is
-      neither read nor entered, a file gone since the listing is skipped, and a file with a second
-      name is left alone. That walk names each of those itself. So is a folder that cannot be
-      listed here.
+      The walk skips what Reset-ConfigTreeAcl skips before it reads a count, and names itself: a
+      junction, a symbolic link, a folder reparse point (a mounted folder), and a file reparse point
+      whose link type reads empty or cannot be read; none is read or entered. A file gone since the
+      listing is skipped, and a file with a second name is left to that walk. A folder this walk
+      cannot list is refused too, since the files in it cannot be read: the lock takes a folder's
+      owner before it lists it, so it would reach them unread.
     #>
     param([Parameter(Mandatory)][string]$Path)
     $fsutil = Join-Path ([Environment]::SystemDirectory) "fsutil.exe"
+    # Windows tools drop a trailing dot or space from a name, so a command naming such an item would
+    # act on another one, and the item cannot be read by name at all: its remedy is a rename.
+    $renameRemedy = ("A part of its path ends in a dot or a space, which Windows tools read as a " +
+        "different name, so it cannot be read by name and no command is given: rename or remove it " +
+        "with a tool that takes the exact name, and re-run")
+    # Granting Administrators read changes the item under every name it has, as any change to a hard
+    # link does. The installer's lock then resets that access list to what the config dir grants.
+    $readRemedy = {
+        param([string]$Item)
+        $literal = ConvertTo-PowerShellLiteral $Item
+        ("Keep the config directory on a local NTFS volume, which is the only kind fsutil reads. An " +
+            "item whose access list leaves Administrators out reads the same: make Administrators its " +
+            "owner and let them read it, elevated, with these commands, which change it under every " +
+            "name it has:`n" +
+            "    icacls $literal /L /setowner *S-1-5-32-544`n" +
+            "    icacls $literal /L /grant *S-1-5-32-544:(R)`n")
+    }
     $pending = New-Object System.Collections.Generic.Queue[string]
     $pending.Enqueue($Path)
     while ($pending.Count -gt 0) {
         $dir = $pending.Dequeue()
-        try { $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) } catch { continue }
+        $children = $null
+        try { $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) } catch {
+            $why = $_.Exception.Message
+            $remedy = if (Test-PathSegmentDotOrSpace $dir) { $renameRemedy } else {
+                (& $readRemedy $dir) + "Then re-run"
+            }
+            return ("the contents of '$dir' could not be listed ($why), so the name count of each file " +
+                "in it could not be read. $remedy")
+        }
         foreach ($child in $children) {
-            if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
-            if ($child.PSIsContainer) {
+            if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                # Reset-ConfigTreeAcl's own skips: a folder reparse point, a link, and a file whose
+                # link type reads empty or throws. Any other file reparse point is read like a file.
+                if ($child.PSIsContainer) { continue }
+                $type = $null
+                try { $type = "$($child.LinkType)" } catch { continue }
+                if (-not $type -or $type -in @("Junction", "SymbolicLink")) { continue }
+            } elseif ($child.PSIsContainer) {
                 $pending.Enqueue($child.FullName)
                 continue
             }
             if ((Get-FileLinkState -Path $child.FullName) -ne "unread") { continue }
-            # Read again for its exit code, which Get-FileLinkState does not return.
+            # Read again for its exit code, which Get-FileLinkState does not return. Continue, so a
+            # line fsutil writes to stderr is not turned into a terminating error under the
+            # script's Stop, as Windows PowerShell 5.1 can.
             $cause = try {
-                $global:LASTEXITCODE = $null
-                & $fsutil hardlink list $child.FullName 2>$null | Out-Null
-                if ($LASTEXITCODE -eq 0) {
-                    "fsutil hardlink list exited 0, but the file could not be opened or no name was listed"
-                } else { "fsutil hardlink list exited $LASTEXITCODE" }
+                & {
+                    # A child scope, so the script's Stop is back in force once it ends.
+                    $ErrorActionPreference = "Continue"
+                    $global:LASTEXITCODE = $null
+                    & $fsutil hardlink list $child.FullName 2>$null | Out-Null
+                    if ($global:LASTEXITCODE -eq 0) {
+                        ("fsutil hardlink list failed or listed no name on the first read, and exited 0 " +
+                            "when read again")
+                    } else { "fsutil hardlink list exited $($global:LASTEXITCODE)" }
+                }
             } catch { "fsutil hardlink list could not be run ($($_.Exception.Message))" }
-            $named = "'$($child.FullName)'"
-            $remedy = ("Keep the config directory on a local NTFS volume, which is the only kind fsutil " +
-                "reads. A file whose access list leaves Administrators out reads the same: make " +
-                "Administrators its owner")
-            # Windows tools drop a trailing dot or space from a name, so a command naming such a file
-            # would act on another one; only a file named exactly gets commands.
-            if (Test-PathSegmentDotOrSpace $child.FullName) {
-                $remedy += (", with a tool that takes the exact name, since a part of its path ends in a " +
-                    "dot or a space. Then re-run")
-            } else {
-                $literal = ConvertTo-PowerShellLiteral $child.FullName
-                $remedy += (" with this command:`n    icacls $literal /L /setowner *S-1-5-32-544`n" +
-                    "Check that this command then reads it:`n    fsutil hardlink list $literal`n" +
-                    "Then re-run")
+            $remedy = if (Test-PathSegmentDotOrSpace $child.FullName) { $renameRemedy } else {
+                (& $readRemedy $child.FullName) + "Check that this command then reads it:`n" +
+                    "    fsutil hardlink list $(ConvertTo-PowerShellLiteral $child.FullName)`n" +
+                    "Then re-run"
             }
-            return ("how many names $named has could not be read ($cause), so its access list, which " +
-                "another name may share, could not be reset with the rest. $remedy")
+            return ("how many names '$($child.FullName)' has could not be read ($cause), so its access " +
+                "list, which another name may share, could not be reset with the rest. $remedy")
         }
     }
     return ""
