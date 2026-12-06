@@ -2163,6 +2163,7 @@ def _lock_tail(setup: str, teardown: str = "") -> str:
   $ListenHost = '127.0.0.1'
   $Port = 8765
   $LockConfigDir = $true
+  $BuildsInstall = $false
   $LockKeepOut = @()
   $LockNotWithin = @()
 {_SERVICE_STUB}
@@ -2183,16 +2184,23 @@ def _install_error(r: subprocess.CompletedProcess[str]) -> str:
 
 
 def _start_folder_run(
-    tmp_path: Path, *, preflight_read: bool, problem: str = "", refused_folder: bool = False
+    tmp_path: Path,
+    *,
+    preflight_read: bool,
+    problem: str = "",
+    refused_folder: bool = False,
+    builds_install: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     """Run the tail with one start folder that Get-LockPathProblem clears at the lock, read by the
     preflight or not, and a Set-SecureConfigAcl stub that returns ``problem`` for -Config. With
-    ``refused_folder``, a second start folder Get-LockPathProblem refuses at the lock."""
+    ``refused_folder``, a second start folder Get-LockPathProblem refuses at the lock. With
+    ``builds_install``, the run stands for one that built the engine install with -EngineWheel."""
     assert _SCRIPT is not None
     settings = tmp_path / "settings"
     settings.mkdir()
     values = tmp_path / "values"
     setup = rf"""
+  $BuildsInstall = ${"true" if builds_install else "false"}
   $Config = {_psq(str(tmp_path / "config"))}
   $ServiceAccount = ''
   $settings = {_psq(str(settings))}
@@ -2238,8 +2246,35 @@ def test_a_start_folder_cleared_only_at_the_lock_fails_the_install(tmp_path: Pat
     assert "SET-SERVICE <MeforTestNotARealService> Disabled" in r.stdout, out
     assert "'MeforTestNotARealService' was set to Disabled" in err, err
     assert "a re-run is safe" in err, err
+    # A run that built no engine install is re-run as it was: the control for the test below.
+    assert "Re-run this installer with the same arguments: a re-run is safe" in err, err
+    assert "-EngineWheel" not in err, err
     # The per-item warning is kept.
     assert "This installer did not lock" in " ".join(out.split()), out
+
+
+@_windows_only
+def test_the_failure_after_an_engine_build_says_to_leave_the_build_options_out(
+    tmp_path: Path,
+) -> None:
+    """A run that built the engine install with -EngineWheel cannot be re-run with the same
+    arguments, since -EngineWheel refuses the root that now exists, and nor can one that keeps an
+    option that goes only with it. The error names each of them, and still says the re-run is safe."""
+    r, _ = _start_folder_run(tmp_path, preflight_read=False, builds_install=True)
+    err = _install_error(r)
+    assert r.returncode != 0 and "-LockConfigDir left unlocked the start folder" in err, r.stdout
+    assert "Re-run this installer without -EngineWheel and the options" in err, err
+    assert "Re-run this installer with the same arguments" not in err, err
+    assert "a re-run is safe" in err, err
+    for option in (
+        "-EngineWheelSha256",
+        "-RequirementsLock,",
+        "-RequirementsLockSha256",
+        "-BasePython",
+        "-Wheelhouse",
+    ):
+        assert option in err, (option, err)
+    assert "-EngineWheel refuses a root that exists." in err, err
 
 
 @_windows_only

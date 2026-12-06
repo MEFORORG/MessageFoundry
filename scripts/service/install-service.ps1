@@ -5066,16 +5066,20 @@ if ($LockLeftUnread) {
     # As every refusal after the registration does, so the service does not start at the next boot
     # over what was left unlocked; the re-run sets it back to start automatically.
     $disabled = Disable-RefusedService -ServiceName $ServiceName -Consequence "it does not start at the next boot over what was left unlocked"
+    # This run built the engine install, so the same arguments would be refused at the build check.
+    $rerunWith, $rerunWhy = if ($BuildsInstall) {
+        (" without -EngineWheel and the options that go only with it (-EngineWheelSha256, " +
+            "-RequirementsLock, -RequirementsLockSha256, -BasePython and -Wheelhouse), and " +
+            "otherwise with the same arguments"),
+        (" Leave those out because this run built the engine install, which now exists, and " +
+            "-EngineWheel refuses a root that exists.")
+    } else { " with the same arguments", "" }
     throw ("-LockConfigDir left unlocked " + ($LockLeftUnread -join "; ") + ". $restOfTree " +
-        "$disabled Re-run this installer with the same arguments: a re-run is safe, since it " +
-        "reconfigures the service in place and locks the config again. If this run built the " +
-        "engine install with -EngineWheel, leave -EngineWheel out of the re-run, with the options " +
-        "that go only with it (-EngineWheelSha256, -RequirementsLock, -RequirementsLockSha256, " +
-        "-BasePython and -Wheelhouse), since that install now exists and -EngineWheel refuses a " +
-        "root that exists. Before it changes anything " +
+        "$disabled Re-run this installer${rerunWith}: a re-run is safe, since it " +
+        "reconfigures the service in place and locks the config again. Before it changes anything " +
         "it reads the name counts in -Config and in each start folder it can lock at that point, " +
         "so a count there that still cannot be read is refused then, with its cause and remedy " +
-        "(docs/SERVICE.md 'Lock down the config directory (CONFIG-2)').")
+        "(docs/SERVICE.md 'Lock down the config directory (CONFIG-2)').$rerunWhy")
 }
 
 Write-Host ""

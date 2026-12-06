@@ -1173,8 +1173,8 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   so it is never reset itself. Rename or remove every such name before running the lockdown. Then
   re-run the install.
   Two cases the lockdown leaves unlocked also **fail the install**, where the skipped items above
-  are named in a warning only, and a file whose name ends in a dot or a space beside one with the
-  trimmed name is named nowhere. One is a start folder the lockdown clears only at the
+  are named in a warning only and do not fail it, and a file whose name ends in a dot or a space
+  beside one with the trimmed name neither fails it nor is named anywhere. One is a start folder the lockdown clears only at the
   lock, not when the install began, and that no folder read then holds, so the counts of its
   files were not read first. The other is a file whose count cannot be read at the lock, such as
   one whose count read when the install began but stops reading by then. Each is named in
@@ -1184,9 +1184,10 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   re-run. A re-run is safe: it reconfigures the service in place, sets it to start automatically
   again, and locks again, reading the counts in the config dir and in each start folder it can
   lock at that point before it changes anything. If the failed run built the engine install with
-  `-EngineWheel`, leave `-EngineWheel` out of the re-run, with the options that go only with it
+  `-EngineWheel`, leave `-EngineWheel` and the options that go only with it
   (`-EngineWheelSha256`, `-RequirementsLock`, `-RequirementsLockSha256`, `-BasePython` and
-  `-Wheelhouse`), since that install now exists and `-EngineWheel` refuses a root that exists.
+  `-Wheelhouse`) out of the re-run, since that install now exists and `-EngineWheel` refuses a
+  root that exists; the error says so on such a run.
   A write grant the run-as account held below the dir becomes read, and
   is named in a warning too. It is **opt-in** because the config dir often lives inside a developer's repo
   where stripping inheritance is surprising — for production, point `-Config` at a dedicated
