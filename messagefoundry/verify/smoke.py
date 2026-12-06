@@ -438,6 +438,15 @@ def smoke_live(
             Status.FAIL,
             f"engine NAK'd the message: MSA-1={code}",
         )
+    if code in ("CE", "CR"):
+        # Enhanced-mode commit error / commit reject: the ACK parsed and it is a rejection, so say
+        # so rather than fall through to the unparseable-reply text below.
+        return CheckResult(
+            "smoke.live",
+            "Live smoke (MLLP + ACK)",
+            Status.FAIL,
+            f"engine rejected the message with a commit acknowledgement: MSA-1={code}",
+        )
     detail = f"no parseable ACK from {host}:{port} ({len(reply)} bytes received)"
     if not reply and ssl_context is None:
         # A TLS listener handed a cleartext MLLP frame fails the handshake and closes, so the

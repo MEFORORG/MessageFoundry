@@ -1003,6 +1003,19 @@ def test_live_smoke_fails_on_nak() -> None:
     assert "AR" in r.detail
 
 
+@pytest.mark.parametrize("code", ["CE", "CR"])
+def test_live_smoke_reports_an_enhanced_mode_commit_rejection(code: str) -> None:
+    # A CE or CR ACK parses; it is a rejection, not an unparseable reply, and the detail names it.
+    port = _serve_one(f"MSH|^~\\&|R|R|S|S|20260101||ACK|1|P|2.5.1\rMSA|{code}|1\r".encode())
+    r = smoke.smoke_live(
+        host="127.0.0.1", port=port, message=smoke.synthetic_message(), timeout=5.0
+    )
+    assert r.status is Status.FAIL
+    assert f"MSA-1={code}" in r.detail
+    assert "rejected" in r.detail
+    assert "no parseable ACK" not in r.detail
+
+
 def test_live_smoke_fails_when_unreachable() -> None:
     r = smoke.smoke_live(host="127.0.0.1", port=_free_port(), message="MSH|x", timeout=2.0)
     assert r.status is Status.FAIL
