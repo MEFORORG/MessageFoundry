@@ -503,9 +503,12 @@ class AlertTransport(Protocol):
 
 
 def _one_header_line(text: str) -> str:
-    """``text`` collapsed onto one header line: every character :meth:`str.splitlines` breaks on
-    becomes one space, at least CR, LF, a vertical tab, form feed, NEL and the Unicode line and
-    paragraph separators (BACKLOG #6383). Each is a line boundary to some reader of a header."""
+    """``text`` collapsed onto one header line: each line boundary :meth:`str.splitlines` finds
+    between two lines becomes one space, and a boundary at the very end is removed (BACKLOG #6383).
+    A CR LF pair is one boundary, so it becomes one space, not two. The boundaries include at least
+    CR, LF, a vertical tab, form feed, NEL and the Unicode line and paragraph separators, each a
+    line boundary to some reader of a header. Only line boundaries are removed: any other control
+    character, NUL, ESC and a tab included, is left in place."""
     return " ".join(text.splitlines())
 
 
@@ -2218,7 +2221,7 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
 
     def suspend(
         self, event_type: str, connection: str, *, until: float, since: int | None = None
-    ) -> None:
+    ) -> bool:
         """Mute NOTIFICATIONS for ``(event_type, connection)`` until ``until`` (an epoch) — the running-
         sink half of the operator's windowed suspend (``POST /alerts/{id}/suspend``). The durable record
         is ``alert_instance.suspended_until``; the API calls this so the mute takes effect immediately
@@ -2233,16 +2236,22 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         at least a key that more than :data:`_CLOSED_KEYS_KEPT` other closes pushed out of the
         record, and an operator resolve of an earlier row that this sink learns of only after the
         token was read, drop a suspend whose own row is still open. The durable suspend stands, and
-        a restart primes it again. A close this sink does not see is not caught (``__init__``)."""
+        a restart primes it again. A close this sink does not see is not caught (``__init__``).
+
+        Returns whether the mute was applied in memory. ``False`` means it was dropped: re-alerts
+        for the key are not muted by this process, and a restart primes the stored suspend only
+        while its row is still open. The drop is logged at WARNING, and the API route says so in
+        its reply."""
         key = f"{event_type}:{connection}"
         if since is not None and self._closed_since(key, since):
-            log.info(
+            log.warning(
                 "alert suspend for %s not applied in memory: a close of its key may have landed "
-                "while the suspend was written",
+                "while the suspend was written, so this process does not mute its re-alerts",
                 key,
             )
-            return
+            return False
         self._suspended[key] = until
+        return True
 
     def resume(self, event_type: str, connection: str) -> None:
         """Clear a windowed suspend for ``(event_type, connection)`` (``POST /alerts/{id}/resume``) so

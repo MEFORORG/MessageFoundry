@@ -5,6 +5,7 @@ monitoring:diagnose + per-channel scope) and the wired ConnectionRow.alerts_acti
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -364,7 +365,10 @@ async def test_an_alert_mutation_whose_audit_row_fails_changes_nothing(
 
 @pytest.mark.parametrize("closes_meanwhile", [False, True])
 async def test_the_suspend_route_drops_a_mute_whose_row_closed_while_it_wrote(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch, closes_meanwhile: bool
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    closes_meanwhile: bool,
 ) -> None:
     # BACKLOG #4792: the route reads the notifier's token before its durable write, so a row that
     # closes while the write is awaited is not muted in memory after it is gone.
@@ -385,7 +389,16 @@ async def test_the_suspend_route_drops_a_mute_whose_row_closed_while_it_wrote(
 
     monkeypatch.setattr(engine.store, "suspend_alert_instance", suspend_then_close)
     transport = httpx.ASGITransport(app=app)
+    caplog.set_level(logging.DEBUG, logger="messagefoundry.pipeline.alert_sinks")
     async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
         r = await c.post(f"/alerts/{inst.id}/suspend", json={"minutes": 30})
     assert r.status_code == 200
+    assert r.json()["id"] == inst.id  # the body keeps its model either way
     assert ("connection_stopped:IB_A" in notifier._suspended) is not closes_meanwhile
+    # A dropped mute must not read as one that took effect: the reply says so, and the drop is
+    # logged at WARNING. An applied mute carries no header and logs no drop.
+    # Spelled out rather than imported: the header is the reply's contract with its callers.
+    header = r.headers.get("X-MessageFoundry-Suspend")
+    assert header == ("dropped-in-memory" if closes_meanwhile else None)
+    drops = [rec for rec in caplog.records if "not applied in memory" in rec.getMessage()]
+    assert [rec.levelno for rec in drops] == ([logging.WARNING] if closes_meanwhile else [])

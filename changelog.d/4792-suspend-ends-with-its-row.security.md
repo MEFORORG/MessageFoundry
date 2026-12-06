@@ -6,4 +6,6 @@
   auto-resolve its notifier wrote. A close made by another node or engine shard, or written
   straight to the store, is not seen there, and its suspend still mutes until its window ends.
   The check is per alert key, so it can also drop a suspend whose own row is still open; the
-  stored suspend stands and a restart applies it again. (`BACKLOG #4792`)
+  stored suspend stands and a restart applies it again. When the route drops the mute, its reply
+  carries the header `X-MessageFoundry-Suspend: dropped-in-memory`, and the drop is logged at
+  `WARNING`. (`BACKLOG #4792`)

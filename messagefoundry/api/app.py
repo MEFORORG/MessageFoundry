@@ -1536,6 +1536,13 @@ def _purge_target_refusal(rr: RegistryRunner | None, name: str) -> HTTPException
     return None
 
 
+#: The header ``POST /alerts/{id}/suspend`` adds when the running notifier dropped the in-memory
+#: mute (BACKLOG #4792): the stored suspend was written, but this process does not mute the key's
+#: re-alerts. Absent when the mute was applied or no notifier runs.
+SUSPEND_DROPPED_HEADER = "X-MessageFoundry-Suspend"
+SUSPEND_DROPPED_VALUE = "dropped-in-memory"
+
+
 def _held_reply(response: Response, approval_id: str, operation: str) -> PendingApprovalResponse:
     """The 202 a dual-control hold answers, for a new request and for a rejoined repeat alike."""
     response.status_code = 202
@@ -7828,13 +7835,16 @@ def create_app(
         request: Request,
         engine: Engine = Depends(_get_engine),
         identity: Identity = Depends(require_paced(Permission.MONITORING_DIAGNOSE)),
-    ) -> AlertInstanceInfo:
+    ) -> AlertInstanceInfo | JSONResponse:
         """Windowed suspend (#143, ADR 0044 amendment): mute an alert instance's NOTIFICATIONS for
         ``minutes`` (the window end is ``now + minutes·60``). **Notification-only** (AC-3) — the instance
         stays ``open``/counted/visible; only re-alerts are silenced for the window, and it auto-un-mutes
         at the window end (no timer). Durable in the store; the running notifier's suspend cache is
         updated so the mute takes effect immediately. Writes one metadata-only ``alert_suspend`` audit row
-        (no message content). 404 if the id is unknown or already resolved."""
+        (no message content). 404 if the id is unknown or already resolved. When the notifier drops the
+        in-memory mute because the key's row closed while the suspend was written (BACKLOG #4792), the
+        reply carries :data:`SUSPEND_DROPPED_HEADER`: the stored suspend stands, but this process does
+        not mute the key's re-alerts."""
         # AC-7 (parity with ack/resolve): scope-check before mutating — an out-of-scope id is refused with
         # no state change and no audit row.
         await _require_alert_scope(engine, identity, alert_id)
@@ -7855,9 +7865,18 @@ def create_app(
         # Update the running notifier's in-memory suspend cache so the mute is honored immediately (the
         # durable suspended_until is the cross-restart record; the sink primes from it at startup). Best-
         # effort: absent in a JSON-only/no-transport deployment (the durable state still governs).
-        if notifier is not None:
-            notifier.suspend(info.event_type, info.connection, until=until, since=since)
-        return _alert_instance_info(info, identity)
+        reply = _alert_instance_info(info, identity)
+        if notifier is not None and not notifier.suspend(
+            info.event_type, info.connection, until=until, since=since
+        ):
+            # BACKLOG #4792: the in-memory mute was dropped, so the reply must not read as a mute
+            # that took effect. The body keeps its model, so the web console seam and every client
+            # that reads the body are unchanged; the header is what says it.
+            return JSONResponse(
+                jsonable_encoder(reply),
+                headers={SUSPEND_DROPPED_HEADER: SUSPEND_DROPPED_VALUE},
+            )
+        return reply
 
     @app.post("/alerts/{alert_id}/resume", response_model=AlertInstanceInfo)
     async def resume_alert(
