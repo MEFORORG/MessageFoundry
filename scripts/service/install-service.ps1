@@ -2643,8 +2643,9 @@ function Get-ConfigLinkCountProblem {
             "item whose access list leaves Administrators out reads the same: make Administrators its " +
             "owner and let them read it, elevated, with these commands, which change it under every " +
             "name it has. Each is single-quoted, so a dollar sign in the path is not expanded when " +
-            "pasted. Neither clears an explicit deny entry on the item, which still blocks the read: " +
-            "after takeown, remove it with icacls /remove:d and the account it names, then grant:`n" +
+            "pasted. Neither clears a deny entry on the item. An explicit deny entry can block the " +
+            "read: after takeown, remove it with icacls /remove:d and the account it names, then " +
+            "grant. An inherited deny entry is not removed by icacls /remove:d. The commands:`n" +
             "    takeown /F $literal /A`n" +
             "    icacls $literal /L /grant '*S-1-5-32-544:$Rights'`n")
     }
@@ -5067,7 +5068,11 @@ if ($LockLeftUnread) {
     $disabled = Disable-RefusedService -ServiceName $ServiceName -Consequence "it does not start at the next boot over what was left unlocked"
     throw ("-LockConfigDir left unlocked " + ($LockLeftUnread -join "; ") + ". $restOfTree " +
         "$disabled Re-run this installer with the same arguments: a re-run is safe, since it " +
-        "reconfigures the service in place and locks the config again. Before it changes anything " +
+        "reconfigures the service in place and locks the config again. If this run built the " +
+        "engine install with -EngineWheel, leave -EngineWheel out of the re-run, with the options " +
+        "that go only with it (-EngineWheelSha256, -RequirementsLock, -RequirementsLockSha256, " +
+        "-BasePython and -Wheelhouse), since that install now exists and -EngineWheel refuses a " +
+        "root that exists. Before it changes anything " +
         "it reads the name counts in -Config and in each start folder it can lock at that point, " +
         "so a count there that still cannot be read is refused then, with its cause and remedy " +
         "(docs/SERVICE.md 'Lock down the config directory (CONFIG-2)').")
