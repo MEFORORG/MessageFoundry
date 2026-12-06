@@ -2261,8 +2261,13 @@ def test_the_failure_after_an_engine_build_says_to_leave_the_build_options_out(
     arguments, since -EngineWheel refuses the root that now exists, and nor can one that keeps an
     option that goes only with it. The error names each of them, and still says the re-run is safe."""
     r, _ = _start_folder_run(tmp_path, preflight_read=False, builds_install=True)
+    out = r.stdout + r.stderr
+    assert f"LOCKED <{tmp_path / 'config'}>" in r.stdout, f"CONTROL FAILED: no lock ran:\n{out}"
     err = _install_error(r)
-    assert r.returncode != 0 and "-LockConfigDir left unlocked the start folder" in err, r.stdout
+    assert r.returncode != 0 and "-LockConfigDir left unlocked the start folder" in err, out
+    assert "SET-SERVICE <MeforTestNotARealService> Disabled" in r.stdout, out
+    assert "'MeforTestNotARealService' was set to Disabled" in err, err
+    assert "This run built the engine install with -EngineWheel" in err, err
     assert "Re-run this installer without -EngineWheel and the options" in err, err
     assert "Re-run this installer with the same arguments" not in err, err
     assert "a re-run is safe" in err, err
@@ -2274,7 +2279,7 @@ def test_the_failure_after_an_engine_build_says_to_leave_the_build_options_out(
         "-Wheelhouse",
     ):
         assert option in err, (option, err)
-    assert "-EngineWheel refuses a root that exists." in err, err
+    assert "so -EngineWheel would refuse the re-run" in err, err
 
 
 @_windows_only
