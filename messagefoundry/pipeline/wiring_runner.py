@@ -2048,12 +2048,14 @@ class _ItemOutcome(Enum):
       retried-with-backoff / dead-lettered): the loop advances to the next claimed item.
     * ``STOPPED`` — the lane must halt (a STOP internal-error policy, or a missing-inbound exit):
       the worker returns and stays down until a reload/restart re-arms it.
-    * ``HANDED_BACK`` — the row went back to the queue unrun, parked to the deadline that comes with
-      it, because a gate shut while it ran (BACKLOG #8411, the router body only). The per_lane loop
-      reads it as ``PROCESSED``; the pooled mapping sets ``hand_back`` on its RETRY
-      (:func:`_to_lane_result`).
+    * ``HANDED_BACK`` — the row went back to the queue with nothing committed, parked to the
+      deadline that comes with it, because the engine began stopping or the inbound's log gate
+      closed while its Router ran on a graph a reload replaced (BACKLOG #8411, the router body
+      only). Neither claim mode counts it as progress: the per_lane loop advances as on
+      ``PROCESSED`` but leaves its stuck streak, and the pooled mapping sets ``hand_back`` on its
+      RETRY (:func:`_to_lane_result`).
 
-    Scope (PR1, this commit): these two members carry today's per_lane loops exactly — every branch
+    Scope (PR1, the commit that added the first two members): those two members carry today's per_lane loops exactly — every branch
     that re-pends with backoff (``mark_failed``) and every clean/dead-letter branch both map to the
     loop's ``continue``, so a single ``PROCESSED`` is byte-identical here. The park-vs-idle
     distinction the pooled StageDispatcher needs (ADR 0066 §4.5: a retryable failure → ``PARKED(until
@@ -14189,7 +14191,10 @@ class RegistryRunner:
                     if outcome[0] is _ItemOutcome.STOPPED:
                         await self._release_tail_on_stop("router", name, claimed[i + 1 :])
                         return
-                    progressed = True
+                    # A hand-back resolved nothing, so it leaves a stuck streak as it was, as the
+                    # pooled hand_back does (BACKLOG #8411).
+                    if outcome[0] is not _ItemOutcome.HANDED_BACK:
+                        progressed = True
                     if outcome[1] is not None:
                         # BACKLOG #8411: the head went back to the queue with a backoff, so the rest
                         # of the batch goes back too, behind it, rather than being routed past it. A
@@ -14210,7 +14215,7 @@ class RegistryRunner:
                     await self._maybe_alert_buildup(
                         name, stage=Stage.INGRESS.value, threshold=self._buildup_default
                     )
-                faults.healthy(progressed=True)
+                faults.healthy(progressed=progressed)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
