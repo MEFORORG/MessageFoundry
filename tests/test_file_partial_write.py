@@ -565,8 +565,11 @@ class _Ftp:
     def retrbinary(self, cmd: str, callback: Any, blocksize: int = 8192) -> None:
         callback(self._body)
 
-    def rename(self, src: str, dst: str) -> None:
-        self.calls.append("rename")
+    def sendcmd(self, cmd: str) -> str:
+        # The archive move sends RNFR and RNTO itself (BACKLOG #7023); RNFR is the rename here.
+        if cmd.startswith("RNFR "):
+            self.calls.append("rename")
+        return "350 ready for RNTO"
 
     def delete(self, path: str) -> None:
         self.calls.append("delete")

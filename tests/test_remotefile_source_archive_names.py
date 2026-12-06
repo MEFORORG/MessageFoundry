@@ -28,6 +28,7 @@ import pytest
 
 from messagefoundry.transports.remotefile import (
     PUBLISH_NAME_ATTEMPTS,
+    _archive_names,
     _FtpClient,
     _RemoteError,
     _SftpClient,
@@ -48,7 +49,16 @@ class _FtpShare:
         self.dirs = {"/in"}
         self.replaces = replaces
 
+    def sendcmd(self, command: str) -> str:
+        src = command.removeprefix("RNFR ")
+        if src not in self.files:
+            raise ftplib.error_perm("550 no such file")
+        self.renaming = src
+        return "350 ready for RNTO"
+
     def voidcmd(self, command: str) -> str:
+        if command.startswith("RNTO "):
+            self.rename(self.renaming, command.removeprefix("RNTO "))
         return "200 OK"
 
     def size(self, path: str) -> int:
@@ -265,3 +275,58 @@ def test_a_move_with_every_name_taken_refuses_and_leaves_the_file(
     assert caught.value.permanent is False
     assert str(PUBLISH_NAME_ATTEMPTS) in str(caught.value)
     assert share.files == {"/in/a.hl7": _V1}
+
+
+async def test_an_ftp_quarantine_needs_no_right_to_list_the_error_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An archive nothing prunes is never listed to check one name, so an account that may rename
+    into ``.error`` but not list it still quarantines a reject."""
+    share = _FtpShare({"/in/bad.hl7": _BAD}, replaces=False)
+    share.dirs.add("/in/.error")
+    real = share.mlsd
+
+    def refusing(path: str = "", facts: Any = None) -> Iterator[tuple[str, dict[str, str]]]:
+        if path == "/in/.error":
+            raise ftplib.error_perm("550 permission denied")
+        return real(path, facts)
+
+    monkeypatch.setattr(share, "mlsd", refusing)
+    src = _ftp_poller(monkeypatch, share)
+    for _ in range(2):
+        await src._poll_once()
+    assert share.files == {"/in/.error/bad.hl7": _BAD}
+    assert src._stuck == {}
+
+
+def test_an_ftp_rnto_refused_with_a_4xx_moves_on_to_the_next_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that refuses ``SIZE`` and answers ``RNTO`` onto an existing name with a 4xx."""
+    share = _FtpShare({"/in/a.hl7": _V2, "/in/.processed/a.hl7": _V1}, replaces=False)
+    share.dirs.add("/in/.processed")
+    plain = share.rename
+
+    def temp_refusal(src: str, dst: str) -> None:
+        if dst in share.files:
+            raise ftplib.error_temp("450 file exists")
+        plain(src, dst)
+
+    def no_size(path: str) -> int:
+        raise ftplib.error_perm("502 SIZE not implemented")
+
+    monkeypatch.setattr(share, "rename", temp_refusal)
+    monkeypatch.setattr(share, "size", no_size)
+    client = _ftp_client(monkeypatch, share)
+    assert client.dispose_unless_changed("/in/a.hl7", len(_V2), "/in/.processed/a.hl7") is None
+    assert _archived(share.files, "/in/.processed") == [_V1, _V2]
+
+
+def test_a_long_name_keeps_its_suffixed_archive_names_within_255_bytes() -> None:
+    stem = "é" * 125  # 250 bytes of UTF-8
+    names = _archive_names(f"/in/.processed/{stem}.hl7")
+    assert names[0] == f"/in/.processed/{stem}.hl7", "the plain name is tried as it is"
+    for name in names[1:]:
+        leaf = posixpath.basename(name)
+        assert len(leaf.encode()) <= 255
+        assert leaf.endswith(".hl7")

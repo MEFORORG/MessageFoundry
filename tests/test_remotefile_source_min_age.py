@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from messagefoundry.transports.file import SETTLE_MISS_LIMIT
+from tests.test_remotefile_leave_replacement import _StampedClient
 from tests.test_remotefile_transport import _FakeClient, _FakeLedger, _RecordingHandler, _src
 
 _GOOD = b"MSH|^~\\&|A|B"
@@ -63,6 +64,23 @@ async def test_a_changed_listing_starts_the_window_again(monkeypatch: pytest.Mon
     for _ in range(3):
         await src._poll_once()
     assert src._handler.bodies == []
+
+
+async def test_a_time_first_listed_later_is_kept_so_its_change_restarts_the_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A first sighting from a listing with no time (an ``MLSD`` refusal that fell back to
+    ``NLST``) must not leave the window blind to a later change of the time."""
+    client = _StampedClient({"/in/a.hl7": _GOOD}, {})
+    src = _poller(monkeypatch, client, min_age_seconds=60)
+    await src._poll_once()  # first sighting, with no time
+    client.mtimes["/in/a.hl7"] = "20261205080000"
+    await src._poll_once()
+    _age(src, "a.hl7", 61)
+    client.mtimes["/in/a.hl7"] = "20261205080500"  # rewritten in place at the same size
+    for _ in range(3):
+        await src._poll_once()
+    assert src._handler.bodies == [], "a changed time starts the window again"
 
 
 async def test_zero_keeps_todays_behaviour(monkeypatch: pytest.MonkeyPatch) -> None:

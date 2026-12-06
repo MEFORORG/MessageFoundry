@@ -84,8 +84,9 @@ All notable changes to MessageFoundry are documented here. The format follows
   server that refuses `RNTO` onto an existing name left the new file in place, so it was handed off
   again every second poll. A server that replaces, and SFTP's `posix_rename`, dropped the earlier
   copy. A move now keeps the name while it is free, and otherwise adds a random suffix before the
-  first dot. FTP checks a name with `SIZE`, so a server that refuses `SIZE` and replaces on `RNTO`
-  can still replace one. (`BACKLOG #7023`)
+  first dot. On FTP both moves check a name with `SIZE` and need no right to list the archive
+  directory, so a server that refuses `SIZE` and replaces on `RNTO` can still replace one.
+  (`BACKLOG #7023`)
 - **An SFTP or FTP inbound lists again before retrying a reject once its listing is a second old.**
   A retry of a reject whose move to `error_subdir` failed was judged on the poll's own listing unless
   a retrieve had begun since, so on a listing with no size a body rewritten during a slow ledger

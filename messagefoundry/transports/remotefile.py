@@ -587,6 +587,16 @@ def _publish_first(
     return None
 
 
+#: The common per-component name limit, in UTF-8 bytes, that a suffixed archive name keeps within.
+_ARCHIVE_NAME_MAX_BYTES = 255
+#: What :func:`_archive_names` adds to a stem: a hyphen and 12 hex digits.
+_ARCHIVE_SUFFIX_BYTES = 13
+
+
+def _utf8(text: str) -> bytes:
+    return text.encode("utf-8", "surrogatepass")
+
+
 def _archive_names(dest: str) -> list[str]:
     """The names a poll's move into ``processed_subdir`` or ``error_subdir`` tries, in order
     (BACKLOG #7023): ``dest`` itself, then up to :data:`PUBLISH_NAME_ATTEMPTS` in all, each with a
@@ -594,9 +604,17 @@ def _archive_names(dest: str) -> list[str]:
     :meth:`RemoteFileDestination._unique` puts its counter. A move tries them through
     :func:`_publish_first`, so it never replaces an entry. A random suffix, not a counter, because a
     counter would have to list a directory that nothing prunes to find its next free number, and a
-    recurring name such as a daily ``ADT.hl7`` would walk further on every move."""
+    recurring name such as a daily ``ADT.hl7`` would walk further on every move.
+
+    The stem is cut, at a character boundary, so a suffixed name stays within the common 255-byte
+    limit on one path component (``FILENAME_MAX_BYTES`` in the File transport says why 255); a
+    suffixed name that ran past it would fail on every move rather than count as taken."""
     directory, name = posixpath.split(dest)
     stem, dot, ext = name.partition(".")
+    # surrogatepass: a name is the server's, so it need not be valid UTF-8 text.
+    room = _ARCHIVE_NAME_MAX_BYTES - _ARCHIVE_SUFFIX_BYTES - len(_utf8(f"{dot}{ext}"))
+    if len(_utf8(stem)) > room:
+        stem = _utf8(stem)[: max(room, 0)].decode("utf-8", "ignore")
     return [dest] + [
         posixpath.join(directory, f"{stem}-{uuid.uuid4().hex[:12]}{dot}{ext}")
         for _ in range(PUBLISH_NAME_ATTEMPTS - 1)
@@ -851,6 +869,15 @@ class _RemoteClient(abc.ABC):
         :func:`_archive_names` that nothing holds, through :func:`_publish_first`, and raises
         :func:`_every_archive_name_taken` when none is free, leaving the file in place. Each client
         says how far its check is atomic."""
+
+    def archive(self, src: str, dest: str) -> None:
+        """Move ``src`` to ``dest`` with no size check, never replacing an entry, as
+        :meth:`dispose_unless_changed` moves (BACKLOG #7023): the source's quarantine move into
+        ``error_subdir``. Raises :func:`_every_archive_name_taken` when every name is taken. The
+        default is :meth:`publish` over :func:`_archive_names`; the FTP client overrides it, because
+        its :meth:`publish` lists the directory, and an archive is one nothing prunes."""
+        if self.publish(src, _archive_names(dest)) is None:
+            raise _every_archive_name_taken()
 
     @abc.abstractmethod
     def ensure_dir(self, remote_dir: str) -> bool:
@@ -1511,12 +1538,7 @@ class _FtpClient(_RemoteClient):
         self._op(lambda ftp: ftp.delete(path))
 
     def dispose_unless_changed(self, path: str, expected_size: int, dest: str | None) -> int | None:
-        """See :meth:`_RemoteClient.dispose_unless_changed`. **Not atomic on FTP**, for the reason
-        :meth:`publish` gives. A name counts as taken when ``SIZE`` answers for it, which costs one
-        round trip rather than a listing of an archive nothing prunes. So on a server that refuses
-        ``SIZE`` and replaces on ``RNTO``, a move onto a name already archived still replaces it;
-        a server that refuses ``RNTO`` onto an existing name has the refusal confirmed by a listing,
-        as :meth:`publish` confirms one, and the move goes on to the next name."""
+        """See :meth:`_RemoteClient.dispose_unless_changed`; the move is :meth:`_archive_on`."""
 
         def run(ftp: ftplib.FTP) -> int | None:
             ftp.voidcmd("TYPE I")  # before SIZE: see _ftp_size
@@ -1525,32 +1547,70 @@ class _FtpClient(_RemoteClient):
                 return current
             if dest is None:
                 ftp.delete(path)
-                return None
-
-            def taken(dst: str, fresh: bool) -> bool:
-                if not fresh:
-                    return _ftp_size(ftp, dst) is not None
-                directory, name = posixpath.split(dst)
-                try:
-                    listing = self._names(ftp, directory)
-                except ftplib.error_perm:
-                    return False  # confirms nothing, so the refusal stands
-                return name.casefold() in {n.casefold() for n in listing}
-
-            if (
-                _publish_first(
-                    _archive_names(dest),
-                    taken=taken,
-                    rename=lambda dst: ftp.rename(path, dst),
-                    refusals=(ftplib.error_perm,),
-                    refused=lambda exc: True,
-                )
-                is None
-            ):
-                raise _every_archive_name_taken()
+            else:
+                self._archive_on(ftp, path, dest)
             return None
 
         return self._op(run)
+
+    def archive(self, src: str, dest: str) -> None:
+        """See :meth:`_RemoteClient.archive`; the move is :meth:`_archive_on`."""
+
+        def run(ftp: ftplib.FTP) -> None:
+            ftp.voidcmd("TYPE I")  # before SIZE: see _ftp_size
+            self._archive_on(ftp, src, dest)
+
+        self._op(run)
+
+    @classmethod
+    def _archive_on(cls, ftp: ftplib.FTP, src: str, dest: str) -> None:
+        """Move ``src`` to the first of :func:`_archive_names` for ``dest`` that nothing holds, on
+        ``ftp``, or raise :func:`_every_archive_name_taken` (BACKLOG #7023). The session must be in
+        binary mode, where several servers alone answer ``SIZE``.
+
+        **Not atomic on FTP**, for the reason :meth:`publish` gives. A name counts as taken when
+        ``SIZE`` answers for it: one round trip, where :meth:`publish` lists a directory, and an
+        archive is a directory nothing prunes, so it needs no right to list it either. So on a
+        server that refuses ``SIZE`` and replaces on ``RNTO``, a move onto a name already archived
+        still replaces it. As in :meth:`publish`, only a refused ``RNTO`` can be a collision, since
+        a refused ``RNFR`` means the file is gone; a listing confirms one, and the move goes on to
+        the next name."""
+        rnto_sent = False
+
+        def rename(dst: str) -> None:
+            # ftplib.FTP.rename's two commands, split so a refusal is known to answer RNTO.
+            nonlocal rnto_sent
+            rnto_sent = False
+            reply = ftp.sendcmd(f"RNFR {src}")
+            if not reply.startswith("3"):
+                raise ftplib.error_reply(reply)
+            rnto_sent = True
+            ftp.voidcmd(f"RNTO {dst}")
+
+        def taken(dst: str, fresh: bool) -> bool:
+            if not fresh:
+                return _ftp_size(ftp, dst) is not None
+            directory, name = posixpath.split(dst)
+            try:
+                listing = cls._names(ftp, directory)
+            except ftplib.error_perm as exc:
+                logger.warning(
+                    "REMOTEFILE could not list the archive directory to confirm a refused RNTO, "
+                    "so the refusal stands: %s",
+                    _fault_detail(exc),
+                )
+                return False
+            return name.casefold() in {n.casefold() for n in listing}
+
+        published = _publish_first(
+            _archive_names(dest),
+            taken=taken,
+            rename=rename,
+            refusals=(ftplib.error_perm, ftplib.error_temp),
+            refused=lambda exc: rnto_sent,
+        )
+        if published is None:
+            raise _every_archive_name_taken()
 
     def ensure_dir(self, remote_dir: str) -> bool:
         return self._op(lambda ftp: self._mkd(ftp, remote_dir))
@@ -3528,9 +3588,9 @@ class RemoteFileSource(SourceConnector):
         if self._after_read != "leave":
             await asyncio.to_thread(self._client.ensure_dir, self._error_dir)
         self._error_dir_asked = False
-        # Timed from before the call, so a slow listing counts against its age, not for it.
-        listed_at = (self._retrieves, time.monotonic())
         entries = await asyncio.to_thread(self._client.list_entries, self._remote_dir)
+        # Timed from when the listing returned (_retry_stuck says why).
+        listed_at = (self._retrieves, time.monotonic())
         newly_recorded = 0  # #142: files marked processed THIS poll — gates one end-of-poll prune
         # Keyed so two entries that list one name never compare a None mtime with a str.
         listing = sorted(entries, key=lambda entry: (entry.name, entry.size))
@@ -3588,9 +3648,11 @@ class RemoteFileSource(SourceConnector):
         because a hand-off that failed takes time too, or if that listing is
         :data:`RELIST_AFTER_SECONDS` old (BACKLOG #8349 item 1), since a listing also ages with
         elapsed time alone (a slow ledger read, a quarantine move, a store call). ``listed_at`` is
-        the retrieve count and the monotonic time the poll's listing was taken at. A poll with
-        neither does not list again. What a slot's own ledger read takes is not covered, as it is
-        not for a file on the main pass. The
+        the retrieve count and the monotonic time the poll's listing returned at. A poll with
+        neither does not list again. The age runs from when a listing returned, not when it was
+        asked for, so a slow server does not send every slot to list again; the listing's own
+        time, and what a slot's own ledger read takes, are not covered, as they are not for a file
+        on the main pass. The
         size check (:meth:`_held_for_size`) cannot see a rewrite on a listing with no size, or one
         that keeps the length, and a moved time can show either. A slot that listing cannot judge,
         because it failed or no longer names the file, stays due and drops its sighting; so does
@@ -3612,8 +3674,10 @@ class RemoteFileSource(SourceConnector):
             if self._stop.is_set():
                 break
             listed_count, listed_time = listed_at
-            asked = time.monotonic()
-            if self._retrieves != listed_count or asked - listed_time >= RELIST_AFTER_SECONDS:
+            if (
+                self._retrieves != listed_count
+                or time.monotonic() - listed_time >= RELIST_AFTER_SECONDS
+            ):
                 try:
                     current = await asyncio.to_thread(self._client.list_entries, self._remote_dir)
                 except _RemoteError as exc:
@@ -3626,7 +3690,7 @@ class RemoteFileSource(SourceConnector):
                     for _, rest in slots[index:]:
                         self._settle_seen.pop(rest.name, None)
                     return recorded
-                listed_at = (self._retrieves, asked)  # timed from before the call, as the first
+                listed_at = (self._retrieves, time.monotonic())
                 latest = {entry.name: entry for entry in current}
                 if self._stop.is_set():
                     break  # a stop landed during the listing: start no further download
@@ -4062,9 +4126,20 @@ class RemoteFileSource(SourceConnector):
         if seen is not None:
             size, mtime, since = seen[0]
             if _same_listing(size, mtime, entry.size, entry.mtime):
+                if mtime is None and entry.mtime is not None:
+                    # Keep the first time a listing supplies, so a later change of it is seen,
+                    # as _stuck_reject keeps one.
+                    self._age_seen[entry.name] = ((size, entry.mtime, since), seen[1])
                 return now - since >= self._min_age_seconds
         if seen is not None or len(self._age_seen) < SETTLE_SEEN_MAX:
             self._age_seen[entry.name] = ((entry.size, entry.mtime, now), 0)
+        elif logger.isEnabledFor(logging.DEBUG):  # safe_name hashes the name
+            logger.debug(
+                "REMOTEFILE %s: %s waits for room in the min_age_seconds memory (%d)",
+                _where(self._host, self._remote_dir),
+                safe_name(entry.name),
+                SETTLE_SEEN_MAX,
+            )
         return False
 
     def _settled(self, name: str, size: int, mtime: str | None) -> bool:
@@ -4429,9 +4504,10 @@ class RemoteFileSource(SourceConnector):
         """Rename ``path`` into ``dest_dir``; return whether it moved. A failure is logged here, so a
         caller records a quarantine only for a file that left the poll directory (#1621).
 
-        It never replaces an entry (BACKLOG #7023): it publishes under ``name``, or under the first
-        of :func:`_archive_names` still free, so a second reject of one name keeps the first. When
-        every name is taken the file stays, and :meth:`_quarantine` remembers it."""
+        It never replaces an entry (BACKLOG #7023): :meth:`_RemoteClient.archive` moves it under
+        ``name``, or under the first of :func:`_archive_names` still free, so a second reject of
+        one name keeps the first. When every name is taken the file stays, and
+        :meth:`_quarantine` remembers it."""
         dst = posixpath.join(dest_dir, name)
         if posixpath.normpath(dst) == posixpath.normpath(path):
             # An error_subdir of "" or "." names the poll directory itself: the rename would be a
@@ -4444,17 +4520,18 @@ class RemoteFileSource(SourceConnector):
             )
             return False
         try:
-            moved = await asyncio.to_thread(self._client.publish, path, _archive_names(dst))
+            await asyncio.to_thread(self._client.archive, path, dst)
         except _RemoteError as exc:
-            failure = safe_exc(exc, file_name=name)
-        else:
-            if moved is not None:
-                return True
-            failure = str(_every_archive_name_taken())
-        # A stuck file (locked / dest unwritable / every name taken) stays, and _quarantine
-        # remembers it; log it.
-        logger.warning("REMOTEFILE could not move %s to %s: %s", safe_name(name), dest_dir, failure)
-        return False
+            # A stuck file (locked / dest unwritable / every name taken) stays, and _quarantine
+            # remembers it; log it.
+            logger.warning(
+                "REMOTEFILE could not move %s to %s: %s",
+                safe_name(name),
+                dest_dir,
+                safe_exc(exc, file_name=name),
+            )
+            return False
+        return True
 
     async def _emit_event(self, kind: str, *, reason: str | None = None) -> None:
         """Record a quarantine in the connection-event log (BACKLOG #1621), **fail-soft**.

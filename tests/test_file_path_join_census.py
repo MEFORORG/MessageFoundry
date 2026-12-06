@@ -1128,6 +1128,13 @@ SITES: dict[str, Site] = {
     "messagefoundry/transports/remotefile.py::RemoteFileSource._move": Site(
         1, GUARDED, _LISTING, "messagefoundry/transports/remotefile.py::_is_contained_name"
     ),
+    "messagefoundry/transports/remotefile.py::_archive_names": Site(
+        1,
+        GUARDED,
+        "Rejoins the directory of an archive path its callers built from a listed name, with a "
+        "hex suffix added to that name's stem (BACKLOG #7023).",
+        "messagefoundry/transports/remotefile.py::_is_contained_name",
+    ),
     "messagefoundry/transports/remotefile.py::_FtpClient._list": Site(
         1,
         GUARDED,
