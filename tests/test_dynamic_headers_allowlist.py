@@ -418,7 +418,8 @@ async def test_a_refused_hop_stops_the_lane_and_keeps_a_held_header_row(
 #: Per-message headers that only look like a credential (finding 1, shipped fail-closed). Each
 #: must cost its own message and never the lane.
 _FALSE_POSITIVES: dict[str, dict[str, str]] = {
-    "clinical value with a scheme word": {"X-Order-Name": "Basic metabolic panel"},
+    # One letters-only word after a scheme is still read as a token (vault BACKLOG #4740).
+    "a scheme word and one word": {"X-Order-Name": "Basic metabolic"},
     "neutral name holding a credential word": {"X-Token-Count": "3"},
 }
 
@@ -452,6 +453,43 @@ async def test_a_false_positive_header_dead_letters_only_its_message(
         assert outcome[0] is _ItemOutcome.PROCESSED
         assert await _outbound_status(store, good) == OutboxStatus.DONE.value
         assert len(sent) == 1
+        assert sink.stopped == []
+    finally:
+        await store.close()
+
+
+#: Vault BACKLOG #4740: per-message values on an off-box cleartext hop, each with the outbound
+#: status it must end in. A scheme word followed by prose is delivered; every real credential shape
+#: is still dead-lettered.
+_SCHEME_VALUES: dict[str, tuple[str, str]] = {
+    "clinical prose": ("Basic metabolic panel", OutboxStatus.DONE.value),
+    "basic base64": ("Basic dXNlcjpwYXNz", OutboxStatus.DEAD.value),
+    "basic base64 then words": ("Basic dXNlcjpwYXNz trailing words", OutboxStatus.DEAD.value),
+    "bearer token": ("Bearer abc123.def-456", OutboxStatus.DEAD.value),
+    "digest params": ('Digest username="u", realm="r", response="0a1b"', OutboxStatus.DEAD.value),
+}
+
+
+@pytest.mark.parametrize("case", list(_SCHEME_VALUES))
+@pytest.mark.parametrize("hop", ["rest cleartext off-box", "fhir cleartext off-box"])
+async def test_a_scheme_word_followed_by_prose_is_delivered_and_a_credential_is_not(
+    case: str, hop: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Red on main for the clinical value, which dead-lettered; the credential shapes are the
+    control, refused on main and here."""
+    value, status = _SCHEME_VALUES[case]
+    store = await MessageStore.open(tmp_path / "dyn.db")
+    try:
+        mid = await _seed_delivery(store, channel="IB_DYN", dest="OB_DYN", control_id="M1")
+        dest = _CLEARTEXT[hop]()
+        sent = _wire(dest, monkeypatch)
+        runner, sink = await _runner_with(store, dest, monkeypatch, {mid: {"X-Order-Name": value}})
+        item = await store.claim_next_fifo("OB_DYN", now=1.0)
+        assert item is not None and item.message_id == mid
+        outcome = await runner._process_delivery_item("OB_DYN", item)
+        assert outcome[0] is _ItemOutcome.PROCESSED
+        assert await _outbound_status(store, mid) == status
+        assert len(sent) == (1 if status == OutboxStatus.DONE.value else 0)
         assert sink.stopped == []
     finally:
         await store.close()

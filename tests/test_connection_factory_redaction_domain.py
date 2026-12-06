@@ -792,3 +792,52 @@ def test_a_url_without_userinfo_is_left_alone() -> None:
     silently mangling ordinary configuration."""
     spec = messagefoundry.Rest(url="https://plain.invalid/path?q=1&r=2")
     assert redacted_settings(dict(spec.settings))["url"] == "https://plain.invalid/path?q=1&r=2"
+
+
+#: Vault BACKLOG #4740: credential shapes the value arm must keep reading as credentials, whatever
+#: the header is called. Synthetic values only; the JWT is built at runtime, as above.
+_CREDENTIAL_SHAPES = (
+    "Basic dXNlcjpwYXNz",
+    "basic dXNlcjpwYXNzd29yZA==",
+    "Basic dXNlcjpwYXNz trailing words",
+    "Basic\tdXNlcjpwYXNz",
+    "Bearer abc123",
+    "Bearer metabolic",
+    "Bearer tok3n then words",
+    'Digest username="u", realm="r", nonce="n", response="0a1b"',
+    'Digest realm = "r"',
+    "Negotiate YIIZ...",
+    "Negotiate TlRMTVNTUAABAAAAB4IIog extra",
+    "AWS4-HMAC-SHA256 Credential=AKIA.../20260809/us-east-1/s3/aws4_request",
+)
+
+#: Clinical or descriptive values that open with a scheme word and are not credentials.
+_SCHEME_WORD_PROSE = (
+    "Basic metabolic panel",
+    "basic metabolic panel, fasting",
+    "Bearer of the specimen",
+    "Digest authentication required",
+    "Negotiate discharge plan",
+)
+
+
+@pytest.mark.parametrize("value", [*_CREDENTIAL_SHAPES, _jwt_shaped()])
+def test_every_credential_shape_is_still_a_credential_value(value: str) -> None:
+    """The strict side of #4740: the narrowing keeps each RFC 7235 shape (a scheme, then one
+    token68 word or an auth-param list), a JWT, and a short all-letter base64 Basic pair followed by
+    words, read as a credential under a neutral name."""
+    from messagefoundry.config.wiring import _is_secret_header, _looks_like_a_credential_value
+
+    assert _looks_like_a_credential_value(value)
+    assert _is_secret_header("X-Order-Name", value)
+
+
+@pytest.mark.parametrize("value", _SCHEME_WORD_PROSE)
+def test_a_scheme_word_followed_by_prose_is_not_a_credential_value(value: str) -> None:
+    """Red on main, which read any value opening with a scheme word and a space as a credential."""
+    from messagefoundry.config.wiring import _is_secret_header, _looks_like_a_credential_value
+
+    assert not _looks_like_a_credential_value(value)
+    assert not _is_secret_header("X-Order-Name", value)
+    # CONTROL: the name arm is untouched, so a secret-shaped name still masks the same value.
+    assert _is_secret_header("X-Auth-Token", value)

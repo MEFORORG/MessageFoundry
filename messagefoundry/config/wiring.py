@@ -30,6 +30,8 @@ they never do network I/O (the outbox worker delivers, preserving at-least-once)
 from __future__ import annotations
 
 import ast
+import base64
+import binascii
 import builtins
 import decimal
 import dis
@@ -2441,18 +2443,59 @@ _NOT_SECRET_HEADERS = frozenset({"idempotency-key", "x-idempotency-key"})
 #: opaque internal name and no substring matches. This is the second arm, and it closes that blind spot
 #: from the other side: it does not matter what the header is called if the VALUE is recognisably a
 #: credential. Deliberately narrow, because a false positive here masks a value an operator may need:
-#:   - an RFC 7235 auth scheme prefix (``Bearer``/``Basic``/``Digest``/``Negotiate``/``AWS4-HMAC-...``)
+#:   - an RFC 7235 auth scheme prefix (``Bearer``/``Basic``/``Digest``/``Negotiate``/``AWS4-HMAC-...``),
+#:     except a scheme word followed by prose, such as ``Basic metabolic panel`` (vault BACKLOG #4740)
 #:   - a JWT, which is unmistakable and is what most opaque bearer headers actually carry
-_CREDENTIAL_VALUE_PREFIXES = ("bearer ", "basic ", "digest ", "negotiate ", "aws4-hmac")
 _JWT_SHAPE = re.compile(r"^eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]+$")
+
+#: An RFC 7235 scheme word, then white space, then the rest of the value (vault BACKLOG #4740).
+_SCHEME_THEN_REST = re.compile(
+    r"^(bearer|basic|digest|negotiate)\s+(.*)$", re.IGNORECASE | re.DOTALL
+)
+
+#: The longest first word after a scheme that :func:`_reads_as_prose_after_scheme` may read as an
+#: ordinary word. A token, a base64 blob or a SPNEGO blob is longer than a clinical word.
+_PROSE_WORD_MAX = 20
+
+
+def _reads_as_prose_after_scheme(scheme: str, rest: str) -> bool:
+    """Whether the text after a scheme word is prose, such as ``metabolic panel`` in
+    ``Basic metabolic panel``, rather than a credential (vault BACKLOG #4740).
+
+    Every credential RFC 7235 defines is the scheme, white space, then ONE token68 word or an
+    auth-param list, and every auth-param holds ``=``. So prose here is at least two words, no
+    ``=`` anywhere, and a first word of at most :data:`_PROSE_WORD_MAX` ASCII letters; a digit or
+    any token68 punctuation in that word keeps the value a credential. On ``Basic`` the first word
+    must also not decode as base64 to a ``user:password`` pair, since a short base64 can be all
+    letters (``dXNlcjpwYXNz``). Anything else stays a credential."""
+    words = rest.split()
+    if len(words) < 2 or "=" in rest:
+        return False
+    first = words[0]
+    if len(first) > _PROSE_WORD_MAX or not (first.isascii() and first.isalpha()):
+        return False
+    if scheme.lower() == "basic" and len(first) % 4 == 0:
+        try:
+            decoded = base64.b64decode(first, validate=True)
+        except binascii.Error:  # not base64 at all: an ordinary word
+            return True
+        if b":" in decoded:
+            return False
+    return True
 
 
 def _looks_like_a_credential_value(value: object) -> bool:
-    """Is this VALUE a credential regardless of what the header is called?"""
+    """Is this VALUE a credential regardless of what the header is called?
+
+    An auth-scheme prefix counts unless the rest is prose (:func:`_reads_as_prose_after_scheme`,
+    vault BACKLOG #4740), so a clinical value such as ``Basic metabolic panel`` is not one."""
     if not isinstance(value, str):
         return False
     v = value.strip()
-    return v.lower().startswith(_CREDENTIAL_VALUE_PREFIXES) or bool(_JWT_SHAPE.match(v))
+    if _JWT_SHAPE.match(v) or v.lower().startswith("aws4-hmac"):
+        return True
+    scheme = _SCHEME_THEN_REST.match(v)
+    return scheme is not None and not _reads_as_prose_after_scheme(scheme[1], scheme[2])
 
 
 #: Credential-bearing ODBC/libpq driver keywords, by SHAPE and case-insensitively (BACKLOG #1206).
