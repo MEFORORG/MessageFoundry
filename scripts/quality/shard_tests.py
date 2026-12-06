@@ -6,8 +6,9 @@ quality-advisory.yml's `coverage-shard` matrix runs the suite in N jobs and the 
 combines their data. Each shard calls this with its own `--shard`, so the split must be a pure
 function of the tree: every shard computes the same partition without talking to the others.
 
-A FILE GOES TO SHARD `crc32(path) mod N`. The whole file, never part of one, so `--dist loadfile`
-inside a shard keeps its meaning: a module's tests and its module-scoped fixtures stay together.
+IN THE COVERAGE SPLIT A FILE GOES TO SHARD `crc32(path) mod N`; the other suites salt the hash.
+The whole file, never part of one, so `--dist loadfile` inside a shard keeps its meaning: a
+module's tests and its module-scoped fixtures stay together.
 A new file lands on a shard without anyone editing a list, and no file moves when another is
 added. The balance this buys is measured, not assumed; the workflow's `coverage-shard` header has
 the numbers.
@@ -22,20 +23,23 @@ balance would count files that do not run. The list is tests/tooling_manifest.tx
 own parser.
 
 `--suite engine` IS ci.yml's ENGINE `Tests (pytest)` STEP, split across the `test` job and the
-`test-shards` job's matrix (BACKLOG #5247). It differs from the coverage split in two ways, both constants
-below. It leaves out the web console package, which that step subtracts with `--ignore-glob`
-because the `webconsole` job runs it (BACKLOG #1027), so a shard naming one of its files would run
-it twice. And it holds the connscale smoke in shard 1, because scripts/connscale_harvest.py joins
-the smoke's readings to the `test (...)` jobs, and the herd floor is armed only there.
+`test-shards` job's matrix (BACKLOG #5247). It differs from the coverage split in these ways, each
+a constant below. It leaves out the web console package, which that step subtracts with
+`--ignore-glob` because the `webconsole` job runs it (BACKLOG #1027), so a shard naming one of its files would run
+it twice. It holds the connscale smoke in test shard 1, because scripts/connscale_harvest.py joins
+the smoke's readings to the `test (...)` jobs, and the herd floor is armed only there. And every
+other file goes by a salted hash (`ENGINE_SALT`), because the unsalted one left test shard 3 the
+merge queue's long pole.
 
 `--suite tooling` IS ci.yml's `tooling` JOB, THE REPO HARNESS TIER, split across its legs, the
 same 3 test shards on each OS (windows-2025 by owner ruling 2026-11-24).
 It is the complement of the other two: exactly the files
 tests/tooling_manifest.txt names, and nothing else. Its hash is SALTED, `crc32("<salt>:<path>")`,
 because the unsalted hash split the measured tier badly; `TOOLING_SALT` below holds the
-measurement, how the salt was chosen and when to choose again. A salt is still a pure function of
-the path, so it keeps the two properties this docstring opens with: every shard computes the same
-split alone, and no file moves when another is added.
+measurement, how the salt was chosen and when to choose again.
+
+Either salt is still a pure function of the path, so it keeps the two properties this docstring
+opens with: every test shard computes the same split alone, and no file moves when another is added.
 
 `--check-collection` IS THE PARTITION GUARD, and it reads pytest's own collection rather than this
 file's re-implementation of it. The arguments after `--` are the step's selection. It runs
@@ -69,6 +73,27 @@ _NORECURSE = ("*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "
 ENGINE_EXCLUDE_GLOB = "*messagefoundry-webconsole*"
 #: Held in shard 1 of the engine suite whatever their hash. The module docstring says why.
 ENGINE_SUITE_SHARD_ONE = frozenset({"tests/test_connscale_smoke.py"})
+
+#: The `--suite engine` salt, BACKLOG #5296 item 2. Measured on the 26 Windows engine junits
+#: (windows-2022 and windows-2025) of all 13 green merge_group runs of 2026-12-05, 47451802621 to
+#: 47553618227, 1722 files, the largest about 3.2 percent of the suite's test time. Unsalted, test
+#: shard 3 was the slowest of the three on 22 of the 26, and a junit's worst test shard sat a
+#: median 20 percent off the mean (5 to 35); on mean per-file times the split was 4113 / 3640 /
+#: 4984 seconds against 4246, test shard 3 17 percent over. A Windows test shard 3 job was the
+#: longest of all a run's jobs in 11 of the 13. This is the smallest non-negative integer that puts
+#: every test shard within 5 percent of the mean on every one of the 26: at most 4.5 percent off,
+#: and 4118 / 4327 / 4291 on mean per-file times. Junit time sets job time there: the 52
+#: `test-shards` jobs fit 1.5 min + 5.84 min per 1000 junit seconds, and the 26 `test` jobs sat a
+#: median 0.3 min over that fit; on Windows most of that job's extra steps are Linux-only and
+#: skipped, and the ubuntu `test` job was not measured. The fit puts test shard 3 near 30.6 min
+#: before and the slowest near 26.8 after. Ubuntu shares the split and did not choose the salt;
+#: salted, the ubuntu junits of the last two runs read at most 3.2 percent off, against 21
+#: unsalted. RE-PICK IT when a Windows engine test shard's junit test-time sum is observed more than
+#: 15 percent off the mean of its leg's three on two merge_group runs, by the same search over every
+#: Windows junit of at least three fresh runs. Drift is as TOOLING_SALT's. A re-pick, like this
+#: salt, moves about two thirds of the files (this one 1140), so it also reshuffles which files
+#: share a `--dist loadfile` worker: read the first reds after one against that.
+ENGINE_SALT = "86"
 
 #: The `--suite tooling` salt. On the windows-2025 tooling junit of CI run 45415735678 (job
 #: 138521635567), 263 files, the largest about 6 percent of the tier's test time, the unsalted hash
@@ -114,13 +139,14 @@ def tooling_files(root: Path = _ROOT) -> set[str]:
     return set(module.entries())
 
 
-def shard_of(path: str, shards: int) -> int:
-    """The 1-based shard a test file belongs to.
+def shard_of(path: str, shards: int, salt: str = "") -> int:
+    """The 1-based test shard a test file belongs to, hashing `<salt>:<path>` when a salt is given.
 
     CRC-32, not Python's `hash()`, which is salted per process and would give every runner a
     different split. Not a cryptographic hash either: nothing here is secret or adversarial, and the
     crypto-inventory gate rightly asks for an entry for every one."""
-    return zlib.crc32(path.encode("utf-8")) % shards + 1
+    key = f"{salt}:{path}" if salt else path
+    return zlib.crc32(key.encode("utf-8")) % shards + 1
 
 
 def assign(path: str, shards: int, suite: str) -> int | None:
@@ -129,12 +155,13 @@ def assign(path: str, shards: int, suite: str) -> int | None:
     Tooling membership is not decided here, so a number is no claim that the suite runs the file:
     `partition` gives the tooling suite only manifest files and every other suite none of them."""
     if suite == "tooling":
-        return shard_of(f"{TOOLING_SALT}:{path}", shards)
+        return shard_of(path, shards, TOOLING_SALT)
     if suite == "engine":
         if fnmatch.fnmatch(path, ENGINE_EXCLUDE_GLOB):
             return None
         if path in ENGINE_SUITE_SHARD_ONE:
             return 1
+        return shard_of(path, shards, ENGINE_SALT)
     return shard_of(path, shards)
 
 

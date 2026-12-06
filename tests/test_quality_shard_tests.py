@@ -13,6 +13,7 @@ import importlib.util
 import re
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 from types import ModuleType
 
@@ -147,19 +148,58 @@ def test_the_engine_suite_leaves_the_console_package_out_and_the_coverage_suite_
     assert any("webconsole" in f for files in engine.values() for f in files)
 
 
-def test_the_connscale_smoke_is_held_in_shard_one(mod: ModuleType) -> None:
+def test_the_connscale_smoke_is_held_in_shard_one(
+    mod: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """scripts/connscale_harvest.py joins its readings to the `test (...)` jobs, and only that job
-    sets MEFOR_CONNSCALE_LEG. Its hash puts it in shard 3 of 3, so the hold is doing real work.
+    sets MEFOR_CONNSCALE_LEG. The hold is needed whatever the hash, so the smoke's membership is
+    pinned without one, and the hold's branch in `assign` is driven on a probe path whose salted
+    hash is not test shard 1, so a re-pick of ENGINE_SALT can never leave the branch untested.
 
-    Falsified by emptying ENGINE_SUITE_SHARD_ONE: RED on the first assertion. Restored."""
+    Falsified by emptying ENGINE_SUITE_SHARD_ONE: RED on the second assertion. Falsified by
+    deleting the hold's branch in `assign`: RED on the third, while the salt hashes the smoke out
+    of test shard 1, and on the probe's whatever the salt. Restored."""
     smoke = "tests/test_connscale_smoke.py"
     assert (_ROOT / smoke).is_file()
+    assert smoke in mod.ENGINE_SUITE_SHARD_ONE
     assert mod.assign(smoke, _ENGINE_SHARDS, "engine") == 1
+    probe = next(
+        p
+        for p in (f"tests/test_hold_probe_{n}.py" for n in range(100))
+        if mod.shard_of(p, _ENGINE_SHARDS, mod.ENGINE_SALT) != 1
+    )
+    monkeypatch.setattr(mod, "ENGINE_SUITE_SHARD_ONE", frozenset({probe}))
+    assert mod.assign(probe, _ENGINE_SHARDS, "engine") == 1, "the hold's branch no longer holds"
     by_hash = mod.shard_of(smoke, _ENGINE_SHARDS)
-    assert by_hash != 1, "the hold is no longer load-bearing; re-read why it exists"
     assert mod.assign(smoke, _ENGINE_SHARDS, "coverage") == by_hash, (
         "the hold must not move the coverage split"
     )
+
+
+def test_the_engine_split_is_salted_and_the_coverage_split_is_not(
+    mod: ModuleType, files: list[str]
+) -> None:
+    """ENGINE_SALT is what balanced the engine test shards on the measured junits, at ci.yml's test
+    shard count (its comment holds the numbers). The value is pinned, so a dropped or changed salt
+    reds here rather than as a slow test shard 3, and so does a new count, which the salt was never
+    searched for. The file is the suite's largest on those junits and one the salt moves: test
+    shard 3 unsalted, 2 salted. The coverage split must not take the salt, for any file.
+    Falsified by returning `shard_of(path, shards)` for the engine suite: RED on the
+    `assign(path, ...) == 2` assertion. Restored."""
+    assert mod.ENGINE_SALT == "86"
+    assert _ENGINE_SHARDS == 3, "ENGINE_SALT was searched for 3 test shards; re-pick it"
+    path = "tests/test_corepoint_import_differential.py"
+    assert (_ROOT / path).is_file()
+    assert mod.assign(path, _ENGINE_SHARDS, "engine") == 2
+    assert mod.shard_of(path, _ENGINE_SHARDS) == 3
+    assert len(files) >= 1000
+    for shards in (_ENGINE_SHARDS, 4):
+        salted = [
+            f
+            for f in files
+            if mod.assign(f, shards, "coverage") != zlib.crc32(f.encode("utf-8")) % shards + 1
+        ]
+        assert not salted, f"the coverage split moved {len(salted)} files, first {salted[:3]}"
 
 
 def test_the_collection_reader_takes_node_ids_and_nothing_else(mod: ModuleType) -> None:
