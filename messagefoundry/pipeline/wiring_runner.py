@@ -2051,11 +2051,11 @@ class _ItemOutcome(Enum):
     * ``HANDED_BACK`` — the row went back to the queue with nothing committed, parked to the
       deadline that comes with it, because the engine began stopping or the inbound's log gate
       closed while its Router ran on a graph a reload replaced (BACKLOG #8411, the router body
-      only). Neither claim mode counts it as progress: the per_lane loop advances as on
-      ``PROCESSED`` but leaves its stuck streak, and the pooled mapping sets ``hand_back`` on its
-      RETRY (:func:`_to_lane_result`).
+      only). Neither claim mode counts it as progress: the per_lane router loop hands the rest of
+      its batch back behind it and leaves its stuck streak, and the pooled mapping sets
+      ``hand_back`` on its RETRY (:func:`_to_lane_result`).
 
-    Scope (PR1, the commit that added the first two members): those two members carry today's per_lane loops exactly — every branch
+    Scope (PR1, this commit): these two members carry today's per_lane loops exactly — every branch
     that re-pends with backoff (``mark_failed``) and every clean/dead-letter branch both map to the
     loop's ``continue``, so a single ``PROCESSED`` is byte-identical here. The park-vs-idle
     distinction the pooled StageDispatcher needs (ADR 0066 §4.5: a retryable failure → ``PARKED(until
@@ -14215,7 +14215,8 @@ class RegistryRunner:
                     await self._maybe_alert_buildup(
                         name, stage=Stage.INGRESS.value, threshold=self._buildup_default
                     )
-                faults.healthy(progressed=progressed)
+                if progressed:  # a handed-back head skips this, as the claim gate's hand-back does
+                    faults.healthy(progressed=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -14376,7 +14377,8 @@ class RegistryRunner:
         """Settle an inline row whose Router raised on a graph a reload replaced during it (BACKLOG
         #8411). The raise is the replaced graph's, so within :data:`_INGRESS_RELOAD_REPASSES` it
         does not take the internal-error policy, whose STOP would hold for an operator a lane the
-        reload changed; past them it does, as the last bullet says. Returns ``None`` when the
+        reload changed; past them it does, as the last bullet says, unless one of the first two
+        bullets settles the row first. Returns ``None`` when the
         row must be routed again on the served graph, which the caller does outside its ``try``;
         otherwise the outcome, with the row already back in the queue and nothing committed.
 
