@@ -1172,9 +1172,7 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   unlocked, and a file so named beside one with the trimmed name is read, and reset, as that file,
   so it is never reset itself. Rename or remove every such name before running the lockdown. Then
   re-run the install.
-  Two cases the lockdown leaves unlocked also **fail the install**, where the skipped items above
-  are named in a warning only and do not fail it, and a file whose name ends in a dot or a space
-  beside one with the trimmed name neither fails it nor is named anywhere. One is a start folder the lockdown clears only at the
+  Two cases the lockdown leaves unlocked also **fail the install**. One is a start folder the lockdown clears only at the
   lock, not when the install began, and that no folder read then holds, so the counts of its
   files were not read first. The other is a file whose count cannot be read at the lock, such as
   one whose count read when the install began but stops reading by then. Each is named in
