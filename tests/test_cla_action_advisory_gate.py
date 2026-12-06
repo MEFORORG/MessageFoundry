@@ -945,14 +945,17 @@ def _reaches_the_action(uses: str, root: Path, seen: frozenset[str] = frozenset(
     compared case-folded, because a Windows runner resolves a local ``uses:`` path that way.
 
     Two routes find the metadata, and a use counts if either finds it: the case-folded walk, and
-    the operating system's own lookup of ``root / uses[2:]``. The second keeps every form the host
-    resolves that the walk does not, such as a backslash separator, a ``..`` through a missing
-    component or a trailing dot on a Windows host.
+    the operating system's own lookup of ``root / uses[2:]``. The second keeps at least these
+    forms the host resolves that the walk does not: a backslash separator, a ``..`` through a
+    missing component and a trailing dot on a Windows host. *seen* holds, as strings, the resolved
+    paths of the metadata files the enclosing calls read and of the earlier files at each of their
+    levels, so a cycle ends. A Windows ``Path`` would not do: it compares lower-cased, which merges
+    names the host keeps apart.
     """
     folded = uses.casefold()
     if _CLA_ACTION in folded:
         return True
-    if not folded.startswith("./") or folded in seen:
+    if not folded.startswith("./"):
         return False
     dirs = [root]
     for part in uses[2:].split("/"):
@@ -967,13 +970,14 @@ def _reaches_the_action(uses: str, root: Path, seen: frozenset[str] = frozenset(
     for meta in [*walked, *looked_up]:
         if not meta.is_file():
             continue
+        resolved = str(meta.resolve())
+        if resolved in seen:
+            continue
+        seen |= {resolved}
         if _CLA_ACTION in meta.read_text(encoding="utf-8").casefold():
             return True
         runs = (_yaml_of(meta) or {}).get("runs") or {}
-        if any(
-            _reaches_the_action(nested, root, seen | {folded})
-            for nested in _step_uses(runs.get("steps"))
-        ):
+        if any(_reaches_the_action(nested, root, seen) for nested in _step_uses(runs.get("steps"))):
             return True
     return False
 
@@ -1084,6 +1088,38 @@ def test_the_action_finder_keeps_the_operating_system_lookup(tmp_path: Path, use
     )
 
     assert _jobs_running_the_action(tmp_path) == {("w.yml", "odd"): "windows-latest"}
+
+
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="the row reaches each directory through a backslash separator, which only a Windows "
+    "host resolves",
+)
+def test_the_action_finder_follows_a_fold_equal_use_to_another_directory(tmp_path: Path) -> None:
+    """The control for the finder's seen key. ``./tools\\`` then the KELVIN SIGN (U+212A), and
+    ``./tools\\k``, fold equal, yet the host keeps the two directories apart, and only the second
+    reaches the action. This row fails with a seen keyed on the folded ``uses:`` string, and with
+    one keyed on a Windows ``Path``, which lower-cases the KELVIN SIGN to ``k``. It relies on the
+    case-folded walk not splitting on a backslash: a walk that did would find both directories in
+    the first call, and the row would pass whatever the key."""
+    kelvin = "\N{KELVIN SIGN}"
+    _plant(
+        tmp_path,
+        ".github/workflows/w.yml",
+        "jobs:\n  folded:\n    runs-on: windows-latest\n    steps:\n"
+        f"      - uses: './tools\\{kelvin}'\n",
+    )
+    _plant(tmp_path, f"tools/{kelvin}/action.yml", "runs:\n  steps:\n    - uses: './tools\\k'\n")
+    _plant(
+        tmp_path,
+        "tools/k/action.yml",
+        "runs:\n  steps:\n    - uses: './.github/actions/cla-assistant-lite'\n",
+    )
+    assert not os.path.samefile(
+        tmp_path / "tools" / kelvin / "action.yml", tmp_path / "tools" / "k" / "action.yml"
+    ), "the host merged the two directories, so this row cannot tell the seen keys apart"
+
+    assert _jobs_running_the_action(tmp_path) == {("w.yml", "folded"): "windows-latest"}
 
 
 def test_the_vendored_action_runs_only_on_an_ubuntu_runner() -> None:
