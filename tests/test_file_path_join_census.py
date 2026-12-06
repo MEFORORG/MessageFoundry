@@ -1350,7 +1350,7 @@ SCRIPT_SITES: dict[str, Site] = {
         7, OPERATOR, "Fixed names under the repo root, the helper source and the install directory."
     ),
     "scripts/service/install-service.ps1": Site(
-        45,
+        53,
         OPERATOR,
         "Fixed names, and a folder named from a fresh GUID under the Windows temp folder, under "
         "paths the operator passes or the script derives (repo root, install "
@@ -1362,7 +1362,11 @@ SCRIPT_SITES: dict[str, Site] = {
         "the engine wheel "
         "the operator passes, which must match messagefoundry-<version>-*.whl, plus registry keys "
         "named after the service's own images, and the fixed Parameters key under each key the "
-        "registry lists below Services.",
+        "registry lists below Services and under the service's own key, fsutil.exe under the "
+        "Windows system directory, joined in more than one function, Get-ConfigLinkCountProblem "
+        "among them, and a fixed deps folder in the build's wheelhouse holding "
+        "copies named for the *.whl files listed in the folder the operator passes as -Wheelhouse "
+        "(vault BACKLOG #4597, #6310, #6309).",
     ),
     "scripts/service/measure-store-access.ps1": Site(
         17,

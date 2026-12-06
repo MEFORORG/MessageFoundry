@@ -80,6 +80,35 @@ reading no configuration file or `PIP_` variable. So pip needs `pypi.org` for th
 it reads no mirror or proxy a `pip.ini` names. `Build-EngineInstall` in the script is the source
 of record for the steps and their order.
 
+**On a host with no `pypi.org` access, pass `-Wheelhouse <folder>`** (vault BACKLOG #4597): a
+folder holding the dependency wheels, such as one `pip download --only-binary :all: -r
+requirements.lock -d <folder>` filled on another Windows x64 machine running CPython 3.14, as the
+host does. pip fetches wheels for the machine it runs on, and reads the lock's markers, such as
+`sys_platform`, there too, so a wheelhouse filled on Linux or under another Python lacks the
+host's wheels, and `--platform win_amd64` alone does not bring back the Windows-only packages a
+marker left out. The build then fails. The installer copies its `*.whl` files
+into the root, beside the copies of the wheel and the lock, and pip installs from that copy with
+`--no-index`, so no index is asked. The lock's `--require-hashes` still pins every dependency, so a
+wheel the lock does not name by hash is refused, not installed.
+The installer refuses, before it builds, a `-Wheelhouse` that is not a folder or holds no `*.whl`
+file: pass the folder that holds the dependency wheels. It also refuses `-Wheelhouse` without
+`-EngineWheel`, since only the build reads it: add `-EngineWheel` and its two hashes, or leave
+`-Wheelhouse` out.
+
+**The default lock installs every optional extra.** `requirements.lock` is exported with
+`--all-extras`, so a root built from it also holds the development tools and PySide6, and does
+not match the release SBOM, which lists the core runtime closure in
+`docker/locks/requirements-core.lock`. The default stays the all-extras lock, and this paragraph
+is where that gap is recorded (vault BACKLOG #4597). For a root that holds the core runtime only,
+pass `-RequirementsLock` with that file from the release's tag
+(`git show v<version>:docker/locks/requirements-core.lock`), and its hash as
+`-RequirementsLockSha256`. That pin does not tie the file to the release, which publishes no
+separate hash for it: it checks only that the file is the one you hashed. So check the file
+against the tag yourself, and write it byte for byte: in Windows PowerShell 5.1 a `>` redirect
+writes UTF-16, so use `cmd /c "git show v<version>:docker/locks/requirements-core.lock > <file>"`.
+Its `requirements-sqlserver.lock` and `requirements-postgres.lock` siblings add a server store's
+driver.
+
 It refuses to build into a root that already exists, so it never upgrades in place; see
 [Update to a new build](#update-to-a-new-build-restart-vs-reinstall). An unfinished build deletes
 the root. NSSM is fetched and checked before the build, so a refused `-NssmPath` or `-NssmDir`, or
@@ -158,7 +187,7 @@ Defaults:
 
 | Setting | Default |
 |---|---|
-| Service name | `MessageFoundry` |
+| Service name (`-ServiceName`) | `MessageFoundry`. PowerShell refuses, before the script runs, a name over 255 characters, the longest registry key name, or one that does not start with a letter or a digit and hold only letters, digits, spaces, dots, underscores and hyphens: pass a name that fits |
 | Engine launcher (`-AppExe`) | `C:\Program Files\MessageFoundry\engine\Scripts\messagefoundry.exe`. It names the install; the service does not run it. The installer refuses any install, the default or a passed one, when another account can write the launcher, the `python.exe` the service runs, the package's `__init__.py` or a venv's `pyvenv.cfg`, or a folder above them. It reads no other file, such as the base interpreter a venv's `python.exe` starts; `serve` reports the interpreter and package at start |
 | Interpreter the service runs (`-PythonExe`) | the `python.exe` beside the launcher, or one folder up |
 | Config dir (`-Config`) | *(required)* |
@@ -186,6 +215,52 @@ No path the service is registered with may contain `%`, including `-NssmDir`, an
 takes it only before a numeric IPv6 zone, such as `fe80::1%12`. nssm and the service manager
 expand `%NAME%` when the service starts, so the service would read something other than what the
 installer checked.
+
+**The installer refuses a `-DataDir` its lockdown could carry past the data directory** (vault
+BACKLOG #6309, #4594), before it acts. It refuses at least a volume root, a path that is, is
+inside or holds the engine install root or `-NssmDir`, a path that is, is inside or holds the
+Windows folder, Program Files or ProgramData\Microsoft, a path that is or holds ProgramData itself,
+the users folder or the checkout the installer runs from, a path that is, is inside or holds
+`-Config`, whose modules administrators also run through `check` and `dryrun`, so keep `-DataDir`
+outside `-Config`, a path
+that is a junction, a link or a mounted volume or has one above it, and, inside an existing
+directory, a junction or link, any other reparse point, a file with a name outside the data
+directory (a hard link), whose remedy lists every name of the file as a removal line, for you to
+remove the one that was not made on purpose, only when every listed name opens the file found;
+otherwise it prints no command. A listed name that does not open the file found, or cannot be shown
+to, is blamed on a substituted or remapped drive: re-run with `-DataDir` spelled on the real volume.
+When the found file's own file ID cannot be read, because it or a folder above it is a junction, a
+link or a mounted volume, or because the ID query fails, for example on a volume that does not
+answer it, remove the name that was not made on purpose with a tool, on its real path, and re-run.
+It also refuses a file whose name count it cannot read, or a file or folder inside
+the data directory whose name ends in a dot or a space, or a hard-linked file any of whose names
+has a part of its path, not only the last, ending in a dot or a space. For these two it prints no
+command: Windows tools drop a trailing dot or space from each part, so a command could
+act on another file, such as the store's own. Remove or rename that name with a tool that takes
+the exact name; under the `\\?\` prefix Windows takes a name as written. The count is read with `fsutil hardlink list`, which
+reads only a local NTFS volume, so keep the data directory on a local NTFS volume: on exFAT, FAT
+or a share every file reads as uncounted and the reinstall is refused. Each refusal names its own
+remedy, and prints each command on a line of its own with the path as one single-quoted literal,
+so a name cannot add a command to what you paste. Remove a link itself,
+not what it points to, with `(Get-Item -LiteralPath '<path>' -Force).Delete()`, never `Remove-Item -Recurse`, which in Windows
+PowerShell 5.1 deletes the contents of the folder a junction points to. Delete a file only once
+`fsutil reparsepoint query <path>` names it a symbolic link: a deduplicated, compressed or cloud
+file is a reparse point too, and holds data. The
+install-root test reads an 8.3 short name, a `\\?\` prefix and a trailing dot as the folder they
+name, and refuses a path it cannot read in one spelling. It does not catch every spelling of the
+same folder: at least a substituted or mapped drive, a UNC path to this machine, and a junction
+spelling of the install root each pass it.
+
+After the lockdown of the data directory itself, the installer resets the log directory and
+everything in it to inherit from the data directory, and removes the well-known broad entries from
+every other item already there, such as the store's database, which keeps the rest of its own
+list. It keeps two entries the engine sets on purpose: OWNER RIGHTS, which is how the engine
+reaches a folder it made owner-only, such as its log spool, and Users read on the engine's public
+API certificate (`api-generated-cert.pem` and its renewal copies), which the tray needs to pin it.
+It names, and leaves alone, a link, any other reparse point, a hard-linked file and a file whose
+name count it cannot read. It also warns with each explicit grant it removed, such as a broad
+grant an operator set on a feed's folder or any explicit grant under the log directory, so a
+reinstall that succeeds does not take a feed's access away unseen.
 
 Override any of them, e.g.:
 
@@ -495,6 +570,14 @@ owner as
 shows. The installer refuses an editable install, so a restart never runs whatever branch a
 checkout has.
 
+**This recipe skips at least these controls the `-EngineWheel` build runs** (vault BACKLOG
+#4597): the wheel's `-EngineWheelSha256` pin and the lock's `-RequirementsLockSha256` pin; the
+copies into a folder only administrators can write, which pip then reads; the lock's install with
+`--require-hashes` and binary wheels only; pip reading no configuration file or `PIP_` variable;
+the `pip check` after the engine wheel; and the owner reset, unless you run it. Hash the new wheel
+against its release yourself before you install it. For the full set of controls, build a new root
+instead: stop the service, move the old root aside, and re-run the installer with `-EngineWheel`.
+
 **Reinstall** instead when paths or flags change (port, config dir, data dir) or the service
 definition drifted — the install script is idempotent (it stops and reconfigures in place):
 
@@ -502,6 +585,23 @@ definition drifted — the install script is idempotent (it stops and reconfigur
 .\scripts\service\install-service.ps1 -Environment prod -Config D:\hl7\config -ServiceConfig D:\hl7\messagefoundry.toml   # elevated; re-points the exe + AppParameters
 Start-Service MessageFoundry
 ```
+
+**A reinstall does not keep an earlier environment unseen** (vault BACKLOG #6310). A rerun rewrites
+the service's program and arguments, and none of its environment lists. So before it acts, the
+installer reads the service's NSSM `AppEnvironmentExtra` and `AppEnvironment` lists and its own
+`Environment` value, and refuses when any of them holds a variable it did not write itself. It names
+each variable and prints no value. Remove the ones you no longer want in the registry, as
+[Start / stop / status](#start--stop--status) shows, or pass `-KeepServiceEnvironment` to keep them
+all; the installer still names each one. Its own `MEFOR_SECRETS_DIRECTORY` entry is not counted,
+since it rewrites it on every run. Its `MEFOR_CUSTODY_DIRECTORY` entry is not counted while
+`[store].key_provider` is `'host'`, when it rewrites that entry too; under any other provider it
+is counted, and refused without `-KeepServiceEnvironment`. Any other entry is, at least a
+`MEFOR_STORE_KEY_PROVIDER` or a `MEFOR_TLS_REVOCATION_ATTESTED` set there, so a reinstall that
+keeps one needs the switch. A list the installer could not read (one that is not text, or a key
+Administrators cannot read), or an entry that names no variable, refuses the reinstall
+with or without `-KeepServiceEnvironment`, since nobody chose to keep what it holds: let Administrators
+read the service's registry key, or rewrite the value as a list of NAME=value text with no unnamed
+entry, and re-run.
 
 > **WARNING: Upgrading from ≤ 0.2.5 → ≥ 0.2.6: tighten the config-dir ACLs first.** The config-directory
 > permission guard (SEC-003 / ADR 0036) did **not** exist in 0.2.5. From 0.2.6 on, `serve` refuses to
@@ -1060,6 +1160,42 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   point whose link type it cannot read, and a file it reads as hard-linked, each as its checks of
   the item read it. It changes each other
   item with icacls /L. A hard-linked file it does not detect is changed under every name it has.
+  A config file whose name count the installer cannot read is **refused** before anything is
+  installed or changed, rather than skipped: the refusal names the file and the cause, with
+  `fsutil hardlink list`'s exit code, and the remedy. A folder it cannot list is refused the same
+  way. The read covers the config dir and each start folder the lockdown clears at that point. The count is read
+  with `fsutil hardlink list`, which reads only a local NTFS volume (the `-DataDir` refusal under
+  *Install* says so), and a file whose access list leaves Administrators out reads the same. So
+  the remedy is at least to keep the config dir on a local NTFS volume and, for such a file or
+  folder, to make Administrators its owner and let them read it, elevated:
+  `takeown /F '<item>' /A`, then `icacls '<item>' /L /grant '*S-1-5-32-544:(R)'` for a file, or
+  `'*S-1-5-32-544:(OI)(CI)(R)'` for a folder. Each is in single quotes, as the refusal prints it,
+  so PowerShell neither runs `(R)` nor expands a dollar sign in the path. Both change
+  a hard-linked file under every name it has, and neither clears a deny entry on the item. An
+  explicit deny entry can block the read: after `takeown`, remove it with `icacls /remove:d` and
+  the account it names, then grant. An inherited deny entry is not removed by `icacls /remove:d`.
+  Then re-run the install.
+  The same read also refuses, before anything is changed, a file, folder or link below the config
+  dir or such a start folder whose name ends in a dot or a space, since Windows tools read such a
+  name as another item. That refusal prints no command, and the `takeown` and `icacls` commands
+  above do not apply to it: rename or remove the item with a tool that takes the exact name, then
+  re-run. For a junction or a link, remove the link itself, never what it points to, and never
+  with `Remove-Item -Recurse`.
+  Two cases the lockdown leaves unlocked also **fail the install**. One is a start folder the lockdown clears only at the
+  lock, not when the install began, and that no folder read then holds, so the counts of its
+  files were not read first. The other is a file the lock reaches and whose name count it then
+  cannot read. Each is named in
+  a warning, and the install then runs its remaining steps and ends with a failing exit code and
+  an error that names each item, sets the
+  service to Disabled (or says it could not) so it does not start at the next boot, and says to
+  re-run. The re-run reconfigures the service in place, sets it to start automatically
+  again, and locks again, reading the counts in the config dir and in each start folder it can
+  lock at that point before it changes anything. If the failed run built the engine install with
+  `-EngineWheel`, leave `-EngineWheel` and the options that go only with it
+  (`-EngineWheelSha256`, `-RequirementsLock`, `-RequirementsLockSha256`, `-BasePython` and
+  `-Wheelhouse`) out of the re-run, since that install now exists and `-EngineWheel` refuses a
+  root that exists; the error says so on such a run. A lockdown warning that is neither case does
+  not fail the install, so treat any warning as naming something left unlocked.
   A write grant the run-as account held below the dir becomes read, and
   is named in a warning too. It is **opt-in** because the config dir often lives inside a developer's repo
   where stripping inheritance is surprising — for production, point `-Config` at a dedicated
@@ -1258,7 +1394,9 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
     the settings file's folder only when that folder holds no folder but `-Config` and the value
     folder, and passes at least the checks below for `-Config`; it must also not be this checkout
     or a folder in it. A config repo with drop folders or a `.git` folder beside `-Config` is left
-    alone. Any folder it leaves is named in a warning, and you restrict that folder yourself. It
+    alone. Any folder it leaves is named in a warning, and you restrict that folder yourself,
+    except one it cleared only at the lock, which fails the install; a re-run locks it once its
+    own read clears it before anything acts (*Lock down the config directory (CONFIG-2)* above). It
     refuses outright a `-Config` that is, at least, a volume root, a junction, a folder under the
     Windows folder, or one holding the data directory, the checkout, the install, Program Files,
     ProgramData or the user profiles. These checks compare paths as written, so an 8.3 short name

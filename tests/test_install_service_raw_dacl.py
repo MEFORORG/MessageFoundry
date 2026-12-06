@@ -51,6 +51,7 @@ _FNS = [
     "Get-BroadAclResidue",
     "Get-ReparsePointAncestor",
     "Get-DaclEntry",
+    "Get-FileLinkState",
 ]
 
 #: An object allow entry for Power Users, a group outside the well-known removal set, so no

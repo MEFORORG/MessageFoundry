@@ -26,8 +26,9 @@ param(
     [string]$NssmDir = "$env:ProgramFiles\MessageFoundry\nssm",
     # messagefoundry/service_status.py's _SAFE_SERVICE_NAME, the one service-name guard, so this
     # installer cannot register a name the tray, the CLI and the net-helper scripts then refuse.
-    # Pinned by tests/test_net_helper_install_scripts.py (BACKLOG #1680).
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]*\z', Options = 'None')][string]$ServiceName = "MessageFoundry",
+    # Pinned by tests/test_net_helper_install_scripts.py (BACKLOG #1680). At most 255 characters,
+    # the longest registry key name, since the name is the service's key (BACKLOG #5997).
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,254}\z', Options = 'None')][string]$ServiceName = "MessageFoundry",
     # The engine's console-script launcher, e.g. <venv>\Scripts\messagefoundry.exe. It names the
     # INSTALL the service runs from. The service does not run it: it runs the Python interpreter of
     # that install directly, so the interpreter options below reach it (vault BACKLOG #2701).
@@ -60,6 +61,11 @@ param(
     # so the service runs it too. Defaults to the first python on PATH. Get-EngineBuildProblem
     # says what it refuses.
     [string]$BasePython,
+    # A folder of dependency wheels -EngineWheel installs from with no index, for a host that cannot
+    # reach pypi.org (vault BACKLOG #4597). Its *.whl files are copied into the root first, and pip
+    # reads that copy. The lock's --require-hashes still pins each one, so a wheel the lock does not
+    # name by hash is not installed. Off unless passed.
+    [string]$Wheelhouse,
     # The config directory the service loads. Required: it used to default to the checkout's
     # samples\config, a demo graph in a folder its developers can write (vault BACKLOG #2626).
     [string]$Config,
@@ -114,6 +120,11 @@ param(
     # is set with or without this switch. docs/SERVICE.md "Restrict the service token" says what
     # such a token may write.
     [switch]$SkipRestrictedServiceSid,
+    # Keep the environment variables an existing service already carries (BACKLOG #6310). A rerun
+    # over a registered service refuses, before anything acts, naming each variable and never its
+    # value, when its NSSM AppEnvironmentExtra or AppEnvironment list or its SCM Environment value
+    # holds one this installer did not write. Pass this switch to keep them all; each is still named.
+    [switch]$KeepServiceEnvironment,
     # Opt-in: strip inherited ACEs from the config dir and lock it to SYSTEM + Administrators + the
     # service account (RX). The in-process source-trust guard (SEC-003) refuses to load config from a
     # dir/module a low-privileged principal can write, so this one flag satisfies that requirement.
@@ -147,6 +158,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# The native calls below whose exit decides a step are followed by their own $LASTEXITCODE check,
+# which says what the exit means: a warning, a rollback such as Disable-RefusedService, or a throw
+# naming the step. At least some others, such as best-effort icacls calls, rely on a read-back or
+# on nothing. On PowerShell 7.4 and later a caller's session with this preference set to $true
+# would turn a non-zero exit into an error, which "Stop" makes a throw before any check runs. The script
+# inherits the caller's value unless it sets its own (BACKLOG #7215).
+$PSNativeCommandUseErrorActionPreference = $false
 
 # Pinned NSSM release, auto-downloaded if not already present (so end users need no manual setup).
 # $NssmSha256 is the hash of the ARCHIVE, so it can check a download and nothing else. The hash of the
@@ -873,6 +891,543 @@ function Set-DataDirOwner {
     }
 }
 
+function Get-FileLinkState {
+    <#
+      "single" when the file $Path has one name, "hardlink" when it has more, and "unread" when
+      that cannot be read. A hard link's other names share the file's access list, so a lockdown of
+      one name changes the file under every name it has.
+
+      AN EMPTY LinkType IS NOT ONE NAME. PowerShell reads LinkType by opening the file, and shows it
+      empty both for a file with one name and for one it could not open. So only "HardLink" is
+      taken from LinkType, and otherwise the names are listed with fsutil: exactly one is "single";
+      a failed read, or none listed, is "unread", which every caller refuses or names.
+
+      "absent" when the file is gone and its folder, listed again, no longer holds its name, as a
+      log the running service rotated between a walk's listing and this read. There is nothing
+      there to lock, so callers skip it. A folder that cannot be listed leaves the file "unread".
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $item = $null
+    try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] {
+        try {
+            $leaf = [System.IO.Path]::GetFileName($Path)
+            $names = @([System.IO.Directory]::EnumerateFileSystemEntries([System.IO.Path]::GetDirectoryName($Path)) |
+                ForEach-Object { [System.IO.Path]::GetFileName($_) })
+            if ($leaf -and $names -notcontains $leaf) { return "absent" }
+        } catch { }
+        return "unread"
+    }
+    catch { return "unread" }
+    if ($item.PSIsContainer) { return "unread" }
+    try { if ("$($item.LinkType)" -eq "HardLink") { return "hardlink" } } catch { }
+    $fsutil = Join-Path ([Environment]::SystemDirectory) "fsutil.exe"
+    $names = @()
+    try {
+        $global:LASTEXITCODE = $null
+        $names = @(& $fsutil hardlink list $item.FullName 2>$null | Where-Object { "$_".Trim() })
+        if ($LASTEXITCODE -ne 0) { return "unread" }
+    } catch {
+        return "unread"
+    }
+    if ($names.Count -eq 1) { return "single" }
+    if ($names.Count -gt 1) { return "hardlink" }
+    return "unread"
+}
+
+function Get-FileLinkName {
+    <#
+      Every name of the file $Path, as full paths, or $null when they cannot be read. fsutil
+      hardlink list prints each name from the volume's root, so the volume of $Path is put back in
+      front. Only a local NTFS volume answers, as Get-FileLinkState says.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $volume = [System.IO.Path]::GetPathRoot($Path)
+    if (-not $volume) { return $null }
+    $fsutil = Join-Path ([Environment]::SystemDirectory) "fsutil.exe"
+    try {
+        $global:LASTEXITCODE = $null
+        $lines = @(& $fsutil hardlink list $Path 2>$null | Where-Object { "$_".Trim() })
+        if ($LASTEXITCODE -ne 0 -or $lines.Count -eq 0) { return $null }
+    } catch {
+        return $null
+    }
+    # Only the line ending is removed: a name's own trailing space or dot is kept, so the
+    # dot-or-space check in Get-DataDirProblem sees the name fsutil listed.
+    return @($lines | ForEach-Object { $volume.TrimEnd('\') + '\' + "$_".TrimEnd("`r", "`n").TrimStart().TrimStart('\') })
+}
+
+function Get-FileIdentity {
+    <#
+      The file ID of the file the name $Path opens, as fsutil file queryfileid prints it, or $null
+      when it cannot be read. Get-FileLinkName spells each name on the drive of the file it read,
+      and on a substituted or remapped drive that spelling can open another file, so a caller
+      compares this ID with the one the file it found reads before it prints a command for a name.
+
+      A file ID is unique only on its volume, so $null is returned too when $Path, or a folder
+      above it below its drive root, is a junction, a link or a mounted volume: with none, a name
+      on the same drive letter as a file the walk reached without entering a link is on that
+      file's volume. The ID is read as the one 0x hex value fsutil prints, not by its wording.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $null }
+    } catch {
+        return $null
+    }
+    if (Get-ReparsePointAncestor -Path $Path) { return $null }
+    $fsutil = Join-Path ([Environment]::SystemDirectory) "fsutil.exe"
+    try {
+        $global:LASTEXITCODE = $null
+        $lines = @(& $fsutil file queryfileid $Path 2>$null | Where-Object { "$_".Trim() })
+        if ($LASTEXITCODE -ne 0 -or $lines.Count -ne 1) { return $null }
+    } catch {
+        return $null
+    }
+    $ids = @([regex]::Matches("$($lines[0])", '\b0x[0-9A-Fa-f]+\b') | ForEach-Object { $_.Value.ToLowerInvariant() })
+    if ($ids.Count -ne 1) { return $null }
+    return $ids[0]
+}
+
+function ConvertTo-PowerShellLiteral {
+    <#
+      $Value as one PowerShell single-quoted literal, for a command a refusal prints for an
+      administrator to paste elevated. A name read from disk or from fsutil may hold a quote, `$(`,
+      a backtick or a typographic quote, which PowerShell also reads as a single quote; each quote
+      character is doubled, so the name stays one literal and runs nothing.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value)
+    return "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value) + "'"
+}
+
+function Test-PathSegmentDotOrSpace {
+    <#
+      $true when any part of $Path ends in a dot or a space. Windows drops a trailing dot or space
+      from each part, so Remove-Item, Get-Item, fsutil and icacls would act on another file than
+      the one named, such as the store's own, and C:\other.\y.db reads as C:\other\y.db. A part
+      that is '.' or '..' ends in a dot and counts too: a name read from disk never has one, so a
+      name that does is not the name it was read as. The volume root (C:, \\?\C:, \\server\share)
+      and empty parts are not tested.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
+    $rest = $Path -replace '^[\\/]{2}[?.][\\/]', ''
+    $rest = $rest -replace '^(UNC[\\/]|[\\/]{2})[^\\/]+[\\/][^\\/]+', '' -replace '^[A-Za-z]:', ''
+    return [bool]@($rest -split '[\\/]' | Where-Object { $_ -match '[. ]$' }).Count
+}
+
+function Get-DataDirProblem {
+    <#
+      Why $Path must not be the data directory, or "" when it may (BACKLOG #6309, #4594). Read
+      before anything acts. The data directory's lockdown grants the service account Modify,
+      inherited by what is below it, and Set-DataDirTreeAcl resets the log directory $LogDir to
+      inherit, so at least these are refused, each with a remedy of its own:
+
+        - $Path cannot be read in one spelling (ConvertTo-ComparablePath), or is a volume root.
+        - $Path is, is inside, or holds one of $InstallRoot, or cannot be compared with one: the
+          grant would reach the engine the service runs, or a tool folder such as NSSM's, whose
+          nssm.exe administrators run elevated.
+        - $Path is, is inside or holds $ConfigDir (-Config), or cannot be compared with it: the
+          grant would reach the modules the service loads and administrators run through check
+          and dryrun.
+        - $Path is, or holds, one of $NotHolding, and is, is inside or holds one of $NotWithin:
+          the folders Windows and its programs use.
+        - Below an existing $Path, a file reparse point that does not read as a symbolic link is
+          refused with a remedy that keeps it: it may be a deduplicated, compressed or cloud file,
+          which is data, not a link.
+        - $Path is a file, a junction, a link or a mounted volume, or one of the last three is
+          above it: the lockdown would land wherever it points.
+        - Below an existing $Path: a junction, a link or a mounted folder, which the lockdown
+          neither changes nor enters, so what it points at keeps its own access; a file with a
+          name outside $Path (hard link), whose access list every name shares, which lists every
+          name it has (Get-FileLinkName) as a removal line for the operator to choose from only
+          when every listed name opens the file found (Get-FileIdentity), and otherwise prints no
+          command: a listed name that does not open the found file, or cannot be shown to, is
+          blamed on a substituted or remapped drive, with -DataDir spelled on the real volume as
+          the remedy; the found file's own file ID unreadable, when it or a folder above it is a
+          junction, a link or a mounted volume or the ID query fails, has the remedy of removing
+          the unwanted name with a tool, on its real path; and a file whose name count cannot be
+          read (Get-FileLinkState). The walk does not enter a link.
+
+      NOT CAUGHT: at least the spellings ConvertTo-ComparablePath keeps apart, such as a
+      substituted or mapped drive, a UNC path to this machine and a junction spelling of the
+      install root.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$LogDir,
+        [AllowEmptyCollection()][string[]]$InstallRoot = @(),
+        [AllowEmptyCollection()][string[]]$NotHolding = @(),
+        [AllowEmptyCollection()][string[]]$NotWithin = @(),
+        [string]$ConfigDir = "")
+    $comparable = ConvertTo-ComparablePath $Path
+    if (-not $comparable) {
+        return ("it could not be read in one spelling, so it cannot be compared with the folders it " +
+            "must stay apart from. Pass -DataDir as a plain drive path, with no \\?\ prefix and no name " +
+            "ending in a dot or a space")
+    }
+    $volume = [System.IO.Path]::GetPathRoot($comparable)
+    if ($volume -and $comparable.TrimEnd('\') -eq $volume.TrimEnd('\')) {
+        return ("it is the root of a volume, and its lockdown would reset the access list of the " +
+            "whole volume. Pass -DataDir with a folder below the volume root")
+    }
+    foreach ($root in @($InstallRoot | Where-Object { $_ })) {
+        $inside = Get-PathContainment -Path $Path -Root $root
+        $holds = Get-PathContainment -Path $root -Root $Path
+        if ($inside -eq "unread" -or $holds -eq "unread") {
+            return ("it could not be compared with the engine install or tool folder '$root'. Spell " +
+                "-DataDir and the parameter that names '$root' (-NssmDir, -AppExe, -PythonExe or " +
+                "-BasePython) as plain drive paths, with no \\?\ prefix and no name ending in a dot " +
+                "or a space, and keep -DataDir outside '$root'")
+        }
+        if ($inside -eq "inside" -or $holds -eq "inside") {
+            return ("it is, is inside or holds the engine install or tool folder '$root', so the service " +
+                "account's Modify grant there would reach a program the service or an administrator runs. " +
+                "Pass -DataDir with a folder outside '$root'")
+        }
+    }
+    if ($ConfigDir) {
+        # Its own message: the general "below it or elsewhere" remedy would steer an operator to a
+        # -DataDir inside -Config, which this refuses too.
+        $inside = Get-PathContainment -Path $Path -Root $ConfigDir
+        $holds = Get-PathContainment -Path $ConfigDir -Root $Path
+        if ($inside -eq "unread" -or $holds -eq "unread") {
+            return ("it could not be compared with -Config '$ConfigDir'. Spell -DataDir and -Config " +
+                "as plain drive paths, with no \\?\ prefix and no name ending in a dot or a space, " +
+                "and keep -DataDir outside -Config")
+        }
+        if ($inside -eq "inside" -or $holds -eq "inside") {
+            return ("it is, is inside or holds -Config '$ConfigDir', whose modules the service loads " +
+                "and administrators run through check and dryrun, and the lockdown would give the " +
+                "service account Modify in the folder those modules are loaded from. Keep -DataDir " +
+                "outside -Config: pass -DataDir with a folder that neither is, is inside nor holds " +
+                "'$ConfigDir'")
+        }
+    }
+    foreach ($folder in @($NotWithin | Where-Object { $_ })) {
+        $inside = Get-PathContainment -Path $Path -Root $folder
+        $holds = Get-PathContainment -Path $folder -Root $Path
+        if ($inside -eq "unread" -or $holds -eq "unread") {
+            return ("it could not be compared with '$folder'. Spell -DataDir as a plain drive path " +
+                "outside '$folder'")
+        }
+        if ($inside -eq "inside" -or $holds -eq "inside") {
+            return ("it is, is inside or holds '$folder', a folder Windows or a program uses, and the " +
+                "lockdown would give the service account Modify over what runs from there. Pass " +
+                "-DataDir with a folder outside '$folder', such as one under ProgramData")
+        }
+    }
+    foreach ($folder in @($NotHolding | Where-Object { $_ })) {
+        $holds = Get-PathContainment -Path $folder -Root $Path
+        if ($holds -eq "unread") {
+            return ("it could not be compared with '$folder'. Spell -DataDir as a plain drive path " +
+                "that does not hold '$folder'")
+        }
+        if ($holds -eq "inside") {
+            return ("it is or holds '$folder', a folder Windows or a program uses, and the lockdown " +
+                "would give the service account Modify there. Pass -DataDir with a folder of the " +
+                "service's own, below '$folder' or elsewhere")
+        }
+    }
+    $item = $null
+    $absent = $false
+    try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { $absent = $true }
+    catch { }
+    if (-not $item -and -not $absent) {
+        return ("it exists but could not be read, so it cannot be shown not to be a junction. Let " +
+            "Administrators read it, and re-run")
+    }
+    if ($item -and -not $item.PSIsContainer) {
+        return "it is a file. Move the file aside, or pass -DataDir with a folder"
+    }
+    if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        return ("it is a junction, a link or a mounted volume, and the lockdown would land where it " +
+            "points. Pass -DataDir with the folder it points to, if that is the one you mean")
+    }
+    $above = Get-ReparsePointAncestor -Path $Path
+    if ($above) {
+        return ("$above, and the lockdown would land where that points. Pass -DataDir with a path " +
+            "that has no junction, link or mounted volume above it")
+    }
+    if (-not $item) { return "" }
+    $logComparable = ConvertTo-ComparablePath $LogDir
+    $pending = New-Object System.Collections.Generic.Queue[string]
+    $pending.Enqueue($Path)
+    while ($pending.Count -gt 0) {
+        $dir = $pending.Dequeue()
+        try { $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) } catch {
+            return ("the contents of '$dir' could not be listed ($($_.Exception.Message)). Let " +
+                "Administrators list that folder, and re-run")
+        }
+        foreach ($child in $children) {
+            # The logs directory is named by where it is, in its comparable form, never by how a
+            # name looks.
+            $isLogDir = $child.PSIsContainer -and $logComparable -and
+                ((ConvertTo-ComparablePath $child.FullName) -eq $logComparable)
+            $named = if ($isLogDir) { "the logs directory '$($child.FullName)'" } else { "'$($child.FullName)'" }
+            # Remove-Item, Get-Item, fsutil and icacls drop a trailing dot or space, so a command
+            # naming such an item would act on a sibling, such as the store's own file. Only the
+            # last part is tested: each folder below the data directory was tested here before the
+            # walk entered it.
+            if (Test-PathSegmentDotOrSpace ([System.IO.Path]::GetFileName($child.FullName))) {
+                return ("$named ends in a dot or a space. Windows tools read such a name as a " +
+                    "different file, so no command is given for it: one could act on another file, " +
+                    "such as the store's own. Rename or remove it with a tool that takes the exact " +
+                    "name, and re-run")
+            }
+            # Each command a refusal prints sits on a line of its own, with the path as one
+            # literal, so an administrator pasting it elevated runs that command and nothing a name
+            # holds.
+            $literal = ConvertTo-PowerShellLiteral $child.FullName
+            if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                $type = ""
+                try { $type = "$($child.LinkType)" } catch { }
+                # Delete() removes the link itself and never enters what it points to, and
+                # -LiteralPath keeps a wildcard character in a name from naming anything else.
+                $remove = "    (Get-Item -LiteralPath $literal -Force).Delete()"
+                if (-not $child.PSIsContainer -and $type -ne "SymbolicLink") {
+                    # A deduplicated, compressed or cloud file is a reparse point too, and data, and
+                    # a link this account could not open reads the same, so nothing is deleted on
+                    # the strength of this read.
+                    return ("$named is a reparse point that does not read as a link: it may be a " +
+                        "deduplicated, compressed or cloud file, which holds data, or a link the " +
+                        "installer could not open. Read its kind with this command:`n" +
+                        "    fsutil reparsepoint query $literal`n" +
+                        "Delete it only if that names a symbolic link, with this command:`n$remove`n" +
+                        "Otherwise keep it, take the data directory out of deduplication, compression " +
+                        "or cloud sync, and re-run")
+                }
+                return ("$named is a junction, a link or a mounted folder in the data directory, which " +
+                    "the lockdown would not follow, so what it points at would keep its own access. " +
+                    "Remove the link itself, not what it points to, with this command:`n$remove`n" +
+                    "Never use Remove-Item -Recurse, which in Windows PowerShell 5.1 deletes the " +
+                    "contents of the folder a junction points to. Then re-run")
+            }
+            if ($child.PSIsContainer) {
+                $pending.Enqueue($child.FullName)
+                continue
+            }
+            switch (Get-FileLinkState -Path $child.FullName) {
+                "hardlink" {
+                    # Refused when its names cannot be read, when a name has a part ending in a dot
+                    # or a space, or when a name is outside $Path; a command is printed only in the
+                    # last case, and only once every name opens the file the walk reached. Which
+                    # name to remove is the operator's call: the name the walk reached may be the
+                    # live store's own (BACKLOG #6309), and the one outside may be a program's own
+                    # file.
+                    $names = Get-FileLinkName -Path $child.FullName
+                    if ($null -eq $names) {
+                        return ("$named has a second name (a hard link), and where its other names are " +
+                            "could not be read. Check that this command reads it:`n" +
+                            "    fsutil hardlink list $literal`n" +
+                            "Then re-run")
+                    }
+                    # Every part of every name is tested before any name is judged inside or out:
+                    # C:\data.\y.db reads as C:\data\y.db, inside a data directory C:\data.
+                    $odd = @($names | Where-Object { Test-PathSegmentDotOrSpace $_ })
+                    if ($odd) {
+                        return ("$named has a second name (a hard link), and in its name '$($odd[0])' " +
+                            "a part ends in a dot or a space. Windows tools read such a name as a " +
+                            "different file, so no command is given for its names: one could act on " +
+                            "another file, such as the store's own. Rename or remove the name that was " +
+                            "not made on purpose with a tool that takes the exact name, and re-run")
+                    }
+                    $outside = @($names | Where-Object {
+                            (Get-PathContainment -Path $_ -Root $Path) -ne "inside" })
+                    if ($outside) {
+                        # Each name is spelled on the drive of the file the walk reached, and on a
+                        # substituted or remapped drive that spelling can open another file, which
+                        # a printed Remove-Item would then delete. A command is printed only when
+                        # every name opens the file the walk reached.
+                        $found = Get-FileIdentity -Path $child.FullName
+                        if (-not $found) {
+                            return ("$named has a name outside the data directory (a hard link), and " +
+                                "its file ID could not be read, so its listed names cannot be shown to " +
+                                "open this same file. No command is given, because one could act on " +
+                                "another file. A file ID cannot be read when the item, or a folder above " +
+                                "it, is a junction, a link or a mounted volume, or when the ID query " +
+                                "fails, for example on a volume that does not answer it. Remove the name " +
+                                "that was not made on purpose with a tool, on its real path, and re-run")
+                        }
+                        $other = @($names | Where-Object { (Get-FileIdentity -Path $_) -ne $found })
+                        if ($other) {
+                            return ("$named has a name outside the data directory (a hard link), and " +
+                                "its listed name '$($other[0])' does not open the same file as the item " +
+                                "found, or could not be shown to. This happens on a substituted or " +
+                                "remapped drive. No command is given, because one could act on another " +
+                                "file. Re-run with -DataDir spelled on the real volume, or remove the name " +
+                                "that was not made on purpose with a tool, on its real path")
+                        }
+                        $removes = @($names | ForEach-Object {
+                                "    Remove-Item -LiteralPath $(ConvertTo-PowerShellLiteral $_)" }) -join "`n"
+                        return ("$named has a name outside the data directory (a hard link), and its " +
+                            "access list, which every name shares, would change with the lockdown. Each " +
+                            "of its names is below, as the command that removes that name and leaves " +
+                            "the file under its others. The name outside may be a program's own file, " +
+                            "so do not remove a name only because it is outside: remove the name that " +
+                            "was not made on purpose, by running its line alone:`n$removes`n" +
+                            "Then re-run")
+                    }
+                }
+                "unread" {
+                    return ("how many names $named has could not be read, so it cannot be shown not to " +
+                        "share its access list with a file elsewhere. Check that this command reads it:`n" +
+                        "    fsutil hardlink list $literal`n" +
+                        "Then re-run. That " +
+                        "reads only a local NTFS volume, so a data directory on another volume or " +
+                        "a share is refused: keep it on a local NTFS volume. A file whose access " +
+                        "list leaves Administrators out reads the same: make Administrators its owner " +
+                        "with this command:`n" +
+                        "    icacls $literal /L /setowner *S-1-5-32-544`n" +
+                        "Then re-run")
+                }
+            }
+        }
+    }
+    return ""
+}
+
+function Set-DataDirTreeAcl {
+    <#
+      Lock what is already below the data directory $Path, after Set-SecureDataDirAcl has locked
+      $Path itself (BACKLOG #6309). That call reaches only the items that inherit from $Path, so a
+      log directory or a file already there with inheritance turned off kept its own entries, a
+      broad one included. Each item is handled by its role:
+
+        - The log directory $LogDir, and every item below it, are the installer's own: each is
+          reset to inherit only from $Path (icacls /reset, one item at a time).
+        - Any other item, such as the store's database, which the engine may have made tighter,
+          keeps its own list less the well-known broad entries (icacls /remove:g), with two
+          kept on purpose. OWNER RIGHTS stays: a folder the engine made owner-only (os.mkdir
+          mode 0o700, such as its log spool) lets the engine in through that entry alone, and
+          it grants only the item's owner, who holds READ_CONTROL and WRITE_DAC anyway. And
+          the engine's public API certificate, a file named from $EngineCertName, which the
+          engine lets Users read so the tray can pin it, gets Users read back, and only read.
+
+      Every change is made with /L, so an item that became a link since Get-DataDirProblem read the
+      tree is changed itself, never followed, and a queued folder is read again before it is listed,
+      so one swapped for a junction since is named, not entered. Nothing closes the window between
+      that read and the listing. A junction, link or mounted folder is neither changed nor
+      entered, and is named. A file with a second name, or whose name count cannot be read
+      (Get-FileLinkState), keeps its entries and is named. Each changed item is read back.
+
+      Returns one string per problem, nothing when the tree is locked. Nothing is changed when
+      $Path is not itself locked, since each reset item would then inherit what $Path still grants.
+      Best-effort, like Set-SecureDataDirAcl: the caller warns.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$LogDir, [string]$Account,
+        # Filled with one "'item': NAME [SID]" per explicit grant the change removed, so the caller
+        # can name each one: a broad grant set on a feed's folder, or any explicit grant under the
+        # log directory, which /reset drops.
+        [System.Collections.Generic.List[string]]$Removed)
+    $rootAcl = $null
+    try { $rootAcl = Get-Acl -LiteralPath $Path -ErrorAction Stop } catch { }
+    if ((-not $rootAcl) -or (-not $rootAcl.AreAccessRulesProtected) -or
+            @(Get-BroadAclResidue -Path $Path -Account $Account -Acl $rootAcl).Count -gt 0) {
+        return @("nothing below '$Path' was changed, because '$Path' itself is not locked")
+    }
+    $broad = Get-WellKnownBroadSids
+    # messagefoundry/api_tls_source.py GENERATED_CERT_NAME; a test pins the two together.
+    $EngineCertName = "api-generated-cert.pem"
+    $ownerRights = "*S-1-3-4"
+    $users = "*S-1-5-32-545"
+    $logComparable = ConvertTo-ComparablePath $LogDir
+    # The explicit allow entries of an item, or $null when they cannot be read, so each grant the
+    # change takes away can be named (BACKLOG #6309). SYSTEM, Administrators and the account are
+    # granted again by the data directory, so losing an explicit copy of theirs is not named.
+    $explicitAllows = {
+        param([string]$Item)
+        try {
+            , @(Get-DaclEntry -Acl (Get-Acl -LiteralPath $Item -ErrorAction Stop) |
+                Where-Object { $_.Allow -and -not $_.Inherited })
+        } catch { $null }
+    }
+    $stillGranted = @("S-1-5-18", "S-1-5-32-544")
+    if ($Account) {
+        try {
+            $stillGranted += ([Security.Principal.NTAccount]$Account).Translate(
+                [Security.Principal.SecurityIdentifier]).Value
+        } catch { }
+    }
+    $problems = @()
+    $pending = New-Object System.Collections.Generic.Queue[object]
+    $pending.Enqueue([pscustomobject]@{ Path = $Path; Role = "data" })
+    while ($pending.Count -gt 0) {
+        $dir = $pending.Dequeue()
+        # Read a queued folder again before listing it: one swapped for a junction since it was
+        # queued would list its target, and /L protects only an item that is itself a link.
+        if ($dir.Path -ne $Path) {
+            $again = Get-Item -LiteralPath $dir.Path -Force -ErrorAction SilentlyContinue
+            if (-not $again -or -not $again.PSIsContainer -or
+                    ($again.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                $problems += "'$($dir.Path)' changed while it was being locked, so nothing in it was"
+                continue
+            }
+        }
+        try { $children = @(Get-ChildItem -LiteralPath $dir.Path -Force -ErrorAction Stop) } catch {
+            $problems += "the contents of '$($dir.Path)' could not be listed ($($_.Exception.Message))"
+            continue
+        }
+        foreach ($child in $children) {
+            $item = $child.FullName
+            $isLogDir = $child.PSIsContainer -and $logComparable -and
+                ((ConvertTo-ComparablePath $item) -eq $logComparable)
+            $role = if ($dir.Role -eq "log" -or $isLogDir) { "log" } else { "data" }
+            if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                $problems += ("'$item' is a junction, a link, a mounted folder or another reparse point, " +
+                    "so it was not changed, and what it may point at was not locked")
+                continue
+            }
+            if (-not $child.PSIsContainer) {
+                $state = Get-FileLinkState -Path $item
+                if ($state -eq "absent") { continue }
+                if ($state -eq "hardlink") {
+                    $problems += "'$item' has a second name (a hard link), so its entries, which every name shares, were not changed"
+                    continue
+                }
+                if ($state -ne "single") {
+                    $problems += "how many names '$item' has could not be read, so its entries were not changed"
+                    continue
+                }
+            }
+            $before = & $explicitAllows $item
+            $kept = @()
+            if ($role -eq "log") { & icacls $item /L /reset | Out-Null }
+            else {
+                $kept = @($ownerRights)
+                & icacls $item /L /remove:g @($broad | Where-Object { $_ -ne $ownerRights }) | Out-Null
+                $isCert = (-not $child.PSIsContainer) -and
+                    $child.Name.StartsWith($EngineCertName, [StringComparison]::OrdinalIgnoreCase)
+                if ($LASTEXITCODE -eq 0 -and $isCert) {
+                    $kept += $users
+                    & icacls $item /L /grant "$($users):(R)" | Out-Null
+                }
+            }
+            if ($LASTEXITCODE -ne 0) {
+                $problems += "the access list of '$item' could not be changed (icacls exit $LASTEXITCODE)"
+            }
+            if ($null -ne $Removed) {
+                $after = & $explicitAllows $item
+                if ($null -eq $before -or $null -eq $after) {
+                    $Removed.Add("'$item': what it granted before or after could not be read")
+                } else {
+                    $afterSids = @($after | ForEach-Object { $_.Sid })
+                    foreach ($entry in $before) {
+                        if ($afterSids -contains $entry.Sid -or $stillGranted -contains $entry.Sid -or
+                                ($Account -and $entry.Name -eq $Account)) { continue }
+                        $Removed.Add("'$item': $($entry.Name) [$($entry.Sid)]")
+                    }
+                }
+            }
+            $residue = @(Get-BroadAclResidue -Path $item -Account $Account -AlsoAllow @($kept | ForEach-Object { $_.TrimStart('*') }))
+            if ($residue) {
+                $problems += "'$item' still grants access to, or carries an entry the installer cannot judge for: $($residue -join ', ')"
+            }
+            if ($child.PSIsContainer) { $pending.Enqueue([pscustomobject]@{ Path = $item; Role = $role }) }
+        }
+    }
+    return $problems
+}
+
 function Get-BroadAclResidue {
     <#
       READ THE DACL BACK and return the names of any principals holding a plain Allow entry beyond
@@ -896,8 +1451,10 @@ function Get-BroadAclResidue {
     param([Parameter(Mandatory)][string]$Path, [string]$Account,
         # A list the caller has already read, so a tree walk reads each one once.
         [System.Security.AccessControl.FileSystemSecurity]$Acl,
-        [switch]$Sid)
-    $allowed = @("S-1-5-18", "S-1-5-32-544")
+        [switch]$Sid,
+        # SIDs a caller keeps on purpose on this item (Set-DataDirTreeAcl says which and why).
+        [string[]]$AlsoAllow = @())
+    $allowed = @("S-1-5-18", "S-1-5-32-544") + @($AlsoAllow | Where-Object { $_ })
     if ($Account) {
         try {
             $allowed += ([Security.Principal.NTAccount]$Account).Translate(
@@ -912,9 +1469,14 @@ function Get-BroadAclResidue {
     # nothing and return no list at all, and an empty result here reads as a clean one.
     $acl = $Acl
     if ($null -eq $acl) {
-        try { $acl = Get-Acl -LiteralPath $Path } catch {
-            Write-Warning "Could not read the ACL of '$Path' ($($_.Exception.Message))."
-            return @()
+        # AN ACL THAT CANNOT BE READ IS NOT A CLEAN ONE (BACKLOG #6309). This used to warn and
+        # return nothing, which every caller reads as "locked down". With -Sid there is nothing to
+        # name for removal, and every -Sid caller reads the list back without -Sid afterwards.
+        $why = "Get-Acl returned nothing"
+        try { $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop } catch { $why = $_.Exception.Message }
+        if ($null -eq $acl) {
+            if ($Sid) { return @() }
+            return @("the access list of '$Path', which could not be read ($why)")
         }
     }
     try { $entries = @(Get-DaclEntry -Acl $acl) } catch {
@@ -1046,9 +1608,9 @@ function ConvertTo-EngineStripped {
 function Get-OtherServiceNamingPath {
     <#
       The names of the services, other than $ServiceName, whose NSSM environment names as $Name the
-      directory $Path, a folder inside it, or a folder it sits inside, compared by ConvertTo-NormalPath
-      and ignoring case, or names an absolute value ConvertTo-NormalPath cannot read, which cannot
-      be compared. Empty when none does. A spelling ConvertTo-NormalPath leaves apart is not
+      directory $Path, a folder inside it, or a folder it sits inside, compared by Get-PathContainment
+      and ignoring case, or names an absolute value ConvertTo-ComparablePath cannot read, which cannot
+      be compared. Empty when none does. A spelling ConvertTo-ComparablePath leaves apart is not
       recognised, and a service whose Parameters key cannot be read is skipped: at least some
       protected Windows services deny administrators that read, and none of them is an NSSM service.
 
@@ -1061,7 +1623,6 @@ function Get-OtherServiceNamingPath {
     param([Parameter(Mandatory)][string]$ServiceName, [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)][string]$Path,
         [string]$ServicesKey = "HKLM:\SYSTEM\CurrentControlSet\Services")
-    $want = (ConvertTo-NormalPath $Path).TrimEnd('\') + '\'
     $found = @()
     foreach ($svc in @(Get-ChildItem -LiteralPath $ServicesKey -ErrorAction Stop)) {
         if ($svc.PSChildName -eq $ServiceName) { continue }
@@ -1074,12 +1635,10 @@ function Get-OtherServiceNamingPath {
         if (-not $named -or ($named -notmatch '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])')) { continue }
         # The same directory, or one inside the other: the lockdown of either reaches the other.
         # A value .NET cannot read here, such as a path over 260 characters on Windows PowerShell
-        # 5.1, may still name a directory that overlaps, so it counts as one rather than a miss.
-        $theirs = ConvertTo-NormalPath $named
-        if (-not $theirs) { $found += $svc.PSChildName; continue }
-        $theirs = $theirs.TrimEnd('\') + '\'
-        if ($theirs.StartsWith($want, [StringComparison]::OrdinalIgnoreCase) -or
-                $want.StartsWith($theirs, [StringComparison]::OrdinalIgnoreCase)) {
+        # 5.1, may still name a directory that overlaps, so it counts as one rather than a miss:
+        # Get-PathContainment answers "unread" for it, which is not "outside".
+        if ((Get-PathContainment -Path $named -Root $Path) -ne "outside" -or
+                (Get-PathContainment -Path $Path -Root $named) -ne "outside") {
             $found += $svc.PSChildName
         }
     }
@@ -1213,8 +1772,8 @@ function Set-SecretsDirAcl {
     foreach ($holder in @(Get-BroadAclResidue -Path $Path -Account $Account -Sid)) {
         & icacls $Path /remove:g "*$holder" | Out-Null
     }
-    # The read-back is the verdict. Get-BroadAclResidue returns nothing when Get-Acl cannot read
-    # the list, so the list is read here first, and an unread one is a problem.
+    # The read-back is the verdict. The list is read here first, so its owner and inheritance are
+    # read from the same copy, and an unread one is a problem.
     try {
         $acl = Get-Acl -LiteralPath $Path
         $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
@@ -1580,6 +2139,61 @@ function Get-RegisteredEnvironmentValue {
     return Get-EnvironmentListValue -List $key.GetValue('AppEnvironmentExtra', $null) -Name $Name
 }
 
+function Get-ServiceEnvironmentResidue {
+    <#
+      The variables an existing service's registration would keep across this reinstall, one
+      "'NAME' in <list>" string each, never a value (BACKLOG #6310). Three lists: NSSM's
+      AppEnvironmentExtra and AppEnvironment under the service key's Parameters, and the SCM's own
+      Environment value on the service key. A rerun rewrites Application and AppParameters and none
+      of these, so a MEFOR_* override or a secret set there earlier would outlive a reinstall
+      reported as clean. Empty when $ServiceKey does not exist, as on a first install.
+
+      MEFOR_SECRETS_DIRECTORY and MEFOR_CUSTODY_DIRECTORY in AppEnvironmentExtra are left out: this
+      installer writes them itself, from what it checked. It writes the first on every run and the
+      second only under the host key provider, so the installer reads a custody entry it will not
+      rewrite itself, once the provider is known ($StaleCustodyDir). A list that is not text, or
+      a key that cannot be read, is named as unread, never taken as empty. Only a variable's string
+      starts with a quote ("'NAME' in <list>"); the installer refuses every other string, an
+      unread list and an unnamed entry, even with -KeepServiceEnvironment. An entry with no name is
+      named by its position, so no part of it is printed.
+    #>
+    param([Parameter(Mandatory)][string]$ServiceKey)
+    $own = @("MEFOR_SECRETS_DIRECTORY", "MEFOR_CUSTODY_DIRECTORY")
+    $key = $null
+    try { $key = Get-Item -LiteralPath $ServiceKey -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return @() }
+    catch { return @("the service's registry key could not be read ($($_.Exception.Message))") }
+    $params = $null
+    try { $params = Get-Item -LiteralPath (Join-Path $ServiceKey "Parameters") -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { $params = $null }
+    catch { return @("the service's Parameters key could not be read ($($_.Exception.Message))") }
+    $text = @([Microsoft.Win32.RegistryValueKind]::MultiString, [Microsoft.Win32.RegistryValueKind]::String,
+        [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    $found = @()
+    foreach ($list in @(
+            @{ Key = $params; Value = "AppEnvironmentExtra"; Where = "AppEnvironmentExtra" },
+            @{ Key = $params; Value = "AppEnvironment"; Where = "AppEnvironment" },
+            @{ Key = $key; Value = "Environment"; Where = "the service's own Environment value" })) {
+        if (-not $list.Key -or @($list.Key.GetValueNames()) -notcontains $list.Value) { continue }
+        if ($text -notcontains $list.Key.GetValueKind($list.Value)) {
+            $found += "$($list.Where) could not be read (it is not text)"
+            continue
+        }
+        $entries = @($list.Key.GetValue($list.Value, $null, 'DoNotExpandEnvironmentNames'))
+        for ($i = 0; $i -lt $entries.Count; $i++) {
+            if (-not $entries[$i]) { continue }
+            $name = ($entries[$i] -split '=', 2)[0]
+            if (-not $name -or $entries[$i] -notmatch '=') {
+                $found += "entry $($i + 1) in $($list.Where), which names no variable"
+                continue
+            }
+            if ($list.Value -eq "AppEnvironmentExtra" -and $own -contains $name) { continue }
+            $found += "'$name' in $($list.Where)"
+        }
+    }
+    return @($found | Select-Object -Unique)
+}
+
 function Get-SettingsKeyProvider {
     <#
       The [store].key_provider the settings file $Path names, or $null when this reader finds none
@@ -1838,11 +2452,10 @@ function Reset-ConfigTreeAcl {
       reads empty. Every other item
       is changed with /L, so the change lands on the item itself and is not followed through a link.
 
-      A FILE THE LISTING SHOWS AS HARD-LINKED keeps its own entries and is named. Its other names,
-      perhaps outside $Path, share its DACL, and the entries it inherits still follow $Path, as any
-      change to the folder that holds it would make them. The hard-link check reads LinkType too, so
-      it can miss at least a hard-linked file whose link type does not read; one it does not detect
-      is locked as a file, which changes it under every name it has.
+      A HARD-LINKED FILE keeps its own entries and is named. Its other names, perhaps outside
+      $Path, share its DACL, and the entries it inherits still follow $Path, as any change to the
+      folder that holds it would make them. Get-FileLinkState reads the name count, and a file whose
+      count it cannot read is skipped and named too, rather than taken as having one name.
 
       A WRITE GRANT FOR $Account BELOW $Path IS DROPPED TO READ by the reset, and named in a warning:
       a folder a connection writes to does not belong in a config dir the guard executes from.
@@ -1945,10 +2558,21 @@ function Reset-ConfigTreeAcl {
                     "not changed, and what it may point at was not locked")
                 continue
             }
-            if ("$($child.LinkType)" -eq "HardLink") {
-                $problems += ("'$item' has a hard link, so its own entries, which every name of it " +
-                    "shares, were not reset")
-                continue
+            # Get-FileLinkState, not LinkType alone: an empty LinkType is what an unread file shows
+            # too, and such a file is skipped and named rather than reset (BACKLOG #6309).
+            if (-not $child.PSIsContainer) {
+                $linkState = Get-FileLinkState -Path $item
+                if ($linkState -eq "absent") { continue }
+                if ($linkState -eq "hardlink") {
+                    $problems += ("'$item' has a hard link, so its own entries, which every name of it " +
+                        "shares, were not reset")
+                    continue
+                }
+                if ($linkState -ne "single") {
+                    $problems += ("how many names '$item' has could not be read, so its own entries, " +
+                        "which another name may share, were not reset")
+                    continue
+                }
             }
             # Owner first: a child whose DACL leaves Administrators out can be reset only by its owner.
             # /L here and on /reset below, so a link that reaches this point despite the checks above
@@ -1976,6 +2600,118 @@ function Reset-ConfigTreeAcl {
             "move that folder out of the config dir and grant the account Modify on it.")
     }
     return $problems
+}
+
+function Get-ConfigLinkCountProblem {
+    <#
+      Why -LockConfigDir must not lock $Path, or "" when it may: a file below $Path whose name count
+      Get-FileLinkState cannot read. Read before anything acts. Reset-ConfigTreeAcl resets only a
+      file it reads as having one name, so such a file would keep its own entries, a broad one
+      included, under an install that went on; the install refuses instead, naming the file, the
+      cause with fsutil's exit code, and the remedy.
+
+      Apart from a name ending in a dot or a space, refused below, the walk skips, without naming
+      them, what Reset-ConfigTreeAcl skips and names before it reads a count: a junction, a symbolic link, a folder reparse point (a mounted folder), and a file
+      reparse point whose link type reads empty or cannot be read; none is read or entered. A file
+      gone since the listing is skipped, and a file with a second name is left to that walk. A
+      folder this walk cannot list is refused too, since the files in it cannot be read here: the
+      lock takes a folder's owner before it lists it, so a file in it whose own access list leaves
+      Administrators out would be reached unread and skipped. A folder gone since its parent was
+      listed is skipped.
+
+      A file, folder or link below $Path whose name ends in a dot or a space is refused, as
+      Get-DataDirProblem refuses one, before its count is read and before the walk would enter it.
+      Windows tools drop the trailing dot or space, so the lock could skip such a folder and leave
+      its contents unlocked, or read, and reset, such a file as one with the trimmed name in its
+      place. The remedy is a rename, and no command is printed for it.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $fsutil = Join-Path ([Environment]::SystemDirectory) "fsutil.exe"
+    # Windows tools drop a trailing dot or space from a name, so a command naming such an item would
+    # act on another one: when its read fails, its remedy is a rename.
+    $renameRemedy = ("A part of its path ends in a dot or a space, which Windows tools read as a " +
+        "different name, so it cannot be read by name and no command is given: rename or remove it " +
+        "with a tool that takes the exact name, and re-run")
+    # The grant changes the item under every name it has, as any change to a hard link does. The
+    # lock resets a file it then reads as one name to what the config dir grants; a file it reads as
+    # hard-linked keeps that owner and grant, and is named. takeown forces the owner, which icacls
+    # /setowner does not. The grant is quoted, or PowerShell runs (R), the Invoke-History alias.
+    $readRemedy = {
+        param([string]$Item, [string]$Rights)
+        $literal = ConvertTo-PowerShellLiteral $Item
+        ("Keep the config directory on a local NTFS volume, which is the only kind fsutil reads. An " +
+            "item whose access list leaves Administrators out reads the same: make Administrators its " +
+            "owner and let them read it, elevated, with these commands, which change it under every " +
+            "name it has. Each is single-quoted, so a dollar sign in the path is not expanded when " +
+            "pasted. Neither clears a deny entry on the item. An explicit deny entry can block the " +
+            "read: after takeown, remove it with icacls /remove:d and the account it names, then " +
+            "grant. An inherited deny entry is not removed by icacls /remove:d. The commands:`n" +
+            "    takeown /F $literal /A`n" +
+            "    icacls $literal /L /grant '*S-1-5-32-544:$Rights'`n")
+    }
+    $pending = New-Object System.Collections.Generic.Queue[string]
+    $pending.Enqueue($Path)
+    while ($pending.Count -gt 0) {
+        $dir = $pending.Dequeue()
+        $children = $null
+        try { $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) }
+        catch [System.Management.Automation.ItemNotFoundException] { continue }
+        catch {
+            $why = $_.Exception.Message
+            # Inherited, so the files in the folder that inherit become readable too.
+            $remedy = if (Test-PathSegmentDotOrSpace $dir) { $renameRemedy } else {
+                (& $readRemedy $dir "(OI)(CI)(R)") + "Then re-run"
+            }
+            return ("the contents of '$dir' could not be listed ($why), so the name count of each file " +
+                "in it could not be read. $remedy")
+        }
+        foreach ($child in $children) {
+            # Only the last part is tested: each folder below $Path was tested here before the walk
+            # entered it. Tested before the skips below, so a link so named is refused too.
+            if (Test-PathSegmentDotOrSpace ([System.IO.Path]::GetFileName($child.FullName))) {
+                return ("'$($child.FullName)' ends in a dot or a space. Windows tools read such a " +
+                    "name as a different item, so the lockdown could skip it or reset another item " +
+                    "in its place, and no command is given for it: rename or remove it with a tool " +
+                    "that takes the exact name, and re-run. If it is a junction or a link, remove " +
+                    "the link itself, never what it points to, and never with Remove-Item -Recurse")
+            }
+            if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                # Reset-ConfigTreeAcl's own skips: a folder reparse point, a link, and a file whose
+                # link type reads empty or throws. Any other file reparse point is read like a file.
+                if ($child.PSIsContainer) { continue }
+                $type = $null
+                try { $type = "$($child.LinkType)" } catch { continue }
+                if (-not $type -or $type -in @("Junction", "SymbolicLink")) { continue }
+            } elseif ($child.PSIsContainer) {
+                $pending.Enqueue($child.FullName)
+                continue
+            }
+            if ((Get-FileLinkState -Path $child.FullName) -ne "unread") { continue }
+            # Read again for its exit code, which Get-FileLinkState does not return. Continue, so a
+            # line fsutil writes to stderr is not turned into a terminating error under the
+            # script's Stop, as Windows PowerShell 5.1 can.
+            $cause = try {
+                & {
+                    # A child scope, so the script's Stop is back in force once it ends.
+                    $ErrorActionPreference = "Continue"
+                    $global:LASTEXITCODE = $null
+                    & $fsutil hardlink list $child.FullName 2>$null | Out-Null
+                    if ($global:LASTEXITCODE -eq 0) {
+                        ("fsutil hardlink list failed or listed no name on the first read, and exited 0 " +
+                            "when read again")
+                    } else { "fsutil hardlink list exited $($global:LASTEXITCODE)" }
+                }
+            } catch { "fsutil hardlink list could not be run ($($_.Exception.Message))" }
+            $remedy = if (Test-PathSegmentDotOrSpace $child.FullName) { $renameRemedy } else {
+                (& $readRemedy $child.FullName "(R)") + "Check that this command then reads it:`n" +
+                    "    fsutil hardlink list $(ConvertTo-PowerShellLiteral $child.FullName)`n" +
+                    "Then re-run"
+            }
+            return ("how many names '$($child.FullName)' has could not be read ($cause), so its access " +
+                "list, which another name may share, could not be reset with the rest. $remedy")
+        }
+    }
+    return ""
 }
 
 function Get-CrashDumpImageName {
@@ -2601,7 +3337,9 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 
 # Repo root is two levels up from this script (scripts\service\). -LockConfigDir must never lock it.
 # The service does not run from it: its working directory is the install root (vault BACKLOG #2626).
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+# .ProviderPath, not .Path: under a PSDrive or a provider-qualified location .Path keeps that
+# spelling, which no file-system path compared with it would match.
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).ProviderPath
 
 # The default install root (vault BACKLOG #2626). Under Program Files, so a new folder there inherits
 # an access list only administrators can write; the installer checks that below rather than assume
@@ -2732,6 +3470,9 @@ function Get-EngineBuildProblem {
       The root must not exist yet. A folder that already exists carries an access list this
       script did not set, and an explicit inheritable entry on it, such as CREATOR OWNER, would
       reach every file pip writes.
+
+      A $Wheelhouse, when passed, must be a folder holding at least one wheel (vault BACKLOG
+      #4597). Its wheels are not hashed here: the lock pins each one by hash at install time.
     #>
     param(
         [Parameter(Mandatory)][string]$InstallRoot,
@@ -2739,8 +3480,17 @@ function Get-EngineBuildProblem {
         [Parameter(Mandatory)][AllowEmptyString()][string]$WheelSha256,
         [Parameter(Mandatory)][string]$RequirementsLock,
         [Parameter(Mandatory)][AllowEmptyString()][string]$LockSha256,
-        [Parameter(Mandatory)][AllowEmptyString()][string]$BasePython
+        [Parameter(Mandatory)][AllowEmptyString()][string]$BasePython,
+        [string]$Wheelhouse
     )
+    if ($Wheelhouse) {
+        if (-not (Test-Path -LiteralPath $Wheelhouse -PathType Container)) {
+            return "-Wheelhouse '$Wheelhouse' is not a folder"
+        }
+        $houseWheels = @(Get-ChildItem -LiteralPath $Wheelhouse -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -eq '.whl' })
+        if (-not $houseWheels) { return "-Wheelhouse '$Wheelhouse' holds no wheel (*.whl)" }
+    }
     foreach ($pin in @(@("-EngineWheelSha256", $WheelSha256), @("-RequirementsLockSha256", $LockSha256))) {
         if ($pin[1] -notmatch '^[0-9A-Fa-f]{64}$') {
             return "$($pin[0]) must be a SHA-256 as 64 hex characters, not '$($pin[1])'"
@@ -2801,6 +3551,9 @@ function Invoke-EngineBuildStep {
       Run one native step of Build-EngineInstall, and throw naming the step when it fails. Each
       argument is escaped for this host, and $LASTEXITCODE is cleared first, as in Invoke-Nssm,
       which says why. The program's output goes to the console, not to the caller.
+
+      KEPT APART FROM Invoke-Nssm, though the exit-code handling is the same (BACKLOG #4594):
+      Invoke-Nssm runs only the checked nssm.exe and carries -Secret, and tests pin its shape.
     #>
     param(
         [Parameter(Mandatory)][string]$What,
@@ -2836,6 +3589,8 @@ function Build-EngineInstall {
            distribution is built, then the wheel with --no-deps, then run pip check. pip reads no
            configuration file or PIP_ variable meanwhile: PIP_CONFIG_FILE is the null device, as
            ensurepip sets it, and the operator's PIP_ variables, TEMP and TMP are put back after.
+           With $Wheelhouse, its wheels are copied into the stage in step 3, and both installs
+           run with --no-index, the lock's from that copy with --find-links (vault BACKLOG #4597).
         7. Make Administrators the owner of everything in the root.
 
       Unless every step completes, Ctrl+C included, the root is deleted, so a re-run does not meet
@@ -2848,7 +3603,8 @@ function Build-EngineInstall {
         [Parameter(Mandatory)][string]$WheelSha256,
         [Parameter(Mandatory)][string]$RequirementsLock,
         [Parameter(Mandatory)][string]$LockSha256,
-        [Parameter(Mandatory)][string]$BasePython
+        [Parameter(Mandatory)][string]$BasePython,
+        [string]$Wheelhouse
     )
     if (Test-Path -LiteralPath $InstallRoot) {
         throw "'$InstallRoot' already exists, so it is not built over. Nothing was installed."
@@ -2882,6 +3638,18 @@ function Build-EngineInstall {
             $problem = Get-FilePinProblem -Path $copy[0] -Expected $copy[1]
             if ($problem) { throw "Refusing the $($copy[2]): $problem. Nothing was installed." }
         }
+        # The wheelhouse's wheels, copied where only administrators can write, as the lock is. Their
+        # hashes are the lock's to check, at install time.
+        $noIndex = @()
+        $findLinks = @()
+        if ($Wheelhouse) {
+            $stagedDeps = Join-Path $stage "deps"
+            New-Item -ItemType Directory -Path $stagedDeps | Out-Null
+            Get-ChildItem -LiteralPath $Wheelhouse -File -Force | Where-Object { $_.Extension -eq '.whl' } |
+                ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stagedDeps $_.Name) }
+            $noIndex = @("--no-index")
+            $findLinks = @("--find-links", $stagedDeps)
+        }
         New-Item -ItemType Directory -Path $buildTemp | Out-Null
         # Saved together and before any is changed, so the finally below puts back exactly these.
         # TMPDIR too: Python's tempfile reads it before TEMP and TMP, so it is cleared.
@@ -2907,9 +3675,9 @@ function Build-EngineInstall {
         $pipOptions = @("--isolated", "--no-input", "--disable-pip-version-check", "--no-cache-dir")
         $pip = @("-I", "-m", "pip", "install") + $pipOptions
         Invoke-EngineBuildStep -What "installing the dependencies requirements.lock pins" `
-            -Exe $venvPython -Arguments ($pip + @("--require-hashes", "--only-binary", ":all:", "-r", $stagedLock))
+            -Exe $venvPython -Arguments ($pip + $noIndex + $findLinks + @("--require-hashes", "--only-binary", ":all:", "-r", $stagedLock))
         Invoke-EngineBuildStep -What "installing the engine wheel" -Exe $venvPython `
-            -Arguments ($pip + @("--no-deps", $stagedWheel))
+            -Arguments ($pip + $noIndex + @("--no-deps", $stagedWheel))
         # --no-deps skipped the wheel's own requirements, so a lock from another release is caught
         # here rather than at the service's first start.
         Invoke-EngineBuildStep -What "checking the installed dependencies" -Exe $venvPython `
@@ -2991,8 +3759,10 @@ function Get-LockPathProblem {
       folder that also holds, say, a File connection's drop folders is not MessageFoundry's own,
       and locking it would take the service's write access to them (vault BACKLOG #2626).
 
-      These compare the paths as written. An 8.3 short name or a substituted drive for one of
-      $Holds is not recognised.
+      The holds and not-within rules compare through Get-PathContainment (BACKLOG #4594), so an
+      8.3 short name, a \\?\ prefix or a trailing dot is read as the folder it names, and a path it
+      cannot read in one spelling is refused as unread. ConvertTo-ComparablePath names the
+      spellings it still keeps apart, at least a substituted or mapped drive.
 
       With -AllowMissing, a $Path that does not exist yet is judged on the path checks alone: it is
       no junction and holds no folder, since the caller creates it (the secrets directory).
@@ -3004,9 +3774,10 @@ function Get-LockPathProblem {
         [AllowNull()][string[]]$OnlyFolders = $null,
         [switch]$AllowMissing
     )
-    $trimmed = $Path.TrimEnd('\')
-    $root = [System.IO.Path]::GetPathRoot($Path)
-    if ($root -and $trimmed -eq $root.TrimEnd('\')) { return "it is the root of a volume" }
+    $comparable = ConvertTo-ComparablePath $Path
+    if (-not $comparable) { return "it could not be read in one spelling, so it cannot be shown not to be a volume root" }
+    $root = [System.IO.Path]::GetPathRoot($comparable)
+    if ($root -and $comparable.TrimEnd('\') -eq $root.TrimEnd('\')) { return "it is the root of a volume" }
     # Unread, it cannot be shown not to be a junction, so it is not locked. Only Get-Item's
     # not-found error counts as absent: Test-Path also answers $false for a path it cannot read.
     $item = $null
@@ -3022,15 +3793,16 @@ function Get-LockPathProblem {
     } elseif ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
         return "it is a junction, a link or a mounted volume"
     }
-    $prefix = $trimmed + '\'
     foreach ($kept in @($Holds | Where-Object { $_ })) {
-        if (($kept.TrimEnd('\') + '\').StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            return "it holds '$kept'"
+        switch (Get-PathContainment -Path $kept -Root $Path) {
+            "inside" { return "it holds '$kept'" }
+            "unread" { return "it may hold '$kept', which could not be compared with it" }
         }
     }
     foreach ($outer in @($NotWithin | Where-Object { $_ })) {
-        if ($prefix.StartsWith($outer.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-            return "it is inside '$outer'"
+        switch (Get-PathContainment -Path $Path -Root $outer) {
+            "inside" { return "it is inside '$outer'" }
+            "unread" { return "it may be inside '$outer', which could not be compared with it" }
         }
     }
     if ($null -ne $OnlyFolders) {
@@ -3083,6 +3855,102 @@ function ConvertTo-NormalPath {
     return $full.TrimEnd('\')
 }
 
+function Get-LongPathName {
+    <#
+      The long form Windows gives the existing path $Path (GetLongPathNameW), so each 8.3 short name
+      in it reads as the name it stands for, or $null when it cannot be read. .NET and PowerShell 7
+      leave a short name as written, and PowerShell 7's -Filter does not match one.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    try {
+        if (-not ('MessageFoundryInstall.LongPathName' -as [type])) {
+            Add-Type -Namespace MessageFoundryInstall -Name LongPathName -MemberDefinition (
+                '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] ' +
+                'public static extern uint GetLongPathNameW(string shortPath, System.Text.StringBuilder longPath, uint size);')
+        }
+        $buffer = New-Object System.Text.StringBuilder 32768
+        $length = [MessageFoundryInstall.LongPathName]::GetLongPathNameW($Path, $buffer, 32768)
+    } catch {
+        return $null
+    }
+    if ($length -eq 0 -or $length -ge 32768) { return $null }
+    return $buffer.ToString()
+}
+
+function ConvertTo-ComparablePath {
+    <#
+      $Path in one spelling for an at-or-inside test, or $null when it cannot be read as one
+      (BACKLOG #4594). ConvertTo-NormalPath's form, which already drops a trailing dot or space
+      from a name as Windows does, and then:
+
+        - A \\?\ or \\.\ prefix on a drive or UNC path is taken off. Under \\?\ a name is taken as
+          written, so a name there that ends in a dot or a space, or is '.' or '..', is not the
+          name Windows makes of it elsewhere. Such a path is unread, never trimmed. Any other
+          device path, such as \\.\pipe\x, is unread.
+        - A path holding '~' has the part of it that exists read in its long form
+          (Get-LongPathName), so an 8.3 short name reads as the folder it names. A part that does
+          not exist yet is kept as written; a part whose existence cannot be read makes the path
+          unread.
+
+      NOT MADE ONE SPELLING: at least a substituted or mapped drive, a UNC path to this machine, and
+      a junction or link that reaches the same folder each keep their own.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
+    if (-not $Path) { return $null }
+    $spelled = $Path -replace '/', '\'
+    if ($spelled -match '^\\\\[?.]\\') {
+        $literal = $spelled[2] -eq '?'
+        $rest = $spelled.Substring(4)
+        if ($rest -match '^UNC\\(.+)$') { $rest = '\\' + $Matches[1] }
+        elseif ($rest -match '^[A-Za-z]:$') { $rest += '\' }
+        elseif ($rest -notmatch '^[A-Za-z]:\\') { return $null }
+        if ($literal) {
+            $names = @($rest.Split('\') | Select-Object -Skip 1 | Where-Object { $_ })
+            if (@($names | Where-Object { $_ -eq '.' -or $_ -eq '..' -or $_ -match '[. ]$' }).Count) { return $null }
+        }
+        $spelled = $rest
+    }
+    $full = ConvertTo-NormalPath $spelled
+    # PowerShell 7's GetFullPath already expands a short name; Windows PowerShell 5.1's does not
+    # when the path ends in a part that does not exist yet (measured), so the existing part is read.
+    if (-not $full -or -not $full.Contains('~')) { return $full }
+    $head = $full
+    $tail = @()
+    while ($head) {
+        $exists = $false
+        try { $null = Get-Item -LiteralPath $head -Force -ErrorAction Stop; $exists = $true }
+        catch [System.Management.Automation.ItemNotFoundException] { $exists = $false }
+        catch { return $null }
+        if ($exists) { break }
+        # A part that does not exist is no short name for anything, so it is kept as written.
+        $tail = @([System.IO.Path]::GetFileName($head)) + $tail
+        $head = [System.IO.Path]::GetDirectoryName($head)
+    }
+    if (-not $head) { return $null }
+    $long = Get-LongPathName $head
+    if (-not $long) { return $null }
+    if (-not $tail) { return ConvertTo-NormalPath $long }
+    return ConvertTo-NormalPath ((@($long.TrimEnd('\')) + $tail) -join '\')
+}
+
+function Get-PathContainment {
+    <#
+      "inside" when $Path is $Root or a folder or file below it, "outside" when it is not, and
+      "unread" when either cannot be read in one spelling (ConvertTo-ComparablePath). The one
+      at-or-inside test every caller here makes (BACKLOG #4594); each caller decides what an
+      unread path means for it, and none may take it as outside where that would pass a check.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Root)
+    $p = ConvertTo-ComparablePath $Path
+    $r = ConvertTo-ComparablePath $Root
+    if (-not $p -or -not $r) { return "unread" }
+    if (($p.TrimEnd('\') + '\').StartsWith($r.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        return "inside"
+    }
+    return "outside"
+}
+
 $DataDir = Resolve-AbsolutePath $DataDir
 # -EngineWheel builds the default root further down (vault BACKLOG #2626). Its inputs are read here,
 # before anything acts, and its companions are refused without it rather than silently ignored.
@@ -3101,14 +3969,16 @@ if ($BuildsInstall) {
             Select-Object -First 1
         $BasePython = if ($onPath) { $onPath.Source } else { "" }
     }
+    if ($Wheelhouse) { $Wheelhouse = Resolve-AbsolutePath $Wheelhouse }
     $buildProblem = Get-EngineBuildProblem -InstallRoot $DefaultInstallRoot -Wheel $EngineWheel `
         -WheelSha256 $EngineWheelSha256 -RequirementsLock $RequirementsLock `
-        -LockSha256 $RequirementsLockSha256 -BasePython $BasePython
+        -LockSha256 $RequirementsLockSha256 -BasePython $BasePython -Wheelhouse $Wheelhouse
     if ($buildProblem) { throw "Not building the engine install '$DefaultInstallRoot': $buildProblem." }
 } elseif ($EngineWheelSha256 -or $RequirementsLock -or $RequirementsLockSha256 -or $BasePython) {
     throw ("-EngineWheelSha256, -RequirementsLock, -RequirementsLockSha256 and -BasePython go only " +
         "with -EngineWheel.")
 }
+if ($Wheelhouse -and -not $BuildsInstall) { throw "-Wheelhouse goes only with -EngineWheel." }
 # With -PythonExe alone there is no launcher to name, and nothing below reads one.
 if ($UsesDefaultInstall) { $AppExe = Join-Path $DefaultInstallRoot "Scripts\messagefoundry.exe" }
 elseif ($AppExe) { $AppExe = Resolve-AbsolutePath $AppExe }
@@ -3203,9 +4073,40 @@ elseif ($RegisteredSecretsDir) {
 $NssmDir = Resolve-AbsolutePath $NssmDir
 # NSSM is resolved before a build (vault BACKLOG #2626), so an -NssmDir at or inside the root would
 # make the root first, and the build refuses a root that exists.
-if ($BuildsInstall -and ($NssmDir.TrimEnd('\') + '\').StartsWith($DefaultInstallRoot.TrimEnd('\') + '\',
-        [StringComparison]::OrdinalIgnoreCase)) {
-    throw "-NssmDir '$NssmDir' is inside the install root '$DefaultInstallRoot' that -EngineWheel builds. Keep it outside."
+# Compared through Get-PathContainment (BACKLOG #4594), so a short name, a \\?\ prefix or a
+# trailing dot is caught; a path it cannot read in one spelling is refused, never taken as outside.
+if ($BuildsInstall -and ((Get-PathContainment -Path $NssmDir -Root $DefaultInstallRoot) -ne 'outside')) {
+    throw ("-NssmDir '$NssmDir' is inside the install root '$DefaultInstallRoot' that -EngineWheel builds, " +
+        "or could not be compared with it. Keep it outside, spelled as a plain drive path.")
+}
+
+# --- the environment an existing service would keep (BACKLOG #6310) ------------------------------------
+# A rerun rewrites the service's program and arguments, and none of its environment lists, so an
+# override or a secret set there earlier would still reach the engine after a reinstall reported as
+# clean. Read before anything acts; only the names are printed.
+$EnvironmentResidue = @(Get-ServiceEnvironmentResidue -ServiceKey "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName")
+# -KeepServiceEnvironment keeps the variables named here; a list or key that could not be read, or
+# an entry that names no variable, is not a variable anyone chose to keep, so it refuses with or
+# without the switch. Told apart by form: every variable is written "'NAME' in <list>".
+$EnvironmentUnread = @($EnvironmentResidue | Where-Object { $_ -notlike "'*" })
+if ($EnvironmentUnread) {
+    throw ("'$ServiceName' is already registered, and this installer could not read all of its " +
+        "environment: " + ($EnvironmentUnread -join ', ') + ". What it holds would still reach the " +
+        "engine, so the reinstall is refused with or without -KeepServiceEnvironment. Let Administrators " +
+        "read the service's registry key, or replace the value with a list of NAME=value text with " +
+        "no unnamed entry, and re-run. Nothing was changed.")
+}
+if ($EnvironmentResidue -and -not $KeepServiceEnvironment) {
+    throw ("'$ServiceName' is already registered with environment variables this reinstall would keep: " +
+        ($EnvironmentResidue -join ', ') + ". A rerun rewrites the service's program and arguments, not " +
+        "these, so each would still reach the engine. Remove the ones you no longer want in the registry, " +
+        "printing no value, as docs/SERVICE.md 'Start / stop / status' shows, or re-run with " +
+        "-KeepServiceEnvironment to keep them all. Nothing was changed.")
+}
+if ($EnvironmentResidue) {
+    # Reached only with -KeepServiceEnvironment: the refusal above throws without it.
+    Write-Warning ("-KeepServiceEnvironment: '$ServiceName' keeps " + ($EnvironmentResidue -join ', ') +
+        ". Each still reaches the engine at its next start.")
 }
 
 # --- the service's command line, built before anything acts (vault BACKLOG #2626) --------------------
@@ -3229,6 +4130,21 @@ foreach ($stored in @($PythonExe, $AppDirectory, $DataDir, $NssmDir, $SecretsDir
 # volume root, a junction or a file, holding no folder, and not being, holding or inside a folder
 # the service or Windows uses for anything else. Get-LockPathProblem is the -LockConfigDir rule.
 $LogDir = Join-Path $DataDir "logs"
+# The data directory's own rules (BACKLOG #6309, #4594), before anything acts: its lockdown grants
+# the service account Modify on everything below it, so it must not reach the engine install, a
+# volume, or anything a link points at. Get-DataDirProblem lists what it refuses and misses.
+# The folders programs run from, which -DataDir may not be, sit inside or hold.
+$DataNotWithin = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432,
+    $(if ($env:ProgramData) { Join-Path $env:ProgramData "Microsoft" }))
+
+# The folders -DataDir may sit below but never be or hold: ProgramData, where it lives by default,
+# the profiles folder, and the checkout whose scripts administrators run elevated. -Config, whose
+# modules administrators also run, through check and dryrun, as well as the service, is kept apart
+# in both directions by -ConfigDir, with a message of its own.
+$DataNotHolding = @($env:ProgramData, $(if ($env:PUBLIC) { Split-Path -Parent $env:PUBLIC }), $RepoRoot)
+
+$dataProblem = Get-DataDirProblem -Path $DataDir -LogDir $LogDir -InstallRoot @($AppDirectory, $NssmDir, $(if ($BuildsInstall) { $DefaultInstallRoot }), $(if ($BuildsInstall -and $BasePython) { Split-Path -Parent $BasePython })) -NotHolding $DataNotHolding -NotWithin $DataNotWithin -ConfigDir $Config
+if ($dataProblem) { throw "-DataDir '$DataDir' cannot be the data directory: $dataProblem. Nothing was changed." }
 $SecretsHolds = @($DataDir, $LogDir, (Split-Path -Parent $DbPath), $Config, $NssmDir, $AppDirectory,
     $RepoRoot, (Join-Path $ValuesAnchor "environments"), $(if ($ServiceConfig) { Split-Path -Parent $ServiceConfig }))
 # Inside any of those too: the data directory's backup would copy the plain files, and a folder
@@ -3322,6 +4238,47 @@ if ($ServiceConfig -and -not (Test-Path -LiteralPath $ServiceConfig -PathType Le
     throw "Service settings file not found at: $ServiceConfig"
 }
 
+# The folders `serve` checks at start besides -Config, each with the file in it: the value file's
+# and the settings file's (vault BACKLOG #2626). The value folder is the default name only: a
+# settings file that renames [environments].dir moves the value file, and the installer does not
+# read the settings.
+$ValueFolder = Join-Path $ValuesAnchor "environments"
+$StartFolders = @()
+if (Test-Path -LiteralPath $ValueFolder -PathType Container) {
+    $StartFolders += [pscustomobject]@{ Path = $ValueFolder; NotWithin = @(); OnlyFolders = $null }
+}
+# The settings file's folder is wherever that file sits, and locking it reaches every folder below
+# it. So it is locked only when it is MessageFoundry's own: Get-LockPathProblem's checks, not in
+# the checkout, and holding no folder but -Config and the value folder. The value folder may sit
+# in the checkout, as the config directory may: it is a folder of its own by name, and the
+# windows-service-smoke CI leg locks the checkout's environments\ this way.
+if ($ServiceConfig) {
+    $StartFolders += [pscustomobject]@{
+        Path = (Split-Path -Parent $ServiceConfig); NotWithin = @($RepoRoot); OnlyFolders = @($Config, $ValueFolder)
+    }
+}
+$StartFolders = @($StartFolders | Where-Object { $_.Path.TrimEnd('\') -ne $Config.TrimEnd('\') })
+
+# --- a file -LockConfigDir could not reset is refused before anything acts ----------------------------
+# Reset-ConfigTreeAcl resets only a file whose name count it reads, so a file whose count cannot be
+# read would keep its own entries under an install that went on. Each folder the lock would walk is
+# read here: -Config, and each start folder Get-LockPathProblem clears now. The lock below judges
+# the start folders again, after this install has made its own folders, and leaves unlocked, and
+# named, a folder that judgment clears and this one did not, so it walks no folder unread here.
+if ($LockConfigDir) {
+    $LinkReadPaths = @($Config) + @($StartFolders | Where-Object {
+            -not (Get-LockPathProblem -Path $_.Path -Holds $LockKeepOut `
+                    -NotWithin (@($_.NotWithin) + $LockNotWithin) -OnlyFolders $_.OnlyFolders)
+        } | ForEach-Object { $_.Path })
+    foreach ($LinkReadPath in $LinkReadPaths) {
+        $linkCountProblem = Get-ConfigLinkCountProblem -Path $LinkReadPath
+        if ($linkCountProblem) {
+            throw ("-LockConfigDir will not lock '$LinkReadPath': $linkCountProblem. Nothing was " +
+                "changed (docs/SERVICE.md 'Lock down the config directory (CONFIG-2)').")
+        }
+    }
+}
+
 # --- key custody: [store].key_provider = 'host' (vault BACKLOG #3411, S3 slice B3c) --------------------
 # On a rerun, a MEFOR_STORE_KEY_PROVIDER in the service's NSSM environment (AppEnvironmentExtra)
 # wins over the settings file, as an environment variable does at start. No other environment is
@@ -3331,6 +4288,21 @@ if ($ServiceConfig -and -not (Test-Path -LiteralPath $ServiceConfig -PathType Le
 $RegisteredKeyProvider = Get-RegisteredEnvironmentValue -ServiceName $ServiceName -Name "MEFOR_STORE_KEY_PROVIDER"
 $HostCustody = if ($null -ne $RegisteredKeyProvider) { $RegisteredKeyProvider -ceq "host" }
                else { (Get-SettingsKeyProvider -Path $ServiceConfig) -ceq "host" }
+# The environment check above leaves MEFOR_CUSTODY_DIRECTORY out because the installer writes it,
+# but it writes it only under the host provider (BACKLOG #6310). Otherwise an earlier entry would
+# outlive this reinstall unseen, and reach the engine again if the provider came back.
+$StaleCustodyDir = Get-RegisteredEnvironmentValue -ServiceName $ServiceName -Name "MEFOR_CUSTODY_DIRECTORY"
+if (-not $HostCustody -and $null -ne $StaleCustodyDir) {
+    if (-not $KeepServiceEnvironment) {
+        throw ("'$ServiceName' is already registered with 'MEFOR_CUSTODY_DIRECTORY' in " +
+            "AppEnvironmentExtra, which this reinstall would keep: it rewrites that entry only under " +
+            "[store].key_provider = 'host', which it did not read. Remove the entry in the registry, " +
+            "printing no value, as docs/SERVICE.md 'Start / stop / status' shows, or re-run with " +
+            "-KeepServiceEnvironment to keep it. Nothing was changed.")
+    }
+    Write-Warning ("-KeepServiceEnvironment: '$ServiceName' keeps 'MEFOR_CUSTODY_DIRECTORY' in " +
+        "AppEnvironmentExtra. It still reaches the engine at its next start.")
+}
 if ($HostCustody) {
     $custodyAccountProblem = Get-HostCustodyAccountProblem -ServiceAccount $ServiceAccount -AllowLocalSystem:$AllowLocalSystem
     if ($custodyAccountProblem) {
@@ -3413,7 +4385,8 @@ if ($BuildsInstall) {
     # AFTER the normalization, as the call below says.
     $NssmPath = Resolve-Nssm -Provided $NssmPath -NssmDir $NssmDir
     Build-EngineInstall -InstallRoot $DefaultInstallRoot -Wheel $EngineWheel -WheelSha256 $EngineWheelSha256 `
-        -RequirementsLock $RequirementsLock -LockSha256 $RequirementsLockSha256 -BasePython $BasePython
+        -RequirementsLock $RequirementsLock -LockSha256 $RequirementsLockSha256 -BasePython $BasePython `
+        -Wheelhouse $Wheelhouse
     foreach ($built in @($PythonExe, $AppExe)) {
         if (-not (Test-Path -LiteralPath $built -PathType Leaf)) {
             throw "The build of '$DefaultInstallRoot' left no '$built'."
@@ -3831,6 +4804,26 @@ if ($ServiceExisted) {
 # Harden the PHI sink (review H-13): NSSM writes the engine's stdout/stderr under $LogDir, so lock the
 # data dir (logs inherit) down to SYSTEM/Administrators/(service account) - not world-readable.
 Set-SecureDataDirAcl -Path $DataDir -Account $ServiceAccount
+# What was already below it, the log directory and its files included (BACKLOG #6309).
+$dataTreeRemoved = New-Object System.Collections.Generic.List[string]
+$dataTreeProblems = @(Set-DataDirTreeAcl -Path $DataDir -LogDir $LogDir -Account $ServiceAccount -Removed $dataTreeRemoved)
+if ($dataTreeRemoved.Count -gt 0) {
+    Write-Warning ("The lockdown of '$DataDir' removed these grants from what was already in it: " +
+        ($dataTreeRemoved -join '; ') + ". A feed, partner or tool that relied on one has lost that " +
+        "access. Grant it again on the folder it needs, naming its own account rather than a broad " +
+        "group, and outside the logs directory, which the lockdown resets on every run.")
+}
+if ($dataTreeProblems) {
+    Write-Warning ("The lockdown of '$DataDir' did not reach everything already in it: " +
+        ($dataTreeProblems -join '; ') + ". The engine's logs there can contain operational/PHI " +
+        "detail (docs/PHI.md). Fix each by hand: remove a link itself, not what it points to, with " +
+        "(Get-Item -LiteralPath '<path>' -Force).Delete() for a folder link, never Remove-Item -Recurse. " +
+        "Delete a file only once 'fsutil reparsepoint query <path>' names it a symbolic link, with " +
+        "(Get-Item -LiteralPath '<path>' -Force).Delete(): a " +
+        "deduplicated, compressed or cloud file is a reparse point too, and holds data. An item whose " +
+        "access list could not be changed or read may leave Administrators out: make Administrators " +
+        "its owner with 'icacls <path> /L /setowner *S-1-5-32-544'. Then re-run.")
+}
 # The owner too, not only the DACL: the engine's store rule reads it (ADR 0183 Wave 0b).
 Set-DataDirOwner -Path $DataDir
 # The secrets directory (vault BACKLOG #2595 slice C, ADR 0214): the protected channel for every
@@ -3944,8 +4937,8 @@ if ($HostCustody) {
 if ($ServiceAccount) {
     $writeDirs = @($DataDir, $LogDir)
     $storeDir = Split-Path -Parent $DbPath
-    $underData = ($storeDir.TrimEnd('\') + '\').StartsWith(
-        $DataDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+    # An unread spelling is not inside, so the read-back below still runs for it (BACKLOG #4594).
+    $underData = (Get-PathContainment -Path $storeDir -Root $DataDir) -eq 'inside'
     if (($SidChoice.SidType -eq "restricted") -and -not $underData -and -not $storeDir.StartsWith('\\')) {
         $writeDirs += $storeDir
     }
@@ -3964,33 +4957,36 @@ if ($ServiceAccount) {
 # satisfying the in-process guard that refuses a config dir/module any low-privilege principal can write.
 # Without the switch we stay additive and WARN that the guard will refuse to load if an inherited write
 # ACE survives.
-# The folders `serve` checks at start besides -Config, each with the file in it: the value file's
-# and the settings file's (vault BACKLOG #2626). The value folder is the default name only: a
-# settings file that renames [environments].dir moves the value file, and the installer does not
-# read the settings.
-$ValueFolder = Join-Path $ValuesAnchor "environments"
-$StartFolders = @()
-if (Test-Path -LiteralPath $ValueFolder -PathType Container) {
-    $StartFolders += [pscustomobject]@{ Path = $ValueFolder; NotWithin = @(); OnlyFolders = $null }
-}
-# The settings file's folder is wherever that file sits, and locking it reaches every folder below
-# it. So it is locked only when it is MessageFoundry's own: Get-LockPathProblem's checks, not in
-# the checkout, and holding no folder but -Config and the value folder. The value folder may sit
-# in the checkout, as the config directory may: it is a folder of its own by name, and the
-# windows-service-smoke CI leg locks the checkout's environments\ this way.
-if ($ServiceConfig) {
-    $StartFolders += [pscustomobject]@{
-        Path = (Split-Path -Parent $ServiceConfig); NotWithin = @($RepoRoot); OnlyFolders = @($Config, $ValueFolder)
-    }
-}
-$StartFolders = @($StartFolders | Where-Object { $_.Path.TrimEnd('\') -ne $Config.TrimEnd('\') })
+# The folders `serve` checks at start besides -Config are listed in $StartFolders, before anything
+# acts.
 $UnlockedFolders = @()
+# What the lock left unlocked only because the preflight read above could not vouch for it: a start
+# folder that preflight did not walk, and a file whose name count the lock could not read.
+# Each is named in the warnings below and then fails the install at its end: an earlier version of
+# this lock locked or reset both, so the install must not report success over them.
+$LockLeftUnread = @()
+# Reset-ConfigTreeAcl's own wording for a file it reads as "unread", and only that one; read here
+# and at the failure below, so the two cannot drift apart.
+$UnreadCountProblem = "^how many names '(.+)' has could not be read, so its own entries"
 if ($LockConfigDir) {
     $LockPaths = @($Config)
     foreach ($folder in $StartFolders) {
         $problem = Get-LockPathProblem -Path $folder.Path -Holds $LockKeepOut `
             -NotWithin (@($folder.NotWithin) + $LockNotWithin) -OnlyFolders $folder.OnlyFolders
-        if ($problem) { $UnlockedFolders += "'$($folder.Path)' ($problem)" }
+        if ($problem) {
+            $UnlockedFolders += "'$($folder.Path)' ($problem)"
+        }
+        elseif (-not @($LinkReadPaths | Where-Object {
+                    # Read itself, or inside a folder the preflight walked, which read its counts too.
+                    $_ -eq $folder.Path -or $folder.Path.TrimEnd('\').StartsWith(
+                        $_.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) })) {
+            # Cleared only now, so its file name counts were not read before the install acted.
+            $UnlockedFolders += ("'$($folder.Path)' (it could not be locked when the install began, so " +
+                "the name counts of its files were not read before anything acted; re-run to lock it)")
+            $LockLeftUnread += ("the start folder '$($folder.Path)', which the lockdown cleared only " +
+                "at the lock, not when the install began, so the name counts of its files were not " +
+                "read before anything acted")
+        }
         else { $LockPaths += $folder.Path }
     }
     # Outermost first. The settings file's folder may hold -Config and the value folder, and its lock
@@ -3998,6 +4994,14 @@ if ($LockConfigDir) {
     $ConfigLockProblems = @()
     foreach ($LockPath in @($LockPaths | Sort-Object { $_.TrimEnd('\').Length })) {
         $ConfigLockProblems += @(Set-SecureConfigAcl -Path $LockPath -Account $ServiceAccount)
+    }
+    # A count the lock reached and could not read: the preflight read every count present then, so
+    # this file stopped reading since, or appeared since.
+    foreach ($lockProblem in @($ConfigLockProblems | Select-Object -Unique)) {
+        if ("$lockProblem" -match $UnreadCountProblem) {
+            $LockLeftUnread += ("the file '$($Matches[1])', whose name count could not be read when " +
+                "it was locked, so its own access list was not reset")
+        }
     }
     if ($ConfigLockProblems) {
         # Read back, not assumed (BACKLOG #5562): the lockdown line would otherwise sit over a tree the
@@ -4058,6 +5062,26 @@ if ($SuppressCrashDumps) {
     Write-Host ("  Dumps  : WER crash-dump suppression NOT applied (pass -SuppressCrashDumps). The " +
         "engine suppresses what a process can suppress on its own, but if this host has WER LocalDumps " +
         "configured, a crash dump of the engine would contain plaintext PHI (docs/PHI.md).")
+}
+
+# -LockConfigDir left something unlocked that the preflight could not vouch for (above), so the
+# install does not report success: it ends here, with a failing exit, once every other step has run.
+if ($LockLeftUnread) {
+    # As every refusal after the registration does, so the service does not start at the next boot
+    # over what was left unlocked; the re-run sets it back to start automatically.
+    $disabled = Disable-RefusedService -ServiceName $ServiceName -Consequence "it does not start at the next boot over what was left unlocked"
+    # When this run built the engine install, the same arguments would be refused at the build check.
+    $rerun = if ($BuildsInstall) {
+        ("This run built the engine install with -EngineWheel, and that install now exists, so " +
+            "-EngineWheel would refuse the re-run. Re-run this installer without -EngineWheel and " +
+            "the options that go only with it (-EngineWheelSha256, -RequirementsLock, " +
+            "-RequirementsLockSha256, -BasePython and -Wheelhouse), and otherwise with the same arguments")
+    } else { "Re-run this installer with the same arguments" }
+    throw ("-LockConfigDir left unlocked " + ($LockLeftUnread -join "; ") + ". See the warnings " +
+        "above. $disabled ${rerun}: it reconfigures the service in place and locks the config again. Before it changes anything " +
+        "it reads the name counts in -Config and in each start folder it can lock at that point, " +
+        "so a count there that still cannot be read is refused then, with its cause and remedy " +
+        "(docs/SERVICE.md 'Lock down the config directory (CONFIG-2)').")
 }
 
 Write-Host ""

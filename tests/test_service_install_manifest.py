@@ -25,7 +25,9 @@ a directory. Those guards EXTRACT the named function from the .ps1 by PowerShell
 one function into an isolated scope, and RUN it -- the pattern
 ``tests/test_install_gate_allowlist_merge.py`` established for ``install-gate.ps1``, skipping when
 ``pwsh`` is absent the way ``tests/test_collision_gate.py`` does. Extracting one function runs no other
-line of the installer, so nothing here installs, downloads, or touches a service.
+line of the installer, so nothing here installs, downloads, or touches a service. ONE EXCEPTION: the
+lock-tail tests run the installer's top-level code from the config lock to its last line, with the
+service cmdlets stubbed; ``_lock_tail`` says what that code may reach.
 
 The static guards are kept alongside, because an executed FUNCTION says nothing about whether the
 script still CALLS it -- which is exactly the #1699 complaint about this file.
@@ -1144,6 +1146,7 @@ _PATH_PARAMS = [
     "EngineWheel",
     "RequirementsLock",
     "BasePython",
+    "Wheelhouse",  # vault BACKLOG #4597
 ]
 
 
@@ -1600,6 +1603,7 @@ _CONFIG_ACL_FNS = [
     "Get-DaclEntry",
     "Get-ReparsePointAncestor",
     "Reset-ConfigTreeAcl",
+    "Get-FileLinkState",
 ]
 
 
@@ -1865,6 +1869,572 @@ def test_a_file_link_whose_type_is_hidden_does_not_reach_its_target(tmp_path: Pa
         "the installer no longer withholds the 'Config : locked' line when the lockdown returns a "
         "problem"
     )
+
+
+def test_each_windows_only_test_carries_the_mark_once() -> None:
+    """A doubled mark means one test lost its own: the owner read-back below runs icacls and
+    Get-Acl, so without the mark it would go red on a non-Windows leg that has pwsh."""
+    source = Path(__file__).read_text(encoding="utf-8")
+    assert "@_windows_only\n@_windows_only\n" not in source
+    owner = source.index("\ndef test_every_owner_in_the_config_tree_is_read_back(") + 1
+    assert source[:owner].endswith("@_windows_only\n"), "the owner read-back lost its Windows mark"
+
+
+@_windows_only
+def test_a_file_whose_name_count_cannot_be_read_is_named_not_reset(tmp_path: Path) -> None:
+    """An empty LinkType is what a one-name file and an unread one both show, so the walk reads the
+    name count, and a file whose count it cannot read keeps its entries and is named (BACKLOG
+    #6309). The stub stands in for a read that fails; inner.py, read as one name, is the control."""
+    stub = (
+        "    function Get-FileLinkState { param($Path) "
+        "if ($Path -like '*mod.py') { 'unread' } else { 'single' } }\n"
+    )
+    got = _config_lockdown(tmp_path, prepare=stub)
+    named = [p for p in got["problems"] if "mod.py" in p]
+    assert named and all("could not be read" in p for p in named), got["problems"]
+    assert not any("inner.py" in p and "could not be read" in p for p in got["problems"])
+
+
+# --- -LockConfigDir REFUSES a config file whose name count cannot be read, before anything acts -----
+# The walk above skips such a file and only names it in a warning, so the install would end with that
+# file keeping its own entries, where origin/main reset it. The preflight reads every count first and
+# refuses, naming the file, fsutil's exit code and the remedy (the Lander's hold on PR 3648).
+
+_LINK_COUNT_FNS = [
+    "Get-FileLinkState",
+    "ConvertTo-PowerShellLiteral",
+    "Test-PathSegmentDotOrSpace",
+    "Get-ConfigLinkCountProblem",
+]
+
+
+def _link_count_tree(tmp_path: Path) -> Path:
+    cfg = tmp_path / f"cfg-{uuid.uuid4().hex[:8]}" / "config"
+    (cfg / "sub").mkdir(parents=True)
+    (cfg / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (cfg / "sub" / "inner.py").write_text("Y = 2\n", encoding="utf-8")
+    return cfg
+
+
+def _cut_to_system(tmp_path: Path, item: str, host: str) -> dict:
+    """Cut ``item`` (``mod`` or ``sub``) of a fresh tree to SYSTEM alone, read the tree, and read
+    back whether fsutil or a listing then fails for this account (the control), the refusal, the
+    item's access list before and after the read, and whether a READ grant alone, with this account
+    still the owner, makes fsutil read the file again (the remedy's premise)."""
+    assert _SCRIPT is not None
+    cfg = _link_count_tree(tmp_path)
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $cfg = {_psq(str(cfg))}
+  $target = if ({_psq(item)} -eq 'mod') {{ Join-Path $cfg 'mod.py' }} else {{ Join-Path $cfg 'sub' }}
+  $mod = Join-Path $cfg 'mod.py'
+  $fsutil = Join-Path ([Environment]::SystemDirectory) 'fsutil.exe'
+  function Read-State([string]$p) {{
+    $acl = Get-Acl -LiteralPath $p
+    [pscustomobject]@{{ sddl = $acl.Sddl; protected = $acl.AreAccessRulesProtected }}
+  }}
+  function Read-Fsutil([string]$p) {{
+    $ErrorActionPreference = 'Continue'
+    $global:LASTEXITCODE = $null
+    & $fsutil hardlink list $p 2>$null | Out-Null
+    $global:LASTEXITCODE
+  }}
+  try {{
+    & icacls $target /inheritance:r /grant:r '*S-1-5-18:F' | Out-Null
+    $control = if ({_psq(item)} -eq 'mod') {{ Read-Fsutil $mod }}
+               else {{ try {{ $null = @(Get-ChildItem -LiteralPath $target -ErrorAction Stop); 0 }} catch {{ 1 }} }}
+    $before = Read-State $target
+    $problem = Get-ConfigLinkCountProblem -Path $cfg
+    $after = Read-State $target
+    $remedied = $null
+    if ({_psq(item)} -eq 'mod') {{
+      # The grant line as printed, run as pasted, with this account's SID in place of
+      # Administrators', which an unelevated token cannot use.
+      $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+      $line = @("$problem" -split "`n" | Where-Object {{ $_ -match '^\s+icacls .* /grant ' }})[0]
+      if ($line) {{
+        Invoke-Expression ($line.Replace('*S-1-5-32-544', "*$mySid") + ' | Out-Null')
+        $remedied = Read-Fsutil $mod
+      }}
+    }}
+    [pscustomobject]@{{ control = $control; problem = $problem; before = $before; after = $after
+                       remedied = $remedied }} | ConvertTo-Json -Depth 4 -Compress
+  }} finally {{
+    # The owner keeps WRITE_DAC, so the test can put the item back in reach for pytest.
+    & icacls $target /inheritance:e /grant "${{me}}:F" | Out-Null
+  }}
+"""
+    out: dict = json.loads(
+        _ok(_extract(_SCRIPT, _LINK_COUNT_FNS, body), tmp_path, host).strip().splitlines()[-1]
+    )
+    if out["control"] == 0:
+        pytest.skip(
+            f"SKIP (control not established): {item} cut to SYSTEM still read for this account, so "
+            "it cannot make an unread item; the stubbed test below still runs"
+        )
+    return out
+
+
+@_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_lock_config_dir_refuses_a_file_whose_name_count_cannot_be_read(
+    tmp_path: Path, host: str
+) -> None:
+    """A real unread count: mod.py's access list is cut to SYSTEM, so fsutil cannot list its names
+    for this account. The refusal names the file, fsutil's exit code and the remedy, and changes
+    nothing: mod.py's access list and owner read the same after it. inner.py reads one name. A read
+    grant alone then lets fsutil read the file, with the owner unchanged: the remedy's grant line,
+    not ownership, is what the read needs. Run under Windows PowerShell 5.1 too, which the
+    installer runs on."""
+    got = _cut_to_system(tmp_path, "mod", host)
+    problem = str(got["problem"])
+    assert "mod.py" in problem, problem
+    assert f"fsutil hardlink list exited {got['control']}" in problem, problem
+    assert "takeown /F" in problem and " /A\n" in problem, problem
+    assert "/L /grant '*S-1-5-32-544:(R)'" in problem and "local NTFS volume" in problem, problem
+    assert "inner.py" not in problem, problem
+    assert got["after"] == got["before"], (
+        f"the preflight read changed mod.py's access list or owner: {got['before']} -> {got['after']}"
+    )
+    assert got["remedied"] == 0, (
+        f"the printed grant line, run as pasted, did not let fsutil read mod.py: {got['remedied']}"
+    )
+
+
+@_windows_only
+def test_lock_config_dir_refuses_a_folder_it_cannot_list(tmp_path: Path) -> None:
+    """A folder cut to SYSTEM cannot be listed, so the counts of the files in it cannot be read.
+    The lock takes a folder's owner before it lists it and would reach them unread, so the read
+    refuses the folder, with the remedy, and changes nothing."""
+    got = _cut_to_system(tmp_path, "sub", "pwsh")
+    problem = str(got["problem"])
+    assert "sub" in problem and "could not be listed" in problem, problem
+    assert "/L /grant '*S-1-5-32-544:(OI)(CI)(R)'" in problem, problem
+    assert got["after"] == got["before"], (
+        f"the preflight read changed sub's access list or owner: {got['before']} -> {got['after']}"
+    )
+
+
+@_windows_only
+def test_the_link_count_read_names_only_an_unread_file(tmp_path: Path) -> None:
+    """The stub stands in for a read that fails on mod.py alone. inner.py, below a folder, reads as one
+    name and is not named, and a tree where every count reads is cleared: the positive control."""
+    assert _SCRIPT is not None
+    cfg = _link_count_tree(tmp_path)
+    body = rf"""
+  $cfg = {_psq(str(cfg))}
+  function Get-FileLinkState {{ param($Path) if ($Path -like '*mod.py') {{ 'unread' }} else {{ 'single' }} }}
+  $unread = Get-ConfigLinkCountProblem -Path $cfg
+  function Get-FileLinkState {{ param($Path) if ($Path -like '*inner.py') {{ 'unread' }} else {{ 'single' }} }}
+  $nested = Get-ConfigLinkCountProblem -Path $cfg
+  function Get-FileLinkState {{ param($Path) 'single' }}
+  $clean = Get-ConfigLinkCountProblem -Path $cfg
+  [pscustomobject]@{{ unread = $unread; nested = $nested; clean = $clean }} | ConvertTo-Json -Compress
+"""
+    got = json.loads(
+        _ok(_extract(_SCRIPT, _LINK_COUNT_FNS, body), tmp_path).strip().splitlines()[-1]
+    )
+    # fsutil reads the real file, so the second read exits 0, and the cause says so.
+    assert "mod.py" in got["unread"] and "exited 0 when read again" in got["unread"], got
+    assert "inner.py" in got["nested"], f"the walk did not reach a file below a folder: {got}"
+    assert got["clean"] == "", got
+
+
+# --- the link-count read refuses a name ending in a dot or a space, before anything acts -------------
+# Windows tools drop a trailing dot or space, so the lock could skip such a folder and leave its
+# contents unlocked, or read, and reset, such a file as one with the trimmed name in its place. The
+# read refuses each, as Get-DataDirProblem does, with the rename remedy and no command (the Lander's
+# hold on PR 3648). The names are made for real under the \\?\ prefix, which takes a name as written.
+
+# ``file``: a lone file ``notes.``; ``folder``: a lone folder ``drop.``, with no ``drop`` beside
+# it, holding a file; ``beside``: a file ``mod.py `` beside ``mod.py``, which Windows tools read in
+# its place.
+_DOTTED = {"file": "notes.", "folder": "drop.", "beside": "mod.py "}
+
+
+def _verbatim(path: Path) -> str:
+    return "\\\\?\\" + str(path)
+
+
+def _make_dotted(odd: Path, kind: str) -> None:
+    if kind == "folder":
+        os.mkdir(_verbatim(odd))
+        odd = odd / "inner.py"
+    with open(_verbatim(odd), "w", encoding="utf-8") as fh:
+        fh.write("Z = 3\n")
+
+
+def _remove_dotted(odd: Path) -> None:
+    """pytest's cleanup cannot remove a name Windows tools trim, so the test removes it by its
+    verbatim path."""
+    if os.path.isdir(_verbatim(odd)):
+        for name in os.listdir(_verbatim(odd)):
+            os.remove(_verbatim(odd / name))
+        os.rmdir(_verbatim(odd))
+    elif os.path.exists(_verbatim(odd)):
+        os.remove(_verbatim(odd))
+
+
+@_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+@pytest.mark.parametrize("kind", ["file", "folder", "beside"])
+def test_the_link_count_read_refuses_a_name_ending_in_a_dot_or_a_space(
+    tmp_path: Path, kind: str, host: str
+) -> None:
+    """A real lone file, a real lone folder, and a real file beside the one with the trimmed name,
+    each ending in a dot or a space, are refused by name with the rename remedy and no command,
+    through the real Get-FileLinkState. The same tree without that item is cleared: the control."""
+    script = _SCRIPT
+    assert script is not None
+    cfg = _link_count_tree(tmp_path)
+    odd = cfg / _DOTTED[kind]
+    body = (
+        f"  $p = Get-ConfigLinkCountProblem -Path {_psq(str(cfg))}\n"
+        + "  [ordered]@{ p = [string]$p } | ConvertTo-Json -Compress\n"
+    )
+
+    def read() -> str:
+        out = _ok(_extract(script, _LINK_COUNT_FNS, body), tmp_path, host)
+        return str(json.loads(out.strip().splitlines()[-1])["p"])
+
+    try:
+        _make_dotted(odd, kind)
+        assert os.path.exists(_verbatim(odd)), f"CONTROL FAILED: {odd!r} was not made"
+        got = read()
+    finally:
+        _remove_dotted(odd)
+    assert f"'{odd}' ends in a dot or a space" in got, got
+    # Refused by its name, before its count is read: a lone file was refused before this only when
+    # fsutil failed on the trimmed name, and a folder or a file beside its trimmed twin not at all.
+    assert "how many names" not in got, got
+    assert "different item" in got and "exact name" in got, got
+    assert not [line for line in got.splitlines() if line.startswith("    ")], got
+    for token in ("takeown", "icacls ", "fsutil hardlink list '"):
+        assert token not in got, (token, got)
+    clean = read()
+    assert clean == "", f"the tree without the odd name was refused: {clean}"
+
+
+_LINK_READ_CALL = "$linkCountProblem = Get-ConfigLinkCountProblem -Path $LinkReadPath"
+
+
+def _link_read_order_problem(facts: dict) -> str:
+    """Why the link-count read does not run before the first acting call, or "" when it does."""
+    reads = [c for c in facts["commands"] if _named(c, "Get-ConfigLinkCountProblem")]
+    if len(reads) != 1:
+        return f"expected one Get-ConfigLinkCountProblem call, found {len(reads)}"
+    read = reads[0]
+    if read["inFunction"]:
+        return "the read sits in a function, so its offset is not its run order"
+    acts = (
+        "icacls",
+        "New-Item",
+        "New-AdminOnlyFolder",
+        "New-RestrictedDirectory",
+        "Resolve-Nssm",
+        "Build-EngineInstall",
+        "Invoke-Nssm",
+        "Set-ServiceAccount",
+        *_ACL_CALLS,
+    )
+    top = [c for c in facts["commands"] if not c["inFunction"] and any(_named(c, a) for a in acts)]
+    if not (
+        any(_named(c, "Resolve-Nssm") for c in top)
+        and any(_named(c, "Set-SecureConfigAcl") for c in top)
+    ):
+        return "CONTROL FAILED: the acting calls were not found at the top level"
+    first = min(top, key=lambda c: c["start"])
+    if read["start"] > first["start"]:
+        return (
+            f"the link-count read (line {read['line']}) runs after {first['name']} at line "
+            f"{first['line']}, so a refusal would leave the host changed"
+        )
+    return ""
+
+
+def test_lock_config_dir_refuses_an_unread_link_count_before_any_act(tmp_path: Path) -> None:
+    """The read runs at the top level, under -LockConfigDir, and throws on a problem, BEFORE the
+    first command that acts: an icacls call, a folder made, NSSM resolved, the engine built or the
+    service registered or locked. So a re-run after the remedy starts from an untouched host.
+
+    NEGATIVE CONTROL: a copy of the installer with the read moved after the first Resolve-Nssm
+    call must read red."""
+    assert _SCRIPT is not None
+    text = _script_text()
+    assert text.count(_LINK_READ_CALL) == 1, (
+        "CONTROL FAILED: the read call is not in the script once"
+    )
+    nssm = "if (-not $BuildsInstall) { $NssmPath = Resolve-Nssm -Provided $NssmPath -NssmDir $NssmDir }"
+    assert text.count(nssm) == 1, "CONTROL FAILED: the Resolve-Nssm line is not in the script once"
+    late = tmp_path / "install-service-late-read.ps1"
+    late.write_text(
+        text.replace(_LINK_READ_CALL, '$linkCountProblem = ""').replace(
+            nssm, nssm + "\n$null = Get-ConfigLinkCountProblem -Path $Config"
+        ),
+        encoding="utf-8",
+    )
+    real, moved = _preflight_facts_many(tmp_path, [_SCRIPT, late])
+    assert "error" not in real and "error" not in moved, (real.get("error"), moved.get("error"))
+    assert _link_read_order_problem(real) == ""
+    assert "runs after" in _link_read_order_problem(moved), "the guard did not see a late read"
+    at = text.index(_LINK_READ_CALL)
+    guard = text[text.rindex("if ($LockConfigDir) {", 0, at) : at + 400]
+    assert "throw (" in guard and "Nothing was" in guard, guard
+    # A start folder the lock clears but the read did not walk is left unlocked, not locked unread.
+    skip = text.index("elseif (-not @($LinkReadPaths | Where-Object {")
+    assert skip < text.index("else { $LockPaths += $folder.Path }"), "the unread-folder skip moved"
+    assert "$UnlockedFolders +=" in text[skip : skip + 600], text[skip : skip + 600]
+
+
+# --- what the lock left unlocked unread FAILS the install (the Lander's second hold on PR 3648) ------
+# The preflight above reads the counts the lock will need. Two items still reach the lock unread: a
+# start folder the lock clears but the preflight did not walk, and a file whose count the lock
+# reaches and cannot read. Each is left unlocked, so the install must not end in success.
+#
+# These tests RUN THE INSTALLER'S OWN TOP-LEVEL CODE from the config lock to its last line, cut out by
+# AST, with the variables the earlier steps set given here. Nothing before the lock runs, so nothing
+# registers, stops or alters a service: Get-Service and Set-Service are stubbed, and the only ACLs
+# changed are on the temporary tree a test makes.
+
+_SERVICE_STUB = r"""
+  function Get-Service {
+    [CmdletBinding()] param([string]$Name)
+    [pscustomobject]@{ Name = $Name; StartType = 'Automatic'; Status = 'Stopped' }
+  }
+  function Set-Service {
+    [CmdletBinding()] param($InputObject, $StartupType)
+    Write-Host "SET-SERVICE <$($InputObject.Name)> $StartupType"
+  }
+"""
+
+_TAIL_FNS = ["Disable-RefusedService"]
+
+
+def _lock_tail(setup: str, teardown: str = "") -> str:
+    """The harness body: ``setup`` sets the earlier steps' variables and stubs, then the installer's
+    top-level statements from ``$UnlockedFolders = @()`` to the end run, as dot-sourced script, so a
+    throw there ends this process with a failing exit, as it ends the installer's.
+
+    That code is the config lock, the warnings, the opt-in crash-dump step (off here) and the
+    printed next steps. A step added after the lock runs here too, so the harness refuses a tail
+    that names a command which registers or changes a service or the registry."""
+    return rf"""
+  $first = @($ast.EndBlock.Statements | Where-Object {{ $_.Extent.Text -eq '$UnlockedFolders = @()' }})
+  if ($first.Count -ne 1) {{ throw "CONTROL FAILED: the lock step was found $($first.Count) times" }}
+  $tail = $first[0].Extent.StartScriptPosition.GetFullScript().Substring($first[0].Extent.StartOffset)
+  $acting = @([scriptblock]::Create($tail).Ast.FindAll({{
+      $args[0] -is [System.Management.Automation.Language.CommandAst] }}, $true) |
+    ForEach-Object {{ $_.GetCommandName() }} | Where-Object {{
+      $_ -match '^(Invoke-Nssm|Set-ServiceImage|Set-ServiceAccount|New-Service|Remove-Service|Start-Service|Stop-Service|Restart-Service|Set-ItemProperty|New-ItemProperty|Remove-ItemProperty|sc|sc\.exe|nssm|nssm\.exe|reg|reg\.exe)$' }})
+  if ($acting) {{ throw "the lock tail now runs a service or registry command: $($acting -join ', ')" }}
+  $ServiceName = 'MeforTestNotARealService'
+  $SuppressCrashDumps = $false
+  $PythonExe = 'C:\nowhere\python.exe'
+  $AppParams = '-I -m messagefoundry serve'
+  $StdoutLog = 'C:\nowhere\out.log'
+  $StderrLog = 'C:\nowhere\err.log'
+  $DbPath = 'C:\nowhere\store\messagefoundry.db'
+  $DataDir = 'C:\nowhere'
+  $ListenHost = '127.0.0.1'
+  $Port = 8765
+  $LockConfigDir = $true
+  $BuildsInstall = $false
+  $LockKeepOut = @()
+  $LockNotWithin = @()
+{_SERVICE_STUB}
+{setup}
+  # The message is echoed on one marked line, free of the host's error layout, then thrown on.
+  try {{ . ([scriptblock]::Create($tail)) }}
+  catch {{ Write-Host ("INSTALL-ERROR: " + ($_.Exception.Message -replace '\s+', ' ')); throw }}
+  finally {{
+{teardown}
+  }}
+"""
+
+
+def _install_error(r: subprocess.CompletedProcess[str]) -> str:
+    """The installer's error, as the harness above marked it, or "" when it threw none."""
+    lines = [ln for ln in r.stdout.splitlines() if ln.startswith("INSTALL-ERROR: ")]
+    return lines[0].removeprefix("INSTALL-ERROR: ") if lines else ""
+
+
+def _start_folder_run(
+    tmp_path: Path,
+    *,
+    preflight_read: bool,
+    problem: str = "",
+    refused_folder: bool = False,
+    builds_install: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run the tail with one start folder that Get-LockPathProblem clears at the lock, read by the
+    preflight or not, and a Set-SecureConfigAcl stub that returns ``problem`` for -Config. With
+    ``refused_folder``, a second start folder Get-LockPathProblem refuses at the lock. With
+    ``builds_install``, the run stands for one that built the engine install with -EngineWheel."""
+    assert _SCRIPT is not None
+    settings = tmp_path / "settings"
+    settings.mkdir()
+    values = tmp_path / "values"
+    setup = rf"""
+  $BuildsInstall = ${"true" if builds_install else "false"}
+  $Config = {_psq(str(tmp_path / "config"))}
+  $ServiceAccount = ''
+  $settings = {_psq(str(settings))}
+  $values = {_psq(str(values))}
+  $StartFolders = @([pscustomobject]@{{ Path = $settings; NotWithin = @(); OnlyFolders = $null }})
+  if (${"true" if refused_folder else "false"}) {{
+    $StartFolders += [pscustomobject]@{{ Path = $values; NotWithin = @(); OnlyFolders = $null }}
+  }}
+  # A start folder inside one the preflight read was read with it, though not named itself.
+  $nested = Join-Path $settings 'environments'
+  if (${"true" if preflight_read else "false"}) {{
+    $StartFolders += [pscustomobject]@{{ Path = $nested; NotWithin = @(); OnlyFolders = $null }}
+  }}
+  $LinkReadPaths = @($Config{", $settings" if preflight_read else ""})
+  function Get-LockPathProblem {{
+    param($Path, $Holds, $NotWithin, $OnlyFolders)
+    if ($Path -eq $values) {{ 'it holds other folders: .git' }} else {{ '' }}
+  }}
+  function Set-SecureConfigAcl {{
+    param($Path, $Account)
+    Write-Host "LOCKED <$Path>"
+    if ($Path -eq $Config) {{ @({_psq(problem)} | Where-Object {{ $_ }}) }}
+  }}
+"""
+    return _run(_extract(_SCRIPT, _TAIL_FNS, _lock_tail(setup)), tmp_path), settings
+
+
+@_windows_only
+def test_a_start_folder_cleared_only_at_the_lock_fails_the_install(tmp_path: Path) -> None:
+    """Case A: the settings folder clears Get-LockPathProblem at the lock but did not at the
+    preflight, so its counts were never read. It is left unlocked, and the install ends with a
+    failing exit and an error naming it, the service set to Disabled and the re-run. The error
+    says nothing about what else was locked. The config dir itself is locked: the positive control
+    that the lock pass ran."""
+    r, settings = _start_folder_run(tmp_path, preflight_read=False)
+    out = r.stdout + r.stderr
+    assert f"LOCKED <{tmp_path / 'config'}>" in r.stdout, f"CONTROL FAILED: no lock ran:\n{out}"
+    assert f"LOCKED <{settings}>" not in r.stdout, out
+    assert r.returncode != 0, f"the install reported success over an unlocked start folder:\n{out}"
+    assert "Installed 'MeforTestNotARealService'." not in r.stdout, out
+    err = _install_error(r)
+    assert "-LockConfigDir left unlocked the start folder" in err and str(settings) in err, out
+    assert "rest of the config tree" not in err and "See the warnings above." in err, err
+    assert "SET-SERVICE <MeforTestNotARealService> Disabled" in r.stdout, out
+    assert "'MeforTestNotARealService' was set to Disabled" in err, err
+    assert "re-run is safe" not in err, err
+    # A run that built no engine install is re-run as it was: the control for the test below.
+    assert "Re-run this installer with the same arguments: it reconfigures the service" in err, err
+    assert "-EngineWheel" not in err, err
+    # The per-item warning is kept.
+    assert "This installer did not lock" in " ".join(out.split()), out
+
+
+@_windows_only
+def test_the_failure_after_an_engine_build_says_to_leave_the_build_options_out(
+    tmp_path: Path,
+) -> None:
+    """A run that built the engine install with -EngineWheel cannot be re-run with the same
+    arguments, since -EngineWheel refuses the root that now exists, and nor can one that keeps an
+    option that goes only with it. The error names each of them, and what the re-run does."""
+    r, _ = _start_folder_run(tmp_path, preflight_read=False, builds_install=True)
+    out = r.stdout + r.stderr
+    assert f"LOCKED <{tmp_path / 'config'}>" in r.stdout, f"CONTROL FAILED: no lock ran:\n{out}"
+    err = _install_error(r)
+    assert r.returncode != 0 and "-LockConfigDir left unlocked the start folder" in err, out
+    assert "SET-SERVICE <MeforTestNotARealService> Disabled" in r.stdout, out
+    assert "'MeforTestNotARealService' was set to Disabled" in err, err
+    assert "This run built the engine install with -EngineWheel" in err, err
+    assert "Re-run this installer without -EngineWheel and the options" in err, err
+    assert "Re-run this installer with the same arguments" not in err, err
+    assert (
+        "-Wheelhouse), and otherwise with the same arguments: it reconfigures the service" in err
+    ), err
+    for option in (
+        "-EngineWheelSha256",
+        "-RequirementsLock,",
+        "-RequirementsLockSha256",
+        "-BasePython",
+        "-Wheelhouse",
+    ):
+        assert option in err, (option, err)
+    assert "so -EngineWheel would refuse the re-run" in err, err
+
+
+@_windows_only
+def test_the_failure_does_not_call_the_rest_locked_beside_another_unlocked_folder(
+    tmp_path: Path,
+) -> None:
+    """A second start folder refused for its own reason is unlocked too. The error names only what
+    it failed on and points at the warnings, which name the other folder."""
+    r, _ = _start_folder_run(tmp_path, preflight_read=False, refused_folder=True)
+    err = _install_error(r)
+    assert r.returncode != 0 and "-LockConfigDir left unlocked the start folder" in err, r.stdout
+    assert "See the warnings above." in err, err
+    assert "rest of the config tree" not in err, err
+    flat = " ".join((r.stdout + r.stderr).split())
+    values = str(tmp_path / "values")
+    assert (
+        "This installer did not lock" in flat and f"'{values}' (it holds other folders" in flat
+    ), flat
+
+
+@_windows_only
+def test_a_start_folder_the_preflight_read_is_locked_and_the_install_succeeds(
+    tmp_path: Path,
+) -> None:
+    """NEGATIVE CONTROL for both cases: a start folder the preflight read is locked, and so is one
+    inside it, which that read covered; a lock problem other than an unread count (a hard link
+    here) still only warns, as before. The install ends in success and leaves the service alone."""
+    hard = "'C:\\x\\shared.py' has a hard link, so its own entries, which every name of it shares, were not reset"
+    r, settings = _start_folder_run(tmp_path, preflight_read=True, problem=hard)
+    out = r.stdout + r.stderr
+    assert f"LOCKED <{settings}>" in r.stdout, out
+    assert f"LOCKED <{settings / 'environments'}>" in r.stdout, out
+    assert "did not finish locking the config" in " ".join(out.split()), out
+    assert r.returncode == 0, out
+    assert "Installed 'MeforTestNotARealService'." in r.stdout, out
+    assert "SET-SERVICE" not in r.stdout and _install_error(r) == "", out
+
+
+@_windows_only
+def test_a_file_whose_count_stops_reading_at_the_lock_fails_the_install(tmp_path: Path) -> None:
+    """Case B: mod.py's count read at the preflight (not run here) and stops reading at the lock,
+    stood in for by a Get-FileLinkState stub over the real lock on a temporary tree. The lock skips
+    and names it, and the install ends with a failing exit and an error naming it; inner.py, read as
+    one name, is not named: the control."""
+    assert _SCRIPT is not None
+    cfg = tmp_path / f"cfg-{uuid.uuid4().hex[:8]}" / "config"
+    (cfg / "sub").mkdir(parents=True)
+    (cfg / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (cfg / "sub" / "inner.py").write_text("Y = 2\n", encoding="utf-8")
+    setup = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $Config = {_psq(str(cfg))}
+  $ServiceAccount = $me
+  $StartFolders = @()
+  $LinkReadPaths = @($Config)
+  function Get-FileLinkState {{ param($Path) if ($Path -like '*mod.py') {{ 'unread' }} else {{ 'single' }} }}
+"""
+    # Put the tree back in reach so pytest can delete it, however the lock ended.
+    teardown = r"""
+    foreach ($p in @($Config, (Join-Path $Config 'sub'), (Join-Path $Config 'mod.py'),
+                     (Join-Path $Config 'sub\inner.py'))) {
+      & icacls $p /inheritance:e /grant "${me}:F" | Out-Null
+    }
+"""
+    r = _run(_extract(_SCRIPT, _CONFIG_ACL_FNS + _TAIL_FNS, _lock_tail(setup, teardown)), tmp_path)
+    out = r.stdout + r.stderr
+    assert r.returncode != 0, f"the install reported success over an unreset file:\n{out}"
+    assert "Installed 'MeforTestNotARealService'." not in r.stdout, out
+    err = _install_error(r)
+    assert "-LockConfigDir left unlocked the file" in err, out
+    assert str(cfg / "mod.py") in err and "inner.py" not in err, err
+    assert "rest of the config tree" not in err, err
+    assert "'MeforTestNotARealService' was set to Disabled" in err, err
+    assert "re-run is safe" not in err, err
+    # The lock's own warning still names the file.
+    flat = " ".join(out.split())
+    assert "did not finish locking the config" in flat and "how many names" in flat, out
 
 
 @_windows_only
@@ -4114,7 +4684,9 @@ def test_the_secrets_directory_path_rule(tmp_path: Path) -> None:
   }} | ConvertTo-Json -Compress
 """
     got = json.loads(
-        _ok(_extract(_SCRIPT, ["Get-LockPathProblem"], body), tmp_path).strip().splitlines()[-1]
+        _ok(_extract(_SCRIPT, ["Get-LockPathProblem", *_PATH_HELPERS], body), tmp_path)
+        .strip()
+        .splitlines()[-1]
     )
     assert got["absent"] == "", got
     assert got["absentStrict"], "CONTROL FAILED: without -AllowMissing an absent path passed"
@@ -4198,10 +4770,22 @@ def test_a_junction_above_the_secrets_directory_is_named(tmp_path: Path) -> None
     assert got["plain"] == "", f"CONTROL FAILED: a plain path was named: {got}"
 
 
+#: The one at-or-inside test and what it reads through (BACKLOG #4594); every function that
+#: compares two paths calls it.
+_PATH_HELPERS = [
+    "ConvertTo-NormalPath",
+    "ConvertTo-ComparablePath",
+    "Get-LongPathName",
+    "Get-PathContainment",
+]
+
 _SHARER_FUNCTIONS = [
     "Get-OtherServiceNamingPath",
     "ConvertTo-EngineStripped",
     "ConvertTo-NormalPath",
+    "ConvertTo-ComparablePath",
+    "Get-LongPathName",
+    "Get-PathContainment",
     "Get-EnvironmentListValue",
     "Test-EnvironmentEntryNames",
 ]

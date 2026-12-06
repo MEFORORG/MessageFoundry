@@ -49,7 +49,7 @@ param(
     # THE PATTERN IS NOT THE WHOLE GUARD. It allows a space, so a DISPLAY name such as
     # 'Windows Time' passes it, and -Name matches a display name too. The exact-name filter below,
     # and the one in Stop-ServiceAndConfirm, are what keep that from resolving to another service.
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]*\z', Options = 'None')][string]$ServiceName = "MessageFoundry",
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,254}\z', Options = 'None')][string]$ServiceName = "MessageFoundry",
     [string]$DataDir = "C:\ProgramData\MessageFoundry",
     # Opt-in: take the "Log on as a service" right back off the run-as account. Default OFF because
     # a SHARED account (a gMSA running several services, a dedicated user reused elsewhere) needs

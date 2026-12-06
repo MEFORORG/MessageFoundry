@@ -48,7 +48,11 @@ ServiceState = str
 # applied with `fullmatch` and ends in `\z`, never `$`, which also matches before a trailing line
 # feed. `\z` also lets the text be pinned verbatim into the net-helper scripts' ValidatePattern
 # (tests/test_net_helper_install_scripts.py), because .NET reads it as the absolute end too.
-_SAFE_SERVICE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*\z")
+#
+# At most 255 characters (BACKLOG #5997). A service's name is its registry key's name under
+# HKLM\SYSTEM\CurrentControlSet\Services, and a registry key name holds at most 255 characters,
+# one fewer than the 256 the SCM documents for a service name.
+_SAFE_SERVICE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,254}\z")
 
 
 # ``ctypes.windll`` is Windows-only; probed by getattr so this module still imports and type-checks

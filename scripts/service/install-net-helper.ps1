@@ -66,9 +66,9 @@ param(
     # The first character must be alphanumeric, `\z` (not `$`, which also matches before a trailing
     # line feed) ends the match, and Options = 'None' makes it case-sensitive, because a
     # case-insensitive [A-Za-z] also matches the Kelvin sign: as in the Python guard (BACKLOG #1680).
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]*\z', Options = 'None')][string]$ServiceName = "MessageFoundryNetHelper",
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,254}\z', Options = 'None')][string]$ServiceName = "MessageFoundryNetHelper",
     # The engine's service, read for its run-as account (the pipe's only non-administrator caller).
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]*\z', Options = 'None')][string]$EngineServiceName = "MessageFoundry",
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,254}\z', Options = 'None')][string]$EngineServiceName = "MessageFoundry",
     # The engine executable, used only to read [cluster.vip]. Defaults to the repo venv, as
     # install-service.ps1's -AppExe does.
     [string]$AppExe,

@@ -366,7 +366,14 @@ def _lock_problems(tmp_path: Path, cases: dict[str, str]) -> dict[str, str]:
         + "".join(f"    {key} = ({call})\n" for key, call in cases.items())
         + "  } | ConvertTo-Json -Compress\n"
     )
-    out = _ok(_extract(_SCRIPT, ["Get-LockPathProblem"], body), tmp_path)
+    names = [
+        "Get-LockPathProblem",
+        "ConvertTo-NormalPath",
+        "ConvertTo-ComparablePath",
+        "Get-LongPathName",
+        "Get-PathContainment",
+    ]
+    out = _ok(_extract(_SCRIPT, names, body), tmp_path)
     got: dict[str, str] = json.loads(out.strip().splitlines()[-1])
     return got
 
@@ -1088,6 +1095,136 @@ def test_get_engine_build_problem_reads_every_input_before_anything_acts(tmp_pat
     for case, held in (("broad_dll", "python314.dll"), ("broad_lib", "Lib")):
         assert "not administrator-only" in got[case], got[case]
         assert f"BUILTIN\\Users on '{Path(python).parent / held}'" in got[case], got[case]
+
+
+# --- an operator-named wheelhouse (vault BACKLOG #4597 item 2) ----------------------------------------
+
+
+def _wheelhouse(folder: Path) -> Path:
+    folder.mkdir(parents=True)
+    (folder / "aiosqlite-0.22.1-py3-none-any.whl").write_bytes(b"a dependency wheel")
+    (folder / "notes.txt").write_text("not a wheel", encoding="utf-8")
+    return folder
+
+
+# Wraps the build stub so the step that names a --find-links folder records what it holds then.
+_FIND_LINKS_PROBE = """
+  $inner = ${function:Invoke-EngineBuildStep}
+  function Invoke-EngineBuildStep {
+    param($What, $Exe, $Arguments)
+    $i = [array]::IndexOf(@($Arguments), '--find-links')
+    if ($i -ge 0) { $log.Add("held " + (@(Get-ChildItem -LiteralPath $Arguments[$i + 1] -Name) -join ',')) }
+    & $inner -What $What -Exe $Exe -Arguments $Arguments
+  }
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows install layout and paths")
+def test_a_wheelhouse_build_installs_from_its_own_copy_with_no_index(tmp_path: Path) -> None:
+    """The wheelhouse's wheels are copied into the root's admin-only stage, and pip reads that
+    copy with --no-index, so no index is asked. The lock's --require-hashes still pins every
+    dependency, so a wheel in the folder that the lock does not name by hash is not installed."""
+    wheel, lock = _wheel(tmp_path / "release")
+    house = _wheelhouse(tmp_path / "house")
+    (tmp_path / "pf").mkdir()
+    root = tmp_path / "pf" / "engine"
+    call = _build_call(root, wheel, lock, setup=_FIND_LINKS_PROBE).replace(
+        "-BasePython 'C:\\Python314\\python.exe' }",
+        f"-BasePython 'C:\\Python314\\python.exe' -Wheelhouse {_psq(str(house))} }}",
+    )
+    assert "-Wheelhouse" in call
+    got = _build(tmp_path, call)
+    assert got["error"] == "", got
+    log = [str(x) for x in got["log"]]
+    runs = _runs(got)
+    assert len(runs) == 5, log
+    _, deps, engine, check, _ = runs
+    stage = root / "wheelhouse"
+    staged = stage / "deps"
+    assert f"| --no-index | --find-links | {staged} |" in deps, deps
+    assert deps.endswith(
+        f"| --require-hashes | --only-binary | :all: | -r | {stage / 'requirements.lock'}"
+    ), deps
+    assert str(house) not in deps, deps
+    assert "| --no-index |" in engine and engine.endswith(f"| --no-deps | {stage / wheel.name}")
+    assert "held aiosqlite-0.22.1-py3-none-any.whl" in log, log
+    # The stage, copies included, is removed once the build is done.
+    assert got["root"] is True and got["held"] == 1, got
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows install layout and paths")
+def test_a_build_without_a_wheelhouse_asks_no_index_flag(tmp_path: Path) -> None:
+    """The control for the case above: with no -Wheelhouse, pip's index is not switched off."""
+    wheel, lock = _wheel(tmp_path / "release")
+    (tmp_path / "pf").mkdir()
+    root = tmp_path / "pf" / "engine"
+    got = _build(tmp_path, _build_call(root, wheel, lock))
+    assert got["error"] == "", got
+    assert not any("--no-index" in run or "--find-links" in run for run in _runs(got)), got
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows install layout and paths")
+def test_get_engine_build_problem_reads_the_wheelhouse(tmp_path: Path) -> None:
+    wheel, lock = _wheel(tmp_path / "release")
+    python = tmp_path / "py" / "python.exe"
+    python.parent.mkdir()
+    python.write_bytes(b"")
+    (python.parent / "python314.dll").write_bytes(b"")
+    house = _wheelhouse(tmp_path / "house")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / "notes.txt").write_text("not a wheel", encoding="utf-8")
+
+    def call(folder: Path) -> str:
+        return (
+            f"Get-EngineBuildProblem -InstallRoot {_psq(str(tmp_path / 'missing'))} "
+            f"-Wheel {_psq(str(wheel))} -WheelSha256 {_psq(_sha(wheel))} "
+            f"-RequirementsLock {_psq(str(lock))} -LockSha256 {_psq(_sha(lock))} "
+            f"-BasePython {_psq(str(python))} -Wheelhouse {_psq(str(folder))}"
+        )
+
+    body = (
+        "  $res = [ordered]@{}\n"
+        f"  $res['ok'] = [string]({call(house)})\n"
+        f"  $res['missing'] = [string]({call(tmp_path / 'nowhere')})\n"
+        f"  $res['empty'] = [string]({call(empty)})\n"
+        "  $res | ConvertTo-Json -Compress\n"
+    )
+    got = _build(tmp_path, body)
+    assert got["ok"] == "", got
+    assert "-Wheelhouse" in got["missing"] and "is not a folder" in got["missing"], got
+    assert "-Wheelhouse" in got["empty"] and "holds no wheel" in got["empty"], got
+
+
+def test_the_wheelhouse_goes_only_with_engine_wheel_and_reaches_both_steps() -> None:
+    text = _text()
+    assert re.search(r"^\s*\[string\]\$Wheelhouse,?\s*$", text, re.M)
+    assert (
+        'if ($Wheelhouse -and -not $BuildsInstall) { throw "-Wheelhouse goes only with -EngineWheel." }'
+        in text
+    )
+    assert "if ($Wheelhouse) { $Wheelhouse = Resolve-AbsolutePath $Wheelhouse }" in text
+    preflight = text.index(
+        "$buildProblem = Get-EngineBuildProblem -InstallRoot $DefaultInstallRoot"
+    )
+    assert "-Wheelhouse $Wheelhouse" in text[preflight : preflight + 400]
+    build = text.index("    Build-EngineInstall -InstallRoot $DefaultInstallRoot")
+    assert "-Wheelhouse $Wheelhouse" in text[build : build + 400]
+
+
+def test_the_update_recipe_says_which_controls_it_skips() -> None:
+    """Vault BACKLOG #4597 items 1 and 3: the manual update names what the build checks and it
+    does not, and the runtime-only lock is named as the route to a root that matches the SBOM."""
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "SERVICE.md").read_text(encoding="utf-8")
+    start = doc.index("## Update to a new build")
+    section = doc[start : doc.index("\n## ", start + 1)]
+    assert "This recipe skips" in section, section
+    for control in ("-EngineWheelSha256", "--require-hashes", "pip check"):
+        assert control in section, control
+    install = doc.index("## Install the engine where only administrators can write")
+    install_section = doc[install : doc.index("\n## ", install + 1)]
+    assert "docker/locks/requirements-core.lock" in install_section
+    assert "-Wheelhouse" in install_section
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="runs a native program")
