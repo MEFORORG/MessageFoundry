@@ -2452,6 +2452,7 @@ def _expected_disposition(fixture_path: str | Path, *, cap: int) -> _Expectation
         sidecar,
         cap,
         advice="an .expect sidecar holds one disposition name, or ERROR and a reason",
+        what=".expect sidecar",
     )
     # utf-8-sig: a Windows editor's BOM must not turn a correct sidecar into an unknown name.
     text = data.decode("utf-8-sig").strip()
