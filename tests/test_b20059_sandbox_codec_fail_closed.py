@@ -29,6 +29,7 @@ import pytest
 
 from messagefoundry.config.models import ContentType
 from messagefoundry.config.run_context import RunContext
+from messagefoundry.config.wiring import Send
 from messagefoundry.parsing.message import RawMessage
 from messagefoundry.pipeline import _sandbox_codec as codec
 from messagefoundry.pipeline._sandbox_codec import (
@@ -113,6 +114,78 @@ def test_an_error_whose_text_raises_is_still_refused_bare() -> None:
         "router result iteration failed: an error whose text could not be rendered"
     )
     _assert_bare(caught.value)
+
+
+class _ExitingError(TypeError):
+    """A Handler's exception whose own ``__str__`` calls ``sys.exit()``."""
+
+    def __str__(self) -> str:
+        raise SystemExit(_HL7_VALUE)
+
+
+def test_an_error_whose_text_calls_sys_exit_is_refused_bare() -> None:
+    """A SystemExit raised while rendering is a failure to render: the fixed text, unchained, never
+    the SystemExit itself escaping with the error that holds the value on its context."""
+
+    def _names() -> Iterator[str]:
+        raise _ExitingError(_HL7_VALUE)
+        yield "never"
+
+    with pytest.raises(SandboxCodecError) as caught:
+        enc_result("router", _names(), _Blobs())
+    assert str(caught.value) == (
+        "router result iteration failed: an error whose text could not be rendered"
+    )
+    _assert_bare(caught.value)
+
+
+class _OutOfMemoryError(TypeError):
+    """A Handler's exception whose rendering runs out of memory."""
+
+    def __str__(self) -> str:
+        raise MemoryError
+
+
+def test_a_memory_error_while_rendering_propagates() -> None:
+    """Rendering must not swallow a MemoryError, or the worker's out-of-memory arm never sees it and
+    never recycles the process."""
+
+    def _names() -> Iterator[str]:
+        raise _OutOfMemoryError(_HL7_VALUE)
+        yield "never"
+
+    with pytest.raises(MemoryError):
+        enc_result("router", _names(), _Blobs())
+
+
+class _RaisingMessageSend(Send):
+    """A Send subclass whose ``message`` property raises, holding the value in its text."""
+
+    @property
+    def message(self) -> Any:
+        raise ValueError(_HL7_VALUE)
+
+
+def _raising_message_send() -> Send:
+    # Built without __init__: the frozen dataclass's __init__ cannot set a field a property replaced.
+    item = object.__new__(_RaisingMessageSend)
+    object.__setattr__(item, "to", "OB_TEST")
+    return item
+
+
+def test_a_send_whose_message_property_raises_is_refused_bare() -> None:
+    """``item.message`` is read inside the guard, so a direct codec caller gets the codec's own
+    refusal, not the property's bare error."""
+    with pytest.raises(SandboxCodecError, match="^Send message is not encodable: ") as caught:
+        enc_result("transform", _raising_message_send(), _Blobs())
+    _assert_bare(caught.value)
+
+
+def test_a_send_with_a_plain_message_still_encodes() -> None:
+    """Control: an ordinary Send encodes unchanged by the guarded read."""
+    node = enc_result("transform", Send("OB_TEST", "MSH|^~\\&|A"), _Blobs())
+    assert node["shape"] == "one"
+    assert node["i"]["m"] == "MSH|^~\\&|A"
 
 
 def test_a_snapshot_file_that_is_not_base64_is_refused_bare() -> None:

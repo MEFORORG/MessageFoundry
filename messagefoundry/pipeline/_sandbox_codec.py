@@ -190,13 +190,24 @@ def _reason(exc: Exception) -> str:
     """``exc`` as :func:`_guarded` names it, never raising: a Handler's exception can carry a
     ``__str__`` that raises, and an error raised in the handler would chain ``exc``. A
     ``RecursionError``'s text is fixed, and its handler may have little stack left, so the redactor
-    does not run on it."""
+    does not run on it.
+
+    A ``MemoryError`` while rendering propagates, as it did before this helper existed, so the
+    worker's out-of-memory arm still recycles the process. A ``SystemExit`` (a ``__str__`` that calls
+    ``sys.exit()``) is a failure to render like any other: it gets the fixed text, and the caller
+    raises its refusal outside the handler, so neither it nor ``exc`` is chained."""
     if isinstance(exc, RecursionError):
         return _RECURSION_TEXT
     try:
         return safe_exc(exc)
-    except Exception:  # noqa: BLE001 - any failure to render is reported, never raised
-        return "an error whose text could not be rendered"
+    except MemoryError:
+        raise
+    except (Exception, SystemExit):  # noqa: BLE001 - any failure to render is reported, never raised
+        return _UNRENDERABLE_TEXT
+
+
+#: How a refusal names a caught error whose text could not be rendered.
+_UNRENDERABLE_TEXT: Final = "an error whose text could not be rendered"
 
 
 #: How a refusal names a ``RecursionError``: its fixed text, rendered without ``safe_exc``.
@@ -591,7 +602,12 @@ def build_payload(raw: str | bytes, content_type: str) -> Message | RawMessage:
     :meth:`RawMessage.from_bytes`, as the listener carries them (ADR 0028), never decoded as text: a
     decode would fail on bytes that are not UTF-8 and leave :attr:`RawMessage.raw_bytes` unreadable on
     bytes that are (BACKLOG #6810). Other ``bytes`` are decoded as UTF-8; a ``str`` is used as given,
-    taken to be in routed form already."""
+    taken to be in routed form already.
+
+    **The binary branch applies no size bound.** It does not apply the engine's ingress ceiling
+    (SEC-017, ``ingress_guards``) or any other: a caller that hands it bytes is trusted to have bounded
+    them already, and the base64 carriage it builds is about a third larger than the bytes. On the
+    sandbox path, the frame that carries the bytes to the child is still held to :data:`MAX_FRAME`."""
     if content_type == ContentType.HL7V2.value:
         return Message.parse(raw)
     if isinstance(raw, str):
@@ -1002,6 +1018,11 @@ def dec_result(phase: str, node: Any, reader: _Reader) -> object:
     raise SandboxCodecError(f"unknown sandbox phase {phase!r}")
 
 
+def _send_message_text(item: Send) -> str:
+    """:func:`send_text` of ``item.message``, the attribute read included, for :func:`_guarded`."""
+    return send_text(item.message)
+
+
 def _enc_item(item: object, blobs: _Blobs) -> dict[str, Any]:
     # The SAME admissibility rule _partition applies in the parent (config.wiring), for the parity
     # reason enc_result's transform branch states above (BACKLOG #1687). The verdict travels back as a
@@ -1017,12 +1038,13 @@ def _enc_item(item: object, blobs: _Blobs) -> dict[str, Any]:
         # codec caller. It applies `wiring.send_text` itself, refused with the codec's own error
         # class, and `blobs.ref` copies a str subclass to exact text. Carrying text (never a live
         # Message) is what makes the parent's Send() rebuild a provable no-op for ADR 0104's
-        # copy-on-Send choke point.
+        # copy-on-Send choke point. `item.message` is read inside the guard too: a Send subclass's
+        # `message` property can raise.
         text = _guarded(
             "Send message is not encodable",
             (AttributeError, TypeError, ValueError),
-            send_text,
-            item.message,
+            _send_message_text,
+            item,
         )
         return {"o": "send", "to": _req_str(item.to, "Send destination"), "m": blobs.ref(text)}
     if isinstance(item, SetState):
