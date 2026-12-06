@@ -1807,27 +1807,24 @@ def _summary_affordable(peek: Peek) -> bool:
     """Whether a summary of ``peek`` can be built within :data:`_SUMMARY_MAX_CHARS` of escape
     growth, measured on raw text before anything is unescaped (BACKLOG #5707, #8411).
 
-    Not when the first PID, ORC or OBR line, the one a field read splits, is over
-    :data:`_SUMMARY_MAX_SOURCE_CHARS` characters (a field read splits its whole segment, at a cost
-    set by the segment's field count, so a long segment is refused from its unsplit line before that
-    read), when the whole fields a summary can read total more, or when their counted escapes could
-    add more than :data:`_SUMMARY_MAX_CHARS`. A whole-field read returns raw text and unescapes
-    nothing, so this measure costs no expansion. It takes whole fields and counts the order fields
-    on every type, so a value the summary would not read can still cost a row its summary. A read
-    that faults here means no summary: the measure is never a reason to refuse a body."""
+    Not when any PID, ORC or OBR line is over :data:`_SUMMARY_MAX_SOURCE_CHARS` characters (a field
+    read splits its whole segment, at a cost set by the segment's field count, so a long segment is
+    refused from its unsplit line before that read), when the whole fields a summary can read total
+    more, or when their counted escapes could add more than :data:`_SUMMARY_MAX_CHARS`. Every such
+    line is measured, not only the first of each id, because the segment a field read splits is not
+    always the first one with that id: a read skips a bare one with no field separator. A
+    whole-field read returns raw text and unescapes nothing, so this measure costs no expansion. It
+    takes whole fields and counts the order fields on every type, so a value the summary would not
+    read can still cost a row its summary."""
     limit = _SUMMARY_MAX_SOURCE_CHARS
-    try:
-        unsplit = peek.message["_lazy"]
-        first: set[str] = set()
-        for index, segment in enumerate(peek.message["segments"]):
-            sid = segment["id"]
-            if sid in ("PID", "ORC", "OBR") and sid not in first:
-                first.add(sid)
-                if len(unsplit.get(index, "")) > limit:
-                    return False
-        sources = [value for path in _SUMMARY_SOURCE_FIELDS if (value := peek.field(path))]
-    except PEEK_READ_FAULTS:
+    unsplit = peek.message["_lazy"]
+    if any(
+        len(unsplit.get(index, "")) > limit
+        for index, segment in enumerate(peek.message["segments"])
+        if segment["id"] in ("PID", "ORC", "OBR")
+    ):
         return False
+    sources = [value for path in _SUMMARY_SOURCE_FIELDS if (value := peek.field(path))]
     if sum(map(len, sources)) > limit:
         return False
     # The estimate takes the escape character from its text's first line, so the probe opens with
@@ -14394,6 +14391,7 @@ class RegistryRunner:
         # handoff that commits them runs AFTER the try (ADR 0057 G1 as amended 2026-10-07).
         fused: list[tuple[str, str]] | None = None
         restart = False
+        served: Registry | None = None  # the graph the inline transform ran on, once it starts
         try:
             # Publish the live graph's run-scoped views (code sets / reference snapshots /
             # active environment) so a call-time code_set(...)/reference(...)/
@@ -14528,10 +14526,22 @@ class RegistryRunner:
             # policy decides (factored into _apply_router_internal_error, the single source of
             # truth shared with the fused route branch; byte-identical). BACKLOG #8411: an inline
             # row whose Router or transform raised on a graph a reload has since replaced starts
-            # again where #5707 lets it, so the replaced graph's error is not committed either.
-            if not (inline and self._ingress_row_restarts(name, item, registry, repass)):
+            # again where #5707 lets it, so the replaced graph's error is not committed either. One
+            # whose transform raised and may not start again takes the split path, as its output
+            # would have; a Router raise has no handlers to route, so it keeps the policy.
+            ran_on = registry if served is None else served
+            stale = inline and self.registry is not ran_on
+            if not stale:
                 return await self._apply_router_internal_error(name, item, exc)
-            restart = True
+            log.info(
+                "router worker %r: %s raised %s on a graph a reload replaced; not committed",
+                name,
+                item.id,
+                type(exc).__name__,
+            )
+            restart = self._ingress_row_restarts(name, item, ran_on, repass)
+            if not restart and served is None:
+                return await self._apply_router_internal_error(name, item, exc)
         if restart:
             # Outside the try, so a store fault in the next pass reaches the caller's fault arm and
             # is not read as a Router error. The undecorated body, so a worker death counts once.

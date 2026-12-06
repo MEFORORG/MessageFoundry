@@ -529,6 +529,31 @@ async def test_a_replaced_handlers_raise_during_a_reload_is_not_committed(
         await runner.stop()
 
 
+async def test_a_replaced_handlers_raise_with_no_restart_takes_the_split_path(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    # The reload drops the inbound, so the row may not start again. Its replaced handler's error is
+    # not committed as a dead-letter: the row is routed for the split path, as its output would be.
+    gate = _Gate()
+
+    def raises(_msg: Message) -> Send:
+        gate.pause()
+        raise RuntimeError("the replaced handler's bug")
+
+    runner = await _start(_graph(tmp_path, _plain, handler=raises), store)
+    try:
+        mid = await _enqueue(runner, store, "RAISE2")
+        await gate.reached()
+        await runner.reload(_without_inbound(_graph(tmp_path, _plain)))
+        gate.release()
+        assert await _settled(store, mid, settle=frozenset({MessageStatus.ROUTED.value})) == (
+            MessageStatus.ROUTED.value
+        )
+    finally:
+        gate.release()
+        await runner.stop()
+
+
 @pytest.mark.parametrize("handlers", [[], ["h", "h"]], ids=["none", "several"])
 async def test_a_stale_non_single_router_decision_is_not_committed(
     handlers: list[str], store: MessageStore, tmp_path: Path

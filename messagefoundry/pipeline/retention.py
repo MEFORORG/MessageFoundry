@@ -442,7 +442,8 @@ def read_disk_floor(store_path: str, min_free_disk_mb: int) -> DiskFloorReading 
         probe = Path(store_path).resolve().parent
         # A store whose directory does not exist yet: measure the nearest ancestor that does. The
         # root always exists on a real volume; the guard only stops a loop on a path whose root
-        # does not (an unmapped drive letter, a dead UNC share). Only a MISSING directory is walked
+        # reads as missing (an unmapped drive letter). Only a MISSING directory, or a path a file
+        # stands in the way of (NotADirectoryError), is walked
         # past (BACKLOG #8411): one whose stat fails another way may be a mount point, whose parent
         # is another volume, so that OSError leaves the read unmeasured. exists() would read it as
         # missing, which is why stat() is called here, and is_absent() tells a missing path from
