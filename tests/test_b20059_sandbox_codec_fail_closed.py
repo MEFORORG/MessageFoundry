@@ -30,7 +30,7 @@ import pytest
 from messagefoundry.config.models import ContentType
 from messagefoundry.config.run_context import RunContext
 from messagefoundry.config.wiring import Send
-from messagefoundry.parsing.message import RawMessage
+from messagefoundry.parsing.message import Message, RawMessage
 from messagefoundry.pipeline import _sandbox_codec as codec
 from messagefoundry.pipeline._sandbox_codec import (
     SandboxCodecError,
@@ -262,6 +262,16 @@ def test_a_router_iterator_error_is_refused_without_its_text() -> None:
 def test_a_router_result_that_is_not_iterable_is_named_so() -> None:
     with pytest.raises(SandboxCodecError, match="^router result is not iterable: TypeError: "):
         enc_result("router", 7, _Blobs())
+
+
+def test_a_router_that_returns_a_message_is_named_so() -> None:
+    """A Message has ``__getitem__``, so ``iter()`` accepts it and only the first step fails. That is
+    a Router returning a Message, not a failed iteration of its names, and the refusal says so."""
+    message = Message.parse("MSH|^~\\&|A|B|C|D|20260101||ADT^A01|1|P|2.5\rPID|1||" + _PLANTED)
+    with pytest.raises(SandboxCodecError) as caught:
+        enc_result("router", message, _Blobs())
+    assert str(caught.value) == "router returned a Message, not handler names"
+    _assert_bare(caught.value)
 
 
 @pytest.mark.parametrize(

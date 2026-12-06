@@ -191,17 +191,18 @@ def _guarded[**P, T](
 
 
 def _reason(exc: Exception) -> str:
-    """``exc`` as :func:`_guarded` names it, raising nothing but a ``MemoryError`` (below): a
-    Handler's exception can carry a ``__str__`` that raises, and an error raised in the handler would
-    chain ``exc``. A
-    ``RecursionError``'s text is fixed, and its handler may have little stack left, so the redactor
-    does not run on it.
+    """``exc`` as :func:`_guarded` names it. A Handler's exception can carry a ``__str__`` that
+    raises, and an error raised in the handler would chain ``exc``. A ``RecursionError``'s text is
+    fixed, and its handler may have little stack left, so the redactor does not run on it.
 
-    A ``MemoryError`` while rendering propagates, as it did before this helper existed, so the
-    worker's out-of-memory arm still recycles the process; it carries ``exc`` on its
-    ``__context__``. A ``SystemExit`` (a ``__str__`` that calls
-    ``sys.exit()``) is a failure to render like any other: it gets the fixed text, and the caller
-    raises its refusal outside the handler, so neither it nor ``exc`` is chained."""
+    Rendering turns any ``Exception`` and a ``SystemExit`` (a ``__str__`` that calls ``sys.exit()``)
+    into the fixed text, and the caller raises its refusal outside the handler, so neither that error
+    nor ``exc`` is chained. **What rendering raises otherwise escapes, raised in the handler, with
+    ``exc`` on its ``__context__``.** That is at least a ``MemoryError``, which propagates
+    deliberately, as it did before this helper existed, so the worker's out-of-memory arm still
+    recycles the process; and any other ``BaseException`` that is not an ``Exception``, at least a
+    ``KeyboardInterrupt`` or a ``GeneratorExit``, which this function does not catch. Whoever handles
+    an escaped error must not log or keep its chain."""
     if isinstance(exc, RecursionError):
         return _RECURSION_TEXT
     try:
@@ -964,6 +965,10 @@ def enc_result(phase: str, result: object, blobs: _Blobs) -> dict[str, Any]:
             names: list[Any] = []
         elif isinstance(result, str):
             names = [result]
+        elif isinstance(result, Message):
+            # A Message's __getitem__ makes iter() accept it, so only the first step would fail,
+            # and the refusal would blame an iteration that never was one.
+            raise SandboxCodecError(f"router returned a {type(result).__name__}, not handler names")
         else:
             # A generator Router's own TypeError is user code, and its text can be the message. It
             # is told apart from a result that is not iterable at all.
