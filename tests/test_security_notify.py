@@ -9,7 +9,9 @@ no deliverable address is skipped.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import smtplib
 from typing import Any
 
 import pytest
@@ -44,6 +46,11 @@ from messagefoundry.pipeline.security_notify import (
     _build_body,
     _subject,
     security_notifier_from_settings,
+)
+from messagefoundry.transports.email import (
+    PARTIAL_REFUSAL_CODE,
+    _permanent_refusal,
+    _total_refusal,
 )
 from tests._log_absence import assert_capture_sees
 
@@ -144,6 +151,77 @@ async def test_notify_send_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch)
     await notifier.notify(SecurityEvent(ACCOUNT_LOCKED, username="bob", email="bob@example.org"))
     # A failing SMTP send must not propagate or wedge the background task — aclose still completes.
     await notifier.aclose()
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (
+            smtplib.SMTPDataError(550, b"5.1.1 <bob@example.org>: Recipient address rejected"),
+            "SMTPDataError, SMTP code 550",
+        ),
+        (OSError("connect to bob@example.org relay refused"), "OSError"),
+        # What CheckedEnvelope.send raises for a refusal of every recipient: counts and codes only.
+        (_total_refusal("alerts.smtp", 1, 1, [553]), "all 1 recipients refused (553)"),
+        # A temporary one is another class, and a partial one another code.
+        (_total_refusal("alerts.smtp", 1, 1, [450]), "all 1 recipients refused (450)"),
+        (
+            _permanent_refusal("alerts.smtp: 1 of 2 recipients refused", PARTIAL_REFUSAL_CODE),
+            "1 of 2 recipients refused",
+        ),
+    ],
+)
+async def test_a_failed_send_logs_no_reply_text_and_no_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+    shown: str,
+) -> None:
+    """BACKLOG #6832 added item 2: a relay's reply can quote the notify address, and a traceback
+    of the exception would carry it into the general log. The line names the exception's class and
+    SMTP code instead, or an envelope refusal's own text, which holds no address."""
+
+    def boom(**_: Any) -> None:
+        raise error
+
+    monkeypatch.setattr("messagefoundry.pipeline.security_notify.send_plain_email", boom)
+    notifier = SecurityEventNotifier(host="smtp.example.org", port=25, sender="mf@example.org")
+    notifier.start()
+    with caplog.at_level(logging.WARNING, logger=_NOTIFY_LOGGER):
+        await notifier.notify(
+            SecurityEvent(PASSWORD_RESET, username="eve\nFORGED line", email="bob@example.org")
+        )
+        await notifier.aclose()
+    failed = [r for r in caplog.records if "email failed" in r.getMessage()]
+    assert len(failed) == 1
+    assert failed[0].exc_info is None and failed[0].exc_text is None
+    message = failed[0].getMessage()
+    assert message.endswith(f": {shown}")
+    assert "example.org" not in message and "rejected" not in message
+    assert "\n" not in message
+
+
+async def test_the_no_address_and_queue_full_lines_escape_a_line_break_in_the_username(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #6832 added item 2: a username carrying a line break would forge a log line on a
+    handler with no ``ControlCharScrubFilter``, so both lines escape it as the other sites do."""
+    monkeypatch.setattr(
+        "messagefoundry.pipeline.security_notify.send_plain_email", lambda **_: None
+    )
+    notifier = SecurityEventNotifier(host="smtp.example.org", port=25, sender="mf@example.org")
+    notifier._queue = asyncio.Queue(maxsize=1)
+    with caplog.at_level(logging.WARNING):
+        await notifier.notify(SecurityEvent(PASSWORD_RESET, username="eve\nFORGED a", email=None))
+        await notifier.notify(SecurityEvent(PASSWORD_RESET, username="amy", email="amy@x.test"))
+        await notifier.notify(
+            SecurityEvent(PASSWORD_RESET, username="eve\nFORGED b", email="eve@x.test")
+        )
+    notifier.start()
+    await notifier.aclose()
+    lines = [r.getMessage() for r in caplog.records if "FORGED" in r.getMessage()]
+    assert len(lines) == 2, lines
+    assert all("\n" not in line for line in lines)
 
 
 def test_body_says_the_address_was_removed_when_there_is_no_new_one() -> None:

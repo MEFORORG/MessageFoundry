@@ -68,7 +68,7 @@ from messagefoundry.pipeline.alert_sinks import (
     _refuse_off_allowlist_smtp_host,
     send_plain_email,
 )
-from messagefoundry.transports.email import checked_sender
+from messagefoundry.transports.email import checked_sender, is_envelope_refusal
 
 log = logging.getLogger(__name__)
 
@@ -768,6 +768,20 @@ def _consume_outcome(send: asyncio.Future[bool]) -> None:
         send.exception()
 
 
+def _send_failure(exc: BaseException) -> str:
+    """``exc`` for the send-failure line, without its own text where that can quote the notify
+    address (BACKLOG #6832 added item 2). An envelope refusal keeps its text, which holds counts
+    and reply codes only (:func:`~messagefoundry.transports.email.is_envelope_refusal`); any other
+    error is its class and, where it carries one, its SMTP reply code. ``safe_exc`` does not fit:
+    it keeps an address quoted in an SMTP reply."""
+    if is_envelope_refusal(exc):
+        return str(exc)
+    code = getattr(exc, "smtp_code", None)
+    return (
+        f"{type(exc).__name__}, SMTP code {code}" if isinstance(code, int) else type(exc).__name__
+    )
+
+
 class _SendGate:
     """Whether a send's thread has begun, so a cut close can stop one still waiting for a worker
     thread from mailing after the close (BACKLOG #6832). Thread-safe: the send's thread calls
@@ -923,14 +937,14 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
                     "file, so it was not told out of band (the event is usually still in the audit "
                     "log)",
                     event.event_type,
-                    event.username,
+                    scrub_log_argument(event.username),
                 )
             return False
         if self._closing:
             # At shutdown, for example a lock notice the teardown's cut drain left running (vault
-            # BACKLOG #3120). Recorded like a full queue's drop. A record started after aclose()
-            # has finished is not waited for, and may meet the closed store, where it fails and is
-            # swallowed like any other.
+            # BACKLOG #3120). Recorded like a full queue's drop, when ``_record_dropped`` records at
+            # all. The close does not wait for a record started after its last wait begins (BACKLOG
+            # #6832 added item 1); one may meet the closed store, and fail like any other.
             if event.event_type not in LOG_SILENT_EVENT_TYPES:
                 log.warning(
                     "%s is closing; dropping %s for %s",
@@ -944,7 +958,7 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
             event,
             dropped=None
             if event.event_type in LOG_SILENT_EVENT_TYPES
-            else f"{event.event_type} for {event.username}",
+            else f"{event.event_type} for {scrub_log_argument(event.username)}",
         )
         if not queued:
             self._record_dropped(event, "queue_full")
@@ -972,12 +986,15 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
         """Drain the queue and stop. The close sets no bound of its own: the shutdown's step bound
         cuts it, so every notice the drain mails inside that bound goes out. A close cut short
         cancels the drain and starts recording, with a sink, the send it cut and each notice still
-        queued (BACKLOG #6832). It waits for those writes unless it is cancelled again, which stops
-        only the wait. The writes are not bounded: past the step's cut grace the shutdown stops
-        waiting for them, and they go on, beside engine.stop(), until the store closes, which fails
-        the rest. The count of queued notices is logged before any of them is written. A second
-        call waits until the first ends, and closes nothing itself: once its record writes end,
-        or sooner if a second cancel stops its wait."""
+        queued (BACKLOG #6832). Cut or not, the close then waits for the record writes in flight
+        when that wait begins, a cut close's own among them. A cancel that lands during that wait
+        stops only the wait; one that lands earlier, while a cut close waits for its drain to end,
+        does not stop the record wait. The writes are not bounded: past the step's cut grace the
+        shutdown stops waiting for them, and they go on, beside engine.stop(), until the store
+        closes, which fails the rest. The count of queued notices is logged before any of them is
+        written. A second call closes nothing itself. It waits until the first call ends, which is
+        when the first call's wait for its record writes ends; a cancel of the second call stops
+        only its own wait."""
         if self._closing:
             await self._closed.wait()
             return
@@ -1121,12 +1138,13 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
         # leaves no row (BACKLOG #3018). A lock notice fails silently here (BACKLOG #1131,
         # LOG_SILENT_EVENT_TYPES): a line per failed lock mail would show a logs:view reader when a
         # lock landed. A relay that is down still shows, on every other kind of notice.
+        # No traceback: ``_send_failure`` says why.
         if event.event_type not in LOG_SILENT_EVENT_TYPES:
             log.warning(
-                "security-event email failed for %s (%s)",
+                "security-event email failed for %s (%s): %s",
                 scrub_log_argument(event.username),
                 notice_kind_log_label(event.event_type),
-                exc_info=exc,
+                _send_failure(exc),
             )
 
     async def _record_undelivered(

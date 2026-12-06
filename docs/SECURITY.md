@@ -8869,9 +8869,13 @@ again for the row, and only when a send failed. **Still open, at least:**
   notice among them keeps its `auth.lock_notice` row
   reading `mailed: true`, so the throttle holds back that account's next lock notice of the kind
   for the rest of its 24 hours.
-- A notice that reaches the notifier once it has begun to close is refused and recorded with
-  `reason: closing`. The close waits only for records started before it finishes. One started
-  later can meet the closed store, and is then lost like any failed record write.
+- A notice that reaches the notifier once it has begun to close is refused. A record with
+  `reason: closing` is started for it, except in at least these cases: the notifier has no audit
+  store, or the record-task cap holds, which the bullet starting *Under a long overload* states.
+  The close waits only for the record
+  tasks in flight when its last wait begins, and stops waiting even for those if it is cancelled
+  during that wait. A record started after that wait begins can meet the closed store, and
+  is then lost like any failed record write.
 - `admin-reset-totp` loses the record of a failed notice in at least these cases: its reopen of
   the store fails, or the write fails. The run being interrupted can lose it too. The command waits
   for the reopen and the write together for at most `_OFFLINE_NOTICE_RECORD_SECONDS` in

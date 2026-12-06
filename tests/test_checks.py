@@ -939,6 +939,32 @@ def test_invalid_expect_disposition_text_survives_redaction(tmp_path: Path) -> N
     assert safe_text(msg) == msg
 
 
+def test_an_unreadable_expect_sidecar_is_named_as_a_sidecar_not_a_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The sidecar's refusal must say a sidecar could not be read. Read as "cannot read fixture
+    # <label>", it names a fixture that does not exist, under a label no fixture carries.
+    from messagefoundry.redaction import safe_name
+
+    fixture = tmp_path / "m.hl7"
+    fixture.write_bytes(ADT_A01.encode("utf-8"))
+    sidecar = Path(f"{fixture}.expect")
+    sidecar.write_text("PROCESSED\n", encoding="utf-8")
+    real_open = Path.open
+
+    def _open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == sidecar:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _open)
+    with pytest.raises(ValueError) as excinfo:
+        checks._expected_disposition(fixture, cap=4096)
+    msg = str(excinfo.value)
+    assert msg == f"cannot read .expect sidecar {safe_name(sidecar.name)}: Permission denied", msg
+    assert "fixture" not in msg, msg
+
+
 def test_expect_sidecar_with_a_utf8_bom_is_read(tmp_path: Path) -> None:
     cfg = _strict_config(tmp_path)
     msgs = _feed_fixture(tmp_path, ADT_A01.encode("utf-8"), "\ufeffERROR PV1")
