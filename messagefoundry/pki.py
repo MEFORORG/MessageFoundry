@@ -348,15 +348,20 @@ _ISSUER_REMEDY = (
 )
 
 #: Where ``cryptography`` locates a name value that fails while it loads a CRL, measured on 50.0.2
-#: for a PrintableString holding ``&``. At a CRL's load the issuer is the only name parsed, so the
-#: text marks an issuer fault. A miss only leaves the remedy off; the CRL is refused either way.
+#: for a PrintableString holding ``&``. The text does not name the issuer. On 50.0.2 the issuer is
+#: the only name parsed at load, so it marks an issuer fault there; the code does not check that,
+#: and a release that parses another name at load could give that name's fault the remedy. A test
+#: with such a name in the authority key identifier pins it. A miss only leaves the remedy off; the
+#: CRL is refused either way.
 _NAME_VALUE_AT_LOAD = "AttributeTypeValue::value"
 
 
 def _issuer_refusal(exc: Exception) -> ValueError:
     """The refusal for ``exc``, an issuer name ``cryptography`` cannot parse: its text, then
-    :data:`_ISSUER_REMEDY`. A full stop that ends ``exc``'s own text is dropped, so one joins them."""
-    return ValueError(f"{str(exc).rstrip('.')}. {_ISSUER_REMEDY}")
+    :data:`_ISSUER_REMEDY`. One full stop that ends ``exc``'s own text is dropped, so one joins
+    them, and an empty text leaves the remedy alone."""
+    text = str(exc).removesuffix(".")
+    return ValueError(f"{text}. {_ISSUER_REMEDY}" if text else _ISSUER_REMEDY)
 
 
 def judge_every_crl(

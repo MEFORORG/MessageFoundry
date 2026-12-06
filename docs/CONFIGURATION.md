@@ -2585,7 +2585,10 @@ signature too*, further down, says what counts as proof, and names cases that lo
 
 **A CRL file whose CRL has an issuer name `cryptography` cannot parse is refused (engine PR 3638
 finding (a)).** Rule 1 refuses the file, because the engine cannot judge that CRL. This is about a
-CRL setting's file. A CRL carried inside a CA file is not judged by this rule. Which values fail
+CRL setting's file. A CRL carried inside a CA file is not refused by this rule, and its alert
+does not carry the remedy below: where a running hop holds an older copy of that CA file's CRLs,
+the expiry scan reports such a CRL as one the engine cannot judge, to replace before restarting.
+Which values fail
 depends on the `cryptography` version. On 50.0.2, the version `requirements.lock` pins for CPython
 below 3.15 on Linux and Windows, at least these fail: a PrintableString holding a character that
 type does not allow, such as `&`; a T61String, IA5String, VisibleString or UTF8String whose bytes
@@ -2614,7 +2617,9 @@ the CRL reissued, at least these can follow: a start can warn, and a reload hold
 `no_issuer`, because the engine matched the CRL to no CA certificate the hop lists; a hop can
 refuse `[api].tls_client_crl_file` because a loaded client CA does not parse; or, where it checks
 the whole chain, it can refuse its CA file before it judges the CRL, with a refusal that does not
-carry this remedy.
+carry this remedy. Where the CA certificate's subject value is a BIT STRING, a reload of a CRL
+file on a hop that lists that CA can also fail as `retry`, whose remedy says a restart applies the
+file; reissuing that CA certificate is still the fix.
 
 **The private copy is about the temporary directory, not the CRL.** The reload loads a private copy
 of the file, made in the engine's temporary directory. When it cannot make that copy, it refuses with

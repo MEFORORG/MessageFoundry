@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime
 import ssl
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ from cryptography.x509.oid import NameOID
 from messagefoundry import pki as pki_module
 from messagefoundry.config.loaded_crls import held_crl_copies
 from messagefoundry.config.tls_policy import crl_label, harden_crl_check, judge_crl_bytes
+from messagefoundry.pipeline.cert_expiry import _ca_file_crl_refusal
 from messagefoundry.pki import judge_every_crl
 from tests import test_crl_reload as _reload_suite
 from tests._approved_key_wrap import pem
@@ -202,6 +204,41 @@ def test_a_next_update_fault_does_not_name_the_issuer_remedy(
     with pytest.raises(error, match="synthetic nextUpdate fault") as refused:
         judge_every_crl(crl, now=time.time(), refuse_unread_extensions=True)
     assert _REMEDY not in str(refused.value), refused.value
+
+
+@pytest.mark.parametrize(
+    ("error_text", "lead"),
+    [
+        pytest.param("bad value.", "bad value. ", id="one-stop-dropped"),
+        pytest.param("bad value...", "bad value... ", id="ellipsis-kept"),
+        pytest.param("bad value", "bad value. ", id="no-stop-added"),
+        pytest.param("", "", id="empty-remedy-alone"),
+    ],
+)
+def test_the_remedy_joins_the_error_with_one_full_stop(error_text: str, lead: str) -> None:
+    """One full stop joins the error and the remedy, an ellipsis keeps its dots, and an empty
+    error leaves the remedy alone rather than a stray stop before it."""
+    assert str(pki_module._issuer_refusal(ValueError(error_text))) == f"{lead}{_REMEDY}"
+
+
+@pytest.mark.parametrize(
+    "crl_pem",
+    [
+        pytest.param(lambda: _crl_pem(_ASN1Type.T61String, b"a\xe9b"), id="t61-latin1-byte"),
+        pytest.param(_bit_string_crl_pem, id="bit-string"),
+    ],
+)
+def test_the_ca_file_scan_reports_an_unparseable_issuer_as_unjudged(
+    crl_pem: Callable[[], bytes],
+) -> None:
+    """The expiry scan's check of a CRL in a CA file, which runs where a hop holds an older copy
+    of that file's CRLs, reports either fault as a CRL the engine cannot judge. Before the fix the
+    bit-string case raised a ``TypeError`` out of that check instead."""
+    outcome = _ca_file_crl_refusal(
+        crl_pem(), time.time(), None, ca_file_only=True, on_unchecked=lambda: None
+    )
+    assert outcome is not None, outcome
+    assert outcome[0] == "whose CA file now holds a CRL the engine cannot judge", outcome
 
 
 def test_a_conforming_issuer_is_judged() -> None:
