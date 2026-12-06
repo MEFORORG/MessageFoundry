@@ -58,16 +58,18 @@ __all__ = [
     "CredentialLogonError",
     "LOGON_REFUSED_WINERRORS",
     "is_logon_refusal",
+    "logon_refusal_code",
     "is_supported",
     "ensure_supported",
 ]
 
-#: Win32 codes a share answers when it refuses the credential itself rather than the path: a wrong
-#: user name or password (1326, and 86 for a network password), and an account that is locked out,
-#: disabled, expired, or restricted by logon hours, workstation or logon type. Under
-#: ``LOGON32_LOGON_NEW_CREDENTIALS`` the logon call does not check the password, so a bad one first
-#: surfaces as one of these on the share operation. At least these; a code not listed retries as an
-#: ordinary transport failure. Access denied (5) is not here: it can be one path's permissions.
+#: Win32 codes that refuse the credential itself rather than the path: a wrong user name or password
+#: (1326, and 86 for a network password), and an account that is locked out, disabled, expired, or
+#: restricted by logon hours, workstation or logon type. Under ``LOGON32_LOGON_NEW_CREDENTIALS`` the
+#: logon call does not check the password, so in practice these surface on the share operation; a
+#: :class:`CredentialLogonError`'s code is read against the same set all the same. A code outside
+#: this set retries as an ordinary transport failure, a transient one such as low memory (8)
+#: included. Access denied (5) is not here: it can be one path's permissions.
 LOGON_REFUSED_WINERRORS: frozenset[int] = frozenset(
     {86, 1326, 1327, 1328, 1329, 1330, 1331, 1385, 1793, 1907, 1909}
 )
@@ -125,20 +127,40 @@ class CredentialUnsupportedError(CredentialError, ValueError):
 class CredentialLogonError(CredentialError, OSError):
     """``LogonUser``/``ImpersonateLoggedOnUser`` failed at runtime (a bad credential, a locked-out
     account, a rejected logon). An :class:`OSError` so it rides the File connectors' existing
-    ``except OSError`` paths (a destination maps it to a credential-fault ``NegativeAckError``, which
-    stops the lane under ``credential_fault_policy`` (BACKLOG #8269), a source's
+    ``except OSError`` paths (a destination maps one whose ``code`` is in
+    :data:`LOGON_REFUSED_WINERRORS` to a credential-fault ``NegativeAckError``, which stops the lane
+    under ``credential_fault_policy`` (BACKLOG #8269), and any other to a retryable
+    :class:`DeliveryError`; a source's
     ``validate_startup`` to :class:`SourceStartupError`, and a poll scan logs-and-retries) — never a
-    connection crash. The message carries the **Win32 error code only**, never any credential material."""
+    connection crash. The message carries the **Win32 error code only**, never any credential material.
+
+    ``code`` is that Win32 code as a number, ``None`` where the raiser had none, so a caller can tell a
+    refused credential from a transient failure such as low memory (8) or resources (1450)."""
+
+    def __init__(self, message: str, *, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def logon_refusal_code(exc: BaseException) -> int | None:
+    """The Win32 code when ``exc`` is the alternate credential refused, not the filesystem or a
+    transient failure (BACKLOG #8269), else ``None``: a :class:`CredentialLogonError` or an
+    ``OSError`` whose code is in :data:`LOGON_REFUSED_WINERRORS`. Retrying a refusal would only repeat
+    the refused logon, which can lock the account out, so a caller stops instead; any other code,
+    a logon error's included, keeps the ordinary retry. Only meaningful where a credential is set."""
+    if isinstance(exc, CredentialLogonError):
+        # getattr: a subclass whose __init__ skipped this one's has no code, and reads as none.
+        code = getattr(exc, "code", None)
+    elif isinstance(exc, OSError):
+        code = getattr(exc, "winerror", None)
+    else:
+        return None
+    return code if isinstance(code, int) and code in LOGON_REFUSED_WINERRORS else None
 
 
 def is_logon_refusal(exc: BaseException) -> bool:
-    """True when ``exc`` is the alternate credential failing, not the filesystem (BACKLOG #8269):
-    a :class:`CredentialLogonError`, or an ``OSError`` carrying a Win32 code from
-    :data:`LOGON_REFUSED_WINERRORS`. Retrying either would only repeat the refused logon, which can
-    lock the account out, so a caller stops instead. Only meaningful where a credential is set."""
-    if isinstance(exc, CredentialLogonError):
-        return True
-    return isinstance(exc, OSError) and getattr(exc, "winerror", None) in LOGON_REFUSED_WINERRORS
+    """Whether ``exc`` is the alternate credential refused: :func:`logon_refusal_code` names a code."""
+    return logon_refusal_code(exc) is not None
 
 
 def is_supported() -> bool:
@@ -307,9 +329,9 @@ def _logon(username: str, domain: str | None, password: str) -> wintypes.HANDLE:
         ctypes.byref(token),
     )
     if not ok:
+        code = ctypes.get_last_error()
         raise CredentialLogonError(
-            f"alternate Windows credential logon failed (LogonUser win32 error "
-            f"{ctypes.get_last_error()})"
+            f"alternate Windows credential logon failed (LogonUser win32 error {code})", code=code
         )
     return token
 
@@ -323,9 +345,11 @@ def _impersonate(token: wintypes.HANDLE) -> None:
     advapi32.ImpersonateLoggedOnUser.argtypes = (wintypes.HANDLE,)
     advapi32.ImpersonateLoggedOnUser.restype = wintypes.BOOL
     if not advapi32.ImpersonateLoggedOnUser(token):
+        code = ctypes.get_last_error()
         raise CredentialLogonError(
             f"alternate Windows credential impersonation failed (ImpersonateLoggedOnUser win32 error "
-            f"{ctypes.get_last_error()})"
+            f"{code})",
+            code=code,
         )
 
 

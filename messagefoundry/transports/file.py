@@ -615,22 +615,23 @@ class FileDestination(DestinationConnector):
             return await self._cred_ctx.run(fn, *args, **kwargs)
         return await asyncio.to_thread(fn, *args, **kwargs)
 
-    def _credential_refused(self, exc: OSError) -> bool:
-        """Whether ``exc`` is this connection's alternate credential refused (BACKLOG #8269), which
-        :meth:`send` raises as a credential fault and :meth:`_write` passes up to it. With no
-        alternate credential the identity is the service account's own, so never."""
-        return self._cred_ctx is not None and wincred.is_logon_refusal(exc)
+    def _refused_code(self, exc: OSError) -> int | None:
+        """The Win32 code when ``exc`` is this connection's alternate credential refused (BACKLOG
+        #8269), which :meth:`send` raises as a credential fault and :meth:`_write` passes up to it,
+        else ``None``. A transient code, a logon error's included, is no refusal and retries. With
+        no alternate credential the identity is the service account's own, so never."""
+        return wincred.logon_refusal_code(exc) if self._cred_ctx is not None else None
 
     async def send(
         self, payload: str, *, metadata: Mapping[str, str] | None = None
     ) -> None:  # metadata (#68): unused — no per-message header knob here
-        credential_refused = False
+        refused_code: int | None = None
         try:
             await self._run_fs(self._write, payload)
         except OSError as exc:
             # Raised before a name was rendered, but reduced the way _write's arm is (BACKLOG #5302).
             reason = _write_failure_reason(exc)
-            credential_refused = self._credential_refused(exc)
+            refused_code = self._refused_code(exc)
         except wincred.CredentialError:
             # The credential context was closed under this send by a stop or reload (BACKLOG
             # #8269). Not an OSError, so it would otherwise escape as an internal error; the
@@ -641,11 +642,14 @@ class FileDestination(DestinationConnector):
         # Raised outside the handler, so the OS error is neither __cause__ nor __context__. The
         # configured directory goes last, so the store's length bound cuts it before the reason.
         text = f"file write failed: {reason} (directory {self.directory})"
-        if credential_refused:
+        if refused_code is not None:
             # The credential itself was refused, so every queued row would meet the same refusal,
             # and each retry is another failed logon toward a lockout (BACKLOG #8269): a credential
-            # fault, which stops the lane under the default credential_fault_policy.
-            raise NegativeAckError(text, code="file", permanent=True, credential_fault=True)
+            # fault, which stops the lane under the default credential_fault_policy. The code
+            # carries the Win32 code, since the stop alert names the fault by its code alone.
+            raise NegativeAckError(
+                text, code=f"file WinError {refused_code}", permanent=True, credential_fault=True
+            )
         raise DeliveryError(text)
 
     def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
@@ -770,7 +774,7 @@ class FileDestination(DestinationConnector):
         try:
             self._write_as(name, target, payload)
         except OSError as exc:
-            if self._credential_refused(exc):
+            if self._refused_code(exc) is not None:
                 # A refused credential, which send turns into a credential fault (BACKLOG #8269);
                 # send's arm reduces the text the same way this one does.
                 raise

@@ -5,10 +5,12 @@ credential is a credential fault, a closed credential context retries, and an OS
 Win32 code.
 
 Under the default ``credential_fault_policy`` a credential fault stops the lane and keeps its queue,
-so a bad credential is not retried logon after logon toward a lockout. The refusal arrives two ways:
-a :class:`~messagefoundry.transports.wincred.CredentialLogonError` from the logon itself, and, since
-``LOGON32_LOGON_NEW_CREDENTIALS`` does not check the password, a Win32 logon code (1326 and its
-kin) on the share operation. The win32 primitives are monkeypatched, so this runs on any platform.
+so a bad credential is not retried logon after logon toward a lockout. The refusal arrives two ways,
+each carrying a code from ``wincred.LOGON_REFUSED_WINERRORS`` (1326 and its kin): a
+:class:`~messagefoundry.transports.wincred.CredentialLogonError` from the logon itself, and, since
+``LOGON32_LOGON_NEW_CREDENTIALS`` does not check the password, an error on the share operation. Any
+other code, a transient logon failure's included, still retries. The win32 primitives are
+monkeypatched, so this runs on any platform.
 Synthetic data only (CLAUDE.md section 9).
 """
 
@@ -35,13 +37,17 @@ DEST = "OB_FILE_CRED"
 CHANNEL = "IB_TEST"
 
 
-def _fake_win32(monkeypatch: pytest.MonkeyPatch, *, fail_logon: bool = False) -> None:
-    """Stand-ins for the four win32 primitives, so the credential context runs on any platform."""
+def _fake_win32(
+    monkeypatch: pytest.MonkeyPatch, *, fail_logon: bool = False, logon_code: int = 1326
+) -> None:
+    """Stand-ins for the four win32 primitives, so the credential context runs on any platform.
+    ``fail_logon`` makes the logon fail with Win32 code ``logon_code``, as ``wincred._logon`` does."""
 
     def logon(username: str, domain: str | None, password: str) -> object:
         if fail_logon:
             raise wincred.CredentialLogonError(
-                "alternate Windows credential logon failed (LogonUser win32 error 1326)"
+                f"alternate Windows credential logon failed (LogonUser win32 error {logon_code})",
+                code=logon_code,
             )
         return object()
 
@@ -83,6 +89,27 @@ async def test_a_logon_error_is_a_credential_fault(
     await dest.aclose()
 
 
+@pytest.mark.parametrize("code", [8, 1450, 1311])
+async def test_a_transient_logon_error_still_retries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, code: int
+) -> None:
+    # Low memory (8), low system resources (1450) and no logon server (1311) say nothing about the
+    # credential, so the lane is not stopped on them; they keep the ordinary retry.
+    _fake_win32(monkeypatch, fail_logon=True, logon_code=code)
+    dest = _destination(tmp_path)
+    with pytest.raises(DeliveryError) as caught:
+        await dest.send(BODY)
+    assert not isinstance(caught.value, NegativeAckError)
+    assert f"win32 error {code}" in str(caught.value)
+    await dest.aclose()
+
+
+def test_a_logon_error_with_no_code_is_no_refusal() -> None:
+    # A logon error built without its Win32 code cannot be shown to be a refusal, so it retries.
+    assert not wincred.is_logon_refusal(wincred.CredentialLogonError("LogonUser win32 error 1326"))
+    assert wincred.logon_refusal_code(wincred.CredentialLogonError("x", code=1909)) == 1909
+
+
 @pytest.mark.parametrize("code", [1326, 1909, 86])
 async def test_a_share_refusing_the_credential_is_a_credential_fault(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, code: int
@@ -102,6 +129,7 @@ async def test_a_share_refusing_the_credential_is_a_credential_fault(
         await dest.send(BODY)
     assert caught.value.permanent and caught.value.credential_fault
     assert f"[WinError {code}]" in str(caught.value)
+    assert caught.value.code == f"file WinError {code}"
     assert MRN not in str(caught.value)
     await dest.aclose()
 
@@ -183,12 +211,14 @@ class _Sink(LoggingAlertSink):
         self.stopped.append((name, detail))
 
 
+@pytest.mark.parametrize("where", ["logon", "share"])
 async def test_the_runner_stops_the_lane_on_a_refused_file_credential(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, store: MessageStore
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, store: MessageStore, where: str
 ) -> None:
     # End to end through the delivery worker: one attempt, the lane stops, and the row stays
-    # pending and un-errored, so a backlog never re-runs the refused logon.
-    _fake_win32(monkeypatch, fail_logon=True)
+    # pending and un-errored, so a backlog never re-runs the refused logon. The share path is the
+    # one LOGON32_LOGON_NEW_CREDENTIALS takes with a bad password.
+    _fake_win32(monkeypatch, fail_logon=where == "logon")
     mid = await store.enqueue_ingress(channel_id=CHANNEL, raw=BODY, now=0.0)
     ing = await store.claim_next_fifo(CHANNEL, stage=Stage.INGRESS.value, now=0.0)
     assert ing is not None
@@ -214,6 +244,14 @@ async def test_the_runner_stops_the_lane_on_a_refused_file_credential(
         egress=EgressSettings(deny_by_default=False),
     )
     dest = _destination(tmp_path)
+    if where == "share":
+
+        def refuse(name: str, target: Path, payload: str) -> None:
+            raise _win_error(
+                PermissionError, 1326, "The user name or password is incorrect", str(target)
+            )
+
+        monkeypatch.setattr(dest, "_write_as", refuse)
     runner._destinations[DEST] = dest
 
     item = await store.claim_next_fifo(DEST, now=1.0)
@@ -230,4 +268,6 @@ async def test_the_runner_stops_the_lane_on_a_refused_file_credential(
     assert (row[0], row[1], row[2]) == (OutboxStatus.PENDING.value, 0, None)
     assert sink.stopped and sink.stopped[0][0] == DEST
     assert "credential fault" in sink.stopped[0][1]
+    # The stop alert names the fault by its code alone, so the Win32 code must ride in it.
+    assert "WinError 1326" in sink.stopped[0][1]
     await dest.aclose()

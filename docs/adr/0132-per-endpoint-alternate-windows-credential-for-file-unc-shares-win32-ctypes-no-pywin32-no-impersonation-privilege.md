@@ -132,8 +132,9 @@ AV/ICAP service, so impersonating the SMB identity for that unrelated call would
   `DeliveryError` (retry/dead-letter), a source's `validate_startup` to `SourceStartupError` (the
   connection is isolated `failed` per ADR 0031), and a poll scan logs-and-retries (never a connection
   crash, never an accept-and-drop — the count-and-log invariant holds).
-  **Changed (BACKLOG #8269):** on a destination, a `CredentialLogonError`, or a share operation that
-  fails with a Win32 logon code (`wincred.LOGON_REFUSED_WINERRORS`, at least 1326 and 1909), is now a
+  **Changed (BACKLOG #8269):** on a destination, a `CredentialLogonError` or share operation whose
+  Win32 code is in `wincred.LOGON_REFUSED_WINERRORS` (among them 1326 and 1909; any other code,
+  such as a transient 8, still retries) is now a
   permanent credential fault (ADR 0095) rather than a retryable `DeliveryError`, so under the default
   `credential_fault_policy` the lane stops and keeps its queue instead of retrying the refused logon
   toward an account lockout. `LOGON32_LOGON_NEW_CREDENTIALS` does not check the password, so a bad
