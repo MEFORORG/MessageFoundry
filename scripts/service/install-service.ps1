@@ -4961,7 +4961,7 @@ if ($ServiceAccount) {
 # acts.
 $UnlockedFolders = @()
 # What the lock left unlocked only because the preflight read above could not vouch for it: a start
-# folder that preflight did not walk, and a file whose name count read there but not at the lock.
+# folder that preflight did not walk, and a file whose name count the lock could not read.
 # Each is named in the warnings below and then fails the install at its end: an earlier version of
 # this lock locked or reset both, so the install must not report success over them.
 $LockLeftUnread = @()

@@ -1156,10 +1156,7 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   A config file whose name count the installer cannot read is **refused** before anything is
   installed or changed, rather than skipped: the refusal names the file and the cause, with
   `fsutil hardlink list`'s exit code, and the remedy. A folder it cannot list is refused the same
-  way. The read covers the config dir and each start folder the lockdown clears at that point. It
-  also refuses, before anything is changed, a file or folder below them whose name ends in a dot
-  or a space, since Windows tools read such a name as another item. That refusal prints no
-  command: rename or remove the item with a tool that takes the exact name, then re-run. The count is read
+  way. The read covers the config dir and each start folder the lockdown clears at that point. The count is read
   with `fsutil hardlink list`, which reads only a local NTFS volume (the `-DataDir` refusal under
   *Install* says so), and a file whose access list leaves Administrators out reads the same. So
   the remedy is at least to keep the config dir on a local NTFS volume and, for such a file or
@@ -1171,6 +1168,12 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   explicit deny entry can block the read: after `takeown`, remove it with `icacls /remove:d` and
   the account it names, then grant. An inherited deny entry is not removed by `icacls /remove:d`.
   Then re-run the install.
+  The same read also refuses, before anything is changed, a file, folder or link below the config
+  dir or such a start folder whose name ends in a dot or a space, since Windows tools read such a
+  name as another item. That refusal prints no command, and the `takeown` and `icacls` commands
+  above do not apply to it: rename or remove the item with a tool that takes the exact name, then
+  re-run. For a junction or a link, remove the link itself, never what it points to, and never
+  with `Remove-Item -Recurse`.
   Two cases the lockdown leaves unlocked also **fail the install**. One is a start folder the lockdown clears only at the
   lock, not when the install began, and that no folder read then holds, so the counts of its
   files were not read first. The other is a file the lock reaches and whose name count it then

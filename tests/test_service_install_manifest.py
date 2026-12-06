@@ -2188,8 +2188,8 @@ def test_lock_config_dir_refuses_an_unread_link_count_before_any_act(tmp_path: P
 
 # --- what the lock left unlocked unread FAILS the install (the Lander's second hold on PR 3648) ------
 # The preflight above reads the counts the lock will need. Two items still reach the lock unread: a
-# start folder the lock clears but the preflight did not walk, and a file whose count read at the
-# preflight but not at the lock. Each is left unlocked, so the install must not end in success.
+# start folder the lock clears but the preflight did not walk, and a file whose count the lock
+# reaches and cannot read. Each is left unlocked, so the install must not end in success.
 #
 # These tests RUN THE INSTALLER'S OWN TOP-LEVEL CODE from the config lock to its last line, cut out by
 # AST, with the variables the earlier steps set given here. Nothing before the lock runs, so nothing
@@ -2371,8 +2371,11 @@ def test_the_failure_does_not_call_the_rest_locked_beside_another_unlocked_folde
     assert r.returncode != 0 and "-LockConfigDir left unlocked the start folder" in err, r.stdout
     assert "See the warnings above." in err, err
     assert "rest of the config tree" not in err, err
-    out = r.stdout + r.stderr
-    assert "This installer did not lock" in " ".join(out.split()), out
+    flat = " ".join((r.stdout + r.stderr).split())
+    values = str(tmp_path / "values")
+    assert (
+        "This installer did not lock" in flat and f"'{values}' (it holds other folders" in flat
+    ), flat
 
 
 @_windows_only
