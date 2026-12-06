@@ -45,15 +45,16 @@
 # (1244531, was 1120370). GitHub added `_.pullAt` to GHSA-f23m-r3pf-42rh's summary too. THE AUDIT
 # STILL SEES BOTH PACKAGES: a live `npm audit` on 2026-11-23, with npm 11.19.0, counted 561
 # dependencies against the lockfile's 561 entries and still reported lodash GHSA-r5fr-rjxr-66jc and
-# GHSA-xxjr-mmjv-4gpg and minimatch's three other entries. Its report is
-# tests/fixtures/cla_action_audit/npm-audit-2026-11-23.json. The minimatch triage comment at the end
-# of this file is kept because other comments here cite its bundle readings; the deepmerge one is
-# kept as the starting point for a fresh triage if GitHub reinstates the advisory, as the 2026-10-24
-# paragraph above does with PR 2112's reasoning, and the gate test re-runs two of its probes so that
-# starting point stays true of the bundle. NEITHER NOW SITS ABOVE AN ENTRY, AND NEITHER ACCEPTANCE
-# CARRIES OVER: if GitHub reinstates or widens any of the three, the gate reds on it as a NEW
-# ADVISORY, and a re-added entry needs a fresh triage and acceptance in a new comment of its own, on
-# the advisory as it then reads.
+# GHSA-xxjr-mmjv-4gpg and minimatch's three other entries. Its report was
+# tests/fixtures/cla_action_audit/npm-audit-2026-11-23.json, which commit 7d61651ac65 holds; the
+# 2026-12-05 reading that the gate test's docstring describes replaced it. The minimatch triage
+# comment at the end of this file is kept because other comments here cite its bundle readings;
+# the deepmerge one is kept as the starting point for a fresh triage if GitHub reinstates the
+# advisory, as the 2026-10-24 paragraph above does with PR 2112's reasoning, and the gate test
+# re-runs two of its probes so that starting point stays true of the bundle. NEITHER NOW SITS ABOVE
+# AN ENTRY, AND NEITHER ACCEPTANCE CARRIES OVER: if GitHub reinstates or widens any of the three,
+# the gate reds on it as a NEW ADVISORY, and a re-added entry needs a fresh triage and acceptance in
+# a new comment of its own, on the advisory as it then reads.
 #
 # A BUNDLE MEASUREMENT FROM PR 2112'S TRIAGE IS KEPT. It bears on the js-yaml entries and on braces
 # GHSA-grv7-fg5c-xmjg. That advisory sits on braces 3.0.2, the node the withdrawn GHSA-vfj7-8cjw-p6xm
@@ -288,9 +289,47 @@ package = "cross-spawn"
 # or /driver on the vendored CLA action's cross-spawn advisory", the owner answered "/driver"),
 # decision d20261202T020647615-e94aba, after a fresh-context adversarial review. The entry meets
 # the same absent-from-the-bundle test the 2026-11-05 paragraph describes.
+# AMENDED 2026-12-05 by Claude, a Builder subagent of a Manager seat, on BACKLOG #2492: the "NOT
+# re-run" list above was true when written. For the GHSA-w3gc-668g-rf8f triage below, the gate test
+# now re-runs parseNonShell as well, and pins the runner reading above to one GitHub-hosted Ubuntu
+# label, which ubuntu-latest is.
 
 [[advisory]]
 id = "GHSA-ghv9-86vm-4v8m"
+package = "cross-spawn"
+
+# TRIAGED 2026-12-05 by Claude, a Builder subagent of a Manager seat, on BACKLOG #2492, by the
+# 2026-11-05 paragraph in the header: GHSA-w3gc-668g-rf8f (cross-spawn, Windows-only command
+# injection when the command is not a plain program name or path, or when a PATHEXT passed in
+# options.env makes cmd.exe find a batch file, which in 6.0.7 and 7.1.0, the releases patched for
+# GHSA-ghv9-86vm-4v8m, bypasses the batch-file escaping that fix added).
+# GitHub rates it high, CVSS 3.1 score 8.1. Its ranges are "< 6.0.8" and ">= 7.0.0, < 7.1.1",
+# patched in 6.0.8 and 7.1.1. Scheduled Security run 47535039446 (2026-12-05) reported it. This
+# comment does not cover GHSA-ghv9-86vm-4v8m or GHSA-3xgq-45jj-v275; the comments above their
+# entries do. NOT DEV-ONLY; ABSENT FROM THE BUNDLE.
+# Both locked nodes are in range: cross-spawn 6.0.5, unmarked, on the chains to root runtime
+# dependencies that the GHSA-3xgq-45jj-v275 triage above traces, and 7.0.3 under
+# jest-changed-files, marked `dev` and `peer`. GitHub lists no vulnerable function. Probes,
+# counted as the 2026-11-05 paragraph says but in dist/index.js at engine commit 48997f76675, each
+# 0, with the count of matching lines at the upstream tag: parseNonShell, detectShebang,
+# isCmdShimRegExp and needsDoubleEscapeMetaChars, each 2 in lib/parse.js at both v6.0.5 and
+# v7.0.3; cmd.exe or comspec, case-insensitive (4 in lib/parse.js at v6.0.5, 3 at v7.0.3);
+# hookChildProcess (2) and verifyENOENT (5) in lib/enoent.js at v7.0.3, as the GHSA-3xgq-45jj-v275
+# triage records them at v6.0.5; and that triage's chain probes, joinCmd, windowsRelease, osName,
+# Toolkit and child_process, each 0 again. The @actions/core control returned 2. Re-run in the
+# gate test: parseNonShell, detectShebang, isCmdShimRegExp and needsDoubleEscapeMetaChars, with
+# the chain's probes already there. cla.yml is the only workflow that uses the action, and its one
+# job runs on ubuntu-latest. The advisory needs Windows, so in what cla.yml runs it is also not
+# reachable by OS while that holds. The gate test's
+# test_the_vendored_action_runs_only_on_an_ubuntu_runner pins both, and its docstring says what
+# reds it. It does not see the bundle run any other way, such as under Node in a test leg on a
+# Windows runner; the absent-from-the-bundle reading above covers that. No fix applied: the
+# bundle cannot be rebuilt here.
+# ACCEPTANCE: decision d20261205T204918712-9a89de, decided by a Manager under the owner's
+# delegation of 2026-11-29, engine PR 3653.
+
+[[advisory]]
+id = "GHSA-w3gc-668g-rf8f"
 package = "cross-spawn"
 
 # TRIAGED 2026-11-05 by Claude, the batch 608 Builder, by the 2026-11-05 paragraph in the header:
@@ -312,6 +351,34 @@ package = "flatted"
 [[advisory]]
 id = "GHSA-rf6f-7fwh-wjgh"
 package = "flatted"
+
+# TRIAGED 2026-12-05 by Claude, a Builder subagent of a Manager seat, on BACKLOG #2492, by the
+# 2026-11-05 paragraph in the header: GHSA-c6wh-w8c3-cv3g (glob, an absolute `ignore` pattern
+# silently dropped when the root or cwd path holds braces). GitHub rates it medium, CVSS 4.0 score
+# 6.3, npm moderate. Its range is "<= 14.0.5", patched in 14.0.6. Scheduled Security run
+# 47535039446 (2026-12-05) reported it. NOT DEV-ONLY; ABSENT FROM THE BUNDLE. The lockfile holds
+# one glob, 7.1.6, marked neither `dev`, `peer` nor `optional`. Five packages name it:
+# @jest/reporters, jest-config, jest-runtime and test-exclude, each marked `dev` and `peer`, and
+# rimraf 2.6.3, unmarked, on the chain to actions-toolkit, a root runtime dependency, that the
+# minimatch GHSA-g3hv-75wg-m249 triage at the end of this file traces; this comment does not cover
+# GHSA-g3hv-75wg-m249. Probes, counted as the 2026-11-05 paragraph says but in dist/index.js at
+# engine commit 48997f76675, each 0, with the count of matching lines at the upstream tag:
+# setupIgnores (2) and childrenIgnored (2) in common.js at v7.1.6; glob as a whole word, case-insensitive (50 across glob.js, sync.js and
+# common.js at v7.1.6; the bundle's case-insensitive substring hits are all global, globalAgent
+# and freeGlobal); and the minimatch triage's glob, rimraf and actions-toolkit probes, GlobSync,
+# nodir, realpathCache, rimraf, maxBusyTries and Toolkit, each 0 again. The @actions/core control
+# returned 2. NOT EVIDENCE FOR 7.1.6, AND NOT OFFERED AS SUCH: absoluteChildren and slashRoot,
+# each 0 in the bundle, return 0 at v7.1.6. They are tripwires for a re-vendor carrying glob 9 or
+# later unminified: absoluteChildren is 4 lines in src/ignore.ts at both v9.0.0 and v14.0.5, and
+# slashRoot 5 there at v14.0.5, 0 at v9.0.0. Re-run in the gate test: setupIgnores,
+# childrenIgnored, absoluteChildren and slashRoot, with GlobSync and Toolkit already there. The
+# advisory needs glob code to run. No fix applied: the bundle cannot be rebuilt here.
+# ACCEPTANCE: decision d20261205T204918712-9a89de, decided by a Manager under the owner's
+# delegation of 2026-11-29, engine PR 3653.
+
+[[advisory]]
+id = "GHSA-c6wh-w8c3-cv3g"
+package = "glob"
 
 # TRIAGED 2026-11-05 by Claude, the batch 608 Builder, by the 2026-11-05 paragraph in the header:
 # these five js-yaml entries. NOT DEV-ONLY; ABSENT FROM THE BUNDLE. The lockfile holds one js-yaml,

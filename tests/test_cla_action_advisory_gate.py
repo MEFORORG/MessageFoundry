@@ -8,28 +8,36 @@ thing to avoid here.* So most tests below are controls: each plants one failure 
 catch and requires the gate to name it.
 
 NO NETWORK. The report the gate judges is npm's verbatim stdout from ``npm audit --json``. It was
-taken on 2026-11-23 with npm 11.19.0, through this gate's own runner, against the vendored lockfile.
-It lives under ``tests/fixtures/cla_action_audit/``. It replaced the 2026-10-31 reading, also npm
-11.19.0, after GitHub withdrew deepmerge GHSA-gcqx-w48m-w2h4 and narrowed the ranges of lodash
-GHSA-f23m-r3pf-42rh and minimatch GHSA-g3hv-75wg-m249 so they no longer cover the locked versions.
-The findings the gate compares differ by exactly those three. The dependency counts are unchanged.
-Seven ``vulnerabilities`` entries were removed, deepmerge and the six packages that reached it, with
-the low and total counts down by seven. Two entries changed, lodash and minimatch, in their ``via``
-and ``range`` fields only. Each ``via`` lost the removed advisory. lodash's also re-issued
-GHSA-xxjr-mmjv-4gpg under a new npm source id with ``_.pullAt`` added to its title; the baseline's
-header says what that means. The 2026-10-31 reading had replaced the 2026-10-28 one, also npm
-11.19.0, after GitHub published minimatch GHSA-g3hv-75wg-m249. The findings the gate compares differ
-by exactly that one. The ``vulnerabilities`` entries and the counts are unchanged in number, and the
-only entry that moved is minimatch, whose ``via`` gains the advisory and whose ``range`` widens. The
-2026-10-28 reading had replaced the 2026-10-24 one, also npm 11.19.0, after GitHub published
-deepmerge GHSA-gcqx-w48m-w2h4. Those two differ by exactly that one finding, plus seven
-``vulnerabilities`` entries, deepmerge and six packages that reach it, with the low and total counts
-up by seven; every entry the 2026-10-24 reading held is unchanged. The 2026-10-24 reading had itself
-replaced the 2026-10-07 one, taken with npm 11.5.2, after GitHub withdrew two advisories. Those two
-readings' findings differed by exactly the two withdrawn ids. Other fields differed too: some
-followed from the withdrawals, such as the braces and js-yaml ranges and js-yaml's ``via``, and the
-rest, such as some ``effects`` and ``fixAvailable`` values, were not traced to a cause. The live
-call is replaced by an injected runner, so nothing here needs npm.
+taken on 2026-12-05 with npm 11.19.0, through this gate's own runner, against the vendored lockfile.
+It lives under ``tests/fixtures/cla_action_audit/``. It replaced the 2026-11-23 reading, also npm
+11.19.0, after GitHub published cross-spawn GHSA-ghv9-86vm-4v8m and GHSA-w3gc-668g-rf8f and glob
+GHSA-c6wh-w8c3-cv3g; the baseline took GHSA-ghv9-86vm-4v8m on 2026-12-02 without a fresh reading.
+The findings the gate compares differ by exactly those three, and the dependency counts are
+unchanged. Twenty ``vulnerabilities`` entries were added, glob and nineteen packages that reach it,
+with the moderate and total counts up by twenty. Two entries changed. cross-spawn's ``via`` gained
+its two new advisories, one record per range of each, its range widened, and its severity rose
+from high to critical, so the high count is down by one and the critical count up by one.
+flat-cache's ``via`` gained rimraf and its range widened. The 2026-11-23 reading had replaced the
+2026-10-31 one, also npm 11.19.0, after GitHub withdrew deepmerge GHSA-gcqx-w48m-w2h4 and narrowed
+the ranges of lodash GHSA-f23m-r3pf-42rh and minimatch GHSA-g3hv-75wg-m249 so they no longer cover
+the locked versions. The findings the gate compares differ by exactly those three. The dependency
+counts are unchanged. Seven ``vulnerabilities`` entries were removed, deepmerge and the six
+packages that reached it, with the low and total counts down by seven. Two entries changed, lodash
+and minimatch, in their ``via`` and ``range`` fields only. Each ``via`` lost the removed advisory.
+lodash's also re-issued GHSA-xxjr-mmjv-4gpg under a new npm source id with ``_.pullAt`` added to
+its title; the baseline's header says what that means. The 2026-10-31 reading had replaced the
+2026-10-28 one, also npm 11.19.0, after GitHub published minimatch GHSA-g3hv-75wg-m249. The
+findings the gate compares differ by exactly that one. The ``vulnerabilities`` entries and the
+counts are unchanged in number, and the only entry that moved is minimatch, whose ``via`` gains the
+advisory and whose ``range`` widens. The 2026-10-28 reading had replaced the 2026-10-24 one, also
+npm 11.19.0, after GitHub published deepmerge GHSA-gcqx-w48m-w2h4. Those two differ by exactly that
+one finding, plus seven ``vulnerabilities`` entries, deepmerge and six packages that reach it, with
+the low and total counts up by seven; every entry the 2026-10-24 reading held is unchanged. The
+2026-10-24 reading had itself replaced the 2026-10-07 one, taken with npm 11.5.2, after GitHub
+withdrew two advisories. Those two readings' findings differed by exactly the two withdrawn ids.
+Other fields differed too: some followed from the withdrawals, such as the braces and js-yaml ranges
+and js-yaml's ``via``, and the rest, such as some ``effects`` and ``fixAvailable`` values, were not
+traced to a cause. The live call is replaced by an injected runner, so nothing here needs npm.
 
 THE FALSE CLEAN IS A RECORDED READING, NOT A GUESS. :data:`_NO_MANIFEST_REPORT` is npm's verbatim
 output with the lockfile and no ``package.json``. The gate must fail it even with an EMPTY baseline,
@@ -41,6 +49,7 @@ from __future__ import annotations
 import http.client
 import importlib.util
 import json
+import os
 import re
 import shutil
 import threading
@@ -55,7 +64,7 @@ from tests._workflow_contexts import jobs_of
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCRIPTS = REPO_ROOT / "scripts" / "security"
-_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "cla_action_audit" / "npm-audit-2026-11-23.json"
+_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "cla_action_audit" / "npm-audit-2026-12-05.json"
 
 
 def _load(name: str) -> ModuleType:
@@ -662,6 +671,11 @@ def test_the_committed_baseline_still_acknowledges_the_recorded_reading() -> Non
 #:   not re-run: the words are common in other code's comments. semver's own identifiers below
 #:   stand in for it. braces' stand-in, ``CHAR_ZERO_WIDTH_NOBREAK_SPACE``, is not braces' alone:
 #:   picomatch defines it too, so it fires on either package's code.
+#: - The 2026-12-05 triage of cross-spawn GHSA-w3gc-668g-rf8f and glob GHSA-c6wh-w8c3-cv3g: what it
+#:   settles is stated in each entry's comment. Re-run here are the probes those comments name as
+#:   re-run. glob's whole-word name is not, for the reason "semver" and "braces" are not above: the
+#:   word is common in other code's comments, so a false red would be likely, not the occasional
+#:   one the minimatch bullet accepts. glob's own identifiers below stand in for it.
 _ABSENT_FROM_BUNDLE = (
     re.compile("sprintf", re.IGNORECASE),  # sprintf-js
     re.compile("ArgumentParser"),  # argparse
@@ -691,6 +705,14 @@ _ABSENT_FROM_BUNDLE = (
     re.compile("expandTop"),  # brace-expansion
     re.compile("picomatch", re.IGNORECASE),  # picomatch
     re.compile("micromatch", re.IGNORECASE),  # micromatch
+    re.compile("parseNonShell"),  # cross-spawn, where 6.0.5 and 7.0.3 send a command to cmd.exe
+    re.compile("detectShebang"),  # cross-spawn
+    re.compile("isCmdShimRegExp"),  # cross-spawn
+    re.compile("needsDoubleEscapeMetaChars"),  # cross-spawn
+    re.compile("setupIgnores"),  # glob 7.x, where it builds the ignore matchers
+    re.compile("childrenIgnored"),  # glob 7.x, and the Ignore class read at v9.0.0 and v14.0.5
+    re.compile("absoluteChildren"),  # glob's Ignore class, read at v9.0.0 and v14.0.5
+    re.compile("slashRoot"),  # glob v14.0.5's Ignore class, the code GHSA-c6wh-w8c3-cv3g names
 )
 
 #: The control: two @actions/core functions the bundle does carry, so the probes can find code.
@@ -705,8 +727,7 @@ def _probes_found_in(text: str) -> list[str]:
 def test_the_recorded_bundle_reading_still_holds() -> None:
     """The baseline's recorded bundle readings, of the braces and js-yaml chains, still hold.
 
-    So do the later readings of deepmerge, taken 2026-10-28, and minimatch, taken 2026-10-31, and
-    the 2026-11-05 triage (BACKLOG #2492).
+    So does every later reading the comment above :data:`_ABSENT_FROM_BUNDLE` lists.
 
     The provenance gate lets ``dist/index.js`` change whenever its record changes with it, so a
     re-vendored bundle could carry that code while the baseline still said it was absent. This reds
@@ -766,6 +787,20 @@ def test_the_recorded_bundle_reading_still_holds() -> None:
         ("function expandTop(str) {", "expandTop"),
         ("const picomatch = (glob, options, returnState = false) => {", "picomatch"),
         ("const micromatch = (list, patterns, options) => {", "micromatch"),
+        # Lines read 2026-12-05 at upstream tags: node-cross-spawn v7.0.3 lib/parse.js, which has
+        # the same four lines as v6.0.5, and node-glob v7.1.6 common.js.
+        ("function parseNonShell(parsed) {", "parseNonShell"),
+        ("function detectShebang(parsed) {", "detectShebang"),
+        ("const isCmdShimRegExp = /node_modules", "isCmdShimRegExp"),
+        (
+            "const needsDoubleEscapeMetaChars = isCmdShimRegExp.test(commandFile);",
+            "needsDoubleEscapeMetaChars",
+        ),
+        ("function setupIgnores (self, options) {", "setupIgnores"),
+        ("function childrenIgnored (self, path) {", "childrenIgnored"),
+        # Lines read 2026-12-05 at node-glob v14.0.5 src/ignore.ts; the first is at v9.0.0 too.
+        ("    this.absoluteChildren = []", "absoluteChildren"),
+        ("    this.slashRoot = escape(", "slashRoot"),
     ],
 )
 def test_the_walk_names_a_chain_probe_on_planted_source(planted: str, pattern: str) -> None:
@@ -827,6 +862,282 @@ def test_the_scheduled_job_runs_the_live_audit() -> None:
         for run in runs
     )
     assert any("setup-node" in str(step.get("uses", "")) for step in job["steps"])
+
+
+#: The vendored action's directory name, as a ``uses:`` value names it.
+_CLA_ACTION = "cla-assistant-lite"
+
+
+#: The GitHub-hosted x64 Ubuntu runner labels this repository's workflows use, read from their
+#: ``runs-on:`` values on 2026-12-05. An allowlist, not a pattern, so a label shaped like a hosted
+#: one but not on it, such as a custom ``ubuntu-*`` label or a hosted label no workflow here uses,
+#: does not count. Add a label only when a workflow uses it and GitHub's list of hosted runner
+#: labels names it as x64 Ubuntu. The set reads labels only: it cannot tell a hosted runner from a
+#: self-hosted one registered with the same label, and does not claim to.
+_HOSTED_UBUNTU = frozenset({"ubuntu-latest", "ubuntu-24.04"})
+
+
+def _is_hosted_ubuntu_label(runs_on: object) -> bool:
+    """Whether a job's ``runs-on`` is one literal GitHub-hosted Ubuntu label on the allowlist."""
+    return isinstance(runs_on, str) and runs_on in _HOSTED_UBUNTU
+
+
+@pytest.mark.parametrize(
+    ("runs_on", "hosted"),
+    [
+        ("ubuntu-latest", True),
+        ("ubuntu-24.04", True),
+        ("ubuntu-latest-arm", False),
+        ("ubuntu-24.04-arm", False),
+        ("ubuntu-18.04", False),
+        ("ubuntu-99.99", False),
+        ("windows-latest", False),
+        ("windows-2025", False),
+        ("macos-latest", False),
+        ("self-hosted", False),
+        ("linux", False),
+        ("ubuntu-mefor-box", False),
+        ("${{ matrix.os }}", False),
+        ("ubuntu-${{ matrix.version }}", False),
+        (["ubuntu-latest"], False),
+        ({"group": "large"}, False),
+        (None, False),
+    ],
+)
+def test_the_runner_check_refuses_what_it_cannot_read_as_ubuntu(
+    runs_on: object, hosted: bool
+) -> None:
+    """The control for the test below: its runner check reds on a Windows, macOS or self-hosted
+    label, a custom label, an ``ubuntu-*`` label not on the allowlist, whether GitHub hosts it
+    (``ubuntu-24.04-arm``, retired ``ubuntu-18.04``) or not, and any form it cannot read as one
+    label."""
+    assert _is_hosted_ubuntu_label(runs_on) is hosted
+
+
+def _yaml_of(path: Path) -> Any:
+    """One YAML file, parsed, so flow style, anchors and aliases read as GitHub reads them."""
+    return pytest.importorskip("yaml").safe_load(path.read_text(encoding="utf-8"))
+
+
+def _step_uses(steps: object) -> list[str]:
+    """The ``uses:`` value of each step in a parsed step list."""
+    if not isinstance(steps, list):
+        return []
+    return [str(step.get("uses", "")) for step in steps if isinstance(step, dict)]
+
+
+def _named(base: Path, name: str) -> list[Path]:
+    """The entries of *base* that *name* names compared case-folded, as a Windows runner resolves
+    a local path."""
+    if name == "..":
+        return [base.parent]
+    if not base.is_dir():
+        return []
+    return [child for child in base.iterdir() if child.name.casefold() == name.casefold()]
+
+
+def _reaches_the_action(uses: str, root: Path, seen: frozenset[str] = frozenset()) -> bool:
+    """Whether a ``uses:`` value is the vendored action, or a local action that reaches it.
+
+    A local action is followed through its ``action.yml`` steps, at any path and any depth, so a
+    composite wrapping the action counts wherever it lives. A mention anywhere in its metadata
+    text counts too: that false red only sends someone to redo the reading. Paths and names are
+    compared case-folded, because a Windows runner resolves a local ``uses:`` path that way.
+
+    Two routes find the metadata, and a use counts if either finds it: the case-folded walk, and
+    the operating system's own lookup of ``root / uses[2:]``. The second keeps at least these
+    forms the host resolves that the walk does not: a backslash separator, a ``..`` through a
+    missing component and a trailing dot on a Windows host. *seen* holds, as strings, the resolved
+    paths of the metadata files the enclosing calls read and of the earlier files at each of their
+    levels, so a cycle ends. A Windows ``Path`` would not do: it compares lower-cased, which merges
+    names the host keeps apart.
+    """
+    folded = uses.casefold()
+    if _CLA_ACTION in folded:
+        return True
+    if not folded.startswith("./"):
+        return False
+    dirs = [root]
+    for part in uses[2:].split("/"):
+        if part not in ("", "."):
+            dirs = [hit for base in dirs for hit in _named(base, part)]
+    walked = [
+        meta
+        for directory in dirs
+        for meta in [*_named(directory, "action.yml"), *_named(directory, "action.yaml")]
+    ]
+    looked_up = [root / uses[2:] / "action.yml", root / uses[2:] / "action.yaml"]
+    for meta in [*walked, *looked_up]:
+        if not meta.is_file():
+            continue
+        resolved = str(meta.resolve())
+        if resolved in seen:
+            continue
+        seen |= {resolved}
+        if _CLA_ACTION in meta.read_text(encoding="utf-8").casefold():
+            return True
+        runs = (_yaml_of(meta) or {}).get("runs") or {}
+        if any(_reaches_the_action(nested, root, seen) for nested in _step_uses(runs.get("steps"))):
+            return True
+    return False
+
+
+def _jobs_running_the_action(root: Path) -> dict[tuple[str, str], object]:
+    """Every workflow job under *root* with a step that reaches the vendored action, and its
+    ``runs-on``. A reusable workflow's jobs are workflow jobs here too, so they are seen."""
+    workflows = root / ".github" / "workflows"
+    users: dict[tuple[str, str], object] = {}
+    for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
+        jobs = (_yaml_of(path) or {}).get("jobs") or {}
+        for key, job in jobs.items():
+            steps = (job or {}).get("steps")
+            if any(_reaches_the_action(uses, root) for uses in _step_uses(steps)):
+                users[path.name, key] = job.get("runs-on")
+    return users
+
+
+def _plant(root: Path, relative: str, text: str) -> None:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_the_action_finder_sees_a_second_user_and_a_wrapping_composite(tmp_path: Path) -> None:
+    """The control for the test below, both ways. Its finder names a direct second user, a job that
+    reaches the action only through a composite outside .github/actions two levels down, steps
+    written in flow style or through an alias, a path through ``..``, and, as a Windows runner
+    resolves them, a path to the action, a composite directory or its metadata file cased
+    differently from the tree, and a differently cased mention in metadata. It does not name a job
+    with no step, one using a composite that does not reach the action, or one using two
+    composites that call each other."""
+    _plant(
+        tmp_path,
+        ".github/workflows/a.yml",
+        "jobs:\n  direct:\n    runs-on: windows-latest\n    steps:\n"
+        "      - uses: ./.github/actions/cla-assistant-lite\n"
+        "  none:\n    runs-on: windows-latest\n    steps:\n      - run: echo\n",
+    )
+    _plant(
+        tmp_path,
+        ".github/workflows/b.yaml",
+        "x-step: &wrap ./tools/outer\n"
+        "jobs:\n"
+        "  wrapped:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/outer\n"
+        "  flow:\n    runs-on: windows-latest\n    steps: [{uses: ./tools/outer}]\n"
+        "  aliased:\n    runs-on: windows-latest\n    steps:\n      - uses: *wrap\n"
+        "  unrelated:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/other\n"
+        "  cycle:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/ping\n"
+        "  cased:\n    runs-on: windows-latest\n    steps:\n"
+        "      - uses: ./.GitHub/Actions/CLA-Assistant-Lite\n"
+        "  cased_wrap:\n    runs-on: windows-latest\n    steps:\n      - uses: ./Tools/OUTER\n"
+        "  cased_meta:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/upper\n"
+        "  mention:\n    runs-on: windows-latest\n    steps:\n      - uses: ./tools/mention\n"
+        "  dotdot:\n    runs-on: windows-latest\n    steps:\n"
+        "      - uses: ./tools/other/../outer\n",
+    )
+    _plant(tmp_path, "tools/upper/ACTION.YML", "runs:\n  steps:\n    - uses: ./tools/inner\n")
+    _plant(
+        tmp_path,
+        "tools/mention/action.yml",
+        "# Wraps CLA-Assistant-Lite.\nruns:\n  using: node20\n  main: index.js\n",
+    )
+    _plant(tmp_path, "tools/outer/action.yml", "runs:\n  steps:\n    - uses: ./tools/inner\n")
+    _plant(
+        tmp_path,
+        "tools/inner/action.yaml",
+        "runs:\n  steps:\n    - uses: './.github/actions/cla-assistant-lite'\n",
+    )
+    _plant(tmp_path, "tools/other/action.yml", "runs:\n  steps:\n    - run: echo\n")
+    _plant(tmp_path, "tools/ping/action.yml", "runs:\n  steps:\n    - uses: ./tools/pong\n")
+    _plant(tmp_path, "tools/pong/action.yml", "runs:\n  steps:\n    - uses: ./tools/ping\n")
+
+    assert _jobs_running_the_action(tmp_path) == {
+        ("a.yml", "direct"): "windows-latest",
+        ("b.yaml", "wrapped"): "windows-latest",
+        ("b.yaml", "flow"): "windows-latest",
+        ("b.yaml", "aliased"): "windows-latest",
+        ("b.yaml", "cased"): "windows-latest",
+        ("b.yaml", "cased_wrap"): "windows-latest",
+        ("b.yaml", "cased_meta"): "windows-latest",
+        ("b.yaml", "mention"): "windows-latest",
+        ("b.yaml", "dotdot"): "windows-latest",
+    }
+
+
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="only a Windows host resolves a backslash separator, a '..' through a missing "
+    "component or a trailing dot to the directory, so only a Windows leg can exercise these rows",
+)
+@pytest.mark.parametrize("uses", ["./tools\\wrap", "./tools/nonexistent/../wrap", "./tools/wrap."])
+def test_the_action_finder_keeps_the_operating_system_lookup(tmp_path: Path, uses: str) -> None:
+    """The control for the finder's second route. Each form reaches the action only through the
+    operating system's own path lookup, which the case-folded walk does not do, so each row fails
+    if that route is removed. The Linux legs cannot exercise them: there the host does not resolve
+    these forms either, so the rows run only where ``os.name == "nt"``."""
+    _plant(
+        tmp_path,
+        ".github/workflows/w.yml",
+        f"jobs:\n  odd:\n    runs-on: windows-latest\n    steps:\n      - uses: '{uses}'\n",
+    )
+    _plant(tmp_path, "tools/wrap/action.yml", "runs:\n  steps:\n    - uses: ./tools/inner\n")
+    _plant(
+        tmp_path,
+        "tools/inner/action.yaml",
+        "runs:\n  steps:\n    - uses: './.github/actions/cla-assistant-lite'\n",
+    )
+
+    assert _jobs_running_the_action(tmp_path) == {("w.yml", "odd"): "windows-latest"}
+
+
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="the row reaches each directory through a backslash separator, which only a Windows "
+    "host resolves",
+)
+def test_the_action_finder_follows_a_fold_equal_use_to_another_directory(tmp_path: Path) -> None:
+    """The control for the finder's seen key. ``./tools\\`` then the KELVIN SIGN (U+212A), and
+    ``./tools\\k``, fold equal, yet the host keeps the two directories apart, and only the second
+    reaches the action. This row fails with a seen keyed on the folded ``uses:`` string, and with
+    one keyed on a Windows ``Path``, which lower-cases the KELVIN SIGN to ``k``. It relies on the
+    case-folded walk not splitting on a backslash: a walk that did would find both directories in
+    the first call, and the row would pass whatever the key."""
+    kelvin = "\N{KELVIN SIGN}"
+    _plant(
+        tmp_path,
+        ".github/workflows/w.yml",
+        "jobs:\n  folded:\n    runs-on: windows-latest\n    steps:\n"
+        f"      - uses: './tools\\{kelvin}'\n",
+    )
+    _plant(tmp_path, f"tools/{kelvin}/action.yml", "runs:\n  steps:\n    - uses: './tools\\k'\n")
+    _plant(
+        tmp_path,
+        "tools/k/action.yml",
+        "runs:\n  steps:\n    - uses: './.github/actions/cla-assistant-lite'\n",
+    )
+    assert not os.path.samefile(
+        tmp_path / "tools" / kelvin / "action.yml", tmp_path / "tools" / "k" / "action.yml"
+    ), "the host merged the two directories, so this row cannot tell the seen keys apart"
+
+    assert _jobs_running_the_action(tmp_path) == {("w.yml", "folded"): "windows-latest"}
+
+
+def test_the_vendored_action_runs_only_on_an_ubuntu_runner() -> None:
+    """The cross-spawn entries read cla.yml's runner as a bound; this makes that reading a control.
+
+    GHSA-w3gc-668g-rf8f and GHSA-ghv9-86vm-4v8m need Windows. The GHSA-w3gc-668g-rf8f comment in
+    the baseline records that cla.yml is the only workflow using the action, and both record that
+    its job runs on ubuntu-latest. A second workflow job reaching the action, directly or through a
+    local composite action anywhere in the tree, or a runner that is not one GitHub-hosted Ubuntu
+    label, such as Windows, a custom label, an expression or a list, reds here. The fix is redoing
+    that reading, not widening this test. It does not see the bundle run any other way, such as
+    under Node in a test; the comments' absent-from-the-bundle reading is what covers that.
+    """
+    users = _jobs_running_the_action(REPO_ROOT)
+
+    assert set(users) == {("cla.yml", "cla")}, f"the action's users changed: {sorted(users)}"
+    runs_on = users["cla.yml", "cla"]
+    assert _is_hosted_ubuntu_label(runs_on), f"cla.yml's cla job runs the action on {runs_on!r}"
 
 
 def test_the_runner_asks_for_every_dependency_kind(monkeypatch: pytest.MonkeyPatch) -> None:
