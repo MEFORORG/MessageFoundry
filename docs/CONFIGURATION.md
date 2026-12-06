@@ -2583,6 +2583,49 @@ then decides. The remedy says what the reload found for the CRL it reports (vaul
 `bad_signature` for a proof, and `unproven_signature` or `uncheckable_signature` short of it. *A start checks each CRL's
 signature too*, further down, says what counts as proof, and names cases that load.
 
+**A CRL file whose CRL has an issuer name `cryptography` cannot parse is refused (engine PR 3638
+finding (a)).** Rule 1 refuses the file, because the engine cannot judge that CRL. This is about a
+CRL setting's file. A CRL carried inside a CA file is not refused by this rule, and its alert
+does not carry the remedy below: where a running hop holds an older copy of that CA file's CRLs,
+the expiry scan reports such a CRL as one the engine cannot judge, to replace before restarting,
+except as the next paragraph says. Which values fail depends on the `cryptography` version;
+`requirements.lock` names the version a locked install runs. Measured on 50.0.2, at least these
+fail: a PrintableString holding a character that type does not allow, such as `&`; a T61String,
+IA5String, VisibleString or UTF8String whose bytes are not valid UTF-8; and a BIT STRING value
+under an attribute other than x500UniqueIdentifier. `cryptography` 51's changelog says that it also rejects a NumericString holding anything but
+digits and spaces, and an IA5String holding a non-ASCII character. That was not measured here,
+nor whether its refusal of them carries the remedy below. A deploying site would see the hop
+refuse to build its TLS context with the file, after a label naming the file: `CRL block <i> of
+<n> cannot be judged: <error>. The CRL's issuer name does not parse: reissue the CRL with an issuer
+name whose every value is a valid string of a type that allows it, such as a UTF8String holding
+valid UTF-8, and reissue the CA certificate the same way where its subject holds the same value`,
+where `<error>` is the error `cryptography` raised. It names only the first block that fails, and only
+the first fault the engine meets in it, so another rule 1 fault in the same CRL can be named
+instead. At the PostgreSQL store's open, its refusal replaces this text with a fixed one that does not show it. On
+a reload, the running hops keep the copy they hold, the ERROR line carries the refusal, and the
+`crl_reload_refused` alert's `remedy_class` is `fix_file`, except as the next paragraph says. **The remedy is the one the refusal
+names.** Re-tagging a value without re-encoding it is not enough: a T61String's Latin-1 bytes
+tagged as a UTF8String still fail.
+
+**Not every issuer fault takes that text.** At least these do not, and each needs the same fix.
+An issuer fault at load whose `cryptography` text does not name `AttributeTypeValue::value` is
+refused without it. So is a CRL whose authority key identifier repeats the issuer's bad value, as
+one naming the CA by issuer and serial does: the engine reads that name before the issuer, so the
+refusal carries `cryptography`'s error alone. Where that repeated value is a BIT STRING, the
+engine does not label the refusal at all, measured on 50.0.2: a start fails with a bare
+`TypeError`, a reload classes it `retry`, whose remedy says a restart applies the file, and the
+expiry scan's check of a CA file holding such a CRL logs an ERROR that it could not judge the
+copies hops hold, and leaves those copies out of its alert.
+
+Where the CA certificate's subject holds the same value, reissue that certificate too. With only
+the CRL reissued, at least these can follow: a start can warn, and a reload hold the file back as
+`no_issuer`, because the engine matched the CRL to no CA certificate the hop lists; a hop can
+refuse `[api].tls_client_crl_file` because a loaded client CA does not parse; or, where it checks
+the whole chain, it can refuse its CA file before it judges the CRL, with a refusal that does not
+carry this remedy. Where the CA certificate's subject value is a BIT STRING, a reload of a CRL
+file on a hop that lists that CA can also fail as `retry`, whose remedy says a restart applies the
+file; reissuing that CA certificate is still the fix.
+
 **The private copy is about the temporary directory, not the CRL.** The reload loads a private copy
 of the file, made in the engine's temporary directory. When it cannot make that copy, it refuses with
 `retry` and tries again every pass, so do not fix the file. A start makes the same copy on a hop

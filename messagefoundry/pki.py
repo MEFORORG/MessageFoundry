@@ -254,7 +254,7 @@ def read_crl_facts(pem: bytes, *, now: float) -> CrlFacts:
     Raises ``ValueError`` when the bytes carry no CRL at all -- a configured-but-CRL-less file must
     never degrade to "revocation checking silently off"."""
     crl, nxt = _parse_first_crl(pem)
-    return _crl_facts(crl, nxt, now)
+    return _crl_facts(crl.issuer.rfc4514_string(), nxt, now)
 
 
 def _parse_first_crl(
@@ -277,9 +277,9 @@ def _parse_first_crl(
     return crl, nxt
 
 
-def _crl_facts(crl: x509.CertificateRevocationList, nxt: datetime.datetime, now: float) -> CrlFacts:
+def _crl_facts(issuer: str, nxt: datetime.datetime, now: float) -> CrlFacts:
     return CrlFacts(
-        issuer=crl.issuer.rfc4514_string(),
+        issuer=issuer,
         next_update_iso=nxt.isoformat(),
         days_remaining=_days_until(nxt, now),
     )
@@ -336,6 +336,34 @@ class CrlBlock:
     selection: tuple[bytes | None, bytes | None, frozenset[str]] = (None, None, frozenset())
 
 
+#: Appended to the refusal of a CRL whose issuer name ``cryptography`` cannot parse, so the
+#: refusal names its remedy (engine PR 3638 finding (a)). Such a CRL stays refused: the engine
+#: cannot judge it. It names valid UTF-8 because re-tagging a T61String's Latin-1 bytes as a
+#: UTF8String, without re-encoding them, fails the same way. It names the CA certificate because a
+#: CA usually copies its own subject into the CRLs it issues.
+_ISSUER_REMEDY = (
+    "The CRL's issuer name does not parse: reissue the CRL with an issuer name whose every value "
+    "is a valid string of a type that allows it, such as a UTF8String holding valid UTF-8, and "
+    "reissue the CA certificate the same way where its subject holds the same value"
+)
+
+#: Where ``cryptography`` locates a name value that fails while it loads a CRL, measured on 50.0.2
+#: for a PrintableString holding ``&``. The text does not name the issuer. On 50.0.2 the issuer is
+#: the only name parsed at load, so it marks an issuer fault there; the code does not check that,
+#: and a release that parses another name at load could give that name's fault the remedy. A test
+#: with such a name in the authority key identifier pins it. A miss only leaves the remedy off; the
+#: CRL is refused either way.
+_NAME_VALUE_AT_LOAD = "AttributeTypeValue::value"
+
+
+def _issuer_refusal(exc: Exception) -> ValueError:
+    """The refusal for ``exc``, an issuer name ``cryptography`` cannot parse: its text, then
+    :data:`_ISSUER_REMEDY`. One full stop that ends ``exc``'s own text is dropped, so one joins
+    them, and an empty text leaves the remedy alone."""
+    text = str(exc).removesuffix(".")
+    return ValueError(f"{text}. {_ISSUER_REMEDY}" if text else _ISSUER_REMEDY)
+
+
 def judge_every_crl(
     pem: bytes,
     *,
@@ -362,7 +390,11 @@ def judge_every_crl(
     So here any such block raises, naming its position, and a file with no CRL raises as
     :func:`read_crl_facts` does. So does a BEGIN marker :func:`_crl_blocks` does not count. That is
     a model of OpenSSL, not a proof, so a load still counts what OpenSSL took
-    (:func:`messagefoundry.config.tls_policy.crl_scratch_context`).
+    (:func:`messagefoundry.config.tls_policy.crl_scratch_context`). A block whose issuer name
+    ``cryptography`` refuses raises that error, as a ``ValueError``, followed by
+    :data:`_ISSUER_REMEDY` in two cases: a ``ValueError`` at load that names
+    :data:`_NAME_VALUE_AT_LOAD`, and a ``ValueError`` or ``TypeError`` from the first issuer read.
+    A load error naming another location leaves without it.
 
     **A delta CRL refuses too.** The engine turns on no extended or delta CRL support, so OpenSSL
     loses a revocation from a base-plus-delta file whichever delta rule it has. The rule changed
@@ -405,7 +437,12 @@ def judge_every_crl(
     for index, block in enumerate(blocks, start=1):
         where = f"CRL block {index} of {len(blocks)}"
         try:
-            crl, nxt = _parse_first_crl(block)
+            try:
+                crl, nxt = _parse_first_crl(block)
+            except ValueError as exc:
+                if _NAME_VALUE_AT_LOAD in str(exc):
+                    raise _issuer_refusal(exc) from exc
+                raise
             try:
                 extensions = _crl_extensions(crl)
             except _UNREAD_EXTENSIONS as exc:
@@ -438,12 +475,21 @@ def judge_every_crl(
                     "issuer. This CRL refuses the whole file, even beside a usable CRL from the "
                     "same issuer: where the file holds one, remove this CRL"
                 )
+            # The issuer is first read here, after the checks above, and only this read takes the
+            # remedy. ``cryptography`` decodes some issuer values only on it: a string it cannot
+            # decode raises ValueError, and a BIT STRING value under an attribute other than
+            # x500UniqueIdentifier raises TypeError, which must not leave unlabelled.
+            try:
+                name = crl.issuer
+                issuer = name.rfc4514_string()
+            except (ValueError, TypeError) as exc:
+                raise _issuer_refusal(exc) from exc
             judged.append(
                 (
-                    _crl_facts(crl, nxt, now),
+                    _crl_facts(issuer, nxt, now),
                     CrlBlock(
-                        issuer=crl.issuer.rfc4514_string(),
-                        issuer_key=_crl_issuer_key(crl.issuer),
+                        issuer=issuer,
+                        issuer_key=_crl_issuer_key(name),
                         this_update=crl.last_update_utc,
                         next_update=nxt,
                         fingerprint=fingerprint,
