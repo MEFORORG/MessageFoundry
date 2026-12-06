@@ -180,9 +180,8 @@ def _guarded[**P, T](
     iterator anything), and the object itself can hold more (a Unicode error's ``.object`` is the whole
     body, json's ``__notes__`` name the dict key it was serializing).
 
-    One exception does not become a refusal: a ``MemoryError`` raised while rendering propagates
-    (see :func:`_reason`), raised inside the handler, so the caught error IS on its
-    ``__context__``. Whoever handles that ``MemoryError`` must not log or keep its chain."""
+    Not every error raised while rendering becomes a refusal: :func:`_reason` says which escape, at
+    least a ``MemoryError``, raised inside the handler, so the caught error IS on its chain."""
     try:
         return build(*args, **kwargs)
     except errors as exc:
@@ -195,14 +194,15 @@ def _reason(exc: Exception) -> str:
     raises, and an error raised in the handler would chain ``exc``. A ``RecursionError``'s text is
     fixed, and its handler may have little stack left, so the redactor does not run on it.
 
-    Rendering turns any ``Exception`` and a ``SystemExit`` (a ``__str__`` that calls ``sys.exit()``)
-    into the fixed text, and the caller raises its refusal outside the handler, so neither that error
-    nor ``exc`` is chained. **What rendering raises otherwise escapes, raised in the handler, with
-    ``exc`` on its ``__context__``.** That is at least a ``MemoryError``, which propagates
-    deliberately, as it did before this helper existed, so the worker's out-of-memory arm still
-    recycles the process; and any other ``BaseException`` that is not an ``Exception``, at least a
-    ``KeyboardInterrupt`` or a ``GeneratorExit``, which this function does not catch. Whoever handles
-    an escaped error must not log or keep its chain."""
+    Rendering turns any ``Exception`` other than a ``MemoryError``, and a ``SystemExit`` (a
+    ``__str__`` that calls ``sys.exit()``), into the fixed text, and the caller raises its refusal
+    outside the handler, so neither that error nor ``exc`` is chained. **What rendering raises
+    otherwise escapes, raised in the handler, with ``exc`` on its chain.** That is at least a
+    ``MemoryError``, which propagates deliberately, as it did before this helper existed, so the
+    worker's out-of-memory arm still recycles the process; and any ``BaseException`` that is not an
+    ``Exception``, at least a ``KeyboardInterrupt`` or a ``GeneratorExit``, which this function does
+    not catch. Nothing here keeps that chain out of a traceback: at least
+    ``last_resort._excepthook`` prints a ``KeyboardInterrupt``'s raw traceback, chain included."""
     if isinstance(exc, RecursionError):
         return _RECURSION_TEXT
     try:
@@ -965,9 +965,12 @@ def enc_result(phase: str, result: object, blobs: _Blobs) -> dict[str, Any]:
             names: list[Any] = []
         elif isinstance(result, str):
             names = [result]
-        elif isinstance(result, Message):
+        elif isinstance(result, Message) and getattr(type(result), "__iter__", None) is None:
             # A Message's __getitem__ makes iter() accept it, so only the first step would fail,
-            # and the refusal would blame an iteration that never was one.
+            # and the refusal would blame an iteration that never was one. A subclass that defines
+            # __iter__ is iterated as mode=off iterates it. Like the rest of this branch, this text
+            # reaches only a direct codec caller: the worker's _run_one and mode=off's
+            # _handler_names list() a Router's return first and report list()'s own TypeError.
             raise SandboxCodecError(f"router returned a {type(result).__name__}, not handler names")
         else:
             # A generator Router's own TypeError is user code, and its text can be the message. It

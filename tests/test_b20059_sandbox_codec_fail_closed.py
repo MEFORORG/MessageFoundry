@@ -274,6 +274,39 @@ def test_a_router_that_returns_a_message_is_named_so() -> None:
     _assert_bare(caught.value)
 
 
+class _NamingMessage(Message):
+    """A Message subclass that iterates to handler names, as ``list()`` takes it at mode=off."""
+
+    def __iter__(self) -> Iterator[str]:
+        yield "H_ADT"
+
+
+def test_a_message_subclass_that_iterates_names_still_routes() -> None:
+    """Control: only a Message that ``iter()`` reaches through ``__getitem__`` is refused."""
+    message = _NamingMessage.parse("MSH|^~\\&|A|B|C|D|20260101||ADT^A01|1|P|2.5")
+    assert enc_result("router", message, _Blobs()) == {"r": "names", "n": ["H_ADT"]}
+
+
+class _InterruptingError(TypeError):
+    """A Handler's exception whose own ``__str__`` raises a KeyboardInterrupt."""
+
+    def __str__(self) -> str:
+        raise KeyboardInterrupt
+
+
+def test_a_keyboard_interrupt_while_rendering_escapes_chained() -> None:
+    """``_reason`` catches no BaseException that is not an Exception, so a KeyboardInterrupt raised
+    while rendering escapes with the caught error on its chain, as its docstring says."""
+
+    def _names() -> Iterator[str]:
+        raise _InterruptingError(_HL7_VALUE)
+        yield "never"
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        enc_result("router", _names(), _Blobs())
+    assert any(isinstance(e, _InterruptingError) for e in _chain(caught.value))
+
+
 @pytest.mark.parametrize(
     ("form", "ct"),
     [("s", ContentType.HL7V2.value), ("obj", ContentType.HL7V2.value)],
