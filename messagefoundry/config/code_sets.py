@@ -55,7 +55,7 @@ from enum import Enum
 from pathlib import Path, PurePath
 from typing import Any
 
-from messagefoundry.redaction import codec_safe_str
+from messagefoundry.redaction import codec_safe_str, key_shape
 
 __all__ = [
     "CODESETS_DIR_NAME",
@@ -74,6 +74,7 @@ __all__ = [
     "CodeSetError",
     "CodeSetKeyError",
     "CodeSetMissError",
+    "miss_text",
     # --- #162: declared unmapped-value policy + re-run-safe capture ---
     "UnmappedKind",
     "UnmappedPolicy",
@@ -110,7 +111,7 @@ class CodeSetError(ValueError):
 
 class _MissFields(Exception):
     """A lookup miss's ``code_set``, as an attribute for a caller that needs it. The key is in
-    neither the error's message nor its attributes (BACKLOG #5320, see :func:`_miss_text`). It is
+    neither the error's message nor its attributes (BACKLOG #5320, see :func:`miss_text`). It is
     still a local of the raising frame, which the error's ``__traceback__`` reaches, so a sink that
     captures frame locals would read it. ``code_set`` defaults, so a copy or a pickle, which
     rebuilds from the message alone and then restores the attributes, still works."""
@@ -128,18 +129,14 @@ class CodeSetKeyError(_MissFields, KeyError):
     """``cs[key]`` missed: a :class:`KeyError`, so ``cs.get()`` and ``except KeyError`` still work."""
 
 
-def _miss_text(name: str, key: object, *, kind: str = "code set") -> str:
+def miss_text(name: str, key: object, *, kind: str = "code set") -> str:
     """The message for a lookup miss in a code set or a reference set: the set and the key's
     length, never the key (BACKLOG #5320). The key is usually a message field, so it may carry PHI.
     A raised error's text goes at least to the store's error columns and message events, which are
     ciphered at rest only when a store key is set, and to the log and the alert sinks, which are
-    outside the secured store (CLAUDE.md section 9). A short code is not hidden by a digest, which a
-    lookup over the possible values reverses, so no digest is given."""
-    if isinstance(key, str):
-        shape = f"{len(key)} character" if len(key) == 1 else f"{len(key)} characters"
-    else:
-        shape = f"type {type(key).__name__}"
-    return f"a key of {shape} is not in {kind} {name!r}"
+    outside the secured store (CLAUDE.md section 9). The key is described by
+    :func:`~messagefoundry.redaction.key_shape`, which ``safe_exc`` shares (BACKLOG #8269)."""
+    return f"{key_shape(key)} is not in {kind} {name!r}"
 
 
 # --- #162: declared unmapped-value policy -------------------------------------
@@ -427,7 +424,7 @@ class CodeSet(Mapping[str, Any]):
         if kind is UnmappedKind.FLAG:
             return Flagged(self._name, key)
         raise CodeSetMissError(
-            f"{_miss_text(self._name, key)} and no unmapped_policy is declared — "
+            f"{miss_text(self._name, key)} and no unmapped_policy is declared — "
             f"declare one (default/passthrough/flag) in codesets/{self._name}{POLICY_SIDECAR_SUFFIX}, "
             "or use .get()/[] for the None/KeyError behavior",
             code_set=self._name,
@@ -440,7 +437,7 @@ class CodeSet(Mapping[str, Any]):
             pass
         # Name the code set so a miss is self-explanatory in a transform traceback. Raised outside
         # the handler, so the dict's own KeyError, whose text is the key, is not even __context__.
-        raise CodeSetKeyError(_miss_text(self._name, key), code_set=self._name)
+        raise CodeSetKeyError(miss_text(self._name, key), code_set=self._name)
 
     def get(self, key: str, default: Any = None) -> Any:
         # Straight to the dict, so a miss builds no CodeSetKeyError only to discard it.
@@ -699,6 +696,10 @@ def _read_csv(name: str, text: str) -> dict[str, Any]:
             f"code set {name!r}: CSV needs a key column plus at least one value column"
         )
     single = len(value_fields) == 1
+    # The line each key's record ended on, so a duplicate is named by where it is, never by its
+    # text: a key may be a value copied from a message field (BACKLOG #8269, as #5320 for a miss).
+    # The reader counts the last line a record took, which a quoted line break moves past the key.
+    first_line: dict[str, int] = {}
     for row in reader:
         # An over-wide row (more cells than the header) lands in DictReader's ``restkey`` bucket
         # under the ``None`` key — silently sinking the extra cells (accept-and-drop, CLAUDE.md §1).
@@ -712,8 +713,12 @@ def _read_csv(name: str, text: str) -> dict[str, Any]:
         key = row.get(key_field)
         if key is None:
             continue  # short/blank row — DictReader fills missing cells with None
-        if key in data:
-            raise CodeSetError(f"code set {name!r}: duplicate key {key!r}")
+        if key in first_line:
+            raise CodeSetError(
+                f"code set {name!r}: duplicate key in the record ending on line {reader.line_num}, "
+                f"first in the record ending on line {first_line[key]}"
+            )
+        first_line[key] = reader.line_num
         if single:
             data[key] = row.get(value_fields[0])
         else:

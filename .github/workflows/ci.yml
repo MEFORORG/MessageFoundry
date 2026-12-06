@@ -3442,7 +3442,8 @@ jobs:
           # posture); api/models and terminal_text (the posture fields the serve step reads back,
           # and how the rig prints them); and auth/passwords (the rig Administrator's password
           # check). The rest are rig files the steps run, and the helper make_syslog_ca_crl.py
-          # imports to mint the CA.
+          # imports to mint the CA. One line names the engine modules docker/smoke/send_adt.py
+          # runs, since it reads the ACK through Peek (BACKLOG #8269).
           #
           # NAMED MODULES, NOT `^messagefoundry/`, which would run this job on nearly every engine PR
           # on the contended ubuntu pool. auth/service.py is left out although the rig provisions its

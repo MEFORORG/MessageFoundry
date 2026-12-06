@@ -101,6 +101,7 @@ from typing import Any, Final, NamedTuple, TypeGuard
 __all__ = [
     "UNDER_A_DRIVER_ERROR",
     "RepeatedKeyError",
+    "key_shape",
     "args_hold_a_message",
     "clamp_untrusted",
     "codec_safe_line",
@@ -3230,6 +3231,8 @@ def safe_exc(
     engine = _engine_message(exc)
     if engine is None and prints_a_codec_error(exc):  # RuntimeError(exc): the codec error's str()
         return f"{name}: {_HOLDER_TEXT}"
+    if (bare := _bare_key_shape(exc)) is not None:
+        return f"{name}: {bare}"
     raw = str(exc) if engine is None else engine
     # A backslash is an ordinary character in a POSIX or SFTP name, so the part after the last `/`
     # is swapped too, and it is what is left when the name ends in a backslash.
@@ -3244,6 +3247,40 @@ def safe_exc(
         raw = _swap_forms(raw, forms, label)
     message = safe_text(raw, limit=limit)
     return f"{name}: {message}" if message else name
+
+
+def _bare_key_shape(exc: BaseException) -> str | None:
+    """The shape of the key a plain mapping lookup missed, for :func:`safe_exc` (BACKLOG #8269).
+
+    ``mapping[key]`` raises a builtin :class:`KeyError` whose one argument IS the key, with no words
+    around it, and in a Router or Handler that key is usually a message field. A field that no
+    pattern recognises, a bare MRN or account number, would otherwise pass :func:`safe_text` whole.
+    So a plain ``KeyError`` with one argument that is not prose renders as the key's length or
+    type, as :func:`~messagefoundry.config.code_sets.miss_text` does for a code set miss (#5320).
+    Prose is a string holding whitespace between words, and keeps its text, as many of the engine's
+    own ``KeyError`` messages are sentences. Whitespace at either end does not count, since a padded
+    or fixed-width field carries it. ``None`` for every other error. The test is by shape alone, so
+    at least these fall the other way: a key with whitespace inside it, such as a spaced name, and
+    a library's sentence that quotes the key, take the pattern path, as the text of any other error
+    does; and an engine ``KeyError`` that is a bare name, such as a connection's, renders as its
+    shape and loses the name. :func:`codec_safe_line`, which the sandbox worker reports a Router's
+    or Handler's error through, applies the same rule."""
+    if type(exc) is not KeyError or len(exc.args) != 1:
+        return None
+    key = exc.args[0]
+    if isinstance(key, str) and any(ch.isspace() for ch in key.strip()):
+        return None
+    return key_shape(key)
+
+
+def key_shape(key: object) -> str:
+    """A key described without its text: ``a key of N characters`` for a string, else ``a key of
+    type T``. A short code is not hidden by a digest, which a lookup over the possible values
+    reverses, so none is given. Shared by :func:`safe_exc` and the code set and reference set miss
+    text (BACKLOG #5320, #8269)."""
+    if isinstance(key, str):
+        return f"a key of {len(key)} character{'' if len(key) == 1 else 's'}"
+    return f"a key of type {type(key).__name__}"
 
 
 def _locale_encoding() -> str:
@@ -3982,9 +4019,14 @@ def own_message(exc: BaseException) -> str | None:
 
 def codec_safe_line(exc: BaseException) -> str:
     """``Type: message`` with the message as :func:`codec_safe_str` gives it, and the class named
-    once. For a report that prints any error with its class, as the sandbox worker's does."""
+    once. For a report that prints any error with its class, as the sandbox worker's does. A plain
+    lookup miss renders as its key's shape, as :func:`safe_exc` renders it (BACKLOG #8269): the
+    worker's report is the text the parent records for a Router's or Handler's error.
+    :func:`codec_safe_str` keeps the key, since its arms read an operator's own file or path."""
     if isinstance(exc, UnicodeError):
         return safe_exc(exc)
+    if not prints_a_codec_error(exc) and (bare := _bare_key_shape(exc)) is not None:
+        return f"{type(exc).__name__}: {bare}"
     return f"{type(exc).__name__}: {codec_safe_str(exc)}"
 
 

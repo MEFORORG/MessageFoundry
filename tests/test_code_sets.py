@@ -51,7 +51,25 @@ def test_csv_multi_columns_maps_to_dict(tmp_path: Path) -> None:
 def test_csv_duplicate_key_is_error(tmp_path: Path) -> None:
     p = tmp_path / "dup.csv"
     p.write_text("code,value\nA,1\nA,2\n", encoding="utf-8")
-    with pytest.raises(CodeSetError, match="duplicate key 'A'"):
+    with pytest.raises(
+        CodeSetError,
+        match="duplicate key in the record ending on line 3, first in the record ending on line 2",
+    ) as e:
+        load_code_set(p)
+    # BACKLOG #8269: the duplicate is named by its lines, never by its text.
+    assert "'A'" not in str(e.value)
+
+
+def test_csv_duplicate_key_after_a_multi_line_cell_names_where_each_record_ends(
+    tmp_path: Path,
+) -> None:
+    # Review round 1: the csv reader's line number is the LAST line of a record, so a record with
+    # a quoted line break was named by a line holding only the tail of its value. The text says so.
+    p = tmp_path / "dup.csv"
+    p.write_text('code,value\nA,"x\ny"\nA,1\n', encoding="utf-8")
+    with pytest.raises(
+        CodeSetError, match="in the record ending on line 4, first in the record ending on line 3"
+    ):
         load_code_set(p)
 
 

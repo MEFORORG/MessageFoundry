@@ -43,6 +43,7 @@ import functools
 import ipaddress
 import logging
 import math
+import ntpath
 import os
 import re
 import string
@@ -159,6 +160,7 @@ __all__ = [
     "SandboxSettings",
     "DiagnosticsSettings",
     "EnvironmentsSettings",
+    "is_valid_environment_name",
     "LoggingSettings",
     "LogWriteFailurePolicy",
     "LogFormat",
@@ -3191,6 +3193,19 @@ class LoggingSettings(_Section):
         # a gaierror, which that caller already warns on or refuses cleanly, so it is left to it.
         return _checked_host_text(value, "[logging].ntp_peer", ascii_too=False)
 
+    @field_validator("forward_tls_ca_file", "forward_tls_client_cert")
+    @classmethod
+    def _forward_tls_file_not_blank(cls, value: str | None, info: ValidationInfo) -> str | None:
+        # A blank path names no file, but it is not None, so it counted as set: the protocol and
+        # verify checks below refused it under the wrong cause, and a blank client certificate under
+        # tls failed only when the forwarder built its context (BACKLOG #8269).
+        if value is not None and not value.strip():
+            raise ValueError(
+                f"[logging].{info.field_name} is blank, which names no file; set a PEM path, or "
+                "remove the setting"
+            )
+        return value
+
     @field_validator("forward_tls_crl_file")
     @classmethod
     def _forward_tls_crl_file_exists(cls, value: str | None) -> str | None:
@@ -5119,6 +5134,23 @@ class AuthSettings(_Section):
 #: it must be a safe single path segment).
 _ENV_NAME_ALLOWED = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 
+
+def is_valid_environment_name(name: object) -> bool:
+    """Whether ``name`` may name an environment: non-empty, of :data:`_ENV_NAME_ALLOWED` only, and
+    not a name whose ``<name>.toml`` Windows reserves, such as ``nul``, ``con`` or ``com1``
+    (:func:`ntpath.isreserved`), on every platform, so a config means the same file everywhere
+    (BACKLOG #8269). The settings load applies it, and the environment file read,
+    ``config.environments.values_file_path``, refuses the same names with its own two messages.
+    ``messagefoundry.service.is_safe_environment``, which stays stdlib-only for the tray, applies
+    the same two tests, and a test holds the predicates equal."""
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and set(name) <= _ENV_NAME_ALLOWED
+        and not ntpath.isreserved(f"{name}.toml")
+    )
+
+
 #: Built-in environment names whose **production tier** is derived when ``[security]
 #: .production_instance`` is left unset — back-compat with the original dev/staging/prod tiers. A
 #: CUSTOM name must set it explicitly (it is never inferred from a free-form string), so a
@@ -5315,10 +5347,11 @@ class AiSettings(_Section):
     @classmethod
     def _valid_environment_name(cls, v: str | None) -> str | None:
         # The name becomes a filename segment (environments/<name>.toml), so keep it a simple token.
-        if v is not None and (not v or not set(v) <= _ENV_NAME_ALLOWED):
+        if v is not None and not is_valid_environment_name(v):
             raise ValueError(
-                "[ai].environment must be a non-empty name of letters, digits, '.', '_' or '-' "
-                "(it selects environments/<name>.toml)"
+                "[ai].environment must be a non-empty name of letters, digits, '.', '_' or '-', "
+                "and not a device name Windows reserves such as NUL or COM1 (it selects "
+                "environments/<name>.toml)"
             )
         return v
 
@@ -12530,10 +12563,14 @@ def load_settings(
 KEYLESS_REFUSED_BY_REQUIRE_ENCRYPTION = "[store].require_encryption"
 KEYLESS_REFUSED_BY_NO_OPT_OUT = "[security].allow_unencrypted_phi"
 KEYLESS_REFUSED_BY_NO_STRICT_ACK = "[security].allow_unencrypted_phi_under_strict_enforcement"
-#: A key IS set, but the pinned built-in ``[store].key_provider`` does not read it (BACKLOG #2077).
-#: Not an opt-out question, so no opt-out waives it: the settings name a key and the store would not
-#: use it. ``keyless_opt_out_refusal`` never returns this; ``__main__._keyless_store_gate`` does, and
-#: ``store.base._checked_active_key`` refuses the same case at open for every other command.
+#: A key IS set, but the pinned built-in ``[store].key_provider`` does not read it (BACKLOG #2077),
+#: or a retired key is set with no active key, an active key of blanks only counting as none
+#: (BACKLOG #5310, #5308). Not an opt-out question in either case, so no opt-out waives it: the
+#: settings name a key the store would not use. ``keyless_opt_out_refusal`` never returns this;
+#: ``__main__._keyless_store_gate`` does, and ``store.base._checked_active_key`` refuses the same
+#: cases at open for every other command. The value names ``[store].key_provider``, which is not the
+#: retired case's setting, so no caller prints it: each prints ``__main__._unread_key_text``, which
+#: names the cause (BACKLOG #8269).
 KEYLESS_REFUSED_BY_UNREAD_KEY = "[store].key_provider"
 
 
