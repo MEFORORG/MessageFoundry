@@ -2610,8 +2610,8 @@ function Get-ConfigLinkCountProblem {
       included, under an install that went on; the install refuses instead, naming the file, the
       cause with fsutil's exit code, and the remedy.
 
-      The walk skips, without naming them, what Reset-ConfigTreeAcl skips and names before it reads
-      a count: a junction, a symbolic link, a folder reparse point (a mounted folder), and a file
+      Apart from a name ending in a dot or a space, refused below, the walk skips, without naming
+      them, what Reset-ConfigTreeAcl skips and names before it reads a count: a junction, a symbolic link, a folder reparse point (a mounted folder), and a file
       reparse point whose link type reads empty or cannot be read; none is read or entered. A file
       gone since the listing is skipped, and a file with a second name is left to that walk. A
       folder this walk cannot list is refused too, since the files in it cannot be read here: the
@@ -2619,11 +2619,11 @@ function Get-ConfigLinkCountProblem {
       Administrators out would be reached unread and skipped. A folder gone since its parent was
       listed is skipped.
 
-      A file or folder below $Path whose name ends in a dot or a space is refused, as
+      A file, folder or link below $Path whose name ends in a dot or a space is refused, as
       Get-DataDirProblem refuses one, before its count is read and before the walk would enter it.
-      Windows tools drop the trailing dot or space, so the lock would skip such a folder and leave
-      its contents unlocked, and would read, and reset, such a file as the one with the trimmed
-      name. The remedy is a rename, and no command is printed for it.
+      Windows tools drop the trailing dot or space, so the lock could skip such a folder and leave
+      its contents unlocked, or read, and reset, such a file as one with the trimmed name in its
+      place. The remedy is a rename, and no command is printed for it.
     #>
     param([Parameter(Mandatory)][string]$Path)
     $fsutil = Join-Path ([Environment]::SystemDirectory) "fsutil.exe"
@@ -2670,9 +2670,10 @@ function Get-ConfigLinkCountProblem {
             # entered it. Tested before the skips below, so a link so named is refused too.
             if (Test-PathSegmentDotOrSpace ([System.IO.Path]::GetFileName($child.FullName))) {
                 return ("'$($child.FullName)' ends in a dot or a space. Windows tools read such a " +
-                    "name as a different item, so the lockdown would skip it or reset another item " +
+                    "name as a different item, so the lockdown could skip it or reset another item " +
                     "in its place, and no command is given for it: rename or remove it with a tool " +
-                    "that takes the exact name, and re-run")
+                    "that takes the exact name, and re-run. If it is a junction or a link, remove " +
+                    "the link itself, never what it points to, and never with Remove-Item -Recurse")
             }
             if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
                 # Reset-ConfigTreeAcl's own skips: a folder reparse point, a link, and a file whose
@@ -4994,7 +4995,8 @@ if ($LockConfigDir) {
     foreach ($LockPath in @($LockPaths | Sort-Object { $_.TrimEnd('\').Length })) {
         $ConfigLockProblems += @(Set-SecureConfigAcl -Path $LockPath -Account $ServiceAccount)
     }
-    # The preflight read every such count, so this one stopped reading between the two.
+    # A count the lock reached and could not read: the preflight read every count present then, so
+    # this file stopped reading since, or appeared since.
     foreach ($lockProblem in @($ConfigLockProblems | Select-Object -Unique)) {
         if ("$lockProblem" -match $UnreadCountProblem) {
             $LockLeftUnread += ("the file '$($Matches[1])', whose name count could not be read when " +

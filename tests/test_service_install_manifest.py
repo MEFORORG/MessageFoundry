@@ -2041,35 +2041,27 @@ def test_the_link_count_read_names_only_an_unread_file(tmp_path: Path) -> None:
 
 
 # --- the link-count read refuses a name ending in a dot or a space, before anything acts -------------
-# Windows tools drop a trailing dot or space, so the lock would skip such a folder and leave its
-# contents unlocked, and would read, and reset, such a file as the one with the trimmed name. The
+# Windows tools drop a trailing dot or space, so the lock could skip such a folder and leave its
+# contents unlocked, or read, and reset, such a file as one with the trimmed name in its place. The
 # read refuses each, as Get-DataDirProblem does, with the rename remedy and no command (the Lander's
 # hold on PR 3648). The names are made for real under the \\?\ prefix, which takes a name as written.
+
+# ``file``: a lone file ``notes.``; ``folder``: a lone folder ``drop.``, with no ``drop`` beside
+# it, holding a file; ``beside``: a file ``mod.py `` beside ``mod.py``, which Windows tools read in
+# its place.
+_DOTTED = {"file": "notes.", "folder": "drop.", "beside": "mod.py "}
 
 
 def _verbatim(path: Path) -> str:
     return "\\\\?\\" + str(path)
 
 
-def _dotted_tree(tmp_path: Path, kind: str) -> tuple[Path, Path]:
-    """A config tree holding one item whose name ends in a dot or a space, and that item's path.
-    ``file``: a lone file ``notes.``; ``folder``: a folder ``sub.`` holding a file; ``beside``: a
-    file ``mod.py `` beside ``mod.py``, which Windows tools read in its place."""
-    cfg = _link_count_tree(tmp_path)
-    if kind == "file":
-        odd = cfg / "notes."
-        with open(_verbatim(odd), "w", encoding="utf-8") as fh:
-            fh.write("Z = 3\n")
-    elif kind == "folder":
-        odd = cfg / "sub."
+def _make_dotted(odd: Path, kind: str) -> None:
+    if kind == "folder":
         os.mkdir(_verbatim(odd))
-        with open(_verbatim(odd / "inner.py"), "w", encoding="utf-8") as fh:
-            fh.write("W = 4\n")
-    else:
-        odd = cfg / "mod.py "
-        with open(_verbatim(odd), "w", encoding="utf-8") as fh:
-            fh.write("V = 5\n")
-    return cfg, odd
+        odd = odd / "inner.py"
+    with open(_verbatim(odd), "w", encoding="utf-8") as fh:
+        fh.write("Z = 3\n")
 
 
 def _remove_dotted(odd: Path) -> None:
@@ -2089,12 +2081,13 @@ def _remove_dotted(odd: Path) -> None:
 def test_the_link_count_read_refuses_a_name_ending_in_a_dot_or_a_space(
     tmp_path: Path, kind: str, host: str
 ) -> None:
-    """A real file, a real folder, and a real file beside the one with the trimmed name, each
-    ending in a dot or a space, are refused by name with the rename remedy and no command, through
-    the real Get-FileLinkState. The same tree without that item is cleared: the control."""
+    """A real lone file, a real lone folder, and a real file beside the one with the trimmed name,
+    each ending in a dot or a space, are refused by name with the rename remedy and no command,
+    through the real Get-FileLinkState. The same tree without that item is cleared: the control."""
     script = _SCRIPT
     assert script is not None
-    cfg, odd = _dotted_tree(tmp_path, kind)
+    cfg = _link_count_tree(tmp_path)
+    odd = cfg / _DOTTED[kind]
     body = (
         f"  $p = Get-ConfigLinkCountProblem -Path {_psq(str(cfg))}\n"
         + "  [ordered]@{ p = [string]$p } | ConvertTo-Json -Compress\n"
@@ -2105,6 +2098,7 @@ def test_the_link_count_read_refuses_a_name_ending_in_a_dot_or_a_space(
         return str(json.loads(out.strip().splitlines()[-1])["p"])
 
     try:
+        _make_dotted(odd, kind)
         assert os.path.exists(_verbatim(odd)), f"CONTROL FAILED: {odd!r} was not made"
         got = read()
     finally:
@@ -2377,7 +2371,8 @@ def test_the_failure_does_not_call_the_rest_locked_beside_another_unlocked_folde
     assert r.returncode != 0 and "-LockConfigDir left unlocked the start folder" in err, r.stdout
     assert "See the warnings above." in err, err
     assert "rest of the config tree" not in err, err
-    assert "This installer did not lock" in " ".join(r.stdout.split()), r.stdout
+    out = r.stdout + r.stderr
+    assert "This installer did not lock" in " ".join(out.split()), out
 
 
 @_windows_only

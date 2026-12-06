@@ -1157,9 +1157,9 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   installed or changed, rather than skipped: the refusal names the file and the cause, with
   `fsutil hardlink list`'s exit code, and the remedy. A folder it cannot list is refused the same
   way. The read covers the config dir and each start folder the lockdown clears at that point. It
-  also refuses, the same way, a file or folder below them whose name ends in a dot or a space,
-  since Windows tools read such a name as another item. That refusal prints no command: rename or
-  remove the item with a tool that takes the exact name, then re-run. The count is read
+  also refuses, before anything is changed, a file or folder below them whose name ends in a dot
+  or a space, since Windows tools read such a name as another item. That refusal prints no
+  command: rename or remove the item with a tool that takes the exact name, then re-run. The count is read
   with `fsutil hardlink list`, which reads only a local NTFS volume (the `-DataDir` refusal under
   *Install* says so), and a file whose access list leaves Administrators out reads the same. So
   the remedy is at least to keep the config dir on a local NTFS volume and, for such a file or
@@ -1173,8 +1173,8 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   Then re-run the install.
   Two cases the lockdown leaves unlocked also **fail the install**. One is a start folder the lockdown clears only at the
   lock, not when the install began, and that no folder read then holds, so the counts of its
-  files were not read first. The other is a file whose count was read when the install began and
-  cannot be read at the lock. Each is named in
+  files were not read first. The other is a file the lock reaches and whose name count it then
+  cannot read. Each is named in
   a warning, and the install then runs its remaining steps and ends with a failing exit code and
   an error that names each item, sets the
   service to Disabled (or says it could not) so it does not start at the next boot, and says to
