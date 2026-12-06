@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import http.client
+import ipaddress
 import logging
 import re
 import ssl
@@ -664,10 +665,13 @@ def _redact_url(url: str) -> str:
     ``:`` test, though not from the ``@`` one.
 
     A URL ``urlsplit`` cannot parse renders as ``<redacted>`` alone: its ``ValueError`` quotes the
-    whole netloc."""
+    whole netloc. So does one whose scheme is not ``http`` or ``https``: with no ``//``, the text
+    before the first ``:`` is a user name read as the scheme (vault BACKLOG #4784)."""
     try:
         p = urllib.parse.urlsplit(url)
     except ValueError:
+        return "<redacted>"
+    if p.scheme.lower() not in _PRINTED_SCHEMES:
         return "<redacted>"
     if _withholds_host(p):
         return f"{p.scheme}://<redacted>"
@@ -686,9 +690,53 @@ def _host_hides_userinfo(p: urllib.parse.SplitResult) -> bool:
     return "@" in urllib.parse.unquote(p.netloc.rpartition("@")[2]) or _host_holds_encoded_colon(p)
 
 
+#: The schemes :func:`_redact_url` prints (vault BACKLOG #4784).
+_PRINTED_SCHEMES = frozenset({"http", "https"})
+
+#: A host name a render may print, as ``urlsplit`` lower-cases it: ASCII letters, digits, ``-``,
+#: ``.`` and ``_`` (vault BACKLOG #4784).
+_PRINTABLE_HOST_NAME = re.compile(r"[a-z0-9_][a-z0-9_.-]*")
+
+
+def _host_is_printable(p: urllib.parse.SplitResult) -> bool:
+    """Is ``p``'s host a host name or an IP address, the only hosts a render prints (vault BACKLOG
+    #4784)? A positive grammar, so a shape no deny rule names is withheld too: a double-encoded
+    ``%253A`` or ``%2540``, an IPvFuture literal, a zone ID, or any character no host name holds.
+    A bracketed host must be an IPv6 address with no zone. No host is printable, as ``""``."""
+    host = p.hostname
+    if not host:
+        return True
+    if "%" in host:
+        return False
+    if p.netloc.rpartition("@")[2].startswith("["):
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return False
+        return True
+    return _PRINTABLE_HOST_NAME.fullmatch(host) is not None
+
+
+def _port_unreadable(p: urllib.parse.SplitResult) -> bool:
+    """Is ``p``'s port field not a number? Then the host is a user name and the port its password,
+    as in ``https://user:pw`` (vault BACKLOG #4784)."""
+    try:
+        _ = p.port
+    except ValueError:
+        return True
+    return False
+
+
 def _withholds_host(p: urllib.parse.SplitResult) -> bool:
-    """Must a render of ``p`` withhold its host? :func:`_redact_url` says why (BACKLOG #2686)."""
-    return _host_hides_userinfo(p) or "@" in urllib.parse.unquote(f"{p.path}{p.query}{p.fragment}")
+    """Must a render of ``p`` withhold its host? :func:`_redact_url` says why (BACKLOG #2686), and
+    :func:`_host_is_printable` and :func:`_port_unreadable` add the shapes vault BACKLOG #4784
+    found."""
+    return (
+        _host_hides_userinfo(p)
+        or "@" in urllib.parse.unquote(f"{p.path}{p.query}{p.fragment}")
+        or _port_unreadable(p)
+        or not _host_is_printable(p)
+    )
 
 
 #: What :func:`url_host_label` prints in place of a host it must not print.
@@ -833,12 +881,13 @@ class InsecureHopGuard:
     # The declaring connection, named at the front of a send-time refusal as at construction.
     connection: str | None = None
 
-    def assert_send(self, host: str, redacted_url: str) -> None:
+    def assert_send(self, host: str, redacted_url: str, *, shown_host: str | None = None) -> None:
         """Re-assert (zero I/O) that ``host`` is still a permitted hop under the captured posture.
 
         An empty ``host`` is refused whatever the posture (BACKLOG #2207), where the authority below
         could still let an attested or accepted hop cross. The text is fixed and names no part of
-        the URL."""
+        the URL. A refusal names ``shown_host`` when given, the label :meth:`assert_send_url`
+        passes (vault BACKLOG #4784), and ``host`` otherwise."""
         if not host:
             raise InsecureHopRefused(
                 f"{hop_name_prefix(self.connection)}{self.cell}: send-time refusal: the URL names "
@@ -854,8 +903,9 @@ class InsecureHopGuard:
             )
             is HopDisposition.REFUSE
         ):
+            shown = host if shown_host is None else shown_host
             raise InsecureHopRefused(
-                f"{hop_name_prefix(self.connection)}{self.cell}: send-time refusal — insecure hop to {host!r} ({redacted_url}) "
+                f"{hop_name_prefix(self.connection)}{self.cell}: send-time refusal — insecure hop to {shown!r} ({redacted_url}) "
                 "is not permitted under the instance posture"
             )
 
@@ -871,7 +921,11 @@ class InsecureHopGuard:
         except ValueError:
             host = ""
         # _redact_url splits the URL again, so it is skipped for a URL that would not split.
-        self.assert_send(host, _redact_url(url) if host else "")
+        # The refusal names the label, never the raw host, which can be a credential's head
+        # (vault BACKLOG #4784).
+        self.assert_send(
+            host, _redact_url(url) if host else "", shown_host=url_host_label(url) if host else None
+        )
 
     def assert_delivery_url(self, url: str, *, connector: str) -> None:
         """:meth:`assert_send_url` for a delivery, with the refusal classified (BACKLOG #2989).
@@ -1093,12 +1147,12 @@ def _refuse_off_box_cleartext(scheme: str, url: str, *, sends: str, connection: 
     The one body of the HTTP family's cleartext credential rule (vault BACKLOG #3533 item 4, owner
     ruling 2026-10-26, amending ADR 0153 build note 3). ``sends`` names the credentials that would
     cross."""
-    host = _off_box_cleartext_host(scheme, url)
-    if host is None:
+    if _off_box_cleartext_host(scheme, url) is None:
         return
+    # The label, never the raw host, which can be a credential's head (vault BACKLOG #4784).
     raise InsecureHopRefused(
         f"{hop_name_prefix(connection)}{_CLEARTEXT_CREDENTIAL_CELL}: sends {sends} over cleartext "
-        f"http to {host!r}; refused, with no escape. Neither tls_hop_attested nor "
+        f"http to {url_host_label(url)!r}; refused, with no escape. Neither tls_hop_attested nor "
         "cleartext_accepted lets a credential cross cleartext http off this machine. Use https."
     )
 
@@ -1196,7 +1250,11 @@ def refuse_cleartext_egress(
     _, posture = _enforce_shipped_hop(
         host,
         cell="HTTP cleartext egress",
-        message=(f"delivers its payload over cleartext http to a non-loopback host ({host!r})"),
+        # The label, never the raw host, which can be a credential's head (vault BACKLOG #4784).
+        message=(
+            f"delivers its payload over cleartext http to a non-loopback host "
+            f"({url_host_label(url)!r})"
+        ),
         attested=attested,
         cleartext_accepted=cleartext_accepted,
         cleartext_reason=cleartext_reason,
@@ -1496,7 +1554,10 @@ def refuse_verify_off(
     _, posture = _enforce_shipped_hop(
         host,
         cell=cell,
-        message=f"disables TLS certificate verification for non-loopback host {host!r}",
+        # The label, never the raw host (vault BACKLOG #4784).
+        message=(
+            f"disables TLS certificate verification for non-loopback host {url_host_label(url)!r}"
+        ),
         attested=attested,
         connection=connection,
         weakened_tls=True,

@@ -293,8 +293,9 @@ def test_the_installed_log_filter_chain_drops_the_password() -> None:
 def test_redact_url_never_echoes_a_port_that_is_not_a_number() -> None:
     """``_redact_url`` is what every classified arm prints. A password head read as a port must not
     come back through it, and it must not RAISE there -- a raise inside an ``except`` arm escapes
-    unclassified with ``urlsplit``'s own message, which quotes the port."""
-    assert _redact_url("http://127.0.0.1:abc/x") == "http://127.0.0.1/x"
+    unclassified with ``urlsplit``'s own message, which quotes the port. Since vault BACKLOG #4784
+    the host goes with it: before a port that is not a number sits a user name, not a host."""
+    assert _redact_url("http://127.0.0.1:abc/x") == "http://<redacted>"
     assert _redact_url("http://127.0.0.1:8080/x") == "http://127.0.0.1:8080/x"
 
 
