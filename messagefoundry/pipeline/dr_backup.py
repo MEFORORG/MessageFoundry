@@ -4289,7 +4289,8 @@ def _sweep_os_temp(owner: object | None) -> int:
     if owner is None:
         # Not only "the process's owner is unreadable": on Windows this is also a probe there that
         # failed or was refused for its access list, a temp dir that is a link or junction, or one
-        # not on a volume proven local. Each of those logged its own cause first.
+        # not on a volume proven local. Those log their cause first, though not every path to a
+        # None does, such as a temp dir that no longer exists.
         log.warning(
             "DR staging: no owner to sweep %s by was learned for this run, so it is not swept", root
         )
@@ -4826,9 +4827,9 @@ def _volume_is_local(fd: int, opened_as: Path) -> bool:
     device that is not remote and holds NTFS or ReFS; as that rule says, a user-mode file system
     that calls itself NTFS on a local device is not caught. Linux: by its ``fstatfs`` magic, a local disk
     file system that module allows for a key host file, or tmpfs or ramfs, so a network, cluster,
-    FUSE or overlay file system is not local. ``opened_as`` is never read here: it is the seam a
-    test's stand-in for a share keys on, as it keys :func:`_owner_of_fd`."""
-    del opened_as
+    FUSE or overlay file system is not local. ``opened_as`` only names the directory in the log
+    line; it is also the seam a test's stand-in for a share keys on, as it keys
+    :func:`_owner_of_fd`."""
     reason: str | None
     try:
         if sys.platform == "win32":
@@ -4857,7 +4858,7 @@ def _volume_is_local(fd: int, opened_as: Path) -> bool:
     except OSError as exc:
         reason = safe_exc(exc)
     if reason is not None:
-        log.info("DR staging: a staging root's volume is not proven local: %s", reason)
+        log.info("DR staging: the volume of %s is not proven local: %s", opened_as, reason)
     return reason is None
 
 

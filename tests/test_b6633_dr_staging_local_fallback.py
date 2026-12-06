@@ -346,6 +346,26 @@ def test_the_probe_reports_a_list_refusal_apart_from_a_creation_failure(
     assert refused
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="the probe's access list is the Windows half")
+def test_the_real_windows_probe_reports_a_list_that_does_not_read_back_as_refused(
+    tmp_path, monkeypatch
+) -> None:
+    """Not stubbed at the probe: the real create, with its list read back altered, as on a volume
+    that does not apply the list a create asks for, answers a list refusal, not a failed create."""
+    root = tmp_path / "root"
+    root.mkdir()
+    owner, refused = dr_backup._probe_owner_or_refusal(root)
+    assert owner is not None and refused is False  # the control
+    real_sddl = dr_backup._win_handle_sddl
+
+    def inherited(handle: int, info: int) -> str | None:
+        got = real_sddl(handle, info)
+        return None if got is None else got.replace("D:P", "D:AI") + "(A;ID;FA;;;WD)"
+
+    monkeypatch.setattr(dr_backup, "_win_handle_sddl", inherited)
+    assert dr_backup._probe_owner_or_refusal(root) == (None, True)
+
+
 async def test_a_full_local_data_dir_whose_probe_is_refused_for_its_list_still_refuses_space(
     tmp_path, monkeypatch
 ) -> None:
