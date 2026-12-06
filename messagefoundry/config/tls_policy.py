@@ -3177,6 +3177,10 @@ class RevocationHopGuard:
     #: a hop attested through another setting passes its name, or the record points an auditor at a
     #: setting the operator never set.
     declaration: str = _CONNECTION_ATTESTATION
+    #: The host the record prints in place of :attr:`host`, which it decides on. A caller holding
+    #: a URL passes its label, since a host read from a URL can be a credential's head (vault
+    #: BACKLOG #4784). ``None`` prints :attr:`host`.
+    shown_host: str | None = None
 
     @classmethod
     def capture(
@@ -3193,6 +3197,7 @@ class RevocationHopGuard:
         connection: str | None,
         declaration: str = _CONNECTION_ATTESTATION,
         expiry_relaxed: bool = False,
+        shown_host: str | None = None,
     ) -> RevocationHopGuard:
         """Snapshot the decision inputs + the active hop posture for a verifying outbound TLS hop.
 
@@ -3265,6 +3270,7 @@ class RevocationHopGuard:
             attested_reason=attested_reason,
             connection=connection,
             declaration=declaration,
+            shown_host=shown_host,
         )
 
     def __post_init__(self) -> None:
@@ -3331,7 +3337,8 @@ class RevocationHopGuard:
 
     def _detail(self) -> str:
         return (
-            f"{self.stated_description} to {self.host}: "
+            f"{self.stated_description} to "
+            f"{self.host if self.shown_host is None else self.shown_host}: "
             f"{_NO_CHECK_LEAD.get(self.no_credit, _NO_REVOCATION_CHECK)} "
             # `is not None`, never `or`: a hop with no lever at all passes "" to offer nothing, and a
             # falsy test would hand it back the connection-shaped advice this field exists to suppress.

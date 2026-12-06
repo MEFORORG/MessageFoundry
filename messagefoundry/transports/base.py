@@ -38,7 +38,14 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, ClassVar, Final, Protocol, runtime_checkable
 
-from messagefoundry.config.models import AckMode, ConnectorType, ContentType, Destination, Source
+from messagefoundry.config.models import (
+    AckMode,
+    ConnectorType,
+    ContentType,
+    Destination,
+    Source,
+    flag_from_settings,
+)
 from messagefoundry.config.settings import EgressSettings
 
 # Re-exported beside the connector contract it belongs to; :mod:`messagefoundry.connection_events`
@@ -2250,7 +2257,8 @@ def registered_kinds() -> RegisteredKinds:
 # through, rather than copied into each connector: a per-connector copy is exactly what left the rest
 # of them silently accepting it, and a copy has to be remembered every time a connector is added.
 # This is a self-contained settings-key check on purpose -- base.py must not import rest.py (the
-# dependency runs the other way), so it cannot call rest.py's resolver.
+# dependency runs the other way), so it cannot call rest.py's resolver. It reads the key strictly,
+# as that resolver does (vault BACKLOG #6092), so a string such as "false" is refused, not on.
 
 _ECH_ROUTING_DESTINATIONS: frozenset[ConnectorType] = frozenset({ConnectorType.REST})
 
@@ -2280,7 +2288,7 @@ def build_source(config: Source, *, egress: EgressSettings) -> SourceConnector:
     except KeyError:
         raise ValueError(f"no source connector registered for {config.type.value!r}") from None
     check_source_allowed(config, config.name or config.type.value, egress)
-    if config.settings.get("ech_egress"):
+    if flag_from_settings(config.settings, "ech_egress"):
         raise ValueError(ECH_UNSUPPORTED_SOURCE_MSG)
     return builder(config)
 
@@ -2295,7 +2303,10 @@ def build_destination(
     except KeyError:
         raise ValueError(f"no destination connector registered for {config.type.value!r}") from None
     check_egress_allowed(config, egress, warn_query_credentials=warn_query_credentials)
-    if config.settings.get("ech_egress") and config.type not in _ECH_ROUTING_DESTINATIONS:
+    if (
+        flag_from_settings(config.settings, "ech_egress")
+        and config.type not in _ECH_ROUTING_DESTINATIONS
+    ):
         raise ValueError(ECH_UNSUPPORTED_DESTINATION_MSG)
     return builder(config)
 

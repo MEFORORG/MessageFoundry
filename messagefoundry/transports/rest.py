@@ -35,7 +35,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import http.client
-import ipaddress
 import logging
 import re
 import ssl
@@ -111,6 +110,7 @@ from messagefoundry.transports.bounded_read import (
 )
 from messagefoundry.transports.proxy_address import (
     _UNCACHED_URLSPLIT,
+    _is_strict_host,
     parse_proxy_url,
     read_like_urllib,
 )
@@ -670,13 +670,17 @@ def _redact_url(url: str) -> str:
     scheme is not ``http`` or ``https``: with no ``//``, the text before the first ``:`` is a user
     name read as the scheme (vault BACKLOG #4784)."""
     p = _split_for_render(url)
-    if p is None or p.scheme.lower() not in HTTP_DEFAULT_PORTS:
+    # urlsplit lower-cases the scheme.
+    if p is None or p.scheme not in HTTP_DEFAULT_PORTS:
         return "<redacted>"
     if _withholds_host(p):
         return f"{p.scheme}://<redacted>"
     # _withholds_host has already withheld a port that does not read as a number.
     port = f":{p.port}" if p.port else ""
-    return f"{p.scheme}://{p.hostname or ''}{port}{p.path}"
+    host = p.hostname or ""
+    # An IPv6 address keeps its brackets, so its port reads as a port.
+    shown = f"[{host}]" if ":" in host else host
+    return f"{p.scheme}://{shown}{port}{p.path}"
 
 
 def _split_for_render(url: str) -> urllib.parse.SplitResult | None:
@@ -716,11 +720,8 @@ def _host_is_printable(p: urllib.parse.SplitResult) -> bool:
     if "%" in host:
         return False
     if p.netloc.rpartition("@")[2].startswith("["):
-        try:
-            ipaddress.IPv6Address(host)
-        except ValueError:
-            return False
-        return True
+        # The proxy parse's rule for a bracketed host: an IPv6 address, no zone, no IPvFuture.
+        return _is_strict_host(f"[{host}]")
     return _PRINTABLE_HOST_NAME.fullmatch(host) is not None
 
 
@@ -760,8 +761,8 @@ def url_host_label(url: str) -> str:
     ``https://svc:12/a?b@host`` both pass it, and their ``hostname`` is the username or token
     head. So any ``@`` after the authority withholds the host, an email in a query included.
 
-    Every refusal that names an HTTP-family hop prints this, never the raw host it decided on
-    (vault BACKLOG #4784)."""
+    The HTTP-family hop refusals in this module print this, never the raw host they decide on:
+    at least the cleartext, verify-off, send-time and revocation refusals (vault BACKLOG #4784)."""
     p = _split_for_render(url)
     return HOST_WITHHELD if p is None or _withholds_host(p) else (p.hostname or "")
 
@@ -1768,6 +1769,7 @@ def refuse_unrevoked_verified_hop(
         context=None if opener is None else opener_tls_context(opener, connector=connector),
         ways_across=ways_across,
         expiry_relaxed=expiry_relaxed,
+        shown_host=url_host_label(url),
     ).enforce_construction()
 
 

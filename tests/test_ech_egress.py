@@ -200,6 +200,25 @@ def test_a_non_boolean_ech_egress_is_refused_not_read_by_truthiness(value: objec
         _rest(ech_egress=value, ech_sidecar=sidecar)
 
 
+@pytest.mark.parametrize("value", ["false", "", 0])
+def test_every_builder_reads_a_non_boolean_ech_egress_alike(value: object) -> None:
+    """Review round d6e2cb1651: build_destination read the key by truthiness, so a FHIR connection
+    got the ECH-unsupported refusal for "false" and the connector's own strict refusal for "".
+    Both builders now refuse every non-bool in the strict words."""
+    settings = {**FHIR(url="https://partner.example/fhir").settings, "ech_egress": value}
+    with pytest.raises(ValueError, match=r"ech_egress must be true or false"):
+        build_destination(
+            Destination(name="OB_FHIR", type=ConnectorType.FHIR, settings=settings),
+            egress=permitting(settings),
+        )
+    inbound = {**MLLP(port=2575).settings, "ech_egress": value}
+    with pytest.raises(ValueError, match=r"ech_egress must be true or false"):
+        build_source(
+            Source(name="IB_MLLP", type=ConnectorType.MLLP, settings=inbound),
+            egress=EgressSettings(deny_by_default=False),
+        )
+
+
 def test_a_boolean_ech_egress_reads_as_written() -> None:
     """CONTROL for the strict read above: True and False, and an absent or None key, read as before."""
     sidecar = "http://127.0.0.1:8123"

@@ -2449,37 +2449,37 @@ _NOT_SECRET_HEADERS = frozenset({"idempotency-key", "x-idempotency-key"})
 _JWT_SHAPE = re.compile(r"^eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]+$")
 
 #: An RFC 7235 scheme word, then white space, then the rest of the value (vault BACKLOG #4740).
-_SCHEME_THEN_REST = re.compile(
-    r"^(bearer|basic|digest|negotiate)\s+(.*)$", re.IGNORECASE | re.DOTALL
-)
+_SCHEME_THEN_REST = re.compile(r"^(?:bearer|basic|digest|negotiate)\s+(.*)$", re.I | re.S)
 
-#: The longest first word after a scheme that :func:`_reads_as_prose_after_scheme` may read as an
-#: ordinary word. A token, a base64 blob or a SPNEGO blob is longer than a clinical word.
-_PROSE_WORD_MAX = 20
+#: One prose word after a scheme, for :func:`_reads_as_prose_after_scheme`: at most 20 ASCII
+#: letters, with at most one of ``,``, ``;``, ``.`` or ``:`` after them. A token, a base64 blob, a
+#: SPNEGO blob or a JWT is longer, or holds a digit or other punctuation.
+_PROSE_WORD = re.compile(r"[A-Za-z]{1,20}[,;.:]?")
 
 
-def _reads_as_prose_after_scheme(scheme: str, rest: str) -> bool:
+def _decodes_to_a_basic_pair(word: str) -> bool:
+    """Whether ``word`` is base64 for a ``user:password`` pair, as a short all-letter one can be
+    (``dXNlcjpwYXNz``)."""
+    try:
+        return b":" in base64.b64decode(word, validate=True)
+    except binascii.Error:  # not base64 at all, such as a length not a multiple of 4: a word
+        return False
+
+
+def _reads_as_prose_after_scheme(rest: str) -> bool:
     """Whether the text after a scheme word is prose, such as ``metabolic panel`` in
     ``Basic metabolic panel``, rather than a credential (vault BACKLOG #4740).
 
     Every credential RFC 7235 defines is the scheme, white space, then ONE token68 word or an
-    auth-param list, and every auth-param holds ``=``. So prose here is at least two words, no
-    ``=`` anywhere, and a first word of at most :data:`_PROSE_WORD_MAX` ASCII letters; a digit or
-    any token68 punctuation in that word keeps the value a credential. On ``Basic`` the first word
-    must also not decode as base64 to a ``user:password`` pair, since a short base64 can be all
-    letters (``dXNlcjpwYXNz``). Anything else stays a credential."""
+    auth-param list, and every auth-param holds ``=``. So prose here is at least two words, and
+    EVERY word is a :data:`_PROSE_WORD` that does not decode as base64 to a ``user:password``
+    pair. A digit, an ``=`` or any other token68 punctuation anywhere, a word longer than 20
+    letters, or a word that decodes to such a pair, keeps the value a credential. So a token
+    after an ordinary word, as in ``Bearer token <jwt>``, is still one."""
     words = rest.split()
-    if len(words) < 2 or "=" in rest:
-        return False
-    first = words[0]
-    if len(first) > _PROSE_WORD_MAX or not (first.isascii() and first.isalpha()):
-        return False
-    if scheme.lower() != "basic":
-        return True
-    try:
-        return b":" not in base64.b64decode(first, validate=True)
-    except binascii.Error:  # not base64 at all, such as a length not a multiple of 4: a word
-        return True
+    return len(words) >= 2 and all(
+        _PROSE_WORD.fullmatch(w) and not _decodes_to_a_basic_pair(w.rstrip(",;.:")) for w in words
+    )
 
 
 def _looks_like_a_credential_value(value: object) -> bool:
@@ -2493,7 +2493,7 @@ def _looks_like_a_credential_value(value: object) -> bool:
     if _JWT_SHAPE.match(v) or v.lower().startswith("aws4-hmac"):
         return True
     scheme = _SCHEME_THEN_REST.match(v)
-    return scheme is not None and not _reads_as_prose_after_scheme(scheme[1], scheme[2])
+    return scheme is not None and not _reads_as_prose_after_scheme(scheme[1])
 
 
 #: Credential-bearing ODBC/libpq driver keywords, by SHAPE and case-insensitively (BACKLOG #1206).
@@ -8976,7 +8976,9 @@ def ech_cleartext_sidecar_hops(
             continue
         egress = _resolved_setting(settings, "ech_egress", None, env_values)
         sidecar = _resolved_setting(settings, "ech_sidecar", None, env_values)
-        if not egress:
+        # As the build reads it, strictly (vault BACKLOG #6092): a value that is not True, such as
+        # the string "false", is a connection the build refuses or routes direct, so no hop.
+        if egress is not True and egress is not _UNRESOLVED:
             continue
         if sidecar is _UNRESOLVED:
             out.append((oc.name, UNRESOLVED_ECH_SIDECAR))

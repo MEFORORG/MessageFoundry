@@ -20,6 +20,7 @@ from messagefoundry.transports.rest import (
     _redact_url,
     refuse_cleartext_credential_hop,
     refuse_cleartext_egress,
+    refuse_unrevoked_verified_hop,
     refuse_verify_off,
     url_host_label,
 )
@@ -82,6 +83,11 @@ def test_a_host_inside_the_grammar_still_prints(url: str, host: str) -> None:
     assert host in _redact_url(url)
 
 
+def test_an_ipv6_host_keeps_its_brackets_in_the_redacted_url() -> None:
+    """Without them the port reads as a ninth address group."""
+    assert _redact_url("https://[2001:db8::1]:8443/x") == "https://[2001:db8::1]:8443/x"
+
+
 # --- item 2: a user name read as the scheme ------------------------------------------------------
 
 
@@ -139,3 +145,19 @@ def test_the_send_time_refusal_never_prints_a_token_head() -> None:
     with pytest.raises(InsecureHopRefused) as plain:
         guard.assert_send_url("http://partner.example.test/x")
     assert "partner.example.test" in str(plain.value)
+
+
+def test_the_revocation_refusal_never_prints_a_token_head() -> None:
+    """The verified-hop revocation refusal printed the host it decided on. Red before review round
+    d6e2cb1651's repair."""
+
+    def refuse(url: str) -> None:
+        refuse_unrevoked_verified_hop(
+            "https", url, connector="REST destination", opener=None, connection="OB"
+        )
+
+    text = _refusal(refuse, _TOKEN_HEAD.replace("http://", "https://"))
+    assert "tokhead" not in text
+    assert HOST_WITHHELD in text
+    # CONTROL: an ordinary host is still named.
+    assert "partner.example.test" in _refusal(refuse, "https://partner.example.test/x")

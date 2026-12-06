@@ -804,6 +804,9 @@ _CREDENTIAL_SHAPES = (
     "Bearer abc123",
     "Bearer metabolic",
     "Bearer tok3n then words",
+    "Bearer token then tok3n",
+    "Basic auth dXNlcjpwYXNz",
+    "Bearer some words, then-a-hyphen",
     'Digest username="u", realm="r", nonce="n", response="0a1b"',
     'Digest realm = "r"',
     "Negotiate YIIZ...",
@@ -821,7 +824,9 @@ _SCHEME_WORD_PROSE = (
 )
 
 
-@pytest.mark.parametrize("value", [*_CREDENTIAL_SHAPES, _jwt_shaped()])
+@pytest.mark.parametrize(
+    "value", [*_CREDENTIAL_SHAPES, _jwt_shaped(), f"Bearer token {_jwt_shaped()}"]
+)
 def test_every_credential_shape_is_still_a_credential_value(value: str) -> None:
     """The strict side of #4740: the narrowing keeps each RFC 7235 shape (a scheme, then one
     token68 word or an auth-param list), a JWT, and a short all-letter base64 Basic pair followed by
