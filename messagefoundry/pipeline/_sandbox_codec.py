@@ -178,7 +178,11 @@ def _guarded[**P, T](
     as :func:`decode_frame` does, so nothing chains it: its text can quote a value the frame or the
     Handler carried (``fromisoformat`` quotes the string, a Unicode error the byte, a Handler's own
     iterator anything), and the object itself can hold more (a Unicode error's ``.object`` is the whole
-    body, json's ``__notes__`` name the dict key it was serializing)."""
+    body, json's ``__notes__`` name the dict key it was serializing).
+
+    One exception does not become a refusal: a ``MemoryError`` raised while rendering propagates
+    (see :func:`_reason`), raised inside the handler, so the caught error IS on its
+    ``__context__``. Whoever handles that ``MemoryError`` must not log or keep its chain."""
     try:
         return build(*args, **kwargs)
     except errors as exc:
@@ -187,13 +191,15 @@ def _guarded[**P, T](
 
 
 def _reason(exc: Exception) -> str:
-    """``exc`` as :func:`_guarded` names it, never raising: a Handler's exception can carry a
-    ``__str__`` that raises, and an error raised in the handler would chain ``exc``. A
+    """``exc`` as :func:`_guarded` names it, raising nothing but a ``MemoryError`` (below): a
+    Handler's exception can carry a ``__str__`` that raises, and an error raised in the handler would
+    chain ``exc``. A
     ``RecursionError``'s text is fixed, and its handler may have little stack left, so the redactor
     does not run on it.
 
     A ``MemoryError`` while rendering propagates, as it did before this helper existed, so the
-    worker's out-of-memory arm still recycles the process. A ``SystemExit`` (a ``__str__`` that calls
+    worker's out-of-memory arm still recycles the process; it carries ``exc`` on its
+    ``__context__``. A ``SystemExit`` (a ``__str__`` that calls
     ``sys.exit()``) is a failure to render like any other: it gets the fixed text, and the caller
     raises its refusal outside the handler, so neither it nor ``exc`` is chained."""
     if isinstance(exc, RecursionError):
@@ -604,9 +610,10 @@ def build_payload(raw: str | bytes, content_type: str) -> Message | RawMessage:
     bytes that are (BACKLOG #6810). Other ``bytes`` are decoded as UTF-8; a ``str`` is used as given,
     taken to be in routed form already.
 
-    **The binary branch applies no size bound.** It does not apply the engine's ingress ceiling
-    (SEC-017, ``ingress_guards``) or any other: a caller that hands it bytes is trusted to have bounded
-    them already, and the base64 carriage it builds is about a third larger than the bytes. On the
+    **No branch applies a size bound, the binary branch included.** None applies the engine's
+    ingress ceiling (SEC-017, ``ingress_guards``) or any other: a caller is trusted to have bounded
+    ``raw`` already, whatever its type, and the binary branch's base64 carriage is about a third
+    larger than the bytes it is given. On the
     sandbox path, the frame that carries the bytes to the child is still held to :data:`MAX_FRAME`."""
     if content_type == ContentType.HL7V2.value:
         return Message.parse(raw)
