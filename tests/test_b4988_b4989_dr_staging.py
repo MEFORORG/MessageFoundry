@@ -241,7 +241,7 @@ def test_the_probe_owner_comes_from_the_descriptor_not_a_later_path_read(
     monkeypatch.setattr(tempfile, "mkstemp", swapping_mkstemp)
     monkeypatch.setattr(dr_backup, "_owner_of", path_read)
     monkeypatch.setattr(dr_backup, "_owner_of_fd", fd_owner)
-    assert dr_backup._probe_owner(root) == os.geteuid()  # type: ignore[attr-defined,unused-ignore]
+    assert dr_backup._probe_owner(root) == (os.geteuid(), False)  # type: ignore[attr-defined,unused-ignore]
     # The descriptor read the object the probe created, not what the name held afterwards.
     assert seen == created
     assert (root / "moved-away").stat().st_ino == created[0]
@@ -288,7 +288,7 @@ def test_the_windows_probe_owner_comes_from_the_handle_not_a_later_path_read(
     monkeypatch.setattr(dr_backup, "_owner_probe", swapping_probe)
     monkeypatch.setattr(dr_backup, "_owner_of", path_read)
     monkeypatch.setattr(dr_backup, "_owner_of_fd", fd_owner)
-    got = dr_backup._probe_owner(root)
+    got, _refused = dr_backup._probe_owner(root)
     assert expected[0] is not None  # the control: the real owner could be read
     assert got == expected[0]
     assert got != "swapped-owner"
@@ -367,7 +367,7 @@ def test_a_windows_probe_whose_list_does_not_read_back_is_refused(tmp_path, monk
     answers its owner when the read-back is left alone."""
     root = tmp_path / "root"
     root.mkdir()
-    assert dr_backup._probe_owner(root) is not None  # the control
+    assert dr_backup._probe_owner(root)[0] is not None  # the control
     real_sddl = dr_backup._win_handle_sddl
 
     def inherited(handle: int, info: int) -> str | None:
@@ -375,7 +375,7 @@ def test_a_windows_probe_whose_list_does_not_read_back_is_refused(tmp_path, monk
         return None if got is None else got.replace("D:P", "D:AI") + "(A;ID;FA;;;WD)"
 
     monkeypatch.setattr(dr_backup, "_win_handle_sddl", inherited)
-    assert dr_backup._probe_owner(root) is None
+    assert dr_backup._probe_owner(root)[0] is None
     assert list(root.iterdir()) == []  # the refused probe is gone with its handle
 
 
@@ -422,8 +422,10 @@ def test_the_fallback_reads_the_staging_roots_owner_from_a_descriptor(
     assert owner is not None
     monkeypatch.setattr(dr_backup, "_volume_is_local", lambda fd, opened_as: False)
     monkeypatch.setattr(dr_backup, "_owner_of", lambda path: "path-read-owner")
-    assert dr_backup._fallback_root_owner(root, owner) == owner
-    assert dr_backup._fallback_root_owner(root, "another-owner") is None
+    none = dr_backup._ListRefusedVolumes()
+    assert dr_backup._fallback_root_owner(root, owner, list_refused=False, refusals=none) == owner
+    got = dr_backup._fallback_root_owner(root, "another-owner", list_refused=False, refusals=none)
+    assert got is None
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows opens a link root as itself")
@@ -436,8 +438,10 @@ def test_the_windows_fallback_refuses_a_junction_root(tmp_path) -> None:
     _link_dir(target, link)
     owner = dr_backup._owner_of(target)
     assert owner is not None
-    assert dr_backup._fallback_root_owner(target, owner) == owner  # the control
-    assert dr_backup._fallback_root_owner(link, owner) is None
+    none = dr_backup._ListRefusedVolumes()
+    got = dr_backup._fallback_root_owner(target, owner, list_refused=False, refusals=none)
+    assert got == owner  # the control
+    assert dr_backup._fallback_root_owner(link, owner, list_refused=False, refusals=none) is None
 
 
 def test_a_leaked_probe_file_is_swept_and_a_nonempty_one_is_kept(tmp_path) -> None:

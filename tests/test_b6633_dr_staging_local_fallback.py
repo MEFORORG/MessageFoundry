@@ -69,6 +69,13 @@ def _local_entry_owner_is(monkeypatch: pytest.MonkeyPatch, owner: object | None)
     monkeypatch.setattr(dr_backup, "_local_entry_owner", lambda: owner)
 
 
+def _fallback(root: Path, process: object | None, *, list_refused: bool) -> object | None:
+    """``_fallback_root_owner`` in a run where no other probe was refused for its access list."""
+    return dr_backup._fallback_root_owner(
+        root, process, list_refused=list_refused, refusals=dr_backup._ListRefusedVolumes()
+    )
+
+
 def test_on_a_local_volume_the_fallback_is_a_new_entrys_owner_whoever_owns_the_root(
     tmp_path, monkeypatch
 ) -> None:
@@ -77,7 +84,7 @@ def test_on_a_local_volume_the_fallback_is_a_new_entrys_owner_whoever_owns_the_r
     _root_owned_by_another(root, monkeypatch)
     seen = _volume_reads(monkeypatch, local=True)
     _local_entry_owner_is(monkeypatch, "new-entry-owner")
-    assert dr_backup._fallback_root_owner(root, "process-owner") == "new-entry-owner"
+    assert _fallback(root, "process-owner", list_refused=False) == "new-entry-owner"
     assert seen == [root]
 
 
@@ -88,7 +95,7 @@ def test_on_a_local_volume_the_fallback_needs_no_process_owner(tmp_path, monkeyp
     root.mkdir()
     _volume_reads(monkeypatch, local=True)
     _local_entry_owner_is(monkeypatch, "new-entry-owner")
-    assert dr_backup._fallback_root_owner(root, None) == "new-entry-owner"
+    assert _fallback(root, None, list_refused=False) == "new-entry-owner"
 
 
 def test_on_a_local_volume_an_unreadable_new_entry_owner_turns_the_sweep_off(
@@ -99,7 +106,7 @@ def test_on_a_local_volume_an_unreadable_new_entry_owner_turns_the_sweep_off(
     _volume_reads(monkeypatch, local=True)
     _local_entry_owner_is(monkeypatch, None)
     with caplog.at_level(logging.WARNING, logger=dr_backup.__name__):
-        assert dr_backup._fallback_root_owner(root, "process-owner") is None
+        assert _fallback(root, "process-owner", list_refused=False) is None
     assert any("early sweep is off" in r.getMessage() for r in caplog.records)
 
 
@@ -112,12 +119,12 @@ def test_on_a_share_the_fallback_keeps_the_root_owner_gate(tmp_path, monkeypatch
     _local_entry_owner_is(monkeypatch, "never-read-on-a-share")
     # The gate passes where the root carries the process's owner, as before, and says so ...
     with caplog.at_level(logging.INFO, logger=dr_backup.__name__):
-        assert dr_backup._fallback_root_owner(root, real) == real
+        assert _fallback(root, real, list_refused=False) == real
     assert any("goes by that owner" in r.getMessage() for r in caplog.records)
     # ... and fails where it does not, or where the process's owner could not be read.
-    assert dr_backup._fallback_root_owner(root, None) is None
+    assert _fallback(root, None, list_refused=False) is None
     _root_owned_by_another(root, monkeypatch)
-    assert dr_backup._fallback_root_owner(root, real) is None
+    assert _fallback(root, real, list_refused=False) is None
 
 
 def test_the_local_entry_owner_is_a_new_directorys_owner(tmp_path) -> None:
@@ -140,8 +147,8 @@ def test_a_junction_root_is_refused_on_a_local_volume_too(tmp_path, monkeypatch)
     _link_dir(target, link)
     _volume_reads(monkeypatch, local=True)
     _local_entry_owner_is(monkeypatch, "new-entry-owner")
-    assert dr_backup._fallback_root_owner(target, None) == "new-entry-owner"  # the control
-    assert dr_backup._fallback_root_owner(link, None) is None
+    assert _fallback(target, None, list_refused=False) == "new-entry-owner"  # the control
+    assert _fallback(link, None, list_refused=False) is None
 
 
 async def _full_data_dir_another_account_owns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -321,14 +328,14 @@ def test_a_probe_refused_for_its_list_skips_the_local_fallback(tmp_path, monkeyp
     _root_owned_by_another(root, monkeypatch)
     seen = _volume_reads(monkeypatch, local=True)
     _local_entry_owner_is(monkeypatch, "new-entry-owner")
-    assert dr_backup._fallback_root_owner(root, "process-owner") == "new-entry-owner"  # control
+    assert _fallback(root, "process-owner", list_refused=False) == "new-entry-owner"  # control
     seen.clear()
-    got = dr_backup._fallback_root_owner(root, "process-owner", list_refused=True)
+    got = _fallback(root, "process-owner", list_refused=True)
     assert got is None  # the root-owner gate, which this root fails
     assert seen == []  # the volume was never asked
     # The gate still passes where the root carries the process's owner, as before the ruling.
     real = dr_backup._owner_of(tmp_path)
-    assert dr_backup._fallback_root_owner(tmp_path, real, list_refused=True) == real
+    assert _fallback(tmp_path, real, list_refused=True) == real
 
 
 def test_the_probe_reports_a_list_refusal_apart_from_a_creation_failure(
@@ -337,12 +344,11 @@ def test_the_probe_reports_a_list_refusal_apart_from_a_creation_failure(
     data = (tmp_path / "data").absolute()
     data.mkdir()
     _probe_list_refused_in(data, monkeypatch)
-    assert dr_backup._probe_owner_or_refusal(data) == (None, True)
-    assert dr_backup._probe_owner(data) is None
+    assert dr_backup._probe_owner(data) == (None, True)
     other = (tmp_path / "other").absolute()
     other.mkdir()
     refused = _probe_creation_fails_in(other, monkeypatch)
-    assert dr_backup._probe_owner_or_refusal(other) == (None, False)
+    assert dr_backup._probe_owner(other) == (None, False)
     assert refused
 
 
@@ -354,7 +360,7 @@ def test_the_real_windows_probe_reports_a_list_that_does_not_read_back_as_refuse
     that does not apply the list a create asks for, answers a list refusal, not a failed create."""
     root = tmp_path / "root"
     root.mkdir()
-    owner, refused = dr_backup._probe_owner_or_refusal(root)
+    owner, refused = dr_backup._probe_owner(root)
     assert owner is not None and refused is False  # the control
     real_sddl = dr_backup._win_handle_sddl
 
@@ -363,7 +369,7 @@ def test_the_real_windows_probe_reports_a_list_that_does_not_read_back_as_refuse
         return None if got is None else got.replace("D:P", "D:AI") + "(A;ID;FA;;;WD)"
 
     monkeypatch.setattr(dr_backup, "_win_handle_sddl", inherited)
-    assert dr_backup._probe_owner_or_refusal(root) == (None, True)
+    assert dr_backup._probe_owner(root) == (None, True)
 
 
 async def test_a_full_local_data_dir_whose_probe_is_refused_for_its_list_still_refuses_space(
@@ -403,8 +409,116 @@ def test_an_os_temp_probe_refused_for_its_list_reads_no_owner_without_a_write(
     _volume_reads(monkeypatch, local=True)
     _local_entry_owner_is(monkeypatch, "new-entry-owner")
     refused = _probe_list_refused_in((tmp_path / "unused").absolute(), monkeypatch)
-    assert dr_backup._process_owner() is None
+    assert dr_backup._process_owner(dr_backup._ListRefusedVolumes()) is None
     assert refused == [None]  # the control: the OS temp dir's probe was the one refused
+
+
+def _probes_raise(
+    monkeypatch: pytest.MonkeyPatch, errors: dict[Path | None, OSError]
+) -> list[Path | None]:
+    """Each owner probe in a directory ``errors`` names (``None`` is the OS temp dir) raises that
+    directory's error; every other probe goes on as before. Returns the probes that raised."""
+    raised: list[Path | None] = []
+    real_probe = dr_backup._owner_probe
+
+    @contextlib.contextmanager
+    def probe(root: Path | None) -> Iterator[tuple[int, Path]]:
+        key = None if root is None else Path(root).absolute()
+        if key in errors:
+            raised.append(key)
+            raise errors[key]
+        with real_probe(root) as made:
+            yield made
+
+    monkeypatch.setattr(dr_backup, "_owner_probe", probe)
+    return raised
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the OS temp dir's owner is a probe on Windows")
+async def test_a_list_refusal_in_the_os_temp_dir_keeps_the_fallback_off_on_its_volume(
+    tmp_path, monkeypatch
+) -> None:
+    """A list refusal is tracked per volume, not per probe. The OS temp dir's probe is refused for
+    its access list, and the staging root's probe, on the same volume, fails for another reason. The
+    local-volume fallback does not run for the staging root, the early sweep is off, and the run
+    refuses with kind `space`, as on a share."""
+    store, runner, dead, _refused = await _full_data_dir_another_account_owns(tmp_path, monkeypatch)
+    data = (tmp_path / "data").absolute()
+    raised = _probes_raise(
+        monkeypatch,
+        {
+            None: _list_refused("owner probe does not carry the protected access list"),
+            data: OSError(errno.ENOSPC, "No space left on device"),
+        },
+    )
+    _volume_reads(monkeypatch, local=True)
+    try:
+        with pytest.raises(dr_backup.BackupError) as caught:
+            await runner.run_once(now=1.0)
+    finally:
+        await store.close()
+    assert caught.value.kind == "space"
+    assert dead.exists()
+    # The control: both probes were made, and the two directories are on one volume.
+    assert None in raised and data in raised
+    assert os.stat(tmp_path / "ostemp").st_dev == os.stat(data).st_dev
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the OS temp dir's owner is a probe on Windows")
+async def test_a_list_refusal_in_the_staging_root_keeps_the_os_temp_fallback_off_on_its_volume(
+    tmp_path, monkeypatch
+) -> None:
+    """The other order: the staging root's probe is refused for its access list, and the OS temp
+    dir's probe, on the same volume, fails for another reason. The OS temp dir's owner is not read
+    without a write, so its sweep is off and a killed verify's leftover there stays."""
+    store, runner, _dead, _refused = await _full_data_dir_another_account_owns(
+        tmp_path, monkeypatch
+    )
+    data = (tmp_path / "data").absolute()
+    temp_dead = _abandoned((tmp_path / "ostemp").absolute(), dr_backup._VERIFY_STAGING_PREFIX)
+    raised = _probes_raise(
+        monkeypatch,
+        {
+            None: OSError(errno.ENOSPC, "No space left on device"),
+            data: _list_refused("owner probe does not carry the protected access list"),
+        },
+    )
+    _volume_reads(monkeypatch, local=True)
+    try:
+        with pytest.raises(dr_backup.BackupError) as caught:
+            await runner.run_once(now=1.0)
+    finally:
+        await store.close()
+    assert caught.value.kind == "space"
+    assert temp_dead.exists()
+    assert None in raised and data in raised  # the control: both probes were made
+
+
+def test_a_list_refusal_switches_the_fallback_off_on_its_volume_only(tmp_path) -> None:
+    """The run's record of list refusals covers a directory on a refused volume, and nothing before
+    a refusal is recorded."""
+    root = (tmp_path / "root").absolute()
+    root.mkdir()
+    refusals = dr_backup._ListRefusedVolumes()
+    fd = dr_backup._open_for_owner(root)
+    try:
+        assert refusals.covers(fd) is False  # the control: nothing refused yet
+        refusals.record(tmp_path)
+        assert refusals.covers(fd) is True
+    finally:
+        os.close(fd)
+
+
+def test_a_list_refusal_whose_volume_cannot_be_read_covers_every_volume(tmp_path) -> None:
+    root = (tmp_path / "root").absolute()
+    root.mkdir()
+    refusals = dr_backup._ListRefusedVolumes()
+    refusals.record((tmp_path / "gone").absolute())
+    fd = dr_backup._open_for_owner(root)
+    try:
+        assert refusals.covers(fd) is True
+    finally:
+        os.close(fd)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows opens a link root as itself")
@@ -419,9 +533,10 @@ def test_a_junction_os_temp_dir_is_refused_with_its_cause_logged(
     _link_dir(target, link)
     _volume_reads(monkeypatch, local=True)
     _local_entry_owner_is(monkeypatch, "new-entry-owner")
-    assert dr_backup._local_owner_without_a_write(target) == "new-entry-owner"  # the control
+    none = dr_backup._ListRefusedVolumes()
+    assert dr_backup._local_owner_without_a_write(target, none) == "new-entry-owner"  # the control
     with caplog.at_level(logging.WARNING, logger=dr_backup.__name__):
-        assert dr_backup._local_owner_without_a_write(link) is None
+        assert dr_backup._local_owner_without_a_write(link, none) is None
     assert any(
         r.levelno == logging.WARNING
         and "link or junction" in r.getMessage()
