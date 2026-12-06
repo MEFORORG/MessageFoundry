@@ -297,11 +297,25 @@ def test_a_posix_platform_other_than_linux_proves_no_volume_local(tmp_path, monk
 # so the local-volume fallback must not run after it, whatever the volume read says.
 
 
-def _list_refused(message: str) -> OSError:
-    """The refusal a probe whose list did not read back raises. Plain ``OSError`` where the code
-    has no class for it, so the tests below run, and fail, against a tree that lacks one."""
-    kind = getattr(dr_backup, "_ProbeListRefused", OSError)
-    return cast(OSError, kind(message))
+def _list_refused(message: str, volume: int | None = None) -> OSError:
+    """The refusal a probe whose list did not read back raises, on ``volume`` (``None``: one that
+    could not be read). Plain ``OSError`` where the code has no class for it, so the tests below
+    run, and fail, against a tree that lacks one."""
+    kind = getattr(dr_backup, "_ProbeListRefused", None)
+    if kind is None:
+        return OSError(message)
+    return cast(OSError, kind(message, volume=volume))
+
+
+def _volume_of(directory: Path) -> int:
+    """The volume ``directory`` is on, read as the code reads it."""
+    fd = dr_backup._open_for_owner(directory)
+    try:
+        volume = dr_backup._fd_volume(fd)
+    finally:
+        os.close(fd)
+    assert volume is not None
+    return volume
 
 
 def _probe_list_refused_in(data: Path, monkeypatch: pytest.MonkeyPatch) -> list[Path | None]:
@@ -344,11 +358,13 @@ def test_the_probe_reports_a_list_refusal_apart_from_a_creation_failure(
     data = (tmp_path / "data").absolute()
     data.mkdir()
     _probe_list_refused_in(data, monkeypatch)
-    assert dr_backup._probe_owner(data) == (None, True)
+    refusals = dr_backup._ListRefusedVolumes()
+    assert dr_backup._probe_owner(data, refusals) == (None, True)
+    assert refusals._every_volume is True  # this stand-in's refusal names no volume
     other = (tmp_path / "other").absolute()
     other.mkdir()
     refused = _probe_creation_fails_in(other, monkeypatch)
-    assert dr_backup._probe_owner(other) == (None, False)
+    assert dr_backup._probe_owner(other, dr_backup._ListRefusedVolumes()) == (None, False)
     assert refused
 
 
@@ -360,7 +376,7 @@ def test_the_real_windows_probe_reports_a_list_that_does_not_read_back_as_refuse
     that does not apply the list a create asks for, answers a list refusal, not a failed create."""
     root = tmp_path / "root"
     root.mkdir()
-    owner, refused = dr_backup._probe_owner(root)
+    owner, refused = dr_backup._probe_owner(root, dr_backup._ListRefusedVolumes())
     assert owner is not None and refused is False  # the control
     real_sddl = dr_backup._win_handle_sddl
 
@@ -369,7 +385,12 @@ def test_the_real_windows_probe_reports_a_list_that_does_not_read_back_as_refuse
         return None if got is None else got.replace("D:P", "D:AI") + "(A;ID;FA;;;WD)"
 
     monkeypatch.setattr(dr_backup, "_win_handle_sddl", inherited)
-    assert dr_backup._probe_owner(root) == (None, True)
+    refusals = dr_backup._ListRefusedVolumes()
+    assert dr_backup._probe_owner(root, refusals) == (None, True)
+    # The refusal is recorded on the volume read from the probe's own handle, which is the volume
+    # the directory's descriptor reads, and on no other.
+    assert refusals._volumes == {_volume_of(root)}
+    assert refusals._every_volume is False
 
 
 async def test_a_full_local_data_dir_whose_probe_is_refused_for_its_list_still_refuses_space(
@@ -444,10 +465,11 @@ async def test_a_list_refusal_in_the_os_temp_dir_keeps_the_fallback_off_on_its_v
     refuses with kind `space`, as on a share."""
     store, runner, dead, _refused = await _full_data_dir_another_account_owns(tmp_path, monkeypatch)
     data = (tmp_path / "data").absolute()
+    refused_on = _volume_of(tmp_path / "ostemp")
     raised = _probes_raise(
         monkeypatch,
         {
-            None: _list_refused("owner probe does not carry the protected access list"),
+            None: _list_refused("owner probe does not carry the protected access list", refused_on),
             data: OSError(errno.ENOSPC, "No space left on device"),
         },
     )
@@ -461,7 +483,7 @@ async def test_a_list_refusal_in_the_os_temp_dir_keeps_the_fallback_off_on_its_v
     assert dead.exists()
     # The control: both probes were made, and the two directories are on one volume.
     assert None in raised and data in raised
-    assert os.stat(tmp_path / "ostemp").st_dev == os.stat(data).st_dev
+    assert _volume_of(data) == refused_on
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the OS temp dir's owner is a probe on Windows")
@@ -480,7 +502,9 @@ async def test_a_list_refusal_in_the_staging_root_keeps_the_os_temp_fallback_off
         monkeypatch,
         {
             None: OSError(errno.ENOSPC, "No space left on device"),
-            data: _list_refused("owner probe does not carry the protected access list"),
+            data: _list_refused(
+                "owner probe does not carry the protected access list", _volume_of(data)
+            ),
         },
     )
     _volume_reads(monkeypatch, local=True)
@@ -495,17 +519,39 @@ async def test_a_list_refusal_in_the_staging_root_keeps_the_os_temp_fallback_off
 
 
 def test_a_list_refusal_switches_the_fallback_off_on_its_volume_only(tmp_path) -> None:
-    """The run's record of list refusals covers a directory on a refused volume, and nothing before
-    a refusal is recorded."""
+    """The run's record of list refusals covers a directory on a refused volume, not one on
+    another volume, and nothing before a refusal is recorded."""
     root = (tmp_path / "root").absolute()
     root.mkdir()
+    volume = _volume_of(root)
     refusals = dr_backup._ListRefusedVolumes()
     fd = dr_backup._open_for_owner(root)
     try:
         assert refusals.covers(fd) is False  # the control: nothing refused yet
-        refusals.record(tmp_path)
+        refusals.record(volume + 1)  # another volume
+        assert refusals.covers(fd) is False
+        refusals.record(volume)
         assert refusals.covers(fd) is True
     finally:
+        os.close(fd)
+
+
+def test_a_volume_that_reads_as_zero_is_not_an_identity(tmp_path, monkeypatch) -> None:
+    """Windows can report ``st_dev`` 0 for an object with no volume identity. A 0 is no volume, so
+    a directory reading it is covered once any refusal is recorded, and a refusal reading it covers
+    every volume."""
+    root = (tmp_path / "root").absolute()
+    root.mkdir()
+    refusals = dr_backup._ListRefusedVolumes()
+    refusals.record(_volume_of(root) + 1)
+    fd = dr_backup._open_for_owner(root)
+    try:
+        assert refusals.covers(fd) is False  # the control
+        monkeypatch.setattr(os, "fstat", lambda _fd: SimpleNamespace(st_dev=0))
+        assert dr_backup._fd_volume(fd) is None
+        assert refusals.covers(fd) is True
+    finally:
+        monkeypatch.undo()
         os.close(fd)
 
 
@@ -513,7 +559,7 @@ def test_a_list_refusal_whose_volume_cannot_be_read_covers_every_volume(tmp_path
     root = (tmp_path / "root").absolute()
     root.mkdir()
     refusals = dr_backup._ListRefusedVolumes()
-    refusals.record((tmp_path / "gone").absolute())
+    refusals.record(None)
     fd = dr_backup._open_for_owner(root)
     try:
         assert refusals.covers(fd) is True

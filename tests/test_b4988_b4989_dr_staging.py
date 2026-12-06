@@ -241,7 +241,8 @@ def test_the_probe_owner_comes_from_the_descriptor_not_a_later_path_read(
     monkeypatch.setattr(tempfile, "mkstemp", swapping_mkstemp)
     monkeypatch.setattr(dr_backup, "_owner_of", path_read)
     monkeypatch.setattr(dr_backup, "_owner_of_fd", fd_owner)
-    assert dr_backup._probe_owner(root) == (os.geteuid(), False)  # type: ignore[attr-defined,unused-ignore]
+    got = dr_backup._probe_owner(root, dr_backup._ListRefusedVolumes())
+    assert got == (os.geteuid(), False)  # type: ignore[attr-defined,unused-ignore]
     # The descriptor read the object the probe created, not what the name held afterwards.
     assert seen == created
     assert (root / "moved-away").stat().st_ino == created[0]
@@ -288,7 +289,7 @@ def test_the_windows_probe_owner_comes_from_the_handle_not_a_later_path_read(
     monkeypatch.setattr(dr_backup, "_owner_probe", swapping_probe)
     monkeypatch.setattr(dr_backup, "_owner_of", path_read)
     monkeypatch.setattr(dr_backup, "_owner_of_fd", fd_owner)
-    got, _refused = dr_backup._probe_owner(root)
+    got, _refused = dr_backup._probe_owner(root, dr_backup._ListRefusedVolumes())
     assert expected[0] is not None  # the control: the real owner could be read
     assert got == expected[0]
     assert got != "swapped-owner"
@@ -367,7 +368,7 @@ def test_a_windows_probe_whose_list_does_not_read_back_is_refused(tmp_path, monk
     answers its owner when the read-back is left alone."""
     root = tmp_path / "root"
     root.mkdir()
-    assert dr_backup._probe_owner(root)[0] is not None  # the control
+    assert dr_backup._probe_owner(root, dr_backup._ListRefusedVolumes())[0] is not None  # control
     real_sddl = dr_backup._win_handle_sddl
 
     def inherited(handle: int, info: int) -> str | None:
@@ -375,7 +376,7 @@ def test_a_windows_probe_whose_list_does_not_read_back_is_refused(tmp_path, monk
         return None if got is None else got.replace("D:P", "D:AI") + "(A;ID;FA;;;WD)"
 
     monkeypatch.setattr(dr_backup, "_win_handle_sddl", inherited)
-    assert dr_backup._probe_owner(root)[0] is None
+    assert dr_backup._probe_owner(root, dr_backup._ListRefusedVolumes())[0] is None
     assert list(root.iterdir()) == []  # the refused probe is gone with its handle
 
 

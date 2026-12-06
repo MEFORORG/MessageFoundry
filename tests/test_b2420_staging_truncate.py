@@ -412,13 +412,15 @@ def _root_probe_answers_none(
     real_probe = dr_backup._probe_owner
     calls: list[Path] = []
 
-    def probe(root: Path | None) -> tuple[object | None, bool]:
+    def probe(
+        root: Path | None, refusals: dr_backup._ListRefusedVolumes
+    ) -> tuple[object | None, bool]:
         # A None here is a probe that could not be created, never one refused for its access list.
         if root is not None and Path(root).absolute() == data:
             calls.append(root)
             if first is None or len(calls) <= first:
                 return None, False
-        return real_probe(root)
+        return real_probe(root, refusals)
 
     monkeypatch.setattr(dr_backup, "_probe_owner", probe)
     return calls
