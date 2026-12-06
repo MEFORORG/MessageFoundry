@@ -986,9 +986,11 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
         """Drain the queue and stop. The close sets no bound of its own: the shutdown's step bound
         cuts it, so every notice the drain mails inside that bound goes out. A close cut short
         cancels the drain and starts recording, with a sink, the send it cut and each notice still
-        queued (BACKLOG #6832). It waits for those writes unless it is cancelled again, which stops
-        only the wait. The writes are not bounded: past the step's cut grace the shutdown stops
-        waiting for them, and they go on, beside engine.stop(), until the store closes, which fails
+        queued (BACKLOG #6832). Cut or not, the close then waits for the record writes in flight
+        when that wait begins, a cut close's own among them. A cancel that lands during that wait
+        stops only the wait; one that lands earlier, while a cut close waits for its drain to end,
+        does not stop the record wait. The writes are not bounded: past the step's cut grace the
+        shutdown stops waiting for them, and they go on, beside engine.stop(), until the store closes, which fails
         the rest. The count of queued notices is logged before any of them is written. A second
         call closes nothing itself. It waits until the first call ends, which is when the first
         call's wait for its record writes ends; a cancel of the second call stops only its own

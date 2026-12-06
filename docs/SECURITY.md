@@ -8870,7 +8870,7 @@ again for the row, and only when a send failed. **Still open, at least:**
   for the rest of its 24 hours.
 - A notice that reaches the notifier once it has begun to close is refused. A record with
   `reason: closing` is started for it, except in at least these cases: the notifier has no audit
-  store, or the record-task cap holds, which the long-overload bullet two below this one states.
+  store, or the record-task cap holds, which the bullet starting *Under a long overload* states.
   The close waits only for the record
   tasks in flight when its last wait begins, and stops waiting even for those if it is cancelled
   during that wait. A record started after that wait begins can meet the closed store, and
