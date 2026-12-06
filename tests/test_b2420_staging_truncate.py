@@ -409,8 +409,8 @@ def _root_probe_answers_none(
     """The probe of ``data`` answers None for its ``first`` calls (every call when ``None``), as
     when it cannot be created there. The early sweep then goes by ``_fallback_root_owner`` (BACKLOG
     #4988). Returns the calls, one per probe of ``data``."""
-    # `_probe_owner` answers through `_probe_owner_or_refusal`, so the real one is the fall-through
-    # for both, never the patched `_probe_owner`.
+    # `_probe_owner` answers through the module's `_probe_owner_or_refusal`, so patching that one
+    # covers both.
     real_probe = dr_backup._probe_owner_or_refusal
     calls: list[Path] = []
 
@@ -422,10 +422,6 @@ def _root_probe_answers_none(
                 return None, False
         return real_probe(root)
 
-    def probe(root: Path | None) -> object | None:
-        return probe_or_refusal(root)[0]
-
-    monkeypatch.setattr(dr_backup, "_probe_owner", probe)
     monkeypatch.setattr(dr_backup, "_probe_owner_or_refusal", probe_or_refusal)
     return calls
 

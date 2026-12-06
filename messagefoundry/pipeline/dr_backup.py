@@ -4521,9 +4521,10 @@ def _owner_probe(root: Path | None) -> Iterator[tuple[int, Path]]:
 
 class _ProbeListRefused(OSError):
     """An owner probe that was created but refused because its access list did not read back as
-    asked (:func:`_win_create_owner_probe`). Unlike a probe that could not be created, as on a full
-    volume, this says the volume did not do what a local NTFS or ReFS volume does with a create, so
-    no fallback that rests on the volume being local runs after it (BACKLOG #6633)."""
+    asked, or could not be read back at all (:func:`_win_create_owner_probe`). Unlike a probe that
+    could not be created, as on a full volume, this does not show the volume doing what a local
+    NTFS or ReFS volume does with a create, so no fallback that rests on the volume being local runs
+    after it (BACKLOG #6633). An unreadable list is counted here on purpose: it fails closed."""
 
 
 def _win_create_owner_probe(directory: Path) -> tuple[int, Path]:
@@ -4635,7 +4636,8 @@ def _probe_owner(root: Path | None) -> object | None:
 
 def _probe_owner_or_refusal(root: Path | None) -> tuple[object | None, bool]:
     """:func:`_probe_owner`, and whether a ``None`` answer was a probe refused for its access list
-    (:class:`_ProbeListRefused`) rather than one that could not be created or read. A ``None`` so
+    (:class:`_ProbeListRefused`, which covers a list that could not be read back) rather than one
+    that could not be created, or whose owner could not be read. A ``None`` so
     refused is never followed by a fallback that rests on the volume being local (BACKLOG #6633)."""
     owner: object | None = None
     list_refused = False
@@ -4783,8 +4785,8 @@ def _fallback_root_owner(
         if process is None:
             log.warning(
                 "DR staging: no owner probe answered in %s, which is not on a volume proven local, "
-                "or whose probe was refused for its access list, and this process's owner could "
-                "not be read, so its early sweep is off",
+                "or whose probe was refused for its access list, and no owner of this process was "
+                "learned for this run, so its early sweep is off",
                 root,
             )
             return None
