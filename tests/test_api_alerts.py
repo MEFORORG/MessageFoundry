@@ -5,13 +5,16 @@ monitoring:diagnose + per-channel scope) and the wired ConnectionRow.alerts_acti
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
 from messagefoundry.api import create_app
+from messagefoundry.api.models import AlertInstanceInfo
 from messagefoundry.auth import Role
 from messagefoundry.auth.identity import ALL_CHANNELS
 from messagefoundry.auth.service import AuthService
@@ -25,6 +28,7 @@ from messagefoundry.config.wiring import (
     Send,
 )
 from messagefoundry.pipeline import Engine
+from messagefoundry.pipeline.alert_sinks import NotifierAlertSink
 from tests._admin_account import create_local_user_chosen
 from tests._operator_audit_atomic_contract import failing_append
 from tests._store_audit import ALERT_AUDIT
@@ -358,3 +362,51 @@ async def test_an_alert_mutation_whose_audit_row_fails_changes_nothing(
         assert (await c.post(f"/alerts/{inst.id}/{path}", json=body)).status_code == 200
     assert await engine.store.get_alert_instance(inst.id, allowed_channels=None) != before
     assert len(await engine.store.list_audit(action=action)) == 1
+
+
+@pytest.mark.parametrize("closes_meanwhile", [False, True])
+async def test_the_suspend_route_drops_a_mute_whose_row_closed_while_it_wrote(
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    closes_meanwhile: bool,
+) -> None:
+    # BACKLOG #4792: the route reads the notifier's token before its durable write, so a row that
+    # closes while the write is awaited is not muted in memory after it is gone.
+    await engine.store.upsert_alert_instance(
+        event_type="connection_stopped", connection="IB_A", severity="critical", now=100.0
+    )
+    (inst,) = await engine.store.list_active_alert_instances(allowed_channels=None)
+    app = create_app(engine, allow_no_auth=True)
+    notifier = NotifierAlertSink([])
+    app.state.notifier = notifier
+    original = engine.store.suspend_alert_instance
+
+    async def suspend_then_close(*args: Any, **kwargs: Any) -> Any:
+        info = await original(*args, **kwargs)
+        if closes_meanwhile:
+            notifier.forget("connection_stopped", "IB_A")  # an operator resolve lands meanwhile
+        return info
+
+    monkeypatch.setattr(engine.store, "suspend_alert_instance", suspend_then_close)
+    transport = httpx.ASGITransport(app=app)
+    caplog.set_level(logging.DEBUG, logger="messagefoundry.pipeline.alert_sinks")
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+        r = await c.post(f"/alerts/{inst.id}/suspend", json={"minutes": 30})
+    assert r.status_code == 200
+    # The body keeps its model either way: the same fields, and the stored suspend's window.
+    stored = await engine.store.get_alert_instance(inst.id, allowed_channels=None)
+    assert stored is not None
+    body = r.json()
+    assert set(body) == set(AlertInstanceInfo.model_fields)
+    assert (body["id"], body["status"]) == (inst.id, stored.status)
+    assert stored.suspended_until is not None
+    assert body["suspended_until"] == stored.suspended_until
+    assert ("connection_stopped:IB_A" in notifier._suspended) is not closes_meanwhile
+    # A dropped mute must not read as one that took effect: the reply says so, and the drop is
+    # logged at WARNING. An applied mute carries no header and logs no drop.
+    # Spelled out rather than imported: the header is the reply's contract with its callers.
+    header = r.headers.get("X-MessageFoundry-Suspend")
+    assert header == ("dropped-in-memory" if closes_meanwhile else None)
+    drops = [rec for rec in caplog.records if "not applied in memory" in rec.getMessage()]
+    assert [rec.levelno for rec in drops] == ([logging.WARNING] if closes_meanwhile else [])

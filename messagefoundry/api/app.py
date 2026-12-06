@@ -1536,6 +1536,14 @@ def _purge_target_refusal(rr: RegistryRunner | None, name: str) -> HTTPException
     return None
 
 
+#: The header ``POST /alerts/{id}/suspend`` adds when the running notifier dropped this suspend's
+#: in-memory mute (BACKLOG #4792); :meth:`NotifierAlertSink.suspend` says what a drop means. Absent
+#: when the mute was applied, and when no notifier runs, so its absence alone does not show that a
+#: running notifier honors the suspend.
+SUSPEND_DROPPED_HEADER = "X-MessageFoundry-Suspend"
+SUSPEND_DROPPED_VALUE = "dropped-in-memory"
+
+
 def _held_reply(response: Response, approval_id: str, operation: str) -> PendingApprovalResponse:
     """The 202 a dual-control hold answers, for a new request and for a rejoined repeat alike."""
     response.status_code = 202
@@ -7828,17 +7836,24 @@ def create_app(
         request: Request,
         engine: Engine = Depends(_get_engine),
         identity: Identity = Depends(require_paced(Permission.MONITORING_DIAGNOSE)),
-    ) -> AlertInstanceInfo:
+    ) -> AlertInstanceInfo | JSONResponse:
         """Windowed suspend (#143, ADR 0044 amendment): mute an alert instance's NOTIFICATIONS for
         ``minutes`` (the window end is ``now + minutes·60``). **Notification-only** (AC-3) — the instance
         stays ``open``/counted/visible; only re-alerts are silenced for the window, and it auto-un-mutes
         at the window end (no timer). Durable in the store; the running notifier's suspend cache is
         updated so the mute takes effect immediately. Writes one metadata-only ``alert_suspend`` audit row
-        (no message content). 404 if the id is unknown or already resolved."""
+        (no message content). 404 if the id is unknown or already resolved. When the notifier drops
+        this suspend's in-memory mute (BACKLOG #4792), the reply carries
+        :data:`SUSPEND_DROPPED_HEADER`; :meth:`NotifierAlertSink.suspend` says what a drop means. A
+        drop does not prove the row closed, and a retry may then apply the mute."""
         # AC-7 (parity with ack/resolve): scope-check before mutating — an out-of-scope id is refused with
         # no state change and no audit row.
         await _require_alert_scope(engine, identity, alert_id)
         until = time.time() + body.minutes * 60.0
+        # BACKLOG #4792: read before the write, so a row that closes while it is awaited is not muted
+        # in memory after it is gone. One lookup: the token is only meaningful to the sink it came from.
+        notifier = getattr(request.app.state, "notifier", None)
+        since = None if notifier is None else notifier.suspend_token()
         info = await engine.store.suspend_alert_instance(
             alert_id,
             until=until,
@@ -7851,8 +7866,19 @@ def create_app(
         # Update the running notifier's in-memory suspend cache so the mute is honored immediately (the
         # durable suspended_until is the cross-restart record; the sink primes from it at startup). Best-
         # effort: absent in a JSON-only/no-transport deployment (the durable state still governs).
-        _notifier_suspend(request, info.event_type, info.connection, until=until)
-        return _alert_instance_info(info, identity)
+        # Applied before the reply is built, so a failure building it cannot skip the mute.
+        applied = notifier is None or notifier.suspend(
+            info.event_type, info.connection, until=until, since=since
+        )
+        reply = _alert_instance_info(info, identity)
+        if not applied:
+            # BACKLOG #4792: the in-memory mute was dropped, so the reply must not read as a mute
+            # that took effect. The body keeps its model, and the header is what says it.
+            return JSONResponse(
+                jsonable_encoder(reply),
+                headers={SUSPEND_DROPPED_HEADER: SUSPEND_DROPPED_VALUE},
+            )
+        return reply
 
     @app.post("/alerts/{alert_id}/resume", response_model=AlertInstanceInfo)
     async def resume_alert(
@@ -8002,16 +8028,6 @@ def create_app(
             recipient_count=len(recipients),
             detail=detail,
         )
-
-    def _notifier_suspend(
-        request: Request, event_type: str, connection: str, *, until: float
-    ) -> None:
-        # Reach the running NotifierAlertSink (wired into app.state by the serve lifespan) to update its
-        # in-memory suspend cache. None in a JSON-only/no-transport/test app — a no-op then (the durable
-        # store state governs; the sink primes from it at startup). Never raises into the route.
-        notifier = getattr(request.app.state, "notifier", None)
-        if notifier is not None:
-            notifier.suspend(event_type, connection, until=until)
 
     def _notifier_resume(request: Request, event_type: str, connection: str) -> None:
         notifier = getattr(request.app.state, "notifier", None)

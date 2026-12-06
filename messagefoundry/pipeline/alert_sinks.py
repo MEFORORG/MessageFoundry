@@ -11,8 +11,8 @@ the other transports still run — alerting is best-effort and never breaks deli
 
 Transports use only the **standard library** (``urllib.request`` / ``smtplib``), so wiring real
 notifications adds no dependency. Payloads have no message-body field, but they are **not**
-PHI-free: some events still send free-text ``detail``/``reason`` off the box. docs/PHI.md row
-10 names at least some of them, and is not a complete list.
+PHI-free: some events still send free-text ``detail``/``reason`` off the box. docs/PHI.md rows
+10 (the webhook) and 11 (the email) name at least some of them, and are not a complete list.
 
 Construction is config-driven: :func:`notifier_from_settings` turns an
 :class:`~messagefoundry.config.settings.AlertsSettings` into a :class:`NotifierAlertSink`, or ``None``
@@ -136,6 +136,11 @@ _DRAIN_CANCEL_GRACE_SECONDS = 0.05
 # throttle or escalation changes until that many other sets have paged since it.
 _ROLLUP_KEY_PREFIX = f"ad_reconcile_aborted:{UNREACHED_ROLLUP_SOURCE}:"
 _ROLLUP_KEYS_KEPT = 1024
+
+# BACKLOG #4792: how many recently closed keys NotifierAlertSink remembers, so a suspend written
+# while its row closed can be dropped. A separate bound from the rollup cache above, though the
+# same size: each operator resolve of a rollup key is a new key here too.
+_CLOSED_KEYS_KEPT = 1024
 
 
 class _AlertStateStore(Protocol):
@@ -497,13 +502,23 @@ class AlertTransport(Protocol):
     ) -> None: ...
 
 
+def _one_header_line(text: str) -> str:
+    """``text`` collapsed onto one header line: each line boundary :meth:`str.splitlines` finds
+    between two lines becomes one space, and a boundary at the very end is removed (BACKLOG #6383).
+    A CR LF pair is one boundary, so it becomes one space, not two. The boundaries include at least
+    CR, LF, a vertical tab, form feed, NEL and the Unicode line and paragraph separators, each a
+    line boundary to some reader of a header. Only line boundaries are removed: any other control
+    character, NUL, ESC and a tab included, is left in place."""
+    return " ".join(text.splitlines())
+
+
 def _subject(event: dict[str, Any]) -> str:
     severity = str(event.get("severity", "warning")).upper()
     subject = f"[MessageFoundry] {severity} {event['type']} — {event['connection']}"
     # One header line. Some keys carry operator-authored names (a username or a directory group,
     # BACKLOG #315), and a line break in one makes EmailMessage refuse the header, which would drop
-    # the page. Collapse every character str.splitlines() breaks on, as _render_subject does for CR/LF.
-    return " ".join(subject.splitlines())
+    # the page.
+    return _one_header_line(subject)
 
 
 def _body(event: dict[str, Any]) -> str:
@@ -517,7 +532,8 @@ def _body(event: dict[str, Any]) -> str:
 # ``_ALERT_TEMPLATE_VARS``), validated at config-load. Rendering re-walks ``string.Formatter().parse``
 # (never ``str.format`` — no attribute/index/format-spec surface) and substitutes only allowlisted
 # values; the HTML variant HTML-escapes every substituted value (the operator's literal markup is left
-# intact). The subject strips CR/LF (header-injection defence). Values are non-PHI by construction.
+# intact). The subject collapses every line break onto one line (header-injection defence). Values
+# are non-PHI by construction.
 
 _TEMPLATE_FORMATTER = string.Formatter()
 
@@ -569,10 +585,9 @@ def _render_template(template: str, values: Mapping[str, str], *, escape: bool) 
 
 
 def _render_subject(template: str, values: Mapping[str, str]) -> str:
-    """Render a subject template and collapse CR/LF to spaces — a subject is one header line, so a
-    stray newline (header-injection) is neutralised (values are non-PHI regardless)."""
-    rendered = _render_template(template, values, escape=False)
-    return rendered.replace("\r", " ").replace("\n", " ")
+    """Render a subject template onto one header line, so a stray line break (header injection) is
+    neutralised (:func:`_one_header_line`, as :func:`_subject` does)."""
+    return _one_header_line(_render_template(template, values, escape=False))
 
 
 class _NoRedirectHandler(NoRedirectHandler):
@@ -1164,7 +1179,8 @@ class EmailTransport:
         self.trust_anchor_policy = trust_anchor_policy
         # Optional egress allowlist (lower-cased) for the SMTP host; empty = any (WP-11c, parity with
         # the webhook allowlist). The alert payload has no message-body field, but it can carry
-        # free-text detail (docs/PHI.md row 11); this allowlist is the egress control for that hop.
+        # free-text detail (docs/PHI.md row 11). This allowlist gates only which relay is dialled,
+        # never what the email says, and [egress] deny-by-default does not cover this hop.
         self.allowed_hosts = tuple(h.lower() for h in allowed_hosts)
         # #138: operator-editable templates (None = fixed subject/body). Validated at config-load.
         self.subject_template = subject_template
@@ -1417,6 +1433,18 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         # the _last_sent throttle above). The DURABLE record is alert_instance.suspended_until; this cache
         # is seeded from it at startup (prime_suspensions) and updated live by the API suspend/resume route.
         self._suspended: dict[str, float] = {}
+        # BACKLOG #4792: a suspend read or written before a key's row closed must not outlive it and
+        # mute the next incident. _resolve_seq counts this sink's landed resolves and operator
+        # resolves (forget); _resolved_at holds, per key, the count at its latest one. A suspend
+        # taken against an earlier count (suspend_token) is dropped (suspend, prime_suspensions).
+        # Only the last _CLOSED_KEYS_KEPT closed keys are held, so operator resolves of rollup keys
+        # cannot grow it without bound. Any key not held, evicted or never closed, reads as closed
+        # at _closed_floor, the count at the newest eviction; that can only drop a suspend, the safe
+        # direction. Only closes this sink sees count: a close another node or engine shard makes,
+        # or one written straight to the store, is not seen, and its suspend still stands.
+        self._resolve_seq = 0
+        self._resolved_at: OrderedDict[str, int] = OrderedDict()
+        self._closed_floor = 0
         # #81 (ADR 0133): per-(type:connection) OCCURRENCE counter driving occurrence-based escalation.
         # Mirrors the store's `count` (both increment once per emit) but read SYNCHRONOUSLY in _emit to
         # pick the escalation tier. In-memory + per-node (advisory, like _last_sent); reset on auto-resolve
@@ -2174,14 +2202,57 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
 
     # --- #143 (ADR 0044 amendment) windowed suspend / mute (notification-only) ---
 
-    def suspend(self, event_type: str, connection: str, *, until: float) -> None:
+    def suspend_token(self) -> int:
+        """The count :meth:`suspend` compares its ``since`` against (BACKLOG #4792). Read it before
+        the durable suspend write is awaited."""
+        return self._resolve_seq
+
+    def _closed_since(self, key: str, token: int) -> bool:
+        """Whether this sink saw ``key``'s row close after ``token`` was read, or can no longer
+        tell: a key it does not hold reads as closed at ``_closed_floor``."""
+        return self._resolved_at.get(key, self._closed_floor) > token
+
+    def _mark_closed(self, key: str) -> None:
+        self._resolve_seq += 1
+        self._resolved_at[key] = self._resolve_seq
+        self._resolved_at.move_to_end(key)
+        while len(self._resolved_at) > _CLOSED_KEYS_KEPT:
+            _, self._closed_floor = self._resolved_at.popitem(last=False)
+
+    def suspend(
+        self, event_type: str, connection: str, *, until: float, since: int | None = None
+    ) -> bool:
         """Mute NOTIFICATIONS for ``(event_type, connection)`` until ``until`` (an epoch) — the running-
         sink half of the operator's windowed suspend (``POST /alerts/{id}/suspend``). The durable record
         is ``alert_instance.suspended_until``; the API calls this so the mute takes effect immediately
         without waiting for a re-observation. NOTIFICATION-only (AC-3): the durable instance keeps firing
         into the state observer (it stays open/counted/visible) — only the transport enqueue is gated.
-        In-memory + per-node (the ``_last_sent`` throttle's advisory posture)."""
-        self._suspended[f"{event_type}:{connection}"] = until
+        In-memory + per-node (the ``_last_sent`` throttle's advisory posture).
+
+        ``since`` is a :meth:`suspend_token` read before the durable write. When this sink saw the
+        key's row close after that read, by a landed auto-resolve or an operator resolve, the suspend
+        muted a row that is gone, so it is dropped: kept, it would mute the next incident until its
+        window ends (BACKLOG #4792). The check is per key, not per row, so it errs toward dropping:
+        at least a key that more than :data:`_CLOSED_KEYS_KEPT` other closes pushed out of the
+        record, and an operator resolve of an earlier row that this sink learns of only after the
+        token was read, drop a suspend whose own row is still open. The durable suspend stands, and
+        a restart primes it again. A close this sink does not see is not caught (``__init__``).
+
+        Returns whether this suspend was applied in memory. ``False`` means it was dropped: this
+        call set no window, so this process does not mute the key's re-alerts for it, though a
+        window this sink already holds for the key, if any, stays until it ends or is cleared. A
+        restart primes the stored suspend only while its row is still open. The drop is logged at
+        WARNING; this docstring is where the route's drop header points for what a drop means."""
+        key = f"{event_type}:{connection}"
+        if since is not None and self._closed_since(key, since):
+            log.warning(
+                "alert suspend for %s not applied in memory: a close of its key may have landed "
+                "while the suspend was written",
+                key,
+            )
+            return False
+        self._suspended[key] = until
+        return True
 
     def resume(self, event_type: str, connection: str) -> None:
         """Clear a windowed suspend for ``(event_type, connection)`` (``POST /alerts/{id}/resume``) so
@@ -2196,9 +2267,11 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         #81 escalation occurrence counter. Called by the API on an operator **resolve** (the condition is
         closed), so a later re-open of the same key starts un-suspended at the base escalation tier,
         matching the fresh durable instance the store opens."""
-        self._suspended.pop(f"{event_type}:{connection}", None)
-        self._occurrences.pop(f"{event_type}:{connection}", None)
-        for cleared in self._pending_clears.get(f"{event_type}:{connection}", ()):
+        key = f"{event_type}:{connection}"
+        self._mark_closed(key)
+        self._suspended.pop(key, None)
+        self._occurrences.pop(key, None)
+        for cleared in self._pending_clears.get(key, ()):
             cleared.suspended = cleared.occurrences = None
 
     async def prime_suspensions(self) -> None:
@@ -2214,6 +2287,8 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         if store is None:
             return
         now = time.time()
+        # BACKLOG #4792: a row this sink saw close while the read was in flight is not primed.
+        token = self.suspend_token()
         try:
             rows = await store.list_active_alert_instances(
                 limit=1000, allowed_channels=None, suspended_until_after=now
@@ -2223,8 +2298,9 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
             return
         for a in rows:
             until = getattr(a, "suspended_until", None)
-            if until is not None and until > now:
-                self._suspended[f"{a.event_type}:{a.connection}"] = float(until)
+            key = f"{a.event_type}:{a.connection}"
+            if until is not None and until > now and not self._closed_since(key, token):
+                self._suspended[key] = float(until)
 
     def connection_restored(self, name: str, *, kind: str = "connection_lost") -> None:
         """An outbound lane recovered (the inverse of ``connection_error`` of the same ``kind``). Records
@@ -2246,7 +2322,11 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
 
         The clear is provisional until the durable resolve lands: a stop emitted before the write
         lands must already see it to page. If the write fails, or never runs, the row stays open,
-        so the cooldowns, count and suspend entry go back (:meth:`_resolve_settled`)."""
+        so the cooldowns, count and suspend entry go back (:meth:`_resolve_settled`). A stop
+        emitted in between counts from 1, so it pages at the tier a count of 1 reaches, the base
+        tier unless a rule escalates at ``after_count = 1``, and its upsert carries that tier; the
+        store keeps an open row's highest tier (``escalation_tier`` is MAX'd), so a failed resolve
+        never lowers it, and the restored count escalates the stop after (BACKLOG #4792)."""
         if self._store is None:
             return
         key = f"connection_stopped:{name}"
@@ -2284,6 +2364,7 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
             return
         if landed:
             del queue[: index + 1]
+            self._mark_closed(key)
             self._suspended.pop(key, None)
         else:
             del queue[index]

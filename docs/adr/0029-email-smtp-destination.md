@@ -84,7 +84,9 @@ standing rule for such decisions, after an adversarial review upheld it. The own
   off-box alert key allowlist once that is built. That re-check is a Manager decision, not part
   of the owner ruling of 2026-11-09 on the allowlist;
   [ADR 0173](0173-tls-peer-revocation-checking-and-ocsp-stapling-across-terminating-and-originating-surfaces.md)'s
-  note of 2026-11-10 records both and which part each holds.)* DIRECT stays out too: its bounces carry ciphertext
+  note of 2026-11-10 records both, which part each holds, and the owner's later acceptance of
+  the risk of keeping this decline until then (decision record `d20261110T123520455-794670`;
+  BACKLOG #8194 item 12).)* DIRECT stays out too: its bounces carry ciphertext
   ([ADR 0085](0085-direct-hisp-smime-connector.md)).
 - **If the sender becomes per-message.** Today it is a connection setting, so the check runs at
   load, reload and start. A sender chosen per message would need the check at send time.

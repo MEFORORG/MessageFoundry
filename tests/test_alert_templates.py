@@ -206,6 +206,28 @@ def test_subject_strips_newlines_header_injection(monkeypatch: pytest.MonkeyPatc
     assert "Bcc: evil@x" in cap["subject"]  # collapsed onto the one line, not a separate header
 
 
+@pytest.mark.parametrize(
+    "brk", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+)
+def test_subject_collapses_every_line_boundary(monkeypatch: pytest.MonkeyPatch, brk: str) -> None:
+    # BACKLOG #6383: every character str.splitlines() breaks on, not only CR and LF, as the fixed
+    # subject (_subject) already does. Each is a line boundary to some reader of the header.
+    cap = _capture_smtp(monkeypatch)
+    t = EmailTransport(
+        host="smtp.example",
+        port=587,
+        sender="mf@x",
+        recipients=["ops@x"],
+        subject_template="Alert {connection}",
+    )
+    t._send(
+        {"type": "connection_stopped", "connection": f"OB_X{brk}Bcc: evil@x", "severity": "warning"}
+    )
+    assert brk not in cap["subject"]
+    assert len(cap["subject"].splitlines()) == 1
+    assert cap["subject"] == "Alert OB_X Bcc: evil@x"
+
+
 def test_timestamp_and_missing_counts_render(monkeypatch: pytest.MonkeyPatch) -> None:
     cap = _capture_smtp(monkeypatch)
     t = EmailTransport(

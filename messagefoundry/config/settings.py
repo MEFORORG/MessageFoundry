@@ -6652,7 +6652,9 @@ class AlertsSettings(_Section):
     )
     # Optional egress allowlist for the webhook host (ASVS 1.3.6, SSRF defense-in-depth). Empty =
     # any host (the URL is operator-configured, not request-derived). When set, the webhook_url host
-    # must be listed or the transport refuses to send. Comma- or os.pathsep-separated via env.
+    # must be listed, or the transport refuses to build, at every enforcement level and before the
+    # revocation guard below (BACKLOG #5088), and refuses each send too. Comma- or
+    # os.pathsep-separated via env.
     webhook_allowed_hosts: list[str] = []
     # BACKLOG #2193 (ADR 0173 section 12 pattern, owner ruling 2026-10-27): attests that revocation of
     # the webhook host's certificate is covered outside the engine. The POST can carry the webhook's
@@ -6701,6 +6703,8 @@ class AlertsSettings(_Section):
         default=30.0, gt=0, le=_ALERT_SEND_TIMEOUT_MAX_SECONDS, allow_inf_nan=False
     )
     # Egress allowlist for the SMTP host (WP-11c, parity with webhook_allowed_hosts). Empty = any.
+    # A relay off a non-empty list refuses the build, at every enforcement level and before the
+    # revocation guard, and each send (BACKLOG #5088).
     smtp_allowed_hosts: list[str] = []
     # #138 (ADR 0127): OPTIONAL operator-editable alert-email templates. All None (the default) = the
     # fixed subject + key/value body, byte-identical to before. When set, each is a {name} template over

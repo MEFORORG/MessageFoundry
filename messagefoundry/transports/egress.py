@@ -615,7 +615,9 @@ def check_egress_allowed(
     unrestricted, and at least ``allowed_proxy``, ``allowed_ech_sidecar`` and
     ``allowed_recipient_domains`` stay deny-by-default on their own terms either way. Checked
     against the resolved (``env()``-substituted) destination at config load/reload/start.
-    Webhook/SMTP alert sinks carry no PHI bodies and keep their own ``[alerts]`` host allowlists.
+    The webhook and SMTP alert sinks do not pass through here: they keep their own ``[alerts]`` host
+    allowlists. They carry no message-body field, but an alert can carry free-text detail, so they
+    are not PHI-free (docs/PHI.md rows 10 and 11; BACKLOG #8194 item 3).
 
     Under ``[egress].deny_by_default`` a destination whose transport has no allowlist is refused
     outright (fail-closed); with the list set, the per-list matching below is unchanged.
