@@ -53,11 +53,11 @@ import json
 import math
 import re
 import struct
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from messagefoundry.config.code_sets import CodeSet, UnmappedKind, UnmappedPolicy
 from messagefoundry.config.models import ContentType
@@ -68,9 +68,9 @@ from messagefoundry.config.wiring import (
     Send,
     SetMeta,
     SetState,
-    WiringError,
     handler_item_fault,
     handler_result_items,
+    send_text,
 )
 from messagefoundry.fhirsearch import FhirRaw, FhirToken, ForeignSearchValue
 from messagefoundry.parsing.message import Message, RawMessage
@@ -133,6 +133,8 @@ class SandboxCodecError(SandboxError):
 # --- caps --------------------------------------------------------------------
 
 _LEN: Final = struct.Struct(">I")
+#: The longest segment a ``>I`` length prefix can state.
+_MAX_SEGMENT: Final = (1 << (8 * _LEN.size)) - 1
 #: The one wire ceiling, imported by :mod:`messagefoundry.pipeline.sandbox` as its ``_MAX_FRAME`` so the
 #: outer framing and the body decoder cannot drift apart.
 MAX_FRAME: Final = 64 * 1024 * 1024
@@ -160,6 +162,66 @@ _WIRE_VERSION: Final = 1
 # --- framing -----------------------------------------------------------------
 
 
+def _guarded[**P, T](
+    what: str,
+    errors: tuple[type[Exception], ...],
+    build: Callable[P, T],
+    /,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> T:
+    """``build(*args, **kwargs)``, with any of ``errors`` it raises refused as a
+    :class:`SandboxCodecError` naming ``what`` (BACKLOG #6030). The arguments are passed rather than
+    closed over, so a call in a loop binds them as it runs.
+
+    The caught error is rendered through ``safe_exc`` and the refusal is raised OUTSIDE the handler,
+    as :func:`decode_frame` does, so nothing chains it: its text can quote a value the frame or the
+    Handler carried (``fromisoformat`` quotes the string, a Unicode error the byte, a Handler's own
+    iterator anything), and the object itself can hold more (a Unicode error's ``.object`` is the whole
+    body, json's ``__notes__`` name the dict key it was serializing).
+
+    Not every error raised while rendering becomes a refusal: :func:`_reason` says which escape, at
+    least a ``MemoryError``, raised inside the handler, so the caught error IS on its chain."""
+    try:
+        return build(*args, **kwargs)
+    except errors as exc:
+        reason = _reason(exc)
+    raise SandboxCodecError(f"{what}: {reason}")
+
+
+def _reason(exc: Exception) -> str:
+    """``exc`` as :func:`_guarded` names it. A Handler's exception can carry a ``__str__`` that
+    raises, and an error raised in the handler would chain ``exc``. A ``RecursionError``'s text is
+    fixed, and its handler may have little stack left, so the redactor does not run on it.
+
+    Rendering turns any ``Exception`` other than a ``MemoryError``, and a ``SystemExit`` (a
+    ``__str__`` that calls ``sys.exit()``), into the fixed text, and the caller raises its refusal
+    outside the handler, so neither that error nor ``exc`` is chained. **What rendering raises
+    otherwise escapes, raised in the handler, with ``exc`` on its chain.** That is at least a
+    ``MemoryError``, which propagates deliberately, as it did before this helper existed, so the
+    worker's out-of-memory arm still recycles the process; and any ``BaseException`` that is not an
+    ``Exception``, at least a ``KeyboardInterrupt`` or a ``GeneratorExit``, which this function does
+    not catch. Whoever handles an escaped error must not log or keep its chain. Nothing here
+    enforces that, and at least one handler does not follow it: the last-resort hook in
+    :mod:`messagefoundry.last_resort` prints a ``KeyboardInterrupt``'s raw traceback."""
+    if isinstance(exc, RecursionError):
+        return _RECURSION_TEXT
+    try:
+        return safe_exc(exc)
+    except MemoryError:
+        raise
+    except (Exception, SystemExit):  # noqa: BLE001 - any failure to render is reported, never raised
+        return _UNRENDERABLE_TEXT
+
+
+#: How a refusal names a caught error whose text could not be rendered.
+_UNRENDERABLE_TEXT: Final = "an error whose text could not be rendered"
+
+
+#: How a refusal names a ``RecursionError``: its fixed text, rendered without ``safe_exc``.
+_RECURSION_TEXT: Final = "RecursionError: maximum recursion depth exceeded"
+
+
 def _reject_nonfinite(token: str) -> Any:
     """``json.loads(parse_constant=...)`` hook: a bare ``NaN``/``Infinity`` literal never rides the wire
     (non-finite floats travel as the explicit ``{"f": ...}`` tag instead)."""
@@ -168,10 +230,15 @@ def _reject_nonfinite(token: str) -> Any:
 
 def encode_frame(header: Mapping[str, Any], blobs: Sequence[str]) -> bytes:
     """Serialize one frame body: the JSON header plus its out-of-band ``str`` segments."""
-    try:
-        text = json.dumps(header, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise SandboxCodecError(f"sandbox frame header is not encodable: {exc}") from exc
+    text = _guarded(
+        "sandbox frame header is not encodable",
+        (TypeError, ValueError, RecursionError),
+        json.dumps,
+        header,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
     head = text.encode("utf-8", "surrogatepass")
     if len(head) > _MAX_HEADER:
         raise SandboxCodecError(f"sandbox frame header too large: {len(head)} bytes")
@@ -180,11 +247,9 @@ def encode_frame(header: Mapping[str, Any], blobs: Sequence[str]) -> bytes:
     parts: list[bytes] = [_LEN.pack(len(head)), head]
     for blob in blobs:
         body = blob.encode("utf-8", "surrogatepass")
-        try:
-            parts.append(_LEN.pack(len(body)))
-        except struct.error as exc:  # a single segment past 4 GiB
-            raise SandboxCodecError(f"sandbox frame segment too large: {exc}") from exc
-        parts.append(body)
+        if len(body) > _MAX_SEGMENT:  # past what the >I length prefix can state
+            raise SandboxCodecError(f"sandbox frame segment too large: {len(body)} bytes")
+        parts += (_LEN.pack(len(body)), body)
     return b"".join(parts)
 
 
@@ -292,13 +357,24 @@ class _Reader:
 # --- the closed value grammar ------------------------------------------------
 
 
-def enc_value(value: object, blobs: _Blobs, _depth: int = 0) -> Any:
+def enc_value(value: object, blobs: _Blobs) -> Any:
     """Describe one genuinely-``Any`` value (a reference/code-set entry, a ``SetState`` value).
 
     Containers are **wrapped** in a single-key tag object, so a bare JSON array is illegal at value
     level and a legitimate list can never be mistaken for a tag — an unambiguous grammar with zero
     escaping. ``blobs`` is required: an "inline everything" variant would be a second encoding of the
-    same value that no caller wants and nobody fuzzes."""
+    same value that no caller wants and nobody fuzzes.
+
+    A ``RecursionError`` is refused as :func:`dec_value` refuses one (BACKLOG #6030)."""
+    try:
+        return _enc_value(value, blobs, 0)
+    except RecursionError:
+        pass
+    raise SandboxCodecError(f"sandbox value could not be encoded: {_RECURSION_TEXT}")
+
+
+def _enc_value(value: object, blobs: _Blobs, _depth: int) -> Any:
+    """:func:`enc_value` at nesting ``_depth``."""
     if _depth > _MAX_DEPTH:
         raise SandboxCodecError(f"sandbox value nesting exceeds {_MAX_DEPTH}")
     if value is None or isinstance(value, bool):
@@ -332,15 +408,15 @@ def enc_value(value: object, blobs: _Blobs, _depth: int = 0) -> Any:
     if isinstance(value, _dt.time):
         return {"T": value.isoformat()}
     if isinstance(value, list):
-        return {"l": [enc_value(item, blobs, _depth + 1) for item in value]}
+        return {"l": [_enc_value(item, blobs, _depth + 1) for item in value]}
     if isinstance(value, tuple):
         # Preserved as its own tag: a JSON-array shortcut would silently flatten a tuple to a list,
         # a value-shape change mode=off does not make.
-        return {"p": [enc_value(item, blobs, _depth + 1) for item in value]}
+        return {"p": [_enc_value(item, blobs, _depth + 1) for item in value]}
     if isinstance(value, Mapping):
         return {
             "d": [
-                [enc_value(k, blobs, _depth + 1), enc_value(v, blobs, _depth + 1)]
+                [_enc_value(k, blobs, _depth + 1), _enc_value(v, blobs, _depth + 1)]
                 for k, v in value.items()
             ]
         }
@@ -352,9 +428,34 @@ def enc_value(value: object, blobs: _Blobs, _depth: int = 0) -> Any:
 _FLOAT_TAGS: Final[dict[str, float]] = {"nan": math.nan, "inf": math.inf, "-inf": -math.inf}
 
 
-def dec_value(node: Any, reader: _Reader, _depth: int = 0) -> Any:
-    """Rebuild one value from the closed grammar. A closed literal match — no getattr, no import."""
-    if _depth > _MAX_DEPTH:
+#: The constructor each ISO-8601 value tag names, and the refusal that names the tag.
+_ISO_TAGS: Final[dict[str, tuple[Callable[[str], object], str]]] = {
+    tag: (build, f"sandbox {tag!r} tag is not ISO-8601")
+    for tag, build in (
+        ("D", _dt.datetime.fromisoformat),
+        ("E", _dt.date.fromisoformat),
+        ("T", _dt.time.fromisoformat),
+    )
+}
+
+
+def dec_value(node: Any, reader: _Reader) -> Any:
+    """Rebuild one value from the closed grammar. A closed literal match — no getattr, no import.
+
+    A value within :data:`_MAX_DEPTH` can still exhaust a stack that was already deep when this was
+    called, and the ``RecursionError`` that raises is refused here rather than let out of the
+    :class:`SandboxError` contract (BACKLOG #6030), with a fixed text, so a handler near the stack
+    limit runs nothing more."""
+    try:
+        return _dec_value(node, reader, 0)
+    except RecursionError:
+        pass
+    raise SandboxCodecError(f"sandbox value could not be decoded: {_RECURSION_TEXT}")
+
+
+def _dec_value(node: Any, reader: _Reader, depth: int) -> Any:
+    """:func:`dec_value` at nesting ``depth``."""
+    if depth > _MAX_DEPTH:
         raise SandboxCodecError(f"sandbox value nesting exceeds {_MAX_DEPTH}")
     if node is None or isinstance(node, bool | int | float | str):
         return node
@@ -366,52 +467,58 @@ def dec_value(node: Any, reader: _Reader, _depth: int = 0) -> Any:
     if tag == "$":
         return reader.text(node)
     if tag == "l":
-        return [dec_value(item, reader, _depth + 1) for item in _tag_list(tag, arg)]
+        return [_dec_value(item, reader, depth + 1) for item in _tag_list(tag, arg)]
     if tag == "p":
-        return tuple(dec_value(item, reader, _depth + 1) for item in _tag_list(tag, arg))
+        return tuple(_dec_value(item, reader, depth + 1) for item in _tag_list(tag, arg))
     if tag == "d":
         out: dict[Any, Any] = {}
         for pair in _tag_list(tag, arg):
             if not isinstance(pair, list) or len(pair) != 2:
                 raise SandboxCodecError("a sandbox dict entry must be a [key, value] pair")
-            key = dec_value(pair[0], reader, _depth + 1)
-            value = dec_value(pair[1], reader, _depth + 1)
+            key = _dec_value(pair[0], reader, depth + 1)
+            value = _dec_value(pair[1], reader, depth + 1)
+            # An unhashable decoded key must not escape as a bare TypeError. Inline rather than
+            # through _guarded, since this runs once per dict entry; raised outside the handler.
             try:
                 out[key] = value
-            except (
-                TypeError
-            ) as exc:  # an unhashable decoded key must not escape as a bare TypeError
-                raise SandboxCodecError(f"sandbox dict key is unhashable: {exc}") from exc
+            except TypeError as exc:
+                unhashable = _reason(exc)
+            else:
+                continue
+            raise SandboxCodecError(f"sandbox dict key is unhashable: {unhashable}")
         return out
     if tag == "b":
         if not isinstance(arg, str):
             raise SandboxCodecError("sandbox bytes tag must carry a base64 string")
-        try:
-            return base64.b64decode(arg, validate=True)
-        except (ValueError, TypeError) as exc:
-            raise SandboxCodecError(f"sandbox bytes tag is not valid base64: {exc}") from exc
+        return _guarded(
+            "sandbox bytes tag is not valid base64",
+            (ValueError, TypeError),
+            base64.b64decode,
+            arg,
+            validate=True,
+        )
     if tag == "N":
         if not isinstance(arg, str):
             raise SandboxCodecError("sandbox decimal tag must carry a string")
-        try:
-            return Decimal(arg)
-        except InvalidOperation as exc:
-            raise SandboxCodecError("sandbox decimal tag is not a decimal number") from exc
+        return _guarded(
+            "sandbox decimal tag is not a decimal number", (InvalidOperation,), Decimal, arg
+        )
     if tag == "f":
         if not isinstance(arg, str) or arg not in _FLOAT_TAGS:
             raise SandboxCodecError(f"unknown sandbox float tag {arg!r}")
         return _FLOAT_TAGS[arg]
-    if tag in ("D", "E", "T"):
+    iso = _ISO_TAGS.get(tag) if isinstance(tag, str) else None
+    if iso is not None:
         if not isinstance(arg, str):
             raise SandboxCodecError(f"sandbox {tag!r} tag must carry an ISO-8601 string")
+        build, refusal = iso
+        # fromisoformat's error is nothing but the input quoted, so it is not rendered at all, and
+        # the refusal is raised outside the handler (BACKLOG #6030).
         try:
-            if tag == "D":
-                return _dt.datetime.fromisoformat(arg)
-            if tag == "E":
-                return _dt.date.fromisoformat(arg)
-            return _dt.time.fromisoformat(arg)
-        except ValueError as exc:
-            raise SandboxCodecError(f"sandbox {tag!r} tag is not ISO-8601: {exc}") from exc
+            return build(arg)
+        except ValueError:
+            pass
+        raise SandboxCodecError(refusal)
     raise SandboxCodecError(f"unknown sandbox value tag {tag!r}")
 
 
@@ -445,7 +552,15 @@ def _req_int(node: Any, what: str) -> int:
 def _req_float(node: Any, what: str) -> float:
     if isinstance(node, bool) or not isinstance(node, int | float):
         raise SandboxCodecError(f"sandbox {what} must be a number")
-    return float(node)
+    # A JSON integer past what a float holds raises OverflowError, and a float literal past it
+    # (1e400) parses to an infinity, which the encoder can never write (BACKLOG #6809).
+    try:
+        value = float(node)
+    except OverflowError:
+        value = math.inf
+    if not math.isfinite(value):
+        raise SandboxCodecError(f"sandbox {what} is out of the float range")
+    return value
 
 
 def _opt_float(node: Any, what: str) -> float | None:
@@ -475,6 +590,11 @@ def _req_obj(node: Any, what: str) -> dict[str, Any]:
 # --- the payload (parent -> child) --------------------------------------------
 
 
+#: The ``content_type`` values whose bodies are base64-carried bytes (ADR 0028), as strings, since
+#: :func:`build_payload` takes the type by value.
+_BINARY_TYPE_VALUES: Final = frozenset(ct.value for ct in ContentType if ct.is_binary)
+
+
 def build_payload(raw: str | bytes, content_type: str) -> Message | RawMessage:
     """The object a Router/Handler receives (ADR 0004): a mutable HL7 :class:`Message` for ``hl7v2``,
     a verbatim :class:`RawMessage` otherwise.
@@ -484,10 +604,26 @@ def build_payload(raw: str | bytes, content_type: str) -> Message | RawMessage:
     look-alike that could drift. It lives here (not in ``dryrun``) because the child must not import
     ``dryrun`` — that would pull ``messagefoundry.store`` into the sandboxed process, which is exactly
     what the forbidden-import guard denies (and what "the child loads the graph, not the store"
-    means)."""
+    means).
+
+    ``bytes`` for a binary type (``binary``, ``dicom``) are carried through
+    :meth:`RawMessage.from_bytes`, as the listener carries them (ADR 0028), never decoded as text: a
+    decode would fail on bytes that are not UTF-8 and leave :attr:`RawMessage.raw_bytes` unreadable on
+    bytes that are (BACKLOG #6810). Other ``bytes`` are decoded as UTF-8; a ``str`` is used as given,
+    taken to be in routed form already.
+
+    **No branch applies a size bound, the binary branch included.** None applies the engine's
+    ingress ceiling (SEC-017, ``ingress_guards``) or any other: a caller is trusted to have bounded
+    ``raw`` already, whatever its type, and the binary branch's base64 carriage is about a third
+    larger than the bytes it is given. On the
+    sandbox path, the frame that carries the bytes to the child is still held to :data:`MAX_FRAME`."""
     if content_type == ContentType.HL7V2.value:
         return Message.parse(raw)
-    return RawMessage(raw if isinstance(raw, str) else raw.decode("utf-8"), content_type)
+    if isinstance(raw, str):
+        return RawMessage(raw, content_type)
+    if content_type in _BINARY_TYPE_VALUES:
+        return RawMessage.from_bytes(raw, content_type)
+    return RawMessage(raw.decode("utf-8"), content_type)
 
 
 def enc_payload(
@@ -524,8 +660,22 @@ def enc_payload(
 
 
 def dec_payload(node: Any, reader: _Reader) -> Message | RawMessage:
-    """Rebuild the Router/Handler input in the child (see :func:`enc_payload` for the two forms)."""
-    obj = _req_obj(node, "payload")
+    """Rebuild the Router/Handler input in the child (see :func:`enc_payload` for the two forms).
+
+    Every rebuild is guarded, whichever form the frame took: ``Message.parse`` refuses a body that is
+    not HL7 with a ``ValueError``, and a text type's bytes may not decode as UTF-8, whose error holds
+    the whole body (BACKLOG #6030)."""
+    return _guarded(
+        "sandbox payload could not be rebuilt",
+        (ValueError, TypeError),
+        _rebuild_payload,
+        _req_obj(node, "payload"),
+        reader,
+    )
+
+
+def _rebuild_payload(obj: dict[str, Any], reader: _Reader) -> Message | RawMessage:
+    """:func:`dec_payload`'s body, unguarded."""
     kind = obj.get("k")
     if kind == "origin":
         text = reader.text(obj.get("raw"))
@@ -534,10 +684,14 @@ def dec_payload(node: Any, reader: _Reader) -> Message | RawMessage:
         if enc == "s":
             return build_payload(text, content_type)
         if enc == "b":
-            try:
-                return build_payload(base64.b64decode(text, validate=True), content_type)
-            except (ValueError, TypeError) as exc:
-                raise SandboxCodecError(f"sandbox payload is not valid base64: {exc}") from exc
+            data = _guarded(
+                "sandbox payload is not valid base64",
+                (ValueError, TypeError),
+                base64.b64decode,
+                text,
+                validate=True,
+            )
+            return build_payload(data, content_type)
         raise SandboxCodecError(f"unknown sandbox payload encoding {enc!r}")
     if kind == "obj":
         text = reader.text(obj.get("text"))
@@ -808,15 +962,22 @@ def enc_result(phase: str, result: object, blobs: _Blobs) -> dict[str, Any]:
         # Materialise with _handler_names' OWN logic HERE, in the child: that is what makes a
         # generator Router (documented-supported, and unpicklable) work under mode=subprocess. The
         # parent's _handler_names then sees a list[str] and its list(...) is a no-op copy.
-        try:
-            if result is None:
-                names: list[Any] = []
-            elif isinstance(result, str):
-                names = [result]
-            else:
-                names = list(result)  # type: ignore[call-overload]
-        except TypeError as exc:
-            raise SandboxCodecError(f"router result is not iterable: {exc}") from exc
+        if result is None:
+            names: list[Any] = []
+        elif isinstance(result, str):
+            names = [result]
+        elif isinstance(result, Message) and not isinstance(result, Iterable):
+            # A Message's __getitem__ makes iter() accept it, so only the first step would fail,
+            # and the refusal would blame an iteration that never was one. A subclass that defines
+            # __iter__ is iterated as mode=off iterates it. This refusal reaches only a direct codec
+            # caller: the worker's _run_one already turned a Router's return into a list.
+            raise SandboxCodecError(f"router returned a {type(result).__name__}, not handler names")
+        else:
+            # A generator Router's own TypeError is user code, and its text can be the message. It
+            # is told apart from a result that is not iterable at all.
+            iterable = cast("Iterable[Any]", result)
+            iterator = _guarded("router result is not iterable", (TypeError,), iter, iterable)
+            names = _guarded("router result iteration failed", (TypeError,), list, iterator)
         for item in names:
             if not isinstance(item, str):
                 raise SandboxCodecError(
@@ -872,6 +1033,11 @@ def dec_result(phase: str, node: Any, reader: _Reader) -> object:
     raise SandboxCodecError(f"unknown sandbox phase {phase!r}")
 
 
+def _send_message_text(item: Send) -> str:
+    """:func:`send_text` of ``item.message``, the attribute read included, for :func:`_guarded`."""
+    return send_text(item.message)
+
+
 def _enc_item(item: object, blobs: _Blobs) -> dict[str, Any]:
     # The SAME admissibility rule _partition applies in the parent (config.wiring), for the parity
     # reason enc_result's transform branch states above (BACKLOG #1687). The verdict travels back as a
@@ -884,18 +1050,17 @@ def _enc_item(item: object, blobs: _Blobs) -> dict[str, Any]:
     if isinstance(item, Send):
         # On the worker path `_run_one` has already encoded every Send's message, inside its run
         # context and exception arms (BACKLOG #5890), so this `.encode()` call serves only a direct
-        # codec caller. It makes the same text test as `wiring.send_text`, with the codec's own error
+        # codec caller. It applies `wiring.send_text` itself, refused with the codec's own error
         # class, and `blobs.ref` copies a str subclass to exact text. Carrying text (never a live
         # Message) is what makes the parent's Send() rebuild a provable no-op for ADR 0104's
-        # copy-on-Send choke point.
-        try:
-            text = item.message if isinstance(item.message, str) else item.message.encode()
-        except (AttributeError, TypeError, ValueError) as exc:
-            raise SandboxCodecError(f"Send message is not encodable: {safe_exc(exc)}") from exc
-        if not isinstance(text, str):
-            raise SandboxCodecError(
-                f"Send message encoded to {type(text).__name__}, expected a str"
-            )
+        # copy-on-Send choke point. `item.message` is read inside the guard too: a Send subclass's
+        # `message` property can raise.
+        text = _guarded(
+            "Send message is not encodable",
+            (AttributeError, TypeError, ValueError),
+            _send_message_text,
+            item,
+        )
         return {"o": "send", "to": _req_str(item.to, "Send destination"), "m": blobs.ref(text)}
     if isinstance(item, SetState):
         return {
@@ -924,22 +1089,34 @@ def _dec_item(node: Any, reader: _Reader) -> object:
     # forged frame carrying it now falls to the unknown-tag rejection below, which is the honest
     # diagnosis — rebuilding it would hand `_partition` a value it must reject, blaming the config
     # AUTHOR for a frame their Handler never produced.
-    try:
-        if tag == "send":
-            return Send(_req_str(obj.get("to"), "Send destination"), reader.text(obj.get("m")))
-        if tag == "state":
-            return SetState(
-                _req_str(obj.get("ns"), "SetState namespace"),
-                _req_str(obj.get("key"), "SetState key"),
-                dec_value(obj.get("v"), reader),
-            )
-        if tag == "meta":
-            return SetMeta(_req_str(obj.get("key"), "SetMeta key"), reader.text(obj.get("v")))
-    except (WiringError, TypeError, ValueError) as exc:
-        # The child ALREADY ran these constructors successfully (a Handler had to build the object to
-        # return it), so a raise here cannot be an authoring fault — it is a codec bug or a forged
-        # frame. Reporting it as a WiringError would put a FALSE diagnosis in the operator's last_error.
-        raise SandboxCodecError(f"sandbox result item could not be rebuilt: {exc}") from exc
+    # The child ALREADY ran these constructors successfully (a Handler had to build the object to
+    # return it), so a raise here cannot be an authoring fault — it is a codec bug or a forged frame.
+    # Reporting it as a WiringError would put a FALSE diagnosis in the operator's last_error.
+    # ValueError covers WiringError, its subclass. RecursionError is a backstop: dec_value already
+    # refuses one from a deep value, but this keeps any other from the constructors inside the
+    # SandboxError contract too.
+    return _guarded(
+        "sandbox result item could not be rebuilt",
+        (TypeError, ValueError, RecursionError),
+        _rebuild_item,
+        tag,
+        obj,
+        reader,
+    )
+
+
+def _rebuild_item(tag: object, obj: dict[str, Any], reader: _Reader) -> object:
+    """The one constructor ``tag`` names, over ``obj``'s slots (see :func:`_dec_item`)."""
+    if tag == "send":
+        return Send(_req_str(obj.get("to"), "Send destination"), reader.text(obj.get("m")))
+    if tag == "state":
+        return SetState(
+            _req_str(obj.get("ns"), "SetState namespace"),
+            _req_str(obj.get("key"), "SetState key"),
+            dec_value(obj.get("v"), reader),
+        )
+    if tag == "meta":
+        return SetMeta(_req_str(obj.get("key"), "SetMeta key"), reader.text(obj.get("v")))
     raise SandboxCodecError(f"unknown sandbox result item tag {tag!r}")
 
 
@@ -981,6 +1158,10 @@ def enc_code_sets(code_sets: object, blobs: _Blobs) -> Any:
     return {"sets": rows}
 
 
+def _unmapped_policy(kind: str, default_value: str | None) -> UnmappedPolicy:
+    return UnmappedPolicy(kind=UnmappedKind(kind), default_value=default_value)
+
+
 def dec_code_sets(node: Any, reader: _Reader) -> dict[str, CodeSet] | None:
     """Rebuild the engine's code-set tables in the child (the ordinary :class:`CodeSet` constructor)."""
     if node is None:
@@ -995,15 +1176,16 @@ def dec_code_sets(node: Any, reader: _Reader) -> dict[str, CodeSet] | None:
         kind = _req_str(quad[1], "code set policy kind")
         default_value = _opt_str(quad[2], "code set policy default_value")
         entries = _dec_table(quad[3], f"code set {name!r}", reader)
-        try:
-            # UnmappedKind rejects an unknown kind and UnmappedPolicy.__post_init__ rejects an
-            # inconsistent (kind, default_value) pair — both ValueError, both folded into the codec's
-            # fail-closed contract rather than escaping as a config-layer diagnosis.
-            policy = UnmappedPolicy(kind=UnmappedKind(kind), default_value=default_value)
-        except ValueError as exc:
-            raise SandboxCodecError(
-                f"code set {name!r} carries an invalid unmapped policy: {exc}"
-            ) from exc
+        # UnmappedKind rejects an unknown kind and UnmappedPolicy.__post_init__ rejects an
+        # inconsistent (kind, default_value) pair — both ValueError, both folded into the codec's
+        # fail-closed contract rather than escaping as a config-layer diagnosis.
+        policy = _guarded(
+            f"code set {name!r} carries an invalid unmapped policy",
+            (ValueError,),
+            _unmapped_policy,
+            kind,
+            default_value,
+        )
         out[name] = CodeSet(name, entries, policy)
     return out
 
@@ -1056,14 +1238,21 @@ def dec_snapshot(node: Any, reader: _Reader) -> ConfigSnapshot:
         rel = _req_str(pair[0], "config snapshot path")
         if rel in files:
             raise SandboxCodecError(f"config snapshot path {rel!r} appears twice")
-        try:
-            files[rel] = base64.b64decode(reader.text(pair[1]), validate=True)
-        except ValueError as exc:  # binascii.Error, or a str segment that is not ASCII
-            raise SandboxCodecError(f"config snapshot file {rel!r} is not base64: {exc}") from exc
-    try:
-        return ConfigSnapshot(directory=Path(directory), files=files)
-    except ValueError as exc:
-        raise SandboxCodecError(str(exc)) from exc
+        # ValueError: binascii.Error, or a str segment that is not ASCII.
+        files[rel] = _guarded(
+            f"config snapshot file {rel!r} is not base64",
+            (ValueError,),
+            base64.b64decode,
+            reader.text(pair[1]),
+            validate=True,
+        )
+    return _guarded(
+        "config snapshot is not valid",
+        (ValueError,),
+        ConfigSnapshot,
+        directory=Path(directory),
+        files=files,
+    )
 
 
 def encode_boot(

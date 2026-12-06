@@ -288,11 +288,12 @@ def _carry_or_decode(raw: str | bytes, ic: InboundConnection) -> str:
 def _listener_body(raw: str | bytes, ic: InboundConnection) -> str | bytes:
     """A ``bytes`` ``raw`` in the form the listener hands ``ic``'s Router (BACKLOG #6819).
 
-    The live engine routes only a ``str``, and :func:`build_payload` decodes ``bytes`` as UTF-8
-    (``Message.parse`` with replacement for HL7), so without this a DICOM or latin-1 body raised
-    ``UnicodeDecodeError``, a binary body that was valid UTF-8 reached the Handler uncarried, and a
-    latin-1 HL7 body reached it with its accented letters replaced. A ``str`` passes through
-    unchanged, taken to be in routed form already."""
+    The live engine routes only a ``str``, and :func:`build_payload` decodes a text type's ``bytes``
+    as UTF-8 (``Message.parse`` with replacement for HL7), so without this a latin-1 body raised
+    ``UnicodeDecodeError`` and a latin-1 HL7 body reached the Handler with its accented letters
+    replaced. Before BACKLOG #6810 it decoded a binary type's ``bytes`` too; it now carries them, but
+    without the size bound this applies. A ``str`` passes through unchanged, taken to be in routed
+    form already."""
     if isinstance(raw, str):
         return raw
     return _carry_or_decode(raw, ic)
