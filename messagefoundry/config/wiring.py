@@ -5843,7 +5843,7 @@ def Sftp(
     port: int | EnvRef = 22,
     username: str | EnvRef | None = None,
     password: str | EnvRef | None = None,  # secret — use env()
-    private_key: str | EnvRef | None = None,  # RSA private key TEXT, not a path — secret, use env()
+    private_key: str | EnvRef | None = None,  # Ed25519/ECDSA/RSA key TEXT, no path; secret, env()
     key_password: str | EnvRef | None = None,  # refused (#1352): key must be clear
     known_hosts: str | EnvRef | None = None,  # extra known_hosts file (system hosts always loaded)
     remote_dir: str | EnvRef,

@@ -66,6 +66,7 @@ import contextlib
 import errno
 import fnmatch
 import ftplib  # nosec B402 — plain FTP is gated: cleartext credentials are refused (see _validate_common); FTPS/SFTP are the encrypted defaults
+import functools
 import hashlib
 import heapq
 import io
@@ -2166,6 +2167,127 @@ def _sftp_key_kind(key: PrivateKeyTypes) -> str | None:
     return None
 
 
+class _KnownHostsLineFault(Exception):
+    """A known_hosts line no reader can use, named by its number and cause, never by its text."""
+
+    def __init__(self, lineno: int, cause: str) -> None:
+        super().__init__(lineno, cause)
+        self.lineno = lineno
+        self.cause = cause
+
+
+#: The two markers the OpenSSH known_hosts format defines (sshd(8), SSH_KNOWN_HOSTS FILE FORMAT).
+_KNOWN_HOSTS_MARKERS = frozenset({"@cert-authority", "@revoked"})
+
+
+@functools.cache
+def _known_hosts_type(paramiko: Any) -> type:
+    """A paramiko ``HostKeys`` that reads known_hosts as paramiko's own ``load`` does, except for
+    the lines it could not read (the review of BACKLOG #7020).
+
+    paramiko splits a marker line's fields one place off, so a VALID ``@cert-authority`` or
+    ``@revoked`` line raised ``InvalidHostKey`` and ended the load. Here:
+
+    - an ``@cert-authority`` line is skipped. paramiko verifies no host certificate, so the line
+      trusts nothing for it, and skipping it trusts nothing either;
+    - an ``@revoked`` line's key goes into ``revoked``, and :func:`_refuse_revoked_host_key` refuses
+      a server presenting it before login, whatever host the line names and even where another
+      line trusts the key. A revoked key whose type paramiko cannot read is not recorded: paramiko
+      cannot negotiate such a host key either;
+    - another marker, a key field that is not base64, a key paramiko cannot read, and a hashed host
+      name whose salt ``hash_host`` would refuse, at this load or at a later lookup, raise
+      :class:`_KnownHostsLineFault`.
+
+    Everything else is paramiko's: the codec ``open`` picks, the comment and short-line skips, the
+    ``SSHException`` skip, and the first key listed for a host and type winning."""
+    hostkeys = paramiko.hostkeys
+
+    class _KnownHosts(paramiko.HostKeys):  # type: ignore[misc]  # paramiko is untyped
+        def __init__(self) -> None:
+            super().__init__()
+            self.revoked: set[bytes] = set()
+
+        def load(self, filename: str) -> None:
+            with open(filename) as lines:  # the locale's codec, as paramiko's own load opens it
+                for lineno, raw in enumerate(lines, 1):
+                    cause = self._read(raw.strip(), lineno)
+                    if cause is not None:
+                        raise _KnownHostsLineFault(lineno, cause)
+
+        def _read(self, line: str, lineno: int) -> str | None:
+            """Read one stripped line; the cause where it is refused, else ``None``."""
+            if not line or line[0] == "#":
+                return None
+            marker: str | None = None
+            if line[0] == "@":
+                # Split as paramiko splits fields, on a space or a tab.
+                marker, *rest = re.split("[ \t]", line, maxsplit=1)
+                line = rest[0].lstrip(" \t") if rest else ""
+                if marker not in _KNOWN_HOSTS_MARKERS:
+                    return "a marker other than @cert-authority or @revoked"
+            try:
+                entry = hostkeys.HostKeyEntry.from_line(line, lineno)
+            except paramiko.SSHException:
+                return None  # as paramiko's own load
+            except hostkeys.InvalidHostKey:
+                return "a key field that is not base64"
+            except _KEY_LOAD_FAULTS:
+                return "a key paramiko cannot read"
+            if entry is None:  # too few fields, or a key type paramiko does not know
+                return None
+            if marker == "@revoked":
+                self.revoked.add(entry.key.asbytes())
+                return None
+            if marker is not None:
+                return None  # @cert-authority
+            if any(self._salt_refused(name) for name in entry.hostnames):
+                return "a hashed host name whose salt is not 20 bytes of base64"
+            entry.hostnames = [name for name in entry.hostnames if not self.check(name, entry.key)]
+            if entry.hostnames:
+                self._entries.append(entry)
+            return None
+
+        def _salt_refused(self, name: str) -> bool:
+            """Whether ``hash_host``, which every lookup runs on a hashed name, refuses its salt."""
+            if not name.startswith("|1|"):
+                return False
+            try:
+                self.hash_host("", name)
+            except (ValueError, AssertionError):
+                return True
+            return False
+
+    return _KnownHosts
+
+
+def _use_known_hosts_stores(paramiko: Any, client: Any) -> None:
+    """Give ``client`` a :func:`_known_hosts_type` store for the system file and for its own, before
+    either is loaded. A client whose stores are not paramiko's own ``HostKeys`` keeps them, and
+    paramiko's ``InvalidHostKey`` from one is still refused as a configuration fault."""
+    plain = getattr(paramiko, "HostKeys", None)
+    if not isinstance(plain, type):
+        return
+    for attr in ("_system_host_keys", "_host_keys"):
+        if type(getattr(client, attr, None)) is plain:
+            setattr(client, attr, _known_hosts_type(paramiko)())
+
+
+def _refuse_revoked_host_key(
+    key: Any, revoked: frozenset[bytes], *, connection: str, sent: str | None = None
+) -> None:
+    """Refuse a server host key a known_hosts ``@revoked`` line names. Permanent, as a key that
+    differs from the one known_hosts names is, and not a configuration fault: the file is right. A
+    ``sent`` text says the login already happened, as for :func:`_refuse_weak_host_key`."""
+    if not revoked or key.asbytes() not in revoked:
+        return
+    when = sent or "refused before login, so no credential was sent"
+    raise _RemoteError(
+        f"{hop_name_prefix(connection)}SFTP server presented a host key that a known_hosts line "
+        f"marks @revoked; {when}",
+        permanent=True,
+    )
+
+
 class _RefuseUnknownHostKey:
     """The missing-host-key policy for an SFTP login that sends a ``password`` (vault BACKLOG #3230).
 
@@ -2367,39 +2489,54 @@ class _SftpClient(_RemoteClient):
         :class:`_RemoteError` that :meth:`_connect` passes through unchanged. Every other
         exception is :meth:`_connect`'s to map."""
         # A file's CONTENT that no reader can use is a configuration fault (BACKLOG #7020): text
-        # the locale's codec cannot decode, or a line paramiko refuses, whose InvalidHostKey is no SSHException, or
-        # whose key bytes make its parser raise ValueError. Every queued row would meet the same
-        # file, so it is raised classified rather than escaping _connect unmapped. An OSError opening
-        # the file stays _connect's transient fault, as before: on Windows a share that is down for
-        # a moment reads as a missing file, and that clears by itself.
+        # the locale's codec cannot decode, or a line _known_hosts_type refuses, or paramiko's
+        # InvalidHostKey, no SSHException, from a store that is not one. Every queued row would
+        # meet the same file, so it is raised classified rather than escaping _connect unmapped. A
+        # valid @cert-authority or @revoked line is read, not refused (_known_hosts_type). An
+        # OSError opening the file stays _connect's transient fault, as before: on Windows a share
+        # that is down for a moment reads as a missing file, and that clears by itself.
+        _use_known_hosts_stores(paramiko, client)
         invalid_line = getattr(getattr(paramiko, "hostkeys", None), "InvalidHostKey", None)
         unusable: tuple[type[BaseException], ...] = (
             ValueError,
             *((invalid_line,) if isinstance(invalid_line, type) else ()),
         )
-        unreadable: tuple[str, BaseException] | None = None
-        try:
-            client.load_system_host_keys()
-        except unusable as exc:
-            unreadable = ("the system known_hosts file", exc)
+
+        def unreadable(which: str, load: Callable[[], object]) -> str | None:
+            try:
+                load()
+            except _KnownHostsLineFault as exc:
+                return f"line {exc.lineno} of {which}, which holds {exc.cause}"
+            except unusable as exc:
+                return f"{which} ({_fault_detail(exc)})"
+            return None
+
         host_keys = client.get_host_keys()
-        if self._known_hosts and unreadable is None:
+        fault = unreadable("the system known_hosts file", client.load_system_host_keys)
+        if self._known_hosts and fault is None:
             # Read the file without making it a save target, as load_host_keys would: the engine
             # never writes known_hosts (vault BACKLOG #3533 item 8).
-            try:
-                host_keys.load(str(self._known_hosts))
-            except unusable as exc:
-                unreadable = ("the known_hosts file this connection names", exc)
-        if unreadable is not None:
-            # Raised outside the handler, and before login, so no credential was sent; the text
-            # names the error's type, never the file's line.
+            path = str(self._known_hosts)
+            fault = unreadable(
+                "the known_hosts file this connection names", lambda: host_keys.load(path)
+            )
+        if fault is not None:
+            # Before login, so no credential was sent; the text names the line's number and the
+            # cause, never the file's path or the line. Deleting a line would re-trust the key of
+            # an @revoked one, so the text says to correct it.
             raise _RemoteError(
-                f"{hop_name_prefix(self._name)}SFTP cannot read {unreadable[0]} "
-                f"({_fault_detail(unreadable[1])}); refused before login, so no credential was "
-                "sent. Correct or remove the line it refuses",
+                f"{hop_name_prefix(self._name)}SFTP cannot read {fault}; refused before login, so "
+                "no credential was sent. Correct the file in place rather than deleting a line: "
+                "an @revoked line is what keeps its key refused",
                 permanent=True,
                 config_fault=True,
             )
+        # The keys an @revoked line names, in either file, refused before login whatever trusts them.
+        revoked = frozenset(
+            key
+            for store in (getattr(client, "_system_host_keys", None), host_keys)
+            for key in getattr(store, "revoked", ())
+        )
         if self._escape_key is not None:
             name, key = self._escape_key
             # Pinned only where the file names no key for the host, so an operator's edit wins.
@@ -2457,7 +2594,7 @@ class _SftpClient(_RemoteClient):
         client.connect(
             disabled_algorithms=disabled,
             transport_factory=self._floored_transport(
-                paramiko, floored, lambda: self._known_keys(client)
+                paramiko, floored, lambda: self._known_keys(client), revoked=revoked
             ),
             hostname=self._host,
             port=self._port,
@@ -2475,6 +2612,18 @@ class _SftpClient(_RemoteClient):
             allow_agent=False,
             look_for_keys=False,
         )
+        live = client.get_transport() if revoked else None
+        if live is not None:
+            # A backstop, as for the floor below: the factory refused a revoked key before login,
+            # unless a paramiko started the key exchange some other way.
+            _refuse_revoked_host_key(
+                live.get_remote_server_key(),
+                revoked,
+                connection=self._name,
+                sent=_sftp_refused_after_login(
+                    password=bool(self._password), private_key=pkey is not None
+                ),
+            )
         if not floored:
             # A backstop, so the floor cannot fail open: a paramiko that started the key exchange
             # some other way never ran the check in the factory's start_client, and a refusing
@@ -2529,7 +2678,12 @@ class _SftpClient(_RemoteClient):
         return None
 
     def _floored_transport(
-        self, paramiko: Any, floored: list[bool], known_keys: Callable[[], Any]
+        self,
+        paramiko: Any,
+        floored: list[bool],
+        known_keys: Callable[[], Any],
+        *,
+        revoked: frozenset[bytes] = frozenset(),
     ) -> Callable[..., Any]:
         """A ``transport_factory`` for ``SSHClient.connect`` whose transport refuses a weak server
         host key (BACKLOG #4648).
@@ -2554,7 +2708,10 @@ class _SftpClient(_RemoteClient):
         Nor is a key that differs from the one ``known_hosts`` names for the server: ``connect``
         refuses it next, before login, as a mismatch, which is what it may be, an impersonation.
         Judging its size first would report it as a weak key and send the operator to edit
-        ``known_hosts``."""
+        ``known_hosts``.
+
+        Before either, a key in ``revoked``, the keys a known_hosts ``@revoked`` line names, is
+        refused (:func:`_refuse_revoked_host_key`), known or not, under any policy."""
         connection = self._name
 
         def factory(sock: Any, **kwargs: Any) -> Any:
@@ -2565,6 +2722,8 @@ class _SftpClient(_RemoteClient):
                 start_client(event=event, timeout=timeout)
                 if event is None:
                     key = transport.get_remote_server_key()
+                    # First: a key an @revoked line names is refused whatever else trusts it.
+                    _refuse_revoked_host_key(key, revoked, connection=connection)
                     known = known_keys()
                     # Only a key known_hosts holds. An unknown key is the missing-key policy's,
                     # and a mismatch is connect's to refuse next, before login.
@@ -2595,10 +2754,10 @@ class _SftpClient(_RemoteClient):
         runs only where paramiko cannot read the key as written, so a key it reads is parsed once
         per connect, as before. A key the build could not read is tried with each class in turn.
 
-        A key none of them loads, or an RSA key under the floor, is refused as a permanent
-        configuration fault, so the lane stops with the cause named rather than every queued row
-        dead-lettering on the same key. Neither text quotes the key; the refusal names the type of
-        the last reader's error.
+        A key none of them loads into a key it can name and size, or an RSA key under the floor, is
+        refused as a permanent configuration fault, so the lane stops with the cause named rather
+        than every queued row dead-lettering on the same key. Neither text quotes the key; the
+        refusal names the type of the last reader's error.
 
         Loaded on each connect and kept by no attribute here, as before, so the client holds the
         key's setting text and no parsed key object."""
@@ -2611,16 +2770,23 @@ class _SftpClient(_RemoteClient):
             attempts.append((self._key_kind, lambda: _openssh_key_text(text)))
         key: Any = None
         failed: str | None = None
+        name, bits = "", 0
         for kind, material in attempts:
             try:
-                key = getattr(paramiko, kind).from_private_key(
+                loaded = getattr(paramiko, kind).from_private_key(
                     io.StringIO(material()), password=None
                 )
-                break
+                # Read here, so a key paramiko loads and cannot use is one more failed reader:
+                # its ECDSAKey loads a key on a curve it has no SSH name for, such as secp256k1,
+                # and both reads then raise AttributeError.
+                name, bits = loaded.get_name(), int(loaded.get_bits())
             # paramiko raises SSHException for a key of another type; its parsers raise at least
             # these on bytes they cannot read, a key whose numbers are nonsense among them.
-            except _KEY_LOAD_FAULTS + (paramiko.SSHException,) as exc:
+            except _KEY_LOAD_FAULTS + (paramiko.SSHException, AttributeError) as exc:
                 failed = type(exc).__name__
+                continue
+            key = loaded
+            break
         if key is None:
             raise _RemoteError(
                 f"{hop_name_prefix(self._name)}SFTP private_key could not be loaded as an RSA, "
@@ -2629,8 +2795,7 @@ class _SftpClient(_RemoteClient):
                 permanent=True,
                 config_fault=True,
             )
-        bits = int(key.get_bits())
-        if key.get_name() == "ssh-rsa" and bits < _SFTP_MIN_RSA_BITS:
+        if name == "ssh-rsa" and bits < _SFTP_MIN_RSA_BITS:
             raise _RemoteError(
                 f"{hop_name_prefix(self._name)}SFTP private_key is RSA-{bits}, below the "
                 f"{_SFTP_MIN_RSA_BITS}-bit floor; generate a key of at least {_SFTP_MIN_RSA_BITS} "
@@ -2976,7 +3141,7 @@ def _refuse_unusable_text(s: Mapping[str, Any], *, connection: str | None) -> No
     ``ValueError``, and a host with whitespace failed name resolution as a dropped connection would.
     Refused here:
 
-    - any of the four holding a CR, LF or NUL, or a lone surrogate (an undecodable byte): FTP
+    - any of the five holding a CR, LF or NUL, or a lone surrogate (an undecodable byte): FTP
       ends a command at a line break, a NUL ends a path at the OS call, and no session can encode
       a lone surrogate. Another control character, such as a TAB in an SFTP password, may be
       valid there, so it is left to the server;

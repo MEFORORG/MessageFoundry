@@ -293,12 +293,215 @@ def test_a_known_hosts_line_paramiko_refuses_stops_the_lane(
     else:
         settings["known_hosts"] = str(path)
     client = _SftpClient(settings, name="OB_RF")
-    with pytest.raises(_RemoteError, match="cannot read the") as refused:
+    with pytest.raises(_RemoteError, match="cannot read line 1 of the") as refused:
         client._connect()
     assert refused.value.permanent and refused.value.config_fault
     text = str(refused.value)
     assert "OB_RF" in text and str(path) not in text and "ssh-ed25519 A" not in text
     assert connected == []
+    # The fix is to correct the line, never to delete it: deleting an @revoked line would trust
+    # its key again.
+    assert "Correct" in text and "remove" not in text.lower()
+
+
+# --- The known_hosts markers paramiko cannot parse (the review of #7020) --------------------------
+
+
+class _Dialled(Exception):
+    """Raised by the stand-in ``connect``, so the test reads what ``_dial`` set up before login."""
+
+
+def _host_key_line(names: str) -> tuple[str, Any]:
+    """A known_hosts line for a fresh Ed25519 key, and that key as paramiko reads a server's."""
+    paramiko = pytest.importorskip("paramiko")
+    public = ed25519.Ed25519PrivateKey.generate().public_key()
+    kind, blob = (
+        public.public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+        .decode("ascii")
+        .split(" ")
+    )
+    import base64
+
+    return f"{names} {kind} {blob}", paramiko.PKey.from_type_string(kind, base64.b64decode(blob))
+
+
+def _dial_until_login(
+    monkeypatch: pytest.MonkeyPatch, *, system: str, named: str | None, tmp_path: Path
+) -> tuple[Any, dict[str, Any]]:
+    """Run the real ``_dial`` on a real ``SSHClient`` up to ``connect``, with ``system`` as the
+    system known_hosts text and ``named`` as the known_hosts setting's. Returns paramiko and what
+    ``connect`` was called with, the client included."""
+    paramiko = pytest.importorskip("paramiko")
+    system_path = tmp_path / "system_known_hosts"
+    system_path.write_text(system, encoding="ascii")
+    monkeypatch.setattr(
+        paramiko.SSHClient,
+        "load_system_host_keys",
+        lambda self, *a: self._system_host_keys.load(str(system_path)),
+    )
+    seen: dict[str, Any] = {}
+
+    def connect(self: Any, **kwargs: Any) -> None:
+        seen.update(kwargs, client=self)
+        raise _Dialled
+
+    monkeypatch.setattr(paramiko.SSHClient, "connect", connect)
+    settings: dict[str, Any] = {**_BASE, "username": "svc"}
+    if named is not None:
+        named_path = tmp_path / "known_hosts"
+        named_path.write_text(named, encoding="ascii")
+        settings["known_hosts"] = str(named_path)
+    with pytest.raises(_Dialled):
+        _SftpClient(settings, name="OB_RF")._connect()
+    return paramiko, seen
+
+
+class _ServerKeyTransport:
+    """Stands in for ``paramiko.Transport``: a key exchange that yields ``key``."""
+
+    key: Any = None
+
+    def __init__(self, sock: Any, **kwargs: Any) -> None:
+        pass
+
+    def start_client(self, event: Any = None, timeout: Any = None) -> None:
+        pass
+
+    def get_remote_server_key(self) -> Any:
+        return self.key
+
+
+@pytest.mark.parametrize("where", ["named", "system"])
+def test_a_cert_authority_line_neither_stops_the_lane_nor_trusts_its_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """A valid ``@cert-authority`` line raised paramiko's ``InvalidHostKey``. paramiko verifies no
+    host certificate, so the line is skipped: the dial goes on, and its key is trusted for no
+    host. A plain line after it still loads."""
+    ca_line, ca_key = _host_key_line("@cert-authority *.example.test")
+    plain_line, plain_key = _host_key_line("other.example.test")
+    text = f"{ca_line}\n{plain_line}\n"
+    _paramiko, seen = _dial_until_login(
+        monkeypatch,
+        system=text if where == "system" else "",
+        named=text if where == "named" else None,
+        tmp_path=tmp_path,
+    )
+    client = seen["client"]
+    for store in (client._system_host_keys, client.get_host_keys()):
+        assert store.lookup("sftp.example.test") is None
+        assert store.lookup("*.example.test") is None
+        assert all(ca_key != key for host in store for key in store[host].values())
+    held = client._system_host_keys if where == "system" else client.get_host_keys()
+    assert held.lookup("other.example.test")["ssh-ed25519"] == plain_key
+
+
+@pytest.mark.parametrize("where", ["named", "system"])
+def test_a_revoked_key_is_refused_before_login_even_where_a_line_trusts_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """A valid ``@revoked`` line raised ``InvalidHostKey`` too. It is honoured now: the dial goes
+    on, and a server presenting the revoked key is refused before login, even where a plain line
+    in either file trusts that key, rather than the line being dropped and the key trusted."""
+    trusted, key = _host_key_line("sftp.example.test")
+    revoked = "@revoked * " + trusted.split(" ", 1)[1]
+    paramiko, seen = _dial_until_login(
+        monkeypatch,
+        system=f"{revoked}\n" if where == "system" else "",
+        named=f"{trusted}\n" + (f"{revoked}\n" if where == "named" else ""),
+        tmp_path=tmp_path,
+    )
+    transport_type = type("_Revoked", (_ServerKeyTransport,), {"key": key})
+    monkeypatch.setattr(paramiko, "Transport", transport_type)
+    transport = seen["transport_factory"](object())
+    with pytest.raises(_RemoteError, match="@revoked") as refused:
+        transport.start_client(timeout=5)
+    assert refused.value.permanent and not refused.value.config_fault
+    assert "OB_RF" in str(refused.value) and "remove" not in str(refused.value).lower()
+
+
+def test_the_control_a_trusted_key_with_no_revoked_line_passes_the_factory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trusted, key = _host_key_line("sftp.example.test")
+    paramiko, seen = _dial_until_login(
+        monkeypatch, system="", named=f"{trusted}\n", tmp_path=tmp_path
+    )
+    monkeypatch.setattr(paramiko, "Transport", type("_Ok", (_ServerKeyTransport,), {"key": key}))
+    seen["transport_factory"](object()).start_client(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param("@revokd * ssh-ed25519 AAAA", id="unknown-marker"),
+        pytest.param("@revoked * ssh-ed25519 A", id="revoked-key-not-base64"),
+    ],
+)
+def test_a_malformed_marker_line_is_refused_with_correct_never_remove(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str
+) -> None:
+    paramiko, connected = _paramiko_that_never_dials(monkeypatch)
+    path = tmp_path / "known_hosts"
+    path.write_text(f"{line}\n", encoding="ascii")
+    client = _SftpClient({**_BASE, "username": "svc", "known_hosts": str(path)}, name="OB_RF")
+    with pytest.raises(_RemoteError, match="line 1") as refused:
+        client._connect()
+    assert refused.value.permanent and refused.value.config_fault
+    text = str(refused.value)
+    assert "Correct" in text and "remove" not in text.lower() and line not in text
+    assert connected == []
+
+
+# --- A hashed known_hosts name whose salt is unusable (the review of #7020) ------------------------
+
+
+@pytest.mark.parametrize(
+    "salt",
+    [
+        pytest.param("AAAA", id="short-salt"),
+        pytest.param("", id="empty-salt"),
+        pytest.param("!!!!", id="salt-not-base64"),
+    ],
+)
+@pytest.mark.parametrize("then", ["alone", "then-a-plain-line"])
+def test_a_hashed_name_with_a_bad_salt_is_a_named_configuration_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, salt: str, then: str
+) -> None:
+    """paramiko's ``hash_host`` asserts a 20-byte salt, so such an entry raised ``AssertionError``
+    at load (a later line's duplicate check hashes against it) or at the lookup in ``connect``,
+    escaping ``_connect`` unclassified. It is refused at load now, before login, naming the cause."""
+    hashed, _ = _host_key_line(f"|1|{salt}|AAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    plain, _ = _host_key_line("other.example.test")
+    paramiko, connected = _paramiko_that_never_dials(monkeypatch)
+    path = tmp_path / "known_hosts"
+    path.write_text(hashed + "\n" + (plain + "\n" if then != "alone" else ""), encoding="ascii")
+    client = _SftpClient({**_BASE, "username": "svc", "known_hosts": str(path)}, name="OB_RF")
+    with pytest.raises(_RemoteError, match="salt") as refused:
+        client._connect()
+    assert refused.value.permanent and refused.value.config_fault
+    assert "line 1" in str(refused.value) and "remove" not in str(refused.value).lower()
+    assert connected == []
+
+
+# --- A key paramiko loads on a curve it cannot sign with (the review of #7020) ---------------------
+
+
+def test_an_off_nist_ecdsa_key_paramiko_loads_is_refused_not_an_attribute_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Where the build could not read a key, ``_load_key`` tries each paramiko class. ``ECDSAKey``
+    loads a secp256k1 key with no curve it knows, so ``get_bits()`` raised a bare
+    ``AttributeError``. It is refused as any other key no class can use."""
+    paramiko = pytest.importorskip("paramiko")
+    material = _pem(ec.generate_private_key(ec.SECP256K1()), _TRADITIONAL)
+    # As a key whose shape only paramiko reads would: the build defers it to _load_key.
+    monkeypatch.setattr(remotefile, "_sftp_readable_key", lambda _key: None)
+    client = _SftpClient({**_BASE, "username": "svc", "private_key": material}, name="OB_RF")
+    with pytest.raises(_RemoteError, match="could not be loaded") as refused:
+        client._load_key(paramiko)
+    assert refused.value.permanent and refused.value.config_fault
+    assert material.splitlines()[1] not in str(refused.value)
 
 
 def test_a_known_hosts_file_that_cannot_be_opened_stays_transient(
