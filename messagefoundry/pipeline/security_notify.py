@@ -990,11 +990,11 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
         when that wait begins, a cut close's own among them. A cancel that lands during that wait
         stops only the wait; one that lands earlier, while a cut close waits for its drain to end,
         does not stop the record wait. The writes are not bounded: past the step's cut grace the
-        shutdown stops waiting for them, and they go on, beside engine.stop(), until the store closes, which fails
-        the rest. The count of queued notices is logged before any of them is written. A second
-        call closes nothing itself. It waits until the first call ends, which is when the first
-        call's wait for its record writes ends; a cancel of the second call stops only its own
-        wait."""
+        shutdown stops waiting for them, and they go on, beside engine.stop(), until the store
+        closes, which fails the rest. The count of queued notices is logged before any of them is
+        written. A second call closes nothing itself. It waits until the first call ends, which is
+        when the first call's wait for its record writes ends; a cancel of the second call stops
+        only its own wait."""
         if self._closing:
             await self._closed.wait()
             return
