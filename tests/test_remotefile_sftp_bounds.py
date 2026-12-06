@@ -613,8 +613,11 @@ def _sftp_client_failing_with(
             closes.append(1)
 
     _use_fake_paramiko(_FailingClient, monkeypatch)
-    settings = {"host": "h", "port": 22, "remote_dir": "/in", "connect_timeout": connect_timeout}
-    return _SftpClient(settings), closes
+    client = _SftpClient({"host": "h", "port": 22, "remote_dir": "/in"})
+    # Set past the build, which refuses a zero bound (BACKLOG #7018): this models only how long
+    # the connect waited against the bound, and the stub never dials a socket with it.
+    client._timeout = connect_timeout
+    return client, closes
 
 
 #: Each case is a FACTORY, not a built pair: ``_NegTransport.get_exception`` clears what it returns,

@@ -49,8 +49,9 @@ of the package: MLLP handing a fresh context with no flag, the DICOM SCU doing s
 negated, the FTPS guard wrapper dropping its flag, and FHIR handing its relaxed opener each failed
 that test, naming the hops (the last two are false faults the census accepts: see
 :func:`_from_relaxing_builder`), and ``remotefile.py``'s module code calling ``_FtpClient`` failed
-its exemption. Those runs are a record, not a test; the synthetic controls at the end of this file
-are what stays checked.
+its exemption, which went when that module code stopped reading ``_FtpClient`` (BACKLOG #7019).
+Those runs are a record, not a test; the synthetic controls at the end of this file are what stays
+checked.
 """
 
 from __future__ import annotations
@@ -103,6 +104,12 @@ _BUILDERS = frozenset(
         "_client_ssl_context",
         "_mllp_ssl_context",
         "_ftps_ssl_context",
+        # transports/remotefile.py: the FTPS client, which builds its context through
+        # _ftps_ssl_context, and the protocol dispatch that builds it (BACKLOG #7690). Listed so
+        # each caller of the dispatch is a site of its own, tied to its own guard call, and a new
+        # caller fails the census until it is classified.
+        "_FtpClient",
+        "_make_client",
         # the store, the syslog forwarder, the IdP, the LDAPS bind
         "_verifying_context",
         # The open-time wrapper that types _verifying_context's ValueError as StoreTlsRefused
@@ -239,11 +246,13 @@ _CENSUS: dict[str, Guarded | Exempt] = {
     # BACKLOG #311: the raw-TCP and X12 destinations, which build MLLP's client context.
     "messagefoundry/transports/tcp.py::TcpDestination.__init__": Guarded(),
     "messagefoundry/transports/x12.py::X12Destination.__init__": Guarded(),
-    "messagefoundry/transports/remotefile.py::_FtpClient.__init__": Guarded(
-        by="messagefoundry/transports/remotefile.py::RemoteFileDestination.__init__",
-        note="the FTPS upload. The inbound FTPS poll builds the same client, and "
-        "RemoteFileSource.__init__ calls the same _guard_ftps_revocation (BACKLOG #2193); Guarded "
-        "names one caller, so the poll's call is pinned by the behaviour tests",
+    # The FTPS upload and poll, each building its client through _make_client and running
+    # _guard_ftps_revocation on that client's context (BACKLOG #2193, #7690).
+    "messagefoundry/transports/remotefile.py::RemoteFileDestination.__init__": Guarded(
+        note="the FTPS upload"
+    ),
+    "messagefoundry/transports/remotefile.py::RemoteFileSource.__init__": Guarded(
+        note="the FTPS poll"
     ),
     "messagefoundry/transports/rest.py::RestDestination.__init__": Guarded(),
     "messagefoundry/transports/smart.py::_TokenEndpointProvider._open_token_hop": Guarded(
@@ -664,9 +673,6 @@ _NOT_RELAXED: dict[str, tuple[str, str | None]] = {
         "_mllp_ssl_context",
         "server",
     ),
-    # _REPLY_PARSERS reads _FtpClient._list.__code__ to match a reply parser's frame; it builds
-    # no client.
-    "messagefoundry/transports/remotefile.py::<module>": ("_FtpClient", None),
 }
 
 #: The bases a hop's class must name directly, so the hop is a connection.
@@ -1344,3 +1350,31 @@ def build(s):
         sources = {"fake.py": text.replace("SECOND", "pass")}
         reach = _relaxed_reach(sources, frozenset(read_only))
         assert _not_relaxed_faults(reach, read_only) == expected, text
+
+
+def test_a_new_caller_of_the_remote_file_client_is_a_site_of_its_own() -> None:
+    """BACKLOG #7690: the FTPS client used to be one census site, marked Guarded by the upload's
+    constructor, so a third caller of ``_make_client`` or ``_FtpClient`` that ran no guard passed
+    every check here. With both names listed as builders, each caller is a site of its own, and
+    the client's own code is not."""
+    source = """
+class _FtpClient:
+    def __init__(self, settings, *, tls):
+        self._context = _ftps_ssl_context(settings) if tls else None
+
+
+def _make_client(settings):
+    return _FtpClient(settings, tls=True)
+
+
+def poll_elsewhere(settings):
+    return _make_client(settings)
+
+
+class Uploader:
+    def __init__(self, settings):
+        self._client = _FtpClient(settings, tls=True)
+"""
+    sites: set[str] = set()
+    _Visitor("fake.py", sites, set(), {}, set()).visit(ast.parse(source))
+    assert sites == {"fake.py::poll_elsewhere", "fake.py::Uploader.__init__"}, sorted(sites)

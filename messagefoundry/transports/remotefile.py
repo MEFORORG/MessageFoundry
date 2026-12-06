@@ -84,7 +84,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from operator import itemgetter
 from pathlib import PurePath
 from types import MappingProxyType
-from typing import Any, Literal, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from messagefoundry.config.models import (
     ConnectorType,
@@ -98,6 +98,7 @@ from messagefoundry.config.models import (
 )
 from messagefoundry.config.settings import (
     INSECURE_TLS_ESCAPE_ENV,
+    _checked_host_text,
     weakened_tls_escape_permitted_here,
 )
 from messagefoundry.config.tls_policy import (
@@ -115,7 +116,7 @@ from messagefoundry.config.tls_policy import (
 )
 from messagefoundry.config.wiring import _is_text_codec
 from messagefoundry.connection_names import inbound_record_name
-from messagefoundry.controlchars import has_control_char
+from messagefoundry.controlchars import has_control_char, has_lone_surrogate
 from messagefoundry.keywrap import load_connection_cert_chain, ssh_key_encrypted
 from messagefoundry.parsing.split import split_batch_bytes
 from messagefoundry.redaction import safe_exc, safe_name
@@ -132,7 +133,6 @@ from messagefoundry.transports.base import (
     SourceStartupError,
     encode_wire_body,
     file_key_forms,
-    float_setting,
     intake_open,
     ledger_holds,
     poll_interval,
@@ -140,6 +140,7 @@ from messagefoundry.transports.base import (
     positive_cap,
     register_destination,
     register_source,
+    request_timeout_seconds,
     resolve_poll_ceiling,
 )
 from messagefoundry.transports.file import (
@@ -161,6 +162,9 @@ from messagefoundry.transports.file import (
 )
 from messagefoundry.transports.framing import declared_encoding
 from messagefoundry.transports.mllp import InsecureHopGuard
+
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
 
 __all__ = ["RemoteFileDestination", "RemoteFileSource"]
 
@@ -1173,6 +1177,26 @@ class _SessionReusingFtpTls(ftplib.FTP_TLS):
         return conn, size
 
 
+def _mlsd_size(facts: Mapping[str, str]) -> int | None:
+    """The size an ``MLSD`` entry's ``size`` fact states, or ``None`` where it states none this
+    client reads (BACKLOG #7019).
+
+    The fact is the server's, so it is untrusted input. RFC 3659 section 7.5.1 defines it as
+    ``1*DIGIT``, so ASCII digits and nothing else: ``int()`` alone would also take a sign, a space,
+    an underscore and other scripts' digits. A fact that is empty (``size=;``), not such digits, or
+    a digit run longer than Python's integer-string limit reads as unknown, as an entry with no
+    ``size`` fact does: the entry lists, unsized, and the poll goes on. Raising instead failed the
+    whole listing, so one bad entry would have stopped every other file in the directory on every
+    poll."""
+    value = facts.get("size")
+    if value is None or not (value.isascii() and value.isdigit()):
+        return None
+    try:
+        return int(value)
+    except ValueError:  # longer than the integer-string limit
+        return None
+
+
 class _FtpClient(_RemoteClient):
     """FTP / FTPS client over the stdlib ``ftplib``. ``tls`` selects ``FTP_TLS`` (explicit TLS, with
     ``PROT P`` so the data channel is encrypted too, offering the control channel's TLS session for
@@ -1193,7 +1217,9 @@ class _FtpClient(_RemoteClient):
         self._user = settings.get("username")
         self._password = settings.get("password")
         self._tls = tls
-        self._timeout = float_setting(
+        # Above zero and within a socket's bound, refused at build (BACKLOG #7018): ftplib hands it
+        # to the socket, where zero makes the dial non-blocking and a negative raises ValueError.
+        self._timeout = request_timeout_seconds(
             settings.get("connect_timeout", 30.0),
             knob="connect_timeout",
             transport="REMOTEFILE ftp",
@@ -1305,12 +1331,13 @@ class _FtpClient(_RemoteClient):
                 # RFC 3659 fact values are case-insensitive; _names lowercases them too.
                 if name in (".", "..") or facts.get("type", "").lower() != "file":
                     continue
+                size = _mlsd_size(facts)
                 out.append(
                     _Listed(
                         name,
-                        int(facts.get("size", 0)),
+                        size or 0,
                         facts.get("modify") or None,
-                        size_known="size" in facts,
+                        size_known=size is not None,
                     )
                 )
             return out
@@ -1516,17 +1543,16 @@ class _FtpClient(_RemoteClient):
 
 #: The frames whose own ``ValueError`` is a reply value that is no number, or a number longer than
 #: Python's integer-string limit, for :func:`_unreadable_reply`: each ``ftplib`` frame that reads a
-#: number from a reply (``SIZE``, the ``150`` byte count, and the ``PASV`` and ``EPSV`` ports), and
-#: :meth:`_FtpClient._list`'s read of an ``MLSD`` size. Matched as the innermost frame, so a
-#: ``ValueError`` from a call they make, such as ``ftplib``'s refusal of a CR or LF in the ``SIZE``
-#: command, is not one of theirs.
+#: number from a reply (``SIZE``, the ``150`` byte count, and the ``PASV`` and ``EPSV`` ports).
+#: Matched as the innermost frame, so a ``ValueError`` from a call they make, such as ``ftplib``'s
+#: refusal of a CR or LF in the ``SIZE`` command, is not one of theirs. An ``MLSD`` size raises
+#: none: :func:`_mlsd_size` reads one it cannot use as unknown (BACKLOG #7019).
 _REPLY_PARSERS = frozenset(
     {
         ftplib.FTP.size.__code__,
         ftplib.parse150.__code__,
         ftplib.parse227.__code__,
         ftplib.parse229.__code__,
-        _FtpClient._list.__code__,
     }
 )
 
@@ -2022,20 +2048,45 @@ def _refuse_sftp_key_wrap(private_key: object, key_password: object) -> None:
             "through MD5 or bcrypt_pbkdf (ASVS 11.4.4). Supply it unencrypted through env(), for "
             "example: ssh-keygen -p -N '' -f <key>"
         )
-    bits = _sftp_rsa_bits(private_key) if private_key else None
+    key = _sftp_readable_key(private_key) if private_key else None
+    if key is None:
+        return
+    kind = _sftp_key_kind(key)
+    bits = getattr(key, "key_size", None) if kind == "RSAKey" else None
     if bits is not None and bits < _SFTP_MIN_RSA_BITS:
         raise ValueError(
             f"REMOTEFILE sftp private_key is RSA-{bits}, below the {_SFTP_MIN_RSA_BITS}-bit floor; "
             f"generate a key of at least {_SFTP_MIN_RSA_BITS} bits (BACKLOG #1352)"
         )
+    if kind is None:
+        # paramiko signs a login only with an RSA, ECDSA or Ed25519 key, so any other type would
+        # build and then fail every connect (BACKLOG #7020). The type and curve are named, never
+        # the key.
+        curve = getattr(getattr(key, "curve", None), "name", None)
+        shown = type(key).__name__ + (f" on {curve}" if curve else "")
+        raise ValueError(
+            f"REMOTEFILE sftp private_key is a {shown}, a type the SFTP connector cannot log in "
+            f"with (BACKLOG #7020); {_SFTP_KEY_TYPES_TEXT}"
+        )
 
 
-def _sftp_rsa_bits(private_key: object) -> int | None:
-    """The RSA modulus size of an unencrypted SFTP key, or ``None`` when it is not RSA or this
-    cannot read it. ``None`` defers to the load-time floor in ``_load_key``, so a shape this misses
-    is still refused at connect; it never passes a key."""
+#: What an SFTP client key may be, said once for both refusals (BACKLOG #7020).
+_SFTP_KEY_TYPES_TEXT = (
+    "use an Ed25519 key, an ECDSA key on NIST P-256, P-384 or P-521, or an RSA key of at least "
+    f"{_SFTP_MIN_RSA_BITS} bits, unencrypted"
+)
+
+#: The ECDSA curves paramiko's ``ECDSAKey`` signs a login with, by ``cryptography``'s curve name.
+#: paramiko loads a key on another curve, such as secp256k1, and SSH has no name to sign it under.
+_SFTP_EC_CURVES = frozenset({"secp256r1", "secp384r1", "secp521r1"})
+
+
+def _sftp_readable_key(private_key: object) -> PrivateKeyTypes | None:
+    """The unencrypted SFTP key as ``cryptography`` reads it, or ``None`` when it cannot read it.
+    ``None`` defers to :meth:`_SftpClient._load_key`, which tries paramiko's own readers and
+    refuses a key none of them reads, so a shape this misses is still refused at connect; it never
+    passes a key."""
     from cryptography.exceptions import UnsupportedAlgorithm
-    from cryptography.hazmat.primitives.asymmetric import rsa
     from cryptography.hazmat.primitives.serialization import (
         load_pem_private_key,
         load_ssh_private_key,
@@ -2044,12 +2095,24 @@ def _sftp_rsa_bits(private_key: object) -> int | None:
     data = str(private_key).encode("utf-8", "replace")
     try:
         if b"BEGIN OPENSSH PRIVATE" in data:
-            key: object = load_ssh_private_key(data, password=None)
-        else:
-            key = load_pem_private_key(data, password=None)
+            return load_ssh_private_key(data, password=None)
+        return load_pem_private_key(data, password=None)
     except (ValueError, TypeError, UnsupportedAlgorithm):
         return None
-    return key.key_size if isinstance(key, rsa.RSAPrivateKey) else None
+
+
+def _sftp_key_kind(key: PrivateKeyTypes) -> str | None:
+    """The paramiko key class name that signs a login with ``key``, a ``cryptography`` private key,
+    or ``None`` for a type or curve it cannot (BACKLOG #7020)."""
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+
+    if isinstance(key, rsa.RSAPrivateKey):
+        return "RSAKey"
+    if isinstance(key, ed25519.Ed25519PrivateKey):
+        return "Ed25519Key"
+    if isinstance(key, ec.EllipticCurvePrivateKey) and key.curve.name in _SFTP_EC_CURVES:
+        return "ECDSAKey"
+    return None
 
 
 class _RefuseUnknownHostKey:
@@ -2137,10 +2200,13 @@ class _SftpClient(_RemoteClient):
         self._private_key = settings.get("private_key")
         # Read only to refuse it: a key_password never reaches paramiko (BACKLOG #2423).
         _refuse_sftp_key_wrap(self._private_key, settings.get("key_password"))
+        # The key text and the paramiko key _load_key made of it, so each connect reuses it.
+        self._loaded_key: tuple[str, Any] | None = None
         self._known_hosts = settings.get("known_hosts")
         # The (host name, key) the escape accepted first, pinned for later logins; see _dial.
         self._escape_key: tuple[str, Any] | None = None
-        self._timeout = float_setting(
+        # As the FTP client reads it (BACKLOG #7018): paramiko hands it to the socket as well.
+        self._timeout = request_timeout_seconds(
             settings.get("connect_timeout", 30.0),
             knob="connect_timeout",
             transport="REMOTEFILE sftp",
@@ -2253,7 +2319,22 @@ class _SftpClient(_RemoteClient):
         if self._known_hosts:
             # Read the file without making it a save target, as load_host_keys would: the engine
             # never writes known_hosts (vault BACKLOG #3533 item 8).
-            host_keys.load(str(self._known_hosts))
+            unreadable: BaseException | None = None
+            try:
+                host_keys.load(str(self._known_hosts))
+            except (OSError, ValueError) as exc:  # missing, unreadable, not text, or a NUL in it
+                unreadable = exc
+            if unreadable is not None:
+                # Every queued row would meet the same file, so the lane stops on it with the cause
+                # named, rather than retrying it as a dropped connection (BACKLOG #7020). Raised
+                # outside the handler, and before login, so no credential was sent.
+                raise _RemoteError(
+                    f"{hop_name_prefix(self._name)}SFTP cannot read the known_hosts file this "
+                    f"connection names ({_fault_detail(unreadable)}); refused before login, so no "
+                    "credential was sent. Point known_hosts at a readable OpenSSH known_hosts file",
+                    permanent=True,
+                    config_fault=True,
+                )
         if self._escape_key is not None:
             name, key = self._escape_key
             # Pinned only where the file names no key for the host, so an operator's edit wins.
@@ -2438,19 +2519,66 @@ class _SftpClient(_RemoteClient):
             self._escape_key = (hostname, key)
 
     def _load_key(self, paramiko: Any) -> Any:
+        """The client key as a paramiko key of its own type: RSA, ECDSA or Ed25519 (BACKLOG #7020).
+
+        Construction already refused a passphrase, an encrypted key, and a key ``cryptography``
+        reads that is under the RSA floor or of a type paramiko cannot log in with
+        (:func:`_refuse_sftp_key_wrap`), so this loads an unencrypted key and never derives one from
+        a password. A key ``cryptography`` reads is handed to paramiko in the OpenSSH format, which
+        each of the three classes reads whatever format it was written in (paramiko's RSA class
+        does not read PKCS #8). A key it cannot read is tried with each class in turn, as written.
+
+        A key none of them loads, or an RSA key under the floor, is refused as a permanent
+        configuration fault, so the lane stops with the cause named rather than every queued row
+        dead-lettering on the same key. Neither text quotes the key.
+
+        The key loaded is kept, keyed by its text, so later connects reuse it rather than parse it
+        again; a refusal is not kept, so it is raised again on each connect."""
         if not self._private_key:
             return None
-        # Construction already refused a passphrase, an encrypted key and an RSA key it could size
-        # under the floor (_refuse_sftp_key_wrap), so this loads an unencrypted key and never
-        # derives one from a password. The floor below is the backstop for a key it could not size.
-        key = paramiko.RSAKey.from_private_key(io.StringIO(str(self._private_key)), password=None)
+        text = str(self._private_key)
+        if self._loaded_key is not None and self._loaded_key[0] == text:
+            return self._loaded_key[1]
+        readable = _sftp_readable_key(text)
+        kind = None if readable is None else _sftp_key_kind(readable)
+        if readable is not None and kind is not None:
+            from cryptography.hazmat.primitives import serialization
+
+            openssh = readable.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.OpenSSH,
+                serialization.NoEncryption(),
+            ).decode("ascii")
+            attempts = [(getattr(paramiko, kind), openssh)]
+        else:
+            attempts = [
+                (getattr(paramiko, name), text) for name in ("RSAKey", "ECDSAKey", "Ed25519Key")
+            ]
+        key: Any = None
+        for cls, material in attempts:
+            # paramiko raises SSHException for a key of another type, and ValueError or TypeError
+            # where its parser meets bytes it cannot read.
+            with contextlib.suppress(paramiko.SSHException, ValueError, TypeError):
+                key = cls.from_private_key(io.StringIO(material), password=None)
+                break
+        if key is None:
+            raise _RemoteError(
+                f"{hop_name_prefix(self._name)}SFTP private_key could not be loaded as an RSA, "
+                f"ECDSA or Ed25519 key (BACKLOG #7020); {_SFTP_KEY_TYPES_TEXT}. Refused before "
+                "login, so no credential was sent",
+                permanent=True,
+                config_fault=True,
+            )
         bits = int(key.get_bits())
-        if bits < _SFTP_MIN_RSA_BITS:
+        if key.get_name() == "ssh-rsa" and bits < _SFTP_MIN_RSA_BITS:
             raise _RemoteError(
                 f"SFTP private_key is RSA-{bits}, below the {_SFTP_MIN_RSA_BITS}-bit floor; generate "
                 f"a key of at least {_SFTP_MIN_RSA_BITS} bits (BACKLOG #1352)",
                 permanent=True,
+                # Every queued row would meet the same key (BACKLOG #7020).
+                config_fault=True,
             )
+        self._loaded_key = (text, key)
         return key
 
     def list_dir(self, remote_dir: str) -> list[tuple[str, int]]:
@@ -2773,6 +2901,46 @@ def _anon_ftp_guard(
     )
 
 
+#: The text settings a dial hands the socket layer or the server as written (BACKLOG #7017).
+_DIALLED_TEXT = ("host", "remote_dir", "username", "password")
+
+
+def _refuse_unusable_text(s: Mapping[str, Any], *, connection: str | None) -> None:
+    """Refuse, at build, a ``host``, ``remote_dir``, ``username`` or ``password`` that no dial
+    could use, naming the setting and withholding its value (BACKLOG #7017).
+
+    Each passed the build before and failed only at dial time, on every retry alike: at least
+    ``ftplib``'s refusal of a CR or LF in a command escaped the delivery contract as a bare
+    ``ValueError``, and a host with whitespace failed name resolution as a dropped connection would.
+    Refused here:
+
+    - any of the four holding a C0 control character, DEL or a lone surrogate (an undecodable
+      byte), which no session can encode or send;
+    - a ``host`` holding whitespace, which no host name or address does, so a whitespace-only one
+      too, or text the socket layer's IDNA encoding refuses (:func:`_checked_host_text`);
+    - a whitespace-only ``remote_dir``.
+
+    An unset or empty ``username`` or ``password`` is not refused: it means no credential."""
+    prefix = hop_name_prefix(connection)
+    for key in _DIALLED_TEXT:
+        value = s.get(key)
+        if value is None:
+            continue
+        text = str(value)
+        why: str | None = None
+        if has_control_char(text) or has_lone_surrogate(text):
+            why = "holds a control character or an undecodable byte"
+        elif key == "host" and any(ch.isspace() for ch in text):
+            why = "holds whitespace, which no host name or address does"
+        elif key == "remote_dir" and not text.strip():
+            why = "is whitespace only"
+        if why is not None:
+            raise ValueError(
+                f"{prefix}REMOTEFILE {key} {why} (value withheld); correct the setting"
+            )
+    _checked_host_text(str(s["host"]), f"{prefix}REMOTEFILE host")
+
+
 def _validate_common(
     s: dict[str, Any],
     *,
@@ -2780,8 +2948,9 @@ def _validate_common(
     cleartext_reason: str | None = None,
     connection: str | None,
 ) -> str:
-    """Shared construction-time validation: required ``host``/``remote_dir``, a known ``protocol``, and
-    the cleartext-FTP credential guard. Returns the normalized protocol.
+    """Shared construction-time validation: required ``host``/``remote_dir``, text settings a dial
+    could use (:func:`_refuse_unusable_text`), a known ``protocol``, and the cleartext-FTP credential
+    guard. Returns the normalized protocol.
 
     The ADR 0153 acceptance pair is threaded through to the anonymous-ftp hop guard below — it must
     reach the ENFORCED gate that runs here, not just the destination's send-time backstop, or a declared
@@ -2790,6 +2959,7 @@ def _validate_common(
     for req in ("host", "remote_dir"):
         if not s.get(req):
             raise ValueError(f"REMOTEFILE connector requires a {req!r} setting")
+    _refuse_unusable_text(s, connection=connection)
     protocol = remote_file_protocol(s)
     if protocol not in _PROTOCOLS:
         raise ValueError(f"REMOTEFILE protocol must be one of {_PROTOCOLS}, got {protocol!r}")

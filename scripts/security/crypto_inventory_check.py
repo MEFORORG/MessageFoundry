@@ -2006,6 +2006,10 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "key_cert:cryptography.hazmat.primitives.serialization.load_pem_private_key",
             "key_cert:cryptography.hazmat.primitives.serialization.load_ssh_private_key",
             "key_cert:messagefoundry.keywrap.ssh_key_encrypted",
+            # BACKLOG #7020: the SFTP client key, already read unencrypted, is written back out
+            # unencrypted in the OpenSSH format, in memory only, for paramiko's key class of its
+            # type to read. Nothing is derived from a password and nothing reaches disk.
+            "key_cert:.private_bytes()",
             "key_cert:via messagefoundry.config.tls_policy",
             "key_cert:via messagefoundry.keywrap",
             "tls_context:.check_hostname =",

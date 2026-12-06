@@ -358,14 +358,14 @@ class _JunkSizeMlsd(_ScriptedFtp):
         return iter([("a.hl7", {"type": "file", "size": f"/in/{NAME}"})])
 
 
-def test_an_mlsd_size_that_is_no_number_fails_transient(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The client's own read of an ``MLSD`` size is a reply read too, so it maps like ``ftplib``'s."""
-    with pytest.raises(_RemoteError) as caught:
-        _ftp_client(_JunkSizeMlsd({}), monkeypatch).list_entries("/in")
-    assert str(caught.value) == "FTP operation failed: ValueError"
-    assert caught.value.permanent is False
-    assert caught.value.__context__ is None and caught.value.__cause__ is None
-    assert MRN not in _traceback(caught.value)
+def test_an_mlsd_size_that_is_no_number_lists_the_file_unsized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ``MLSD`` size that is no number reads as an unknown size, so it raises nothing whose text
+    could quote the reply, and the listing goes on (BACKLOG #7019). It failed the whole listing
+    transient before; ``tests/test_b20060_remotefile_client.py`` holds the other shapes."""
+    listed = _ftp_client(_JunkSizeMlsd({}), monkeypatch).list_entries("/in")
+    assert [(e.name, e.size, e.size_known) for e in listed] == [("a.hl7", 0, False)]
 
 
 def test_a_newline_in_a_credential_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
