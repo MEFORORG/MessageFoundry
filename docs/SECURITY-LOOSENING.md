@@ -151,10 +151,13 @@ trims surrounding whitespace, then recognizes two shapes only:
 - a value that starts, in any letter case, with `Bearer`, `Basic`, `Digest` or `Negotiate` and
   white space, or with `AWS4-HMAC`, as in `AWS4-HMAC-SHA256`. One case is excluded: a scheme word
   followed by prose, such as `Basic metabolic panel`, is not credential-shaped. Prose there means
-  at least two more words, each of at most 20 ASCII letters with at most one `,`, `;`, `.` or `:`
-  after them, and none that decodes as base64 to a `user:password` pair (vault BACKLOG #4740). A
-  digit, an `=` or other punctuation anywhere after the scheme word keeps the value
-  credential-shaped. Every credential the HTTP authentication standard (RFC 7235) defines is one
+  at least two more words, each of at most 20 ASCII letters in one letter case (all lower, all
+  upper or capitalized) with at most one `,`, `;`, `.` or `:` after them, and none that decodes as
+  base64, padded or not, to a `user:password` pair (vault BACKLOG #4740). A digit, an `=` or other
+  punctuation anywhere after the scheme word, or a word in mixed case, keeps the value
+  credential-shaped. The limit of this test: a token of at most 20 letters in one letter case that
+  decodes to no such pair, after another word, as in `Bearer token abcdefghij`, cannot be told
+  from prose, so it is not credential-shaped either. Every credential the HTTP authentication standard (RFC 7235) defines is one
   token after the scheme word or a list of `name=value` parameters, so each one is still
   credential-shaped;
 - a JWT: the whole value matches `^eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]+$`,

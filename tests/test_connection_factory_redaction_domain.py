@@ -807,6 +807,8 @@ _CREDENTIAL_SHAPES = (
     "Bearer token then tok3n",
     "Basic auth dXNlcjpwYXNz",
     "Bearer some words, then-a-hyphen",
+    "Basic dXNlcjpzZWNyZXQ trailing words",  # padding stripped
+    "Negotiate AbCdEfGhIj extra",  # mixed case
     'Digest username="u", realm="r", nonce="n", response="0a1b"',
     'Digest realm = "r"',
     "Negotiate YIIZ...",

@@ -2458,12 +2458,24 @@ _PROSE_WORD = re.compile(r"[A-Za-z]{1,20}[,;.:]?")
 
 
 def _decodes_to_a_basic_pair(word: str) -> bool:
-    """Whether ``word`` is base64 for a ``user:password`` pair, as a short all-letter one can be
-    (``dXNlcjpwYXNz``)."""
+    """Whether ``word`` is base64 for a ``user:password`` pair, padded or with its ``=`` padding
+    stripped, as a short all-letter one can be (``dXNlcjpwYXNz``)."""
     try:
-        return b":" in base64.b64decode(word, validate=True)
-    except binascii.Error:  # not base64 at all, such as a length not a multiple of 4: a word
+        return b":" in base64.b64decode(word + "=" * (-len(word) % 4), validate=True)
+    except binascii.Error:  # not base64 at all, such as a length that leaves one spare character
         return False
+
+
+def _is_prose_word(word: str) -> bool:
+    """One word of prose after a scheme word: a :data:`_PROSE_WORD` in one letter case, all lower,
+    all upper or capitalized (a random token of letters is almost always mixed case), that does
+    not decode as base64 to a ``user:password`` pair."""
+    letters = word.rstrip(",;.:")
+    return (
+        _PROSE_WORD.fullmatch(word) is not None
+        and (letters.islower() or letters.isupper() or letters.istitle())
+        and not _decodes_to_a_basic_pair(letters)
+    )
 
 
 def _reads_as_prose_after_scheme(rest: str) -> bool:
@@ -2471,15 +2483,14 @@ def _reads_as_prose_after_scheme(rest: str) -> bool:
     ``Basic metabolic panel``, rather than a credential (vault BACKLOG #4740).
 
     Every credential RFC 7235 defines is the scheme, white space, then ONE token68 word or an
-    auth-param list, and every auth-param holds ``=``. So prose here is at least two words, and
-    EVERY word is a :data:`_PROSE_WORD` that does not decode as base64 to a ``user:password``
-    pair. A digit, an ``=`` or any other token68 punctuation anywhere, a word longer than 20
-    letters, or a word that decodes to such a pair, keeps the value a credential. So a token
-    after an ordinary word, as in ``Bearer token <jwt>``, is still one."""
+    auth-param list, and every auth-param holds ``=``. So prose here is at least two words, each
+    :func:`_is_prose_word`. A digit, an ``=`` or any other token68 punctuation anywhere, a word
+    longer than 20 letters, a word in mixed letter case, or one that decodes to a Basic pair keeps
+    the value a credential. What it cannot tell from prose: a token of at most 20 letters in one
+    letter case that does not decode to such a pair, after another word, as in
+    ``Bearer token abcdefghij``; ``docs/SECURITY-LOOSENING.md`` records that limit."""
     words = rest.split()
-    return len(words) >= 2 and all(
-        _PROSE_WORD.fullmatch(w) and not _decodes_to_a_basic_pair(w.rstrip(",;.:")) for w in words
-    )
+    return len(words) >= 2 and all(_is_prose_word(w) for w in words)
 
 
 def _looks_like_a_credential_value(value: object) -> bool:

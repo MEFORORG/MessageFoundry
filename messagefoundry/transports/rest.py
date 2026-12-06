@@ -748,7 +748,10 @@ def _withholds_host(p: urllib.parse.SplitResult) -> bool:
 
 
 #: What :func:`url_host_label` prints in place of a host it must not print.
-HOST_WITHHELD = "(withheld: the URL may hide a credential where its host is read)"
+HOST_WITHHELD = (
+    "(withheld: this URL's host is not in a form a refusal prints, since some such forms hide a "
+    "credential)"
+)
 
 
 def url_host_label(url: str) -> str:
@@ -761,8 +764,10 @@ def url_host_label(url: str) -> str:
     ``https://svc:12/a?b@host`` both pass it, and their ``hostname`` is the username or token
     head. So any ``@`` after the authority withholds the host, an email in a query included.
 
-    The HTTP-family hop refusals in this module print this, never the raw host they decide on:
-    at least the cleartext, verify-off, send-time and revocation refusals (vault BACKLOG #4784)."""
+    At least the cleartext, verify-off, send-time and revocation refusals in this module print
+    this rather than the host they decide on (vault BACKLOG #4784). The web-proxy credential
+    refusal prints the host of the proxy URL that ``parse_proxy_url`` rebuilt, which holds no
+    userinfo, path or query."""
     p = _split_for_render(url)
     return HOST_WITHHELD if p is None or _withholds_host(p) else (p.hostname or "")
 

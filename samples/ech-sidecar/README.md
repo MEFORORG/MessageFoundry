@@ -64,7 +64,9 @@ A conforming sidecar is a **loopback TLS-terminating re-originator**, not a tunn
    nothing there: a REST connection refuses `verify_tls = false` and `tls_allow_expired` beside
    `ech_egress` for that reason, and its `tls_ca_file` and the `[tls]` CRL settings are not applied
    to the destination. This check is the only one the destination's certificate gets (vault
-   BACKLOG #2707).
+   BACKLOG #2707). This contract does not ask the sidecar to check revocation, and the engine
+   checks none on this path, so a `tls_revocation_attested` on an ECH connection must rest on a
+   revocation check the sidecar or the partner's PKI is known to make, not on this contract.
 
 Candidate implementations (operator-supplied, downloaded beside the engine like OpenBao for the store
 sidecar): **sing-box** (Go `crypto/tls` client ECH since 1.23) configured as a TLS-terminating proxy, or a
@@ -134,9 +136,8 @@ cleartext note under `[egress]` in [CONFIGURATION.md](../../docs/CONFIGURATION.m
 (the sidecar *is* that connection's egress proxy) — refused in `RestDestination.__init__`
 ([`transports/rest.py`](../../messagefoundry/transports/rest.py); named by symbol rather than by line,
 because a line number goes stale silently and a wrong one reads as a working reference forever).
-At least `verify_tls = false`, `tls_allow_expired` and HTTP Digest are refused beside it there
-too; point 5 of the contract above says why for the first two. It composes with the connection's
-allowlist/signing posture.
+HTTP Digest is refused beside it there too, and so are the settings point 5 of the contract names.
+It composes with the connection's allowlist/signing posture.
 
 **Both of the connection's outbound hops take the sidecar.** The delivery request and — when the
 connection uses OAuth2 client-credentials or SMART Backend Services — the **token-endpoint POST** are
