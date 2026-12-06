@@ -624,25 +624,34 @@ def test_a_64_bit_and_a_32_bit_read_of_one_serial_are_one_volume(tmp_path, monke
     other way on the same volume, so the local fallback cannot run there."""
     root = (tmp_path / "root").absolute()
     root.mkdir()
-    probe_fd = dr_backup._open_for_owner(root)
-    dir_fd = dr_backup._open_for_owner(root)
-    try:
+    serial_64 = 0x1A2B3C4D_5E6F7081
+    with contextlib.ExitStack() as stack:
+        probe_fd = dr_backup._open_for_owner(root)
+        stack.callback(os.close, probe_fd)
+        dir_fd = dr_backup._open_for_owner(root)
+        stack.callback(os.close, dir_fd)
+        other_fd = dr_backup._open_for_owner(root)
+        stack.callback(os.close, other_fd)
+        stack.callback(monkeypatch.undo)
         real_fstat = os.fstat
-        serial_64 = 0x1A2B3C4D_5E6F7081
-        reads = {probe_fd: serial_64, dir_fd: serial_64 & 0xFFFFFFFF}
+        reads = {
+            probe_fd: serial_64,
+            dir_fd: serial_64 & 0xFFFFFFFF,
+            other_fd: serial_64 ^ 1,  # another volume: its low half differs
+        }
 
         def fstat(of: int) -> os.stat_result | SimpleNamespace:
             return SimpleNamespace(st_dev=reads[of]) if of in reads else real_fstat(of)
 
         monkeypatch.setattr(os, "fstat", fstat)
+        # The control: the stub is what the descriptors read, and their raw reads differ.
+        assert os.fstat(probe_fd).st_dev != os.fstat(dir_fd).st_dev
         assert dr_backup._fd_volume(probe_fd) == dr_backup._fd_volume(dir_fd)
-        refusals = dr_backup._ListRefusedVolumes()
-        refusals.record(dr_backup._fd_volume(probe_fd))
-        assert refusals.covers(dir_fd) is True
-    finally:
-        monkeypatch.undo()
-        os.close(dir_fd)
-        os.close(probe_fd)
+        for refused_fd, asked_fd in ((probe_fd, dir_fd), (dir_fd, probe_fd)):
+            refusals = dr_backup._ListRefusedVolumes()
+            refusals.record(dr_backup._fd_volume(refused_fd))
+            assert refusals.covers(asked_fd) is True
+            assert refusals.covers(other_fd) is False
 
 
 def test_a_list_refusal_whose_volume_cannot_be_read_covers_every_volume(tmp_path) -> None:
