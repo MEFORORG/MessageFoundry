@@ -618,6 +618,33 @@ def _fd_reads_volume_zero(fd: int, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "fstat", fstat)
 
 
+def test_a_64_bit_and_a_32_bit_read_of_one_serial_are_one_volume(tmp_path, monkeypatch) -> None:
+    """Windows reports ``st_dev`` as the 64-bit volume serial when the file-id read succeeds on a
+    handle and the 32-bit one when it does not. A refusal read one way covers a directory read the
+    other way on the same volume, so the local fallback cannot run there."""
+    root = (tmp_path / "root").absolute()
+    root.mkdir()
+    probe_fd = dr_backup._open_for_owner(root)
+    dir_fd = dr_backup._open_for_owner(root)
+    try:
+        real_fstat = os.fstat
+        serial_64 = 0x1A2B3C4D_5E6F7081
+        reads = {probe_fd: serial_64, dir_fd: serial_64 & 0xFFFFFFFF}
+
+        def fstat(of: int) -> os.stat_result | SimpleNamespace:
+            return SimpleNamespace(st_dev=reads[of]) if of in reads else real_fstat(of)
+
+        monkeypatch.setattr(os, "fstat", fstat)
+        assert dr_backup._fd_volume(probe_fd) == dr_backup._fd_volume(dir_fd)
+        refusals = dr_backup._ListRefusedVolumes()
+        refusals.record(dr_backup._fd_volume(probe_fd))
+        assert refusals.covers(dir_fd) is True
+    finally:
+        monkeypatch.undo()
+        os.close(dir_fd)
+        os.close(probe_fd)
+
+
 def test_a_list_refusal_whose_volume_cannot_be_read_covers_every_volume(tmp_path) -> None:
     root = (tmp_path / "root").absolute()
     root.mkdir()

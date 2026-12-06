@@ -4389,7 +4389,7 @@ def _fd_volume(fd: int) -> int | None:
     except OSError as exc:
         log.warning("DR staging: could not read the volume of an open object: %s", safe_exc(exc))
         return None
-    return volume or None
+    return (volume & 0xFFFFFFFF) or None
 
 
 def _local_owner_without_a_write(root: Path, refusals: _ListRefusedVolumes) -> object | None:
