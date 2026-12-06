@@ -1893,6 +1893,135 @@ def test_a_file_whose_name_count_cannot_be_read_is_named_not_reset(tmp_path: Pat
     assert not any("inner.py" in p and "could not be read" in p for p in got["problems"])
 
 
+# --- -LockConfigDir REFUSES a config file whose name count cannot be read, before anything acts -----
+# The walk above skips such a file and only names it in a warning, so the install would end with that
+# file keeping its own entries, where origin/main reset it. The preflight reads every count first and
+# refuses, naming the file, fsutil's exit code and the remedy (the Lander's hold on PR 3648).
+
+_LINK_COUNT_FNS = [
+    "Get-FileLinkState",
+    "ConvertTo-PowerShellLiteral",
+    "Test-PathSegmentDotOrSpace",
+    "Get-ConfigLinkCountProblem",
+]
+
+
+def _link_count_tree(tmp_path: Path) -> Path:
+    cfg = tmp_path / f"cfg-{uuid.uuid4().hex[:8]}" / "config"
+    (cfg / "sub").mkdir(parents=True)
+    (cfg / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (cfg / "sub" / "inner.py").write_text("Y = 2\n", encoding="utf-8")
+    return cfg
+
+
+@_windows_only
+def test_lock_config_dir_refuses_a_file_whose_name_count_cannot_be_read(tmp_path: Path) -> None:
+    """A real unread count: mod.py's access list is cut to SYSTEM, so fsutil cannot list its names
+    for this account. The refusal names the file, fsutil's exit code and the remedy, and changes
+    nothing: mod.py's access list and owner read the same after it. inner.py reads one name."""
+    assert _SCRIPT is not None
+    cfg = _link_count_tree(tmp_path)
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $cfg = {_psq(str(cfg))}
+  $mod = Join-Path $cfg 'mod.py'
+  $fsutil = Join-Path ([Environment]::SystemDirectory) 'fsutil.exe'
+  function Read-State([string]$p) {{
+    $acl = Get-Acl -LiteralPath $p
+    [pscustomobject]@{{ sddl = $acl.Sddl; protected = $acl.AreAccessRulesProtected }}
+  }}
+  try {{
+    & icacls $mod /inheritance:r /grant:r '*S-1-5-18:F' | Out-Null
+    $global:LASTEXITCODE = $null
+    & $fsutil hardlink list $mod 2>$null | Out-Null
+    $control = $LASTEXITCODE
+    $before = Read-State $mod
+    $problem = Get-ConfigLinkCountProblem -Path $cfg
+    $after = Read-State $mod
+    [pscustomobject]@{{ control = $control; problem = $problem; before = $before; after = $after }} |
+      ConvertTo-Json -Depth 4 -Compress
+  }} finally {{
+    # The owner keeps WRITE_DAC, so the test can put the file back in reach for pytest.
+    & icacls $mod /inheritance:e /grant "${{me}}:F" | Out-Null
+  }}
+"""
+    got = json.loads(
+        _ok(_extract(_SCRIPT, _LINK_COUNT_FNS, body), tmp_path).strip().splitlines()[-1]
+    )
+    if got["control"] == 0:
+        pytest.skip(
+            "SKIP (control not established): fsutil still read mod.py with only SYSTEM granted, "
+            "so this account cannot make an unread name count; the stubbed test below still runs"
+        )
+    problem = str(got["problem"])
+    assert "mod.py" in problem, problem
+    assert f"fsutil hardlink list exited {got['control']}" in problem, problem
+    assert "/L /setowner *S-1-5-32-544" in problem and "local NTFS volume" in problem, problem
+    assert "inner.py" not in problem, problem
+    assert got["after"] == got["before"], (
+        f"the preflight read changed mod.py's access list or owner: {got['before']} -> {got['after']}"
+    )
+
+
+@_windows_only
+def test_the_link_count_read_names_only_an_unread_file(tmp_path: Path) -> None:
+    """The stub stands in for a read that fails on mod.py alone. inner.py, below a folder, reads as one
+    name and is not named, and a tree where every count reads is cleared: the positive control."""
+    assert _SCRIPT is not None
+    cfg = _link_count_tree(tmp_path)
+    body = rf"""
+  $cfg = {_psq(str(cfg))}
+  function Get-FileLinkState {{ param($Path) if ($Path -like '*mod.py') {{ 'unread' }} else {{ 'single' }} }}
+  $unread = Get-ConfigLinkCountProblem -Path $cfg
+  function Get-FileLinkState {{ param($Path) if ($Path -like '*inner.py') {{ 'unread' }} else {{ 'single' }} }}
+  $nested = Get-ConfigLinkCountProblem -Path $cfg
+  function Get-FileLinkState {{ param($Path) 'single' }}
+  $clean = Get-ConfigLinkCountProblem -Path $cfg
+  [pscustomobject]@{{ unread = $unread; nested = $nested; clean = $clean }} | ConvertTo-Json -Compress
+"""
+    got = json.loads(
+        _ok(_extract(_SCRIPT, _LINK_COUNT_FNS, body), tmp_path).strip().splitlines()[-1]
+    )
+    assert "mod.py" in got["unread"] and "fsutil hardlink list exited" in got["unread"], got
+    assert "inner.py" in got["nested"], f"the walk did not reach a file below a folder: {got}"
+    assert got["clean"] == "", got
+
+
+def test_lock_config_dir_refuses_an_unread_link_count_before_any_act(tmp_path: Path) -> None:
+    """The read runs at the top level, under -LockConfigDir, and throws on a problem, BEFORE the
+    first command that acts: an icacls call, a folder made, NSSM resolved, the engine built or the
+    service registered or locked. So a re-run after the remedy starts from an untouched host."""
+    facts = _preflight_facts(tmp_path)
+    reads = [c for c in facts["commands"] if _named(c, "Get-ConfigLinkCountProblem")]
+    assert len(reads) == 1, f"expected one Get-ConfigLinkCountProblem call, found {len(reads)}"
+    read = reads[0]
+    assert not read["inFunction"], "the read sits in a function, so its offset is not its run order"
+    acts = (
+        "icacls",
+        "New-Item",
+        "New-AdminOnlyFolder",
+        "New-RestrictedDirectory",
+        "Resolve-Nssm",
+        "Build-EngineInstall",
+        "Invoke-Nssm",
+        "Set-ServiceAccount",
+        *_ACL_CALLS,
+    )
+    top = [c for c in facts["commands"] if not c["inFunction"] and any(_named(c, a) for a in acts)]
+    assert any(_named(c, "Resolve-Nssm") for c in top) and any(
+        _named(c, "Set-SecureConfigAcl") for c in top
+    ), "CONTROL FAILED: the acting calls were not found at the top level"
+    first = min(top, key=lambda c: c["start"])
+    assert read["start"] < first["start"], (
+        f"the link-count read (line {read['line']}) runs after {first['name']} at line "
+        f"{first['line']}, so a refusal would leave the host changed"
+    )
+    text = _script_text()
+    at = text.index("$linkCountProblem = Get-ConfigLinkCountProblem -Path $LinkReadPath")
+    guard = text[text.rindex("if ($LockConfigDir) {", 0, at) : at + 400]
+    assert "throw (" in guard and "Nothing was" in guard, guard
+
+
 @_windows_only
 def test_every_owner_in_the_config_tree_is_read_back(tmp_path: Path) -> None:
     """The guard refuses a dir or *.py whose owner it cannot trust, so an owner the lockdown could

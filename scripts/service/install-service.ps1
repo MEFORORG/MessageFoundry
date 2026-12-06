@@ -2602,6 +2602,63 @@ function Reset-ConfigTreeAcl {
     return $problems
 }
 
+function Get-ConfigLinkCountProblem {
+    <#
+      Why -LockConfigDir must not lock $Path, or "" when it may: a file below $Path whose name count
+      Get-FileLinkState cannot read. Read before anything acts. Reset-ConfigTreeAcl resets only a
+      file it reads as having one name, so such a file would keep its own entries, a broad one
+      included, under an install that went on; the install refuses instead, naming the file, the
+      cause with fsutil's exit code, and the remedy.
+
+      The walk is Reset-ConfigTreeAcl's: a junction, link, mounted folder or file reparse point is
+      neither read nor entered, a file gone since the listing is skipped, and a file with a second
+      name is left alone. That walk names each of those itself. So is a folder that cannot be
+      listed here.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $fsutil = Join-Path ([Environment]::SystemDirectory) "fsutil.exe"
+    $pending = New-Object System.Collections.Generic.Queue[string]
+    $pending.Enqueue($Path)
+    while ($pending.Count -gt 0) {
+        $dir = $pending.Dequeue()
+        try { $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) } catch { continue }
+        foreach ($child in $children) {
+            if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+            if ($child.PSIsContainer) {
+                $pending.Enqueue($child.FullName)
+                continue
+            }
+            if ((Get-FileLinkState -Path $child.FullName) -ne "unread") { continue }
+            # Read again for its exit code, which Get-FileLinkState does not return.
+            $cause = try {
+                $global:LASTEXITCODE = $null
+                & $fsutil hardlink list $child.FullName 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    "fsutil hardlink list exited 0, but the file could not be opened or no name was listed"
+                } else { "fsutil hardlink list exited $LASTEXITCODE" }
+            } catch { "fsutil hardlink list could not be run ($($_.Exception.Message))" }
+            $named = "'$($child.FullName)'"
+            $remedy = ("Keep the config directory on a local NTFS volume, which is the only kind fsutil " +
+                "reads. A file whose access list leaves Administrators out reads the same: make " +
+                "Administrators its owner")
+            # Windows tools drop a trailing dot or space from a name, so a command naming such a file
+            # would act on another one; only a file named exactly gets commands.
+            if (Test-PathSegmentDotOrSpace $child.FullName) {
+                $remedy += (", with a tool that takes the exact name, since a part of its path ends in a " +
+                    "dot or a space. Then re-run")
+            } else {
+                $literal = ConvertTo-PowerShellLiteral $child.FullName
+                $remedy += (" with this command:`n    icacls $literal /L /setowner *S-1-5-32-544`n" +
+                    "Check that this command then reads it:`n    fsutil hardlink list $literal`n" +
+                    "Then re-run")
+            }
+            return ("how many names $named has could not be read ($cause), so its access list, which " +
+                "another name may share, could not be reset with the rest. $remedy")
+        }
+    }
+    return ""
+}
+
 function Get-CrashDumpImageName {
     <#
       The image names whose WER behaviour must be suppressed (ADR 0152 Phase 0): the interpreter the
@@ -4126,6 +4183,48 @@ if ($ServiceConfig -and -not (Test-Path -LiteralPath $ServiceConfig -PathType Le
     throw "Service settings file not found at: $ServiceConfig"
 }
 
+# The folders `serve` checks at start besides -Config, each with the file in it: the value file's
+# and the settings file's (vault BACKLOG #2626). The value folder is the default name only: a
+# settings file that renames [environments].dir moves the value file, and the installer does not
+# read the settings.
+$ValueFolder = Join-Path $ValuesAnchor "environments"
+$StartFolders = @()
+if (Test-Path -LiteralPath $ValueFolder -PathType Container) {
+    $StartFolders += [pscustomobject]@{ Path = $ValueFolder; NotWithin = @(); OnlyFolders = $null }
+}
+# The settings file's folder is wherever that file sits, and locking it reaches every folder below
+# it. So it is locked only when it is MessageFoundry's own: Get-LockPathProblem's checks, not in
+# the checkout, and holding no folder but -Config and the value folder. The value folder may sit
+# in the checkout, as the config directory may: it is a folder of its own by name, and the
+# windows-service-smoke CI leg locks the checkout's environments\ this way.
+if ($ServiceConfig) {
+    $StartFolders += [pscustomobject]@{
+        Path = (Split-Path -Parent $ServiceConfig); NotWithin = @($RepoRoot); OnlyFolders = @($Config, $ValueFolder)
+    }
+}
+$StartFolders = @($StartFolders | Where-Object { $_.Path.TrimEnd('\') -ne $Config.TrimEnd('\') })
+
+# --- a file -LockConfigDir could not reset is refused before anything acts ----------------------------
+# Reset-ConfigTreeAcl resets only a file whose name count it reads, so a file whose count cannot be
+# read would keep its own entries under an install that went on. Each folder the lock would walk is
+# read here: -Config, and each start folder Get-LockPathProblem clears now. The lock below judges
+# the start folders again, after this install has made its own folders. A folder that judgment
+# clears and this one did not is walked by the lock without this read, and Reset-ConfigTreeAcl
+# then names a file there whose count it cannot read; nothing here closes that.
+if ($LockConfigDir) {
+    $LinkReadPaths = @($Config) + @($StartFolders | Where-Object {
+            -not (Get-LockPathProblem -Path $_.Path -Holds $LockKeepOut `
+                    -NotWithin (@($_.NotWithin) + $LockNotWithin) -OnlyFolders $_.OnlyFolders)
+        } | ForEach-Object { $_.Path })
+    foreach ($LinkReadPath in $LinkReadPaths) {
+        $linkCountProblem = Get-ConfigLinkCountProblem -Path $LinkReadPath
+        if ($linkCountProblem) {
+            throw ("-LockConfigDir will not lock '$LinkReadPath': $linkCountProblem. Nothing was " +
+                "changed (docs/SERVICE.md 'Lock down the config directory (CONFIG-2)').")
+        }
+    }
+}
+
 # --- key custody: [store].key_provider = 'host' (vault BACKLOG #3411, S3 slice B3c) --------------------
 # On a rerun, a MEFOR_STORE_KEY_PROVIDER in the service's NSSM environment (AppEnvironmentExtra)
 # wins over the settings file, as an environment variable does at start. No other environment is
@@ -4804,26 +4903,8 @@ if ($ServiceAccount) {
 # satisfying the in-process guard that refuses a config dir/module any low-privilege principal can write.
 # Without the switch we stay additive and WARN that the guard will refuse to load if an inherited write
 # ACE survives.
-# The folders `serve` checks at start besides -Config, each with the file in it: the value file's
-# and the settings file's (vault BACKLOG #2626). The value folder is the default name only: a
-# settings file that renames [environments].dir moves the value file, and the installer does not
-# read the settings.
-$ValueFolder = Join-Path $ValuesAnchor "environments"
-$StartFolders = @()
-if (Test-Path -LiteralPath $ValueFolder -PathType Container) {
-    $StartFolders += [pscustomobject]@{ Path = $ValueFolder; NotWithin = @(); OnlyFolders = $null }
-}
-# The settings file's folder is wherever that file sits, and locking it reaches every folder below
-# it. So it is locked only when it is MessageFoundry's own: Get-LockPathProblem's checks, not in
-# the checkout, and holding no folder but -Config and the value folder. The value folder may sit
-# in the checkout, as the config directory may: it is a folder of its own by name, and the
-# windows-service-smoke CI leg locks the checkout's environments\ this way.
-if ($ServiceConfig) {
-    $StartFolders += [pscustomobject]@{
-        Path = (Split-Path -Parent $ServiceConfig); NotWithin = @($RepoRoot); OnlyFolders = @($Config, $ValueFolder)
-    }
-}
-$StartFolders = @($StartFolders | Where-Object { $_.Path.TrimEnd('\') -ne $Config.TrimEnd('\') })
+# The folders `serve` checks at start besides -Config are listed in $StartFolders, before anything
+# acts.
 $UnlockedFolders = @()
 if ($LockConfigDir) {
     $LockPaths = @($Config)

@@ -1153,10 +1153,15 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   point whose link type it cannot read, and a file it reads as hard-linked, each as its checks of
   the item read it. It changes each other
   item with icacls /L. A hard-linked file it does not detect is changed under every name it has.
-  A config file whose name count the installer cannot read is skipped and named in a warning too,
-  rather than reset as if it had one name; the count is read with `fsutil hardlink list`, which
-  reads only a local NTFS volume (the `-DataDir` refusal under *Install* says so), so the remedy
-  is at least to keep the config dir on a local NTFS volume and run the lockdown again.
+  A config file whose name count the installer cannot read is **refused** before anything is
+  installed or changed, rather than skipped: the refusal names the file and the cause, with
+  `fsutil hardlink list`'s exit code, and the remedy. That covers the config dir and each start
+  folder the lockdown would lock. The count is read with `fsutil hardlink list`, which reads only
+  a local NTFS volume (the `-DataDir` refusal under *Install* says so), and a file whose access
+  list leaves Administrators out reads the same. So the remedy is at least to keep the config dir
+  on a local NTFS volume and, for such a file, to make Administrators its owner with
+  `icacls "<file>" /L /setowner *S-1-5-32-544` elevated, then re-run the install. A file whose
+  count stops reading after that check is still skipped and named in a warning by the lockdown.
   A write grant the run-as account held below the dir becomes read, and
   is named in a warning too. It is **opt-in** because the config dir often lives inside a developer's repo
   where stripping inheritance is surprising — for production, point `-Config` at a dedicated
