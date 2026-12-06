@@ -32,8 +32,8 @@ the readers of those settings go through. The design is ADR 0214.
   neither file.
 
 **What this slice does not do**, at least: refuse a secret found in the environment (slice B
-later made the NSSM reading in :mod:`messagefoundry.serviceenv` refuse one in the service's own
-lists, where it could read them);
+later made the NSSM reading in :mod:`messagefoundry.serviceenv` refuse some, as that module
+says);
 create the directory (the Windows service installer does, slice C, and names it to the service);
 wrap a file with DPAPI (a plain file restricted by
 its access list is the control, and whether a Windows file is also wrapped waits on a spike); and
@@ -72,6 +72,7 @@ __all__ = [
     "open_secrets_directory",
     "secret_setting",
     "secret_settings",
+    "vault_token_unset",
 ]
 
 #: The variable that names the secrets directory. A path, not a secret.
@@ -629,6 +630,34 @@ def secret_settings(
             value = directory.read(name)
         found[name] = environ.get(name) if value is None else value
     return found
+
+
+def vault_token_unset(variable: str, subject: str, platform: str | None = None) -> str:
+    """The refusal for a Vault token ``variable`` that is unset or empty, naming what it is the
+    token of as ``subject``, for ``platform``, this process's when ``None``. Fixed text, never a
+    value. Both Vault hops build their unset-token refusal here (BACKLOG #2851, #4800); each
+    keeps its own unset-address text.
+
+    On Windows the token is to go in the secrets directory only, never in the service's environment
+    (owner ruling 2026-10-01), so that text never points a Windows operator at the environment.
+    :mod:`messagefoundry.serviceenv` says where a token in the environment refuses the start and
+    what it misses. :func:`secret_settings` still reads the environment's token when the secrets
+    directory is unset or holds no file for it; refusing that on Windows is one limb of vault
+    BACKLOG #4800 item 1."""
+    if (platform or sys.platform) == "win32":
+        return (
+            f"{variable} is not set or is empty, so the {subject} is not known. On Windows, supply "
+            f"it only as the file named {variable} in the secrets directory "
+            f"{SECRETS_DIRECTORY_VARIABLE} names, never in the service's environment. The engine "
+            f"never reads VAULT_TOKEN or ~/.vault-token in its place. Run check-privileges with "
+            f"{SECRETS_DIRECTORY_VARIABLE} set as the service has it"
+        )
+    return (
+        f"{variable} is not set or is empty, in the secrets directory or the environment, so the "
+        f"{subject} is not known. The engine reads only the token named there, never VAULT_TOKEN "
+        f"or ~/.vault-token. Supply it to the service in one of those two places, and run "
+        f"check-privileges with the service's environment"
+    )
 
 
 def secret_setting(name: str, *, environ: Mapping[str, str] | None = None) -> str | None:

@@ -31,7 +31,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -45,7 +44,11 @@ from messagefoundry.config.tls_policy import (
     vault_client_verify_kwargs,
     vault_hop_refusal_text,
 )
-from messagefoundry.engine_secrets import SecretsDirectoryError, secret_setting
+from messagefoundry.engine_secrets import (
+    SecretsDirectoryError,
+    secret_setting,
+    vault_token_unset,
+)
 from messagefoundry.store.keyprovider import KeyProviderError, _split_retired
 
 if TYPE_CHECKING:
@@ -70,7 +73,8 @@ _VAULT_TRANSIT_CONNECTOR = "Vault transit key provider"
 # None, hvac reads VAULT_ADDR, VAULT_TOKEN and then ~/.vault-token. In an operator's shell those
 # are the operator's own Vault and token, usually with wider rights than the engine needs, and a
 # stray VAULT_ADDR on a service account would receive the engine's token. So an unset or empty
-# variable refuses, with the fixed text below, rather than fall back.
+# variable refuses, with fixed text (the address's below, the token's from
+# engine_secrets.vault_token_unset), rather than fall back.
 _ENV_ADDR = "MEFOR_STORE_VAULT_ADDR"
 _ENV_TOKEN = "MEFOR_STORE_VAULT_TOKEN"  # nosec B105 — this is the env-var NAME, not a token value
 #: The Transit key name (the KEK) the wrapped DEK was sealed under.
@@ -87,34 +91,19 @@ _ENV_WRAPPED_DEK = "MEFOR_STORE_VAULT_WRAPPED_DEK"
 #: ``CURL_CA_BUNDLE``, and only when none is set ``requests``' PUBLIC certifi bundle.
 _ENV_CA_FILE = "MEFOR_STORE_VAULT_CA_FILE"
 
-#: The refusals for an unset address or token: fixed text naming the variable, never a value. One
-#: text each, for the providers and ``check-privileges`` alike (BACKLOG #2851).
+#: The refusal for an unset address: fixed text naming the variable, never a value, for the
+#: providers and ``check-privileges`` alike (BACKLOG #2851). The token's is :func:`_token_unset`.
 _ADDR_UNSET = (
     f"{_ENV_ADDR} is not set or is empty, so the store Vault is not known. The engine sends its "
     f"token only to the address named there, never to VAULT_ADDR. Set it in the service's "
     f"environment, and run check-privileges with that environment"
 )
-_TOKEN_UNSET = (
-    f"{_ENV_TOKEN} is not set or is empty, in the secrets directory or the environment, so the "
-    f"store token is not known. The engine reads only the token named there, never VAULT_TOKEN "
-    f"or ~/.vault-token. Supply it to the service in one of those two places, and run "
-    f"check-privileges with the service's environment"
-)
-#: The Windows twin. On Windows the token goes in the secrets directory only, never in the
-#: service's environment (owner ruling 2026-10-01; ``serviceenv`` refuses it in the service's own
-#: environment lists), so the refusal never points a Windows operator there.
-_TOKEN_UNSET_WINDOWS = (
-    f"{_ENV_TOKEN} is not set or is empty, so the store token is not known. On Windows, supply "
-    f"it only as the file named {_ENV_TOKEN} in the secrets directory MEFOR_SECRETS_DIRECTORY "
-    f"names, never in the service's environment. The engine never reads VAULT_TOKEN or "
-    f"~/.vault-token in its place. Run check-privileges with MEFOR_SECRETS_DIRECTORY set as the "
-    f"service has it"
-)
 
 
 def _token_unset(platform: str | None = None) -> str:
-    """The unset-token refusal for ``platform``, this process's when ``None``. Fixed text."""
-    return _TOKEN_UNSET_WINDOWS if (platform or sys.platform) == "win32" else _TOKEN_UNSET
+    """The unset-token refusal for ``platform``, this process's when ``None``. Fixed text, from
+    the builder both Vault hops share (BACKLOG #4800)."""
+    return vault_token_unset(_ENV_TOKEN, "store token", platform)
 
 
 def _import_hvac() -> Any:

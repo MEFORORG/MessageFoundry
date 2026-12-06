@@ -44,8 +44,12 @@ key, and the Service Control Manager's own ``Environment`` value on the service'
   carries it and the caller applies the setting. The engine refuses only a name it finds set in
   that environment's registry key: a secret a ``python.exe`` wrapper between NSSM and the
   engine exports into the engine's own environment is named and not refused, unless the
-  machine-wide key also sets that name. Under a wrapper the walk does not pass through, such as
-  ``cmd.exe``, with ``nssm.exe`` above it, the engine cannot tell whether it runs as that
+  machine-wide key also sets that name. **This refusal fails open**: where that key cannot be
+  read, the engine logs a WARNING, finds no name there, and refuses no machine-wide secret, even
+  under ``enforce`` (:func:`_located_machine_wide`). It misses at least that case, a reading that
+  is not ``observed``, which never asks the key, and a name set in the service's own lists, which
+  those lists' refusal covers instead. Under a wrapper the walk does not pass through, such as
+  ``cmd.exe``, with ``nssm.exe`` found above it, the engine cannot tell whether it runs as that
   service: it names ``service_environment_unobservable`` and refuses nothing here. A store key
   from outside the lists stays named and not refused, as the bullet above says.
 
@@ -64,9 +68,16 @@ the ``messagefoundry`` launcher, and a variable an operator names as a ``[secret
 that reaches the engine from the machine-wide environment. An ``env()`` value's
 ``MEFOR_VALUE_*`` name in the service's own lists is covered.
 
-**Not a refusal when the read fails, with one exception.** An engine that cannot walk its
-ancestors, or cannot read its service's lists, reports ``service_environment_unobservable`` and
-starts, and a secret in those lists goes unrefused. The exception: a known service whose lists
+**Not a refusal when the read fails, with one exception.** An engine whose walk of its
+ancestors raises an error before it reaches the first process that is neither a Python
+interpreter nor ``messagefoundry.exe``, or that cannot name the service at an ``nssm.exe`` it
+reached or read that service's lists, reports ``service_environment_unobservable`` and starts,
+and a secret in those lists goes unrefused; a walk that ends early without an error, at least
+because an ancestor's parent is gone or cannot be seen, reports ``not_a_service``
+and names nothing. A
+walk that fails above such a process, such as a ``cmd.exe`` wrapper, reports ``not_a_service``
+instead, the reading a shell start gives, so an ``nssm.exe`` further up goes unnoticed and no
+``service_environment_unobservable`` is named. The exception: a known service whose lists
 could not be read refuses a store key or another engine secret in this process's environment,
 whatever the enforcement setting, since it most likely came from them.
 """
@@ -1325,7 +1336,11 @@ def _located_machine_wide(
 ) -> tuple[str, ...]:
     """The ``names`` ``machine_wide`` says the machine-wide environment sets, in their own order.
     None located where there is no reader, no name to ask about, or the read fails: the refusal
-    acts only on a name it found there, and the loosening still names the rest."""
+    acts only on a name it found there, and the loosening still names the rest.
+
+    So the refusal fails open on a failed read: an ``OSError`` from ``machine_wide``, such as the
+    key not opening or a name in it not being readable, logs a WARNING and locates nothing, and a
+    machine-wide secret is then not refused, even under ``[security].enforcement = "enforce"``."""
     if machine_wide is None or not names:
         return ()
     try:
@@ -1464,8 +1479,9 @@ def _started_by_something_else(
     A shell is the usual case, and then the engine is not a service. But an operator may also
     register NSSM to start a wrapper, such as ``cmd.exe``, that starts the engine. So the walk goes
     on: an ``nssm.exe`` further up means the engine cannot tell whether it runs as that service,
-    and says so. A walk that fails above the wrapper settles nothing either way, and the reading
-    stays the shell's."""
+    and says so. A walk that fails above the wrapper, with an ``OSError``, reads as
+    ``NOT_A_SERVICE``, the shell's reading, not ``UNOBSERVABLE``: an ``nssm.exe`` it did not reach
+    goes unnoticed."""
     try:
         nssm = next((pid for pid, above in rest if above.lower() == _NSSM_IMAGE), None)
     except OSError:
