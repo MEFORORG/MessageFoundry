@@ -1165,18 +1165,23 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   `'*S-1-5-32-544:(OI)(CI)(R)'` for a folder. Each is in single quotes, as the refusal prints it,
   so PowerShell neither runs `(R)` nor expands a dollar sign in the path. Both change
   a hard-linked file under every name it has, and neither clears an explicit deny entry on the
-  item, which still blocks the read: remove that entry first. A name with a part ending in a dot or a
+  item, which still blocks the read: after `takeown`, remove it with `icacls /remove:d` and the
+  account it names, then grant. A name with a part ending in a dot or a
   space is not always refused: a folder so named is skipped by this read and its contents are left
-  unlocked, and a file so named beside one with the trimmed name is read as that file, so neither
-  is reset. Rename or remove every such name before running the lockdown. Then re-run the
-  install.
-  Two cases are left unlocked at the lock, each named in a warning, and then **fail the install**:
-  it runs its remaining steps, then ends with a failing exit code and an error that names each
-  item, says the rest of the config tree was locked and what state the service was left in, and
-  says to re-run. One is a start folder the lockdown clears only at the lock, after the install
-  has made its own folders, so the counts of its files were not read first. The other is a file
-  whose count read at the start but stops reading by the lock. A re-run is safe: it reconfigures
-  the service in place, locks again, and reads every count before it changes anything.
+  unlocked, and a file so named beside one with the trimmed name is read, and reset, as that file,
+  so it is never reset itself. Rename or remove every such name before running the lockdown. Then
+  re-run the install.
+  Two cases the lockdown leaves unlocked also **fail the install**, where the skipped items above
+  are named in a warning only. One is a start folder the lockdown clears only at the
+  lock, not when the install began, so the counts of its files were not read first. The other is
+  a file whose count read when the install began but stops reading by the lock. Each is named in
+  a warning, and the install then runs its remaining steps and ends with a failing exit code and
+  an error that names each item, says whether the rest of the config tree was locked, sets the
+  service to Disabled (or says it could not) so it does not start at the next boot, and says to
+  re-run. A re-run is safe: it reconfigures the service in place, sets it to start automatically
+  again, and locks again, reading the counts in the config dir and in each start folder it can
+  lock at that point before it changes anything. A start folder the re-run names again is one it
+  still cannot lock; restrict it by hand.
   A write grant the run-as account held below the dir becomes read, and
   is named in a warning too. It is **opt-in** because the config dir often lives inside a developer's repo
   where stripping inheritance is surprising — for production, point `-Config` at a dedicated
@@ -1375,7 +1380,9 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
     the settings file's folder only when that folder holds no folder but `-Config` and the value
     folder, and passes at least the checks below for `-Config`; it must also not be this checkout
     or a folder in it. A config repo with drop folders or a `.git` folder beside `-Config` is left
-    alone. Any folder it leaves is named in a warning, and you restrict that folder yourself. It
+    alone. Any folder it leaves is named in a warning, and you restrict that folder yourself,
+    except one it cleared only at the lock, which fails the install and is locked by a re-run
+    (*Lock down the config directory (CONFIG-2)* above). It
     refuses outright a `-Config` that is, at least, a volume root, a junction, a folder under the
     Windows folder, or one holding the data directory, the checkout, the install, Program Files,
     ProgramData or the user profiles. These checks compare paths as written, so an 8.3 short name

@@ -2116,15 +2116,21 @@ def test_lock_config_dir_refuses_an_unread_link_count_before_any_act(tmp_path: P
 #
 # These tests RUN THE INSTALLER'S OWN TOP-LEVEL CODE from the config lock to its last line, cut out by
 # AST, with the variables the earlier steps set given here. Nothing before the lock runs, so nothing
-# registers, stops or alters a service: Get-Service is stubbed, and the only ACLs changed are on the
-# temporary tree a test makes.
+# registers, stops or alters a service: Get-Service and Set-Service are stubbed, and the only ACLs
+# changed are on the temporary tree a test makes.
 
 _SERVICE_STUB = r"""
   function Get-Service {
     [CmdletBinding()] param([string]$Name)
     [pscustomobject]@{ Name = $Name; StartType = 'Automatic'; Status = 'Stopped' }
   }
+  function Set-Service {
+    [CmdletBinding()] param($InputObject, $StartupType)
+    Write-Host "SET-SERVICE <$($InputObject.Name)> $StartupType"
+  }
 """
+
+_TAIL_FNS = ["Disable-RefusedService"]
 
 
 def _lock_tail(setup: str, teardown: str = "") -> str:
@@ -2165,11 +2171,11 @@ def _install_error(r: subprocess.CompletedProcess[str]) -> str:
     return lines[0].removeprefix("INSTALL-ERROR: ") if lines else ""
 
 
-def test_a_start_folder_cleared_only_at_the_lock_fails_the_install(tmp_path: Path) -> None:
-    """Case A: the settings folder clears Get-LockPathProblem at the lock but did not at the
-    preflight, so its counts were never read. It is left unlocked, and the install ends with a
-    failing exit and an error naming it, the rest locked, the service's state and the re-run. The
-    config dir itself is locked: the positive control that the lock pass ran."""
+def _start_folder_run(
+    tmp_path: Path, *, preflight_read: bool, problem: str = ""
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run the tail with one start folder that Get-LockPathProblem clears at the lock, read by the
+    preflight or not, and a Set-SecureConfigAcl stub that returns ``problem`` for -Config."""
     assert _SCRIPT is not None
     settings = tmp_path / "settings"
     settings.mkdir()
@@ -2178,11 +2184,23 @@ def test_a_start_folder_cleared_only_at_the_lock_fails_the_install(tmp_path: Pat
   $ServiceAccount = ''
   $settings = {_psq(str(settings))}
   $StartFolders = @([pscustomobject]@{{ Path = $settings; NotWithin = @(); OnlyFolders = $null }})
-  $LinkReadPaths = @($Config)
+  $LinkReadPaths = @($Config{", $settings" if preflight_read else ""})
   function Get-LockPathProblem {{ param($Path, $Holds, $NotWithin, $OnlyFolders) '' }}
-  function Set-SecureConfigAcl {{ param($Path, $Account) Write-Host "LOCKED <$Path>"; @() }}
+  function Set-SecureConfigAcl {{
+    param($Path, $Account)
+    Write-Host "LOCKED <$Path>"
+    if ($Path -eq $Config) {{ @({_psq(problem)} | Where-Object {{ $_ }}) }}
+  }}
 """
-    r = _run(_extract(_SCRIPT, [], _lock_tail(setup)), tmp_path)
+    return _run(_extract(_SCRIPT, _TAIL_FNS, _lock_tail(setup)), tmp_path), settings
+
+
+def test_a_start_folder_cleared_only_at_the_lock_fails_the_install(tmp_path: Path) -> None:
+    """Case A: the settings folder clears Get-LockPathProblem at the lock but did not at the
+    preflight, so its counts were never read. It is left unlocked, and the install ends with a
+    failing exit and an error naming it, the rest locked, the service set to Disabled and the
+    re-run. The config dir itself is locked: the positive control that the lock pass ran."""
+    r, settings = _start_folder_run(tmp_path, preflight_read=False)
     out = r.stdout + r.stderr
     assert f"LOCKED <{tmp_path / 'config'}>" in r.stdout, f"CONTROL FAILED: no lock ran:\n{out}"
     assert f"LOCKED <{settings}>" not in r.stdout, out
@@ -2191,10 +2209,27 @@ def test_a_start_folder_cleared_only_at_the_lock_fails_the_install(tmp_path: Pat
     err = _install_error(r)
     assert "-LockConfigDir left unlocked the start folder" in err and str(settings) in err, out
     assert "The rest of the config tree was locked." in err, err
-    assert "startup type Automatic and is Stopped" in err, err
+    assert "SET-SERVICE <MeforTestNotARealService> Disabled" in r.stdout, out
+    assert "'MeforTestNotARealService' was set to Disabled" in err, err
     assert "a re-run is safe" in err, err
     # The per-item warning is kept.
     assert "This installer did not lock" in " ".join(out.split()), out
+
+
+def test_a_start_folder_the_preflight_read_is_locked_and_the_install_succeeds(
+    tmp_path: Path,
+) -> None:
+    """NEGATIVE CONTROL for both cases: a start folder the preflight read is locked, and a lock
+    problem other than an unread count (a hard link here) still only warns, as before. The
+    install ends in success and leaves the service alone."""
+    hard = "'C:\\x\\shared.py' has a hard link, so its own entries, which every name of it shares, were not reset"
+    r, settings = _start_folder_run(tmp_path, preflight_read=True, problem=hard)
+    out = r.stdout + r.stderr
+    assert f"LOCKED <{settings}>" in r.stdout, out
+    assert "did not finish locking the config" in " ".join(out.split()), out
+    assert r.returncode == 0, out
+    assert "Installed 'MeforTestNotARealService'." in r.stdout, out
+    assert "SET-SERVICE" not in r.stdout and _install_error(r) == "", out
 
 
 @_windows_only
@@ -2223,7 +2258,7 @@ def test_a_file_whose_count_stops_reading_at_the_lock_fails_the_install(tmp_path
       & icacls $p /inheritance:e /grant "${me}:F" | Out-Null
     }
 """
-    r = _run(_extract(_SCRIPT, _CONFIG_ACL_FNS, _lock_tail(setup, teardown)), tmp_path)
+    r = _run(_extract(_SCRIPT, _CONFIG_ACL_FNS + _TAIL_FNS, _lock_tail(setup, teardown)), tmp_path)
     out = r.stdout + r.stderr
     assert r.returncode != 0, f"the install reported success over an unreset file:\n{out}"
     assert "Installed 'MeforTestNotARealService'." not in r.stdout, out
@@ -2231,7 +2266,8 @@ def test_a_file_whose_count_stops_reading_at_the_lock_fails_the_install(tmp_path
     assert "-LockConfigDir left unlocked the file" in err, out
     assert str(cfg / "mod.py") in err and "inner.py" not in err, err
     assert "The rest of the config tree was locked" in err, err
-    assert "startup type Automatic and is Stopped" in err and "a re-run is safe" in err, err
+    assert "'MeforTestNotARealService' was set to Disabled" in err, err
+    assert "a re-run is safe" in err, err
     # The lock's own warning still names the file.
     flat = " ".join(out.split())
     assert "did not finish locking the config" in flat and "how many names" in flat, out
