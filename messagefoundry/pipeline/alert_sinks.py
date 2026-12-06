@@ -2238,15 +2238,16 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         token was read, drop a suspend whose own row is still open. The durable suspend stands, and
         a restart primes it again. A close this sink does not see is not caught (``__init__``).
 
-        Returns whether the mute was applied in memory. ``False`` means it was dropped: re-alerts
-        for the key are not muted by this process, and a restart primes the stored suspend only
-        while its row is still open. The drop is logged at WARNING, and the API route says so in
-        its reply."""
+        Returns whether this suspend was applied in memory. ``False`` means it was dropped: this
+        call set no window, so this process does not mute the key's re-alerts for it, though a
+        window this sink already holds for the key, if any, stays until it ends or is cleared. A
+        restart primes the stored suspend only while its row is still open. The drop is logged at
+        WARNING; this docstring is where the route's drop header points for what a drop means."""
         key = f"{event_type}:{connection}"
         if since is not None and self._closed_since(key, since):
             log.warning(
                 "alert suspend for %s not applied in memory: a close of its key may have landed "
-                "while the suspend was written, so this process does not mute its re-alerts",
+                "while the suspend was written",
                 key,
             )
             return False

@@ -1536,10 +1536,10 @@ def _purge_target_refusal(rr: RegistryRunner | None, name: str) -> HTTPException
     return None
 
 
-#: The header ``POST /alerts/{id}/suspend`` adds when the running notifier dropped the in-memory
-#: mute (BACKLOG #4792): the stored suspend was written, but this process does not mute the key's
-#: re-alerts. Absent when the mute was applied, and when no notifier runs, so its absence alone
-#: does not show that a running notifier honors the suspend.
+#: The header ``POST /alerts/{id}/suspend`` adds when the running notifier dropped this suspend's
+#: in-memory mute (BACKLOG #4792); :meth:`NotifierAlertSink.suspend` says what a drop means. Absent
+#: when the mute was applied, and when no notifier runs, so its absence alone does not show that a
+#: running notifier honors the suspend.
 SUSPEND_DROPPED_HEADER = "X-MessageFoundry-Suspend"
 SUSPEND_DROPPED_VALUE = "dropped-in-memory"
 
@@ -7842,11 +7842,10 @@ def create_app(
         stays ``open``/counted/visible; only re-alerts are silenced for the window, and it auto-un-mutes
         at the window end (no timer). Durable in the store; the running notifier's suspend cache is
         updated so the mute takes effect immediately. Writes one metadata-only ``alert_suspend`` audit row
-        (no message content). 404 if the id is unknown or already resolved. When the notifier drops the
-        in-memory mute (BACKLOG #4792), the reply carries :data:`SUSPEND_DROPPED_HEADER`: the stored
-        suspend stands, but this process does not mute the key's re-alerts. The drop does not prove
-        the row closed: the notifier's check is per key, so it can drop the mute of a row that is
-        still open (:meth:`NotifierAlertSink.suspend` says when), and a retry may then apply it."""
+        (no message content). 404 if the id is unknown or already resolved. When the notifier drops
+        this suspend's in-memory mute (BACKLOG #4792), the reply carries
+        :data:`SUSPEND_DROPPED_HEADER`; :meth:`NotifierAlertSink.suspend` says what a drop means. A
+        drop does not prove the row closed, and a retry may then apply the mute."""
         # AC-7 (parity with ack/resolve): scope-check before mutating — an out-of-scope id is refused with
         # no state change and no audit row.
         await _require_alert_scope(engine, identity, alert_id)
@@ -7867,13 +7866,14 @@ def create_app(
         # Update the running notifier's in-memory suspend cache so the mute is honored immediately (the
         # durable suspended_until is the cross-restart record; the sink primes from it at startup). Best-
         # effort: absent in a JSON-only/no-transport deployment (the durable state still governs).
-        reply = _alert_instance_info(info, identity)
-        if notifier is not None and not notifier.suspend(
+        # Applied before the reply is built, so a failure building it cannot skip the mute.
+        applied = notifier is None or notifier.suspend(
             info.event_type, info.connection, until=until, since=since
-        ):
+        )
+        reply = _alert_instance_info(info, identity)
+        if not applied:
             # BACKLOG #4792: the in-memory mute was dropped, so the reply must not read as a mute
-            # that took effect. The body keeps its model, so the web console seam and every client
-            # that reads the body are unchanged; the header is what says it.
+            # that took effect. The body keeps its model, and the header is what says it.
             return JSONResponse(
                 jsonable_encoder(reply),
                 headers={SUSPEND_DROPPED_HEADER: SUSPEND_DROPPED_VALUE},
