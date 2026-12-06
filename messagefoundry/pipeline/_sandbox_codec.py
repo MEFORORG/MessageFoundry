@@ -201,8 +201,9 @@ def _reason(exc: Exception) -> str:
     ``MemoryError``, which propagates deliberately, as it did before this helper existed, so the
     worker's out-of-memory arm still recycles the process; and any ``BaseException`` that is not an
     ``Exception``, at least a ``KeyboardInterrupt`` or a ``GeneratorExit``, which this function does
-    not catch. Nothing here keeps that chain out of a traceback: at least
-    ``last_resort._excepthook`` prints a ``KeyboardInterrupt``'s raw traceback, chain included."""
+    not catch. Whoever handles an escaped error must not log or keep its chain. Nothing here
+    enforces that, and at least one handler does not follow it: the last-resort hook in
+    :mod:`messagefoundry.last_resort` prints a ``KeyboardInterrupt``'s raw traceback."""
     if isinstance(exc, RecursionError):
         return _RECURSION_TEXT
     try:
@@ -965,12 +966,11 @@ def enc_result(phase: str, result: object, blobs: _Blobs) -> dict[str, Any]:
             names: list[Any] = []
         elif isinstance(result, str):
             names = [result]
-        elif isinstance(result, Message) and getattr(type(result), "__iter__", None) is None:
+        elif isinstance(result, Message) and not isinstance(result, Iterable):
             # A Message's __getitem__ makes iter() accept it, so only the first step would fail,
             # and the refusal would blame an iteration that never was one. A subclass that defines
-            # __iter__ is iterated as mode=off iterates it. Like the rest of this branch, this text
-            # reaches only a direct codec caller: the worker's _run_one and mode=off's
-            # _handler_names list() a Router's return first and report list()'s own TypeError.
+            # __iter__ is iterated as mode=off iterates it. This refusal reaches only a direct codec
+            # caller: the worker's _run_one already turned a Router's return into a list.
             raise SandboxCodecError(f"router returned a {type(result).__name__}, not handler names")
         else:
             # A generator Router's own TypeError is user code, and its text can be the message. It

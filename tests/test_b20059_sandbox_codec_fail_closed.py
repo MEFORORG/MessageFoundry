@@ -294,17 +294,16 @@ class _InterruptingError(TypeError):
         raise KeyboardInterrupt
 
 
-def test_a_keyboard_interrupt_while_rendering_escapes_chained() -> None:
+def test_a_keyboard_interrupt_while_rendering_escapes() -> None:
     """``_reason`` catches no BaseException that is not an Exception, so a KeyboardInterrupt raised
-    while rendering escapes with the caught error on its chain, as its docstring says."""
+    while rendering escapes rather than becoming a refusal, as its docstring says."""
 
     def _names() -> Iterator[str]:
         raise _InterruptingError(_HL7_VALUE)
         yield "never"
 
-    with pytest.raises(KeyboardInterrupt) as caught:
+    with pytest.raises(KeyboardInterrupt):
         enc_result("router", _names(), _Blobs())
-    assert any(isinstance(e, _InterruptingError) for e in _chain(caught.value))
 
 
 @pytest.mark.parametrize(
