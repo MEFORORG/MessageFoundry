@@ -32,6 +32,7 @@ from messagefoundry.config.wiring import (
     Send,
 )
 from messagefoundry.parsing.message import Message
+from messagefoundry.pipeline.stage_dispatcher import LaneItemResult, LaneResultKind
 from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.store import MessageStatus, MessageStore, Stage
 from messagefoundry.transports.database import DatabaseLookupExecutor
@@ -297,7 +298,7 @@ async def test_an_inbound_dropped_during_the_router_takes_the_split_path(
 
 
 @pytest.mark.parametrize("keep_handler", [False, True], ids=["whole-feed", "outbound-only"])
-async def test_a_reload_dropping_the_feed_refuses_the_row(
+async def test_a_reload_dropping_the_feed_routes_the_row_to_wait_for_its_inbound(
     keep_handler: bool, store: MessageStore, tmp_path: Path
 ) -> None:
     """Finishing the row on the replaced graph was measured to deliver it to the outbound the
@@ -724,7 +725,8 @@ async def test_a_parked_stale_raise_keeps_its_batch_behind_it(
         await runner.reload(_graph(tmp_path, _plain))
         halted.add("file_in")
         gate.release()
-        assert await _pending_ingress(store, first) is not None
+        head = await _pending_ingress(store, first)
+        assert head is not None and head[0] == "pending", head
         row = await _pending_ingress(store, second)
         assert row is not None and row[0] == "pending", row
         assert await _status(store, second) == MessageStatus.RECEIVED.value
@@ -732,6 +734,107 @@ async def test_a_parked_stale_raise_keeps_its_batch_behind_it(
         runner._wake_log_gated()
         assert await _settled(store, first, timeout=30.0) == MessageStatus.PROCESSED.value
         assert await _settled(store, second, timeout=30.0) == MessageStatus.PROCESSED.value
+    finally:
+        gate.release()
+        await runner.stop()
+
+
+async def test_a_failed_tail_release_after_a_park_re_pends_the_tail(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As above, but releasing the second row fails. It is re-pended while the worker holds the
+    lane, as the claim gate's hand-back does, so the worker goes on rather than ending with the
+    row left in flight."""
+    if _MODE["claim"] != "per_lane":
+        pytest.skip("the per-lane batch loop; a pooled dispatcher releases its own tail")
+    gate = _Gate()
+    runner = RegistryRunner(
+        _graph(tmp_path, _raising_router(gate, raises=1)),
+        store,
+        poll_interval=0.02,
+        claim_mode="per_lane",
+        fifo_claim_batch=2,
+        egress=EgressSettings(deny_by_default=False),
+    )
+    halted: set[str] = set()
+    monkeypatch.setattr(runner, "_inbound_log_halted", lambda name: name in halted)
+    first = await store.enqueue_ingress(
+        channel_id="file_in", raw=_hl7("TAIL1"), control_id="TAIL1", message_type="ADT^A01"
+    )
+    second = await store.enqueue_ingress(
+        channel_id="file_in", raw=_hl7("TAIL2"), control_id="TAIL2", message_type="ADT^A01"
+    )
+    cur = await store._db.execute(
+        "SELECT id FROM queue WHERE message_id = ? AND stage = ?", (second, Stage.INGRESS.value)
+    )
+    tail_row = await cur.fetchone()
+    assert tail_row is not None
+    failed: list[list[str]] = []
+    real_release = store.release_claimed
+
+    async def release(ids: Any, now: float | None = None) -> None:
+        if tail_row[0] in ids and not failed:
+            failed.append(list(ids))
+            raise RuntimeError("the store refused the release")
+        await real_release(ids, now)
+
+    monkeypatch.setattr(store, "release_claimed", release)
+    await runner.start()
+    try:
+        await gate.reached()
+        await runner.reload(_graph(tmp_path, _plain))
+        halted.add("file_in")
+        gate.release()
+        row = await _pending_ingress(store, second)
+        assert failed, "the tail release was never attempted"
+        assert row is not None and row[0] == "pending", row
+        halted.clear()
+        runner._wake_log_gated()
+        assert await _settled(store, first, timeout=30.0) == MessageStatus.PROCESSED.value
+        assert await _settled(store, second, timeout=30.0) == MessageStatus.PROCESSED.value
+    finally:
+        gate.release()
+        await runner.stop()
+
+
+async def test_a_pooled_park_of_a_stale_raise_is_a_hand_back(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The park runs nothing to completion, so it leaves the lane's infra-fault streak and
+    lane_stuck latch as they were, as the pooled claim gate's hand-back does."""
+    if _MODE["claim"] != "pooled":
+        pytest.skip("the pooled dispatcher's result; a per-lane worker has none")
+    results: list[LaneItemResult] = []
+    real = RegistryRunner._dispatch_ingress
+
+    async def recorded(self: RegistryRunner, lane: str, item: Any) -> LaneItemResult:
+        result = await real(self, lane, item)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(RegistryRunner, "_dispatch_ingress", recorded)
+    gate = _Gate()
+    runner = await _start(_graph(tmp_path, _raising_router(gate, raises=1)), store)
+    halted: set[str] = set()
+    monkeypatch.setattr(runner, "_inbound_log_halted", lambda name: name in halted)
+    try:
+        mid = await _enqueue(runner, store, "HANDBACK1")
+        await gate.reached()
+        await runner.reload(_graph(tmp_path, _plain))
+        halted.add("file_in")
+        gate.release()
+        row = await _pending_ingress(store, mid)
+        assert row is not None and row[0] == "pending", row
+        for _ in range(250):  # the row is pending before the adapter returns its result
+            retries = [r for r in results if r.kind is LaneResultKind.RETRY]
+            if retries:
+                break
+            await asyncio.sleep(0.02)
+        assert retries, results
+        assert all(r.hand_back for r in retries), retries
+        halted.clear()
+        runner._wake_log_gated()
+        assert await _settled(store, mid, timeout=30.0) == MessageStatus.PROCESSED.value
     finally:
         gate.release()
         await runner.stop()

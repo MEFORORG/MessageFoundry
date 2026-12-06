@@ -2048,6 +2048,10 @@ class _ItemOutcome(Enum):
       retried-with-backoff / dead-lettered): the loop advances to the next claimed item.
     * ``STOPPED`` — the lane must halt (a STOP internal-error policy, or a missing-inbound exit):
       the worker returns and stays down until a reload/restart re-arms it.
+    * ``HANDED_BACK`` — the row went back to the queue unrun, parked to the deadline that comes with
+      it, because a gate shut while it ran (BACKLOG #8411, the router body only). The per_lane loop
+      reads it as ``PROCESSED``; the pooled mapping sets ``hand_back`` on its RETRY
+      (:func:`_to_lane_result`).
 
     Scope (PR1, this commit): these two members carry today's per_lane loops exactly — every branch
     that re-pends with backoff (``mark_failed``) and every clean/dead-letter branch both map to the
@@ -2065,6 +2069,7 @@ class _ItemOutcome(Enum):
 
     PROCESSED = "processed"
     STOPPED = "stopped"
+    HANDED_BACK = "handed_back"
 
 
 #: The count at which a row whose processing keeps killing its stage worker is dead-lettered (vault
@@ -2276,14 +2281,18 @@ def _to_lane_result(outcome: tuple[_ItemOutcome, float | None]) -> LaneItemResul
     """Map a ``_process_*_item`` result (the per_lane control-flow carrier) onto the pooled
     dispatcher's :class:`LaneItemResult` (ADR 0066 §4.5): ``(PROCESSED, None)`` → ``RESOLVED``,
     ``(PROCESSED, next_attempt_at)`` → ``RETRY`` (park the lane until that deadline), ``(STOPPED, _)``
-    → ``STOP``. The delivery body surfaces a non-``None`` ``retry_until``; the bodies otherwise
-    resolve or stop. Not the #122 claim gate's hand-back on ingress / routed / response
-    (:meth:`RegistryRunner._refuse_log_halted`, BACKLOG #5704), which builds its own result to set
-    ``hand_back``, which this mapping cannot carry. The per_lane worker loops
-    ignore this mapping — they read ``outcome[0]`` directly; it exists only for the pooled adapters."""
+    → ``STOP``, ``(HANDED_BACK, deadline)`` → a ``RETRY`` with ``hand_back`` set, so the lane's
+    infra-fault streak and ``lane_stuck`` latch stand as they were. The delivery body surfaces a
+    non-``None`` ``retry_until``, and so does the ingress body for a stale Router raise it put back
+    (BACKLOG #8411). Not the #122 claim gate's hand-back on ingress / routed / response
+    (:meth:`RegistryRunner._refuse_log_halted`, BACKLOG #5704), which builds its own result. The
+    per_lane worker loops ignore this mapping and read the outcome directly; it exists only for the
+    pooled adapters."""
     item_outcome, retry_until = outcome
     if item_outcome is _ItemOutcome.STOPPED:
         return LaneItemResult(LaneResultKind.STOP)
+    if item_outcome is _ItemOutcome.HANDED_BACK:
+        return LaneItemResult(LaneResultKind.RETRY, retry_until, hand_back=True)
     if retry_until is not None:
         return LaneItemResult(LaneResultKind.RETRY, retry_until)
     return LaneItemResult(LaneResultKind.RESOLVED)
@@ -12634,18 +12643,32 @@ class RegistryRunner:
         (:meth:`_refuse_log_halted`)."""
         if not self._inbound_log_halted(name):
             return None
-        if await self._release_tail_on_stop(worker, name, claimed):
-            claimed.clear()
-            return True
-        if not fence.may_write():
-            return False
-        held = await self._repend_claimed_on_fault(
-            worker, name, claimed, faults=faults, fence=fence
-        )
-        if held is HoldResult.LANDED:
+        if await self._hand_back_unrun(worker, name, claimed, faults, fence):
             claimed.clear()
             return True
         return False
+
+    async def _hand_back_unrun(
+        self,
+        worker: str,
+        name: str,
+        ids: Sequence[str],
+        faults: _WorkerFaultLog,
+        fence: RependFence,
+    ) -> bool:
+        """Hand back claimed rows a per-lane worker will not run this pass, and say whether they
+        are pending again, so the worker may claim on. Released through
+        :meth:`_release_tail_on_stop`, which spends no attempt; if that release fails on a node
+        that may still write under ``fence``, re-pended through
+        :meth:`_repend_claimed_on_fault`, retried while this worker holds the lane. False means
+        the worker must return, with the rows left to the successor's recovery or the next start:
+        the node lost leadership, or the held re-pend ended without landing."""
+        if await self._release_tail_on_stop(worker, name, ids):
+            return True
+        if not fence.may_write():
+            return False
+        held = await self._repend_claimed_on_fault(worker, name, ids, faults=faults, fence=fence)
+        return held is HoldResult.LANDED
 
     def _inbound_log_halted(self, name: str) -> bool:
         """Whether the #122 halt (ADR 0162) holds inbound ``name``'s internal stages: THE CLAIM GATE
@@ -14169,9 +14192,11 @@ class RegistryRunner:
                     progressed = True
                     if outcome[1] is not None:
                         # BACKLOG #8411: the head went back to the queue with a backoff, so the rest
-                        # of the batch goes back too, behind it, rather than being routed past it.
-                        # A release that did not land leaves them in flight: return, as on a STOP.
-                        if not await self._release_tail_on_stop("router", name, claimed[i + 1 :]):
+                        # of the batch goes back too, behind it, rather than being routed past it. A
+                        # failed release is re-pended while the lane is held, as the claim gate's
+                        # hand-back does; the worker returns only where that one does.
+                        tail = claimed[i + 1 :]
+                        if not await self._hand_back_unrun("router", name, tail, faults, fence):
                             return
                         break
                 # #1844: resolved. Cleared BEFORE the buildup check, whose store reads can raise, so
@@ -14319,8 +14344,9 @@ class RegistryRunner:
         if repass >= self._INGRESS_RELOAD_REPASSES:
             if repass == self._INGRESS_RELOAD_REPASSES:
                 log.warning(
-                    "router worker %r: %s met a reload on %d passes; it starts no more and finishes "
-                    "on the served graph",
+                    "router worker %r: %s met a reload on %d passes; it starts no more, so the "
+                    "routing decision its Router made on a replaced graph is committed through the "
+                    "split path",
                     name,
                     item.id,
                     repass + 1,
@@ -14343,8 +14369,9 @@ class RegistryRunner:
         self, name: str, item: OutboxItem, exc: Exception, repass: int
     ) -> tuple[_ItemOutcome, float | None] | None:
         """Settle an inline row whose Router raised on a graph a reload replaced during it (BACKLOG
-        #8411). The raise is the replaced graph's, so it never takes the internal-error policy here,
-        whose STOP would hold for an operator a lane the reload changed. Returns ``None`` when the
+        #8411). The raise is the replaced graph's, so within :data:`_INGRESS_RELOAD_REPASSES` it
+        does not take the internal-error policy, whose STOP would hold for an operator a lane the
+        reload changed; past them it does, as the last bullet says. Returns ``None`` when the
         row must be routed again on the served graph, which the caller does outside its ``try``;
         otherwise the outcome, with the row already back in the queue and nothing committed.
 
@@ -14392,7 +14419,9 @@ class RegistryRunner:
             if not self._coordinator.is_leader():
                 await self.store.release_claimed([item.id])
                 return _ItemOutcome.STOPPED, None
-            return _ItemOutcome.PROCESSED, self._wake_ingress_at(
+            # A hand-back, as the pooled claim gate's is, so the pooled lane's infra-fault streak
+            # and lane_stuck latch stand as they were.
+            return _ItemOutcome.HANDED_BACK, self._wake_ingress_at(
                 name, await self._park_claimed([item.id])
             )
         if repass > self._INGRESS_RELOAD_REPASSES:
@@ -14426,8 +14455,10 @@ class RegistryRunner:
         the head back with a backoff (:meth:`_settle_stale_router_raise`), so the pooled lane parks
         until then (``(PROCESSED, None)`` where the loop advanced, ``(STOPPED, None)`` on a missing
         inbound or the STOP internal-error policy — the body already ``mark_failed``'d, released or
-        dead-lettered the head). The per_lane loop reads only ``outcome[0]``. Store errors propagate to the
-        caller's backoff. ``repass`` counts restarts after a reload (:meth:`_ingress_row_restarts`)."""
+        dead-lettered the head). ``(HANDED_BACK, deadline)`` is the park of that raise under a stop
+        or a closed log gate. The per_lane loop reads both elements: a deadline sends the rest of
+        its batch back behind the head. Store errors propagate to the caller's backoff. ``repass``
+        counts restarts after a reload (:meth:`_ingress_row_restarts`)."""
         registry = self.registry  # the graph `inline` below describes (BACKLOG #5707)
         ic = registry.inbound.get(name)
         if ic is None:
@@ -14625,10 +14656,11 @@ class RegistryRunner:
             # a transform_one failure (G1). Post-ACK, so no NAK — the global internal_error
             # policy decides (factored into _apply_router_internal_error, the single source of
             # truth shared with the fused route branch; byte-identical). BACKLOG #8411: an inline
-            # row whose Router or transform raised on a graph a reload has since replaced never
-            # takes the policy for that raise. One whose transform raised starts again where #5707
-            # lets it, and otherwise takes the split path, as its output would have; a Router
-            # raise is settled by _settle_stale_router_raise.
+            # row whose transform raised on a graph a reload has since replaced does not take the
+            # policy for that raise: it starts again where #5707 lets it, and otherwise takes the
+            # split path, as its output would have. A Router raise is settled by
+            # _settle_stale_router_raise, which takes the policy only on the final pass past
+            # _INGRESS_RELOAD_REPASSES.
             ran_on = registry if served is None else served
             if not inline or self.registry is ran_on:
                 return await self._apply_router_internal_error(name, item, exc)
