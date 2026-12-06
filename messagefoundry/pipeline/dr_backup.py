@@ -77,12 +77,17 @@ from messagefoundry.store.backup_codec import (
     FORMAT_VERSION,
     BackupCodecError,
     BackupKeyMismatch,
-    _read_once,
     archive_key_id,
+    check_frames_within,
+    check_read,
     decrypt_stream,
     encrypt_stream,
+    frames_for,
+    invocation_limit,
     key_fingerprint,
     read_header,
+    read_up_to,
+    remaining_invocations,
 )
 from messagefoundry.store.base import (
     DbaDelegatedError,
@@ -218,11 +223,8 @@ _MAX_RESTORE_MEMBER_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB
 #: so a lying header or stream cannot exhaust the extract temp dir — but it runs on ``archive.tar``,
 #: which the decrypt has already written to that same temp dir in full. So the member cap is reached
 #: only after the disk it protects is spent. This moves the bound to the first write — on the restore
-#: path, both limbs of it. :func:`_verify_archive_blocking`'s own plaintext limb is still uncounted,
-#: though since BACKLOG #1174 it too stages beside a SQLite store. That limb has no byte cap of its
-#: own: what it copies is whatever the archive path yields, which a device or a growing file does
-#: not bound. Nothing here gives it this bound yet; that is a change of its own, not one this
-#: constant documents.
+#: path, both limbs of it, and on the verify path, whose plaintext limb copies through
+#: :func:`_copy_capped` under this same cap (BACKLOG #6687).
 #:
 #: **Why twice the member cap, and why a multiple rather than a literal.** A conforming archive is one
 #: ``store.db`` — admitted up to :data:`_MAX_RESTORE_MEMBER_BYTES`, above which the verify FAILs at the
@@ -517,7 +519,7 @@ class _HashingReader:
         # str) passes through unhashed. On the keyed branch the codec's own refusal then names it,
         # rather than a TypeError from the digest escaping the BackupCodecError arm. The no-key
         # restore copy reads this class through `_read_chunks`, and the pass-through is what lets
-        # `_NoneRefusingReader` refuse such a read there rather than the digest (BACKLOG #6687).
+        # `_CheckedReader` refuse such a read there rather than the digest (BACKLOG #6687).
         if isinstance(data, (bytes, bytearray, memoryview)):
             self.digest.update(data)
         return data
@@ -529,7 +531,7 @@ class _ChunkSource(Protocol):
     def read(self, size: int, /) -> bytes | None: ...
 
 
-#: The read size of :func:`_read_chunks`, the 1 MiB the copy loops it replaced read.
+#: The read size of :func:`_read_chunks` and of the placement copy in :func:`_place_restored_store`.
 _COPY_CHUNK_BYTES = 1024 * 1024
 
 
@@ -537,20 +539,40 @@ def _read_chunks(src: _ChunkSource, what: str) -> Iterator[bytes]:
     """Yield ``src``'s bytes, one ``read`` of up to :data:`_COPY_CHUNK_BYTES` at a time, until an
     empty read, which is the end of the stream.
 
-    Each read goes through :class:`_NoneRefusingReader`, which says what a single read is refused
-    for and how. It authenticates nothing and caps no total. ``what`` names the copy in the refusal.
-    A blocking binary file answers each read with at most ``n`` bytes and never ``None``, so for
-    one this yields the same reads the old loops wrote."""
-    reader = _NoneRefusingReader(src, what)
+    Each read goes through :class:`_CheckedReader`, which says what a single read is refused for
+    and how. It authenticates nothing and caps no total; :func:`_copy_capped` adds the cap. ``what``
+    names the copy in the refusal."""
+    reader = _CheckedReader(src, what)
     while buf := reader.read(_COPY_CHUNK_BYTES):
         yield buf
 
 
-class _NoneRefusingReader:
-    """A ``read`` over ``src`` held to the codec's ``_read_once`` checks, at least the ones the keyed
-    copies apply to each read. :func:`_read_chunks` reads through it, and so can a reader such as
-    ``shutil.copyfileobj`` that drives its own loop. A ``None`` read, a read that is not bytes-like
-    and a read over the size asked for are refused (BACKLOG #6687); a ``bytearray`` or
+def _copy_capped(
+    src: _ChunkSource,
+    dst: BinaryIO,
+    what: str,
+    cap: int,
+    over_cap: Exception,
+) -> int:
+    """Copy ``src`` to ``dst`` through :func:`_read_chunks` and return the bytes copied. Raises
+    ``over_cap`` before writing the chunk that would take the count past ``cap``.
+
+    Counting the streamed bytes is the enforcement: a tar header or a file's size on disk is a
+    figure whoever supplied the archive chose, so the copy is bounded by what it reads."""
+    streamed = 0
+    for buf in _read_chunks(src, what):
+        streamed += len(buf)
+        if streamed > cap:
+            raise over_cap
+        dst.write(buf)
+    return streamed
+
+
+class _CheckedReader:
+    """A ``read`` over ``src`` held to the codec's :func:`check_read`, the per-read checks the keyed
+    copies apply. :func:`_read_chunks` reads through it, and so does ``shutil.copyfileobj`` in
+    :func:`_place_restored_store`, which drives its own loop. A ``None`` read, a read that is not
+    bytes-like and a read over the size asked for are refused (BACKLOG #6687); a ``bytearray`` or
     ``memoryview`` read is returned as ``bytes``. A ``None`` read comes from a non-blocking source
     with no data ready, and a bare ``if not buf: break`` loop, or ``copyfileobj``, reads it as the
     end of the stream and finishes the copy short.
@@ -558,23 +580,26 @@ class _NoneRefusingReader:
     The refusal is raised as an ``OSError`` (``EIO``) with the codec's error chained to it, so each
     caller handles it as it handles any ``OSError`` from that copy, which the callers' own ``except``
     arms define. A ``BackupCodecError`` would instead be reported as an encrypt or decrypt failure,
-    and a no-key copy does neither.
+    and a no-key copy does neither. Only the check is translated: whatever ``src.read`` itself
+    raises reaches the caller as raised.
 
-    ``size`` must be positive. A negative size, the io convention for "read all", including the
-    no-argument ``read()``, is refused as a ``ValueError`` before any read, so a caller that expects
-    the whole stream from one call fails loudly rather than getting one chunk."""
+    ``size`` must be a positive ``int``. Anything else, the io convention ``-1`` for "read all"
+    (the no-argument ``read()`` too) and ``0`` included, is refused as a ``ValueError`` before any read, so a caller
+    that expects the whole stream from one call, or no read at all, fails loudly rather than
+    getting one chunk or an empty read that looks like the end."""
 
     def __init__(self, src: _ChunkSource, what: str) -> None:
         self._src = src
         self._what = what
-        # Kept for a reader that names its source, as a test seam on `copyfileobj` does.
-        self.name: object = getattr(src, "name", "")
 
+    # The default exists only because `copyfileobj` types its reader as one with a defaulted
+    # `read`; it is refused below like any other size that is not positive.
     def read(self, size: int = -1, /) -> bytes:
-        if size < 0:
-            raise ValueError(f"the {self._what} is read in chunks: read(n) takes a positive n")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 1:
+            raise ValueError(f"the {self._what} is read in chunks: read(n) takes a positive int n")
+        chunk = self._src.read(size)
         try:
-            return _read_once(cast(BinaryIO, self._src), size, self._what)
+            return check_read(chunk, size, self._what)
         except BackupCodecError as exc:
             raise OSError(errno.EIO, str(exc)) from exc
 
@@ -833,6 +858,34 @@ class BackupRunner:
         # A store on the frozen v1 writer has no salt: the frames are then sealed under the DEK and
         # charged to the DEK's row, which is where that store's own values are counted too.
         salt = self._store_salt() if key is not None else None
+        # ASVS 11.3.4: the frames may spend only what the key's total leaves of the single-key
+        # ceiling the store cipher enforces; the build and the codec hold the run to it (BACKLOG
+        # #6266). The total is the persisted one plus the frames this runner sealed and has not
+        # charged yet. Read before the snapshot, so a key with nothing left is refused before any
+        # work. It is a reading, not a reservation: see `remaining_invocations`.
+        frame_budget: int | None = None
+        if key is not None:
+            charge_id = _frame_key_id(key, salt)
+            # Charged first, so frames an earlier run sealed reach the persisted row even when this
+            # run is refused; any the charge leaves queued are added below.
+            await self._charge_archive_invocations()
+            try:
+                spent = await self._store.cipher_invocations(charge_id)
+            except Exception as exc:  # noqa: BLE001 -- any store fault; refused, never assumed zero
+                # Remedy before cause, and short enough that the 200-character cut of the failure
+                # record and the alert keeps at least the cause's class name too.
+                raise BackupError(
+                    "encrypt",
+                    "could not read the key's invocation total; no archive frame was sealed. Check "
+                    f"the store and run the backup again by hand. Cause: {safe_exc(exc)}",
+                ) from exc
+            with self._frames_lock:
+                spent += sum(n for kid, n in self._frames if kid == charge_id)
+            frame_budget = remaining_invocations(spent)
+            try:
+                invocation_limit(frame_budget)
+            except BackupCodecError as exc:
+                raise BackupError("encrypt", str(exc)) from exc
 
         ext = _ENCRYPTED_EXT if key is not None else _PLAINTEXT_EXT
         stamp = _utc_stamp(now)
@@ -1017,6 +1070,7 @@ class BackupRunner:
                     config_only=config_only,
                     now=now,
                     bundle=bundle,
+                    frame_budget=frame_budget,
                 )
             except (OSError, BackupCodecError) as exc:
                 kind = "write" if isinstance(exc, OSError) else "encrypt"
@@ -1191,7 +1245,8 @@ class BackupRunner:
         Without this the bound under-counts by every backup run: ``backup_codec`` constructs its own
         ``AESGCM`` over the same key bytes and never reaches ``AesGcmCipher._count_invocation``, yet a 10 GB
         store at the 1 MiB default chunk is ~10k invocations per run under that same key. Best-effort —
-        an accounting failure must never fail an otherwise-successful backup."""
+        a failure to charge frames after a run must never fail an otherwise-successful backup. A failed
+        read of the key's invocation total before any frame is sealed is different: it refuses the run."""
         with self._frames_lock:
             pending, self._frames = self._frames, []
         per_key: dict[str, int] = {}
@@ -1287,6 +1342,7 @@ class BackupRunner:
         now: float,
         bundle: _ConfigBundle,
         salt: bytes | None = None,
+        frame_budget: int | None = None,
     ) -> tuple[str, dict[str, int], int, _ConfigBundle, str | None]:
         """Run :meth:`_build_archive_blocking` in ``work`` and release ``work`` on every exit, from this
         thread. Returns the build's four values, then the release's leftover sentence (``None`` when
@@ -1307,6 +1363,7 @@ class BackupRunner:
                 work_dir=work.path,
                 secure=work.secure,
                 bundle=bundle,
+                frame_budget=frame_budget,
             )
         except BaseException as exc:
             leftover = work.release()
@@ -1340,6 +1397,7 @@ class BackupRunner:
         secure: bool,
         bundle: _ConfigBundle,
         salt: bytes | None = None,
+        frame_budget: int | None = None,
     ) -> tuple[str, dict[str, int], int, _ConfigBundle]:
         """tar(store.db + config/ + manifest.json) → stream-encrypt to ``out_path``. Runs entirely
         OFF the event loop (the consistent snapshot at ``snap_path`` was already taken on the loop by the
@@ -1408,6 +1466,9 @@ class BackupRunner:
                 tar.addfile(info, io.BytesIO(manifest_bytes))
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        if key is not None:
+            # Before the archive file is created, so a refusal leaves nothing at the destination.
+            check_frames_within(frames_for(tar_path.stat().st_size), frame_budget)
         with open(tar_path, "rb") as src, open(out_path, "wb") as dst:
             if key is not None:
                 # ASVS 11.3.4: every DR frame is an AES-GCM invocation under the key it is sealed
@@ -1415,13 +1476,13 @@ class BackupRunner:
                 # (ADR 0196 AC-6) -- so it spends that key's budget. The id is derived here from the
                 # same (key, salt) the codec seals under, so the two cannot disagree. Record the
                 # count (the worker thread holds no store) and charge it after the run.
-                charge_id = store_data_key_id(key, salt) if salt else key_fingerprint(key)
                 encrypt_stream(
                     src,
                     dst,
                     key,
-                    on_frames=functools.partial(self._record_frames, charge_id),
+                    on_frames=functools.partial(self._record_frames, _frame_key_id(key, salt)),
                     salt=salt,
+                    max_invocations=frame_budget,
                 )
             else:
                 # No key + allow_unencrypted: write the plaintext tar verbatim. It can hold PHI: no
@@ -4883,8 +4944,18 @@ def _verify_in_staging(
             # teardown discards the partial tar on the way out.
             decrypt_stream(src, dst, match_key, max_plaintext_bytes=_MAX_RESTORE_PLAINTEXT_BYTES)
         else:
-            for buf in _read_chunks(src, "plaintext archive"):
-                dst.write(buf)
+            # The same bound as the decrypt above, and the limb that needs it more: nothing
+            # authenticates a plaintext archive before it is staged.
+            _copy_capped(
+                src,
+                dst,
+                "plaintext archive",
+                _MAX_RESTORE_PLAINTEXT_BYTES,
+                tarfile.TarError(
+                    "the plaintext archive exceeds the verify staging cap "
+                    f"({_MAX_RESTORE_PLAINTEXT_BYTES} bytes)"
+                ),
+            )
     manifest = _read_manifest_from_tar(tar_path)
     if manifest.get("config_only"):
         # A config-only archive (server-DB store) has no store.db to integrity-check; verifying
@@ -5120,6 +5191,13 @@ async def run_restore_verify(
 # --- small pure helpers (no store/loop) --------------------------------------
 
 
+def _frame_key_id(key: bytes, salt: bytes | None) -> str:
+    """The id of the key an archive's frames are sealed under, whose persisted invocation total
+    they spend: the store data sub-key's for a salted archive, the DEK's for an unsalted one (ADR
+    0196 AC-6)."""
+    return store_data_key_id(key, salt) if salt else key_fingerprint(key)
+
+
 def _looks_encrypted(archive_path: str) -> bool:
     """Whether the file begins with the ``.mfbak`` magic (an encrypted/codec archive) vs a plaintext tar
     or an unreadable file (both ``False``). It reads the header only and cannot tell who wrote the
@@ -5128,9 +5206,18 @@ def _looks_encrypted(archive_path: str) -> bool:
 
     try:
         with open(archive_path, "rb") as fh:
-            return fh.read(len(MAGIC)) == MAGIC
+            # Filled across short reads and held to the codec's per-read checks.
+            magic, _ = read_up_to(fh, len(MAGIC), "archive magic")
     except OSError:
         return False
+    except BackupCodecError as exc:
+        # False like an unreadable file, but logged: a caller then reads a sealed archive as a
+        # plaintext one, and its refusal would otherwise name the wrong cause.
+        log.warning(
+            "could not read the magic of %s, so it is read as plaintext: %s", archive_path, exc
+        )
+        return False
+    return magic == MAGIC
 
 
 def _sha256_file(path: Path) -> str:
@@ -5138,7 +5225,7 @@ def _sha256_file(path: Path) -> str:
 
     h = hashlib.sha256()
     with open(path, "rb") as fh:
-        for block in iter(lambda: fh.read(1024 * 1024), b""):
+        for block in _read_chunks(fh, f"file {path.name}"):
             h.update(block)
     return h.hexdigest()
 
@@ -5766,14 +5853,20 @@ def _read_manifest_from_tar(tar_path: Path) -> dict[str, object]:
         member = tar.extractfile(info)
         if member is None:
             raise tarfile.TarError(f"archive {_MANIFEST_MEMBER} member is not a regular file")
-        data = member.read(_MAX_MANIFEST_BYTES + 1)
+        try:
+            # Filled across short reads, so a short non-EOF read does not cut the manifest.
+            data, _ = read_up_to(
+                cast(BinaryIO, member), _MAX_MANIFEST_BYTES + 1, f"{_MANIFEST_MEMBER} member"
+            )
+        except BackupCodecError as exc:
+            raise tarfile.TarError(f"archive {_MANIFEST_MEMBER} could not be read: {exc}") from exc
         if len(data) > _MAX_MANIFEST_BYTES:
             raise tarfile.TarError(
                 f"archive manifest stream exceeds the read cap ({_MAX_MANIFEST_BYTES} bytes)"
             )
     # The helper covers both parse-side ValueErrors (not JSON, not UTF-8) and json's depth-limit
     # RecursionError, and returns a content-free hint so nothing chains the manifest (BACKLOG #2085).
-    obj, refused = json_loads_or_refusal(data)
+    obj, refused = json_loads_or_refusal(bytes(data))
     if refused is not None:
         raise tarfile.TarError(f"archive {_MANIFEST_MEMBER} could not be parsed: {refused}")
     if not isinstance(obj, dict):
@@ -5833,22 +5926,20 @@ def _extract_member(
         src = tar.extractfile(member)
         if src is None:
             return None
-        streamed = 0
         with open(out, "wb") as fh:
             # Reuse the store's own PHI-at-rest primitive, on the empty file, before any of the
             # member's bytes reach it.
             _secure_staged(out, secure)
-            # `_read_chunks` refuses a None read as an OSError, which each caller reports as it
-            # reports any OSError from this copy, rather than reading it as the member's end and
-            # checking a truncated store (BACKLOG #6687).
-            for buf in _read_chunks(src, f"{name} member"):
-                streamed += len(buf)
-                if streamed > max_member_bytes:
-                    raise tarfile.TarError(
-                        "archive member stream exceeds the restore extract cap "
-                        f"({max_member_bytes} bytes)"
-                    )
-                fh.write(buf)
+            _copy_capped(
+                src,
+                fh,
+                f"{name} member",
+                max_member_bytes,
+                tarfile.TarError(
+                    "archive member stream exceeds the restore extract cap "
+                    f"({max_member_bytes} bytes)"
+                ),
+            )
     return out
 
 
@@ -6295,21 +6386,19 @@ def _restore_blocking(
                     # bare `copyfileobj` while `_MAX_RESTORE_PLAINTEXT_BYTES` said of itself that it
                     # "moves the bound to the first write". It is the branch that needs the bound most,
                     # because it has no AEAD tag to fail on first -- a forged archive is simply copied.
-                    # Counting the streamed bytes IS the enforcement (a file's size on disk is not a
-                    # bound an attacker who supplies the file is subject to), so this cannot become
-                    # `copyfileobj`. `_read_chunks` refuses a None read as an OSError rather than
-                    # ending the copy short there (BACKLOG #6687).
-                    streamed = 0
-                    for buf in _read_chunks(src, "plaintext archive"):
-                        streamed += len(buf)
-                        if streamed > _MAX_RESTORE_PLAINTEXT_BYTES:
-                            raise BackupError(
-                                "verify",
-                                "the plaintext archive exceeds the restore staging cap "
-                                f"({_MAX_RESTORE_PLAINTEXT_BYTES} bytes); refusing to fill the "
-                                "destination volume",
-                            )
-                        dst.write(buf)
+                    # `_copy_capped` counts the streamed bytes, which is the enforcement.
+                    _copy_capped(
+                        src,
+                        dst,
+                        "plaintext archive",
+                        _MAX_RESTORE_PLAINTEXT_BYTES,
+                        BackupError(
+                            "verify",
+                            "the plaintext archive exceeds the restore staging cap "
+                            f"({_MAX_RESTORE_PLAINTEXT_BYTES} bytes); refusing to fill the "
+                            "destination volume",
+                        ),
+                    )
                 if guard is not None:
                     guard.finish()
 
@@ -7496,10 +7585,16 @@ def _place_restored_store(
         placed = False
         try:
             with out, open(src, "rb") as fh:
-                # `copyfileobj` reads a None read as the end and would place a truncated store as
-                # placed, so it reads through `_NoneRefusingReader`, which refuses one as an
-                # OSError that the cleanup below handles as it does any failed read (BACKLOG #6687).
-                shutil.copyfileobj(_NoneRefusingReader(fh, "staged store"), out, _COPY_CHUNK_BYTES)
+                # Through `_CheckedReader`, since `copyfileobj` reads a None read as the end.
+                shutil.copyfileobj(_CheckedReader(fh, "staged store"), out, _COPY_CHUNK_BYTES)
+                # An end of stream short of the staged size would otherwise place a truncated
+                # store as placed; the cleanup below handles this as any failed copy.
+                copied = out.tell()
+                if copied != size:
+                    raise OSError(
+                        errno.EIO,
+                        f"the copy of the staged store holds {copied} bytes, not its {size}",
+                    )
                 out.flush()
                 os.fsync(out.fileno())
             placed = True
@@ -7695,7 +7790,6 @@ def _extract_config_members(
                     f"archive carries a config member at {member.name} whose parent directory "
                     "collides with a member already extracted as a file",
                 ) from exc
-            streamed = 0
             # EXCLUSIVE create, so a member can never land on a file that is already there. The
             # overlapping-destination refusal is the control for the case that made this reachable
             # (BACKLOG #1717); this is the backstop, and it also covers a forged archive carrying the
@@ -7729,18 +7823,19 @@ def _extract_config_members(
                 # secrets (connections.toml), and securing it after the stream would leave the write
                 # under the directory's inherited ACL on Windows for as long as the write takes.
                 _secure_file(out)
-                for buf in _read_chunks(src, "config member"):
-                    # Counting the streamed bytes IS the cap enforcement here (a lying header declares a
-                    # small size and streams an unbounded one), so this loop cannot become copyfileobj.
-                    streamed += len(buf)
-                    if streamed > _MAX_RESTORE_MEMBER_BYTES or total + streamed > _MAX_CONFIG_BYTES:
-                        raise BackupError(
-                            "restore",
-                            "config bundle stream exceeds the restore extract cap "
-                            f"(per member {_MAX_RESTORE_MEMBER_BYTES} bytes, bundle total "
-                            f"{_MAX_CONFIG_BYTES} bytes)",
-                        )
-                    fh.write(buf)
+                # The per-member cap, or what the bundle cap leaves, whichever is lower.
+                streamed = _copy_capped(
+                    src,
+                    fh,
+                    "config member",
+                    min(_MAX_RESTORE_MEMBER_BYTES, _MAX_CONFIG_BYTES - total),
+                    BackupError(
+                        "restore",
+                        "config bundle stream exceeds the restore extract cap "
+                        f"(per member {_MAX_RESTORE_MEMBER_BYTES} bytes, bundle total "
+                        f"{_MAX_CONFIG_BYTES} bytes)",
+                    ),
+                )
             total += streamed
             landed += 1
             extracted[member.name] = data

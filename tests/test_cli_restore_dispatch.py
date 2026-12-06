@@ -2529,22 +2529,30 @@ def test_a_copy_placement_unspares_the_staged_store_before_the_copy(
     archive, toml = _make_archive(tmp_path, key_b64, capsys)
     dest = tmp_path / "restored" / "msg.db"
     real_copy = shutil.copyfileobj
+    real_place = dr_backup._place_restored_store
+    staged: list[Path] = []
     marked_at_copy: list[bool] = []
 
     def no_link(*args: Any, **kwargs: Any) -> None:
         raise OSError(1, "Operation not permitted")
 
+    def place(src: Path, dest: Path, **kwargs: Any) -> tuple[int, bool]:
+        staged.append(src)
+        return real_place(src, dest, **kwargs)
+
     def copy(src: Any, dst: Any, *args: Any) -> None:
-        name = getattr(src, "name", "")
-        if isinstance(name, str) and name.endswith("extracted_store.db"):
-            marked_at_copy.append(Path(name + dr_backup._SPARE_SUFFIX).exists())
+        # The placement copy is the one whose output is the destination.
+        if staged and Path(dst.name).resolve() == dest.resolve():
+            marked_at_copy.append(Path(str(staged[-1]) + dr_backup._SPARE_SUFFIX).exists())
         real_copy(src, dst, *args)
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(os, "link", no_link)
+        mp.setattr(dr_backup, "_place_restored_store", place)
         mp.setattr(shutil, "copyfileobj", copy)
         assert main(["restore", archive, "--to", str(dest), "--service-config", toml]) == 0
     capsys.readouterr()
+    assert [p.name for p in staged] == ["extracted_store.db"], staged
     assert marked_at_copy == [False], marked_at_copy
     _no_staging_left(dest.parent)
     assert asyncio.run(_read_back(dest, key_b64)) == (1, _RAW_BODY)

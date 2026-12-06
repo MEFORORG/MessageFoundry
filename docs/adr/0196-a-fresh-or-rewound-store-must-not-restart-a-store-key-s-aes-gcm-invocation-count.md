@@ -98,9 +98,14 @@ build does not assume they are covered:
   `[backup].full_restore_verify` and the CLI `restore-verify --full` reach `_full_open_check`, which
   opens the snapshot through the real store. Anything that open seals is charged only to the
   throwaway copy's row.
-- **The DR codec never consults the ceiling.** `encrypt_stream` in `store/backup_codec.py` seals every
-  frame with no check against `_GCM_MAX_INVOCATIONS`, and the frames are charged afterwards. A key just
-  below 2^32 still seals a whole archive past it, under every option here.
+- **The DR codec reads the ceiling but reserves nothing.** *(CORRECTED by BACKLOG #6266: this read
+  "The DR codec never consults the ceiling. `encrypt_stream` in `store/backup_codec.py` seals every
+  frame with no check against `_GCM_MAX_INVOCATIONS`".)* The backup runner reads the frame key's
+  persisted total, adds the frames it has sealed and not charged, and refuses a run whose tar needs
+  more frames than that leaves; `encrypt_stream` holds each frame to the same figure. The frames are
+  still charged afterwards, so another sealer on the same key that spends during the run, another
+  engine shard or the live store cipher refilling its reserve included, is not counted against it,
+  and the key's total can still pass the ceiling by what they spent.
 
 ### What the count protects, and what a reset costs
 
@@ -256,7 +261,9 @@ sub-key and its low count.
   Under sub-choice 2 below it must either stay on the raw DEK, or be retired as a writer. Staying
   on the raw DEK leaves routes 1 to 3 open for sites that choose it.
 - The DR codec should reserve its frames before it seals them, as `reserve_invocations_ahead` does
-  for the at-open seal. Today it seals with no check against the ceiling.
+  for the at-open seal. Since BACKLOG #6266 it is held to a reading of the total taken before the
+  run, which is not a reservation. *(CORRECTED by BACKLOG #6266: this read "Today it seals with no
+  check against the ceiling".)*
 - Key age must stay keyed on the root DEK. Today `engine.py` passes `store.cipher_info().active_key_id`
   to the age tracker. If that became the sub-key id, a re-salt under C+, or a lost salt row, would
   change the id on a store that already has a stamp. `reconcile_rotation_meta` would read that as a
@@ -512,9 +519,13 @@ where they were, each marked as amended.
   count toward its 2^31 warning and 2^32 refusal. Under `vault_transit` the store has no
   `AesGcmCipher`, so nothing reads the DEK's row back.
 - `_charge_archive_invocations` drops the new total that `add_cipher_invocations` returns.
-- `encrypt_stream` checks no ceiling before or while it seals. That is the fourth review gap under
+- Since BACKLOG #6266 the backup runner reads this row's total before a run, with the frames it
+  has not charged, and refuses a run that needs more frames than the ceiling leaves; it takes the
+  figure from the row, not from `bounded_cipher`. It reserves nothing, so a spend on the same DEK
+  during the run is not counted against it. *(CORRECTED by BACKLOG #6266: this read
+  "`encrypt_stream` checks no ceiling before or while it seals. That is the fourth review gap under
   *Context*. A fix for that gap that takes its ceiling from `bounded_cipher` would get `None` here,
-  and would leave this row unenforced.
+  and would leave this row unenforced".)*
 - The Transit attestation (`store/transit_attestation.py`, ADR 0138's 2026-10-07 amendment) binds to
   the Transit data-key name. It does not cover the local DEK.
 - The key-age clock skips this DEK too. The engine passes `cipher_info().active_key_id` as
@@ -522,7 +533,9 @@ where they were, each marked as amended.
   (`pipeline/secret_rotation.py`) returns early, on the stated premise that a Transit store has no
   local DEK.
 
-So on this row nothing warns at 2^31 and nothing refuses at 2^32. ADR 0138's 2026-09-28 amendment
+So on this row nothing warns at 2^31, and the refusal at the ceiling is the backup runner's
+reading above, not a reservation. *(CORRECTED by BACKLOG #6266: this read "So on this row nothing
+warns at 2^31 and nothing refuses at 2^32".)* ADR 0138's 2026-09-28 amendment
 says the Transit path writes no `cipher_meta` row. That is true of the cells; the archive path
 writes this one.
 
@@ -537,8 +550,10 @@ precondition and attestation. BACKLOG #2187 also offered two other choices, and 
 seal Transit-mode archives under a salted sub-key, or seal them through Transit.
 
 Per engine `CLAUDE.md` section 0 there are no deployments. Take a first site on `vault_transit`
-that configures a key for the backup. It would seal every archive under that DEK in process. No
-enforced ceiling would cover that key's archive use.
+that configures a key for the backup. It would seal every archive under that DEK in process. The
+only ceiling on that key's archive use would be the backup runner's reading of the row before each
+run. *(CORRECTED by BACKLOG #6266: this read "No enforced ceiling would cover that key's archive
+use".)*
 
 ## Amendment (2026-10-20): the stored row id names the fingerprint scheme (BACKLOG #3421)
 

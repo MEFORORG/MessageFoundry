@@ -565,7 +565,7 @@ async def test_AC6_archive_frames_are_charged_to_the_key_they_are_sealed_under(
     frames: list[int] = []
     real = bc.encrypt_stream  # what dr_backup imported; patched there by name below
 
-    def _spy(src, dst, k, *, chunk_size=None, on_frames=None, salt=None):
+    def _spy(src, dst, k, *, chunk_size=None, on_frames=None, salt=None, **kw):
         assert salt == cipher.store_salt, "the frames must be sealed under the live store's salt"
 
         def _record(n: int) -> None:
@@ -573,7 +573,7 @@ async def test_AC6_archive_frames_are_charged_to_the_key_they_are_sealed_under(
             if on_frames is not None:
                 on_frames(n)
 
-        return real(src, dst, k, chunk_size=chunk_size, on_frames=_record, salt=salt)
+        return real(src, dst, k, chunk_size=chunk_size, on_frames=_record, salt=salt, **kw)
 
     monkeypatch.setattr(dr, "encrypt_stream", _spy)
     try:
@@ -606,13 +606,13 @@ async def test_AC6_a_run_that_fails_after_sealing_still_charges_its_frames(
     frames: list[int] = []
     real = bc.encrypt_stream  # what dr_backup imported; patched there by name below
 
-    def _dies_after_sealing(src, dst, k, *, chunk_size=None, on_frames=None, salt=None):
+    def _dies_after_sealing(src, dst, k, *, chunk_size=None, on_frames=None, salt=None, **kw):
         def _record(n: int) -> None:
             frames.append(n)
             if on_frames is not None:
                 on_frames(n)
 
-        real(src, dst, k, chunk_size=chunk_size, on_frames=_record, salt=salt)
+        real(src, dst, k, chunk_size=chunk_size, on_frames=_record, salt=salt, **kw)
         raise OSError("the destination went away after the frames were sealed")
 
     monkeypatch.setattr(dr, "encrypt_stream", _dies_after_sealing)
@@ -927,9 +927,9 @@ async def test_AC6_frames_a_cancelled_run_reports_late_are_charged_to_their_own_
     stashed: list[object] = []
     real = bc.encrypt_stream
 
-    def _reports_nothing_yet(src, dst, k, *, chunk_size=None, on_frames=None, salt=None):
+    def _reports_nothing_yet(src, dst, k, *, chunk_size=None, on_frames=None, salt=None, **kw):
         stashed.append(on_frames)  # the report a still-running worker would make later
-        return real(src, dst, k, chunk_size=chunk_size, on_frames=None, salt=salt)
+        return real(src, dst, k, chunk_size=chunk_size, on_frames=None, salt=salt, **kw)
 
     monkeypatch.setattr(dr, "encrypt_stream", _reports_nothing_yet)
     runner = BackupRunner(
@@ -952,13 +952,13 @@ async def test_AC6_frames_a_cancelled_run_reports_late_are_charged_to_their_own_
         monkeypatch.setattr(runner, "_store_salt", lambda: second_salt)
         own: list[int] = []
 
-        def _counts(src, dst, k, *, chunk_size=None, on_frames=None, salt=None):
+        def _counts(src, dst, k, *, chunk_size=None, on_frames=None, salt=None, **kw):
             def _record(n: int) -> None:
                 own.append(n)
                 if on_frames is not None:
                     on_frames(n)
 
-            return real(src, dst, k, chunk_size=chunk_size, on_frames=_record, salt=salt)
+            return real(src, dst, k, chunk_size=chunk_size, on_frames=_record, salt=salt, **kw)
 
         monkeypatch.setattr(dr, "encrypt_stream", _counts)
         before_second = await store.cipher_invocations(second_id)
