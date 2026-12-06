@@ -12693,9 +12693,10 @@ class SecretRotationMetaStore(Protocol):
     (BACKLOG #3472, ADR 0213). A **separate**
     protocol (not part of :class:`~messagefoundry.store.base.Store`) so a backend opts in structurally:
     the SQLite :class:`MessageStore`, ``SqlServerStore`` and ``PostgresStore`` all implement it (#1186);
-    a backend that does not (e.g. a future keyless/read-only store) simply fails the ``isinstance``
-    narrowing and the watcher degrades to the operator-configured dates without persistence — never an
-    error."""
+    a backend that does not (e.g. a future keyless/read-only store) fails the ``isinstance``
+    narrowing, keeps no stamp, and the watcher degrades to the operator-configured dates without
+    persistence. The engine's expiry refusals still run there (BACKLOG #6690);
+    ``Engine._reconcile_and_refuse_secret_expiry`` says what they refuse."""
 
     def secret_rotation_cipher(self) -> AesGcmCipher | None:
         """The cipher the watcher seals and opens fingerprint cells with (``None`` when the store is

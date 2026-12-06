@@ -2802,7 +2802,12 @@ class PostgresStore(ServerCipherWalk):
                 "search_path; set db_schema so both roles use the same schema"
             )
         return SchemaNotProvisionedError(
-            self.backend, self._settings.database, expected, schema=schema, hint=hint
+            self.backend,
+            self._settings.database,
+            expected,
+            schema=schema,
+            schema_configured=bool(self._settings.db_schema),
+            hint=hint,
         )
 
     async def _verify_runtime_grants(self, conn: Any) -> None:

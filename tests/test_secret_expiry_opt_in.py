@@ -17,7 +17,11 @@ Arms:
 4. WARN, within-grace and not-held classes are untouched;
 5. the setting refuses an unknown name and the DEK's own name at load, and its accepted names match the
    watcher's class list;
-6. the call is sited OUTSIDE the reconcile's blanket handler, and the refusal reaches ``Engine.start()``.
+6. the call is sited OUTSIDE the reconcile's blanket handler, and the refusal reaches ``Engine.start()``;
+7. a store that does not implement ``SecretRotationMetaStore`` still meets the DEK's refusal (BACKLOG
+   #6690): its key's age is undetermined, so an encrypting store refuses under enforce unless
+   ``store_key_last_rotated`` dates it. It fingerprints nothing, so an opted-in class cannot fire
+   there, and the engine says so, as on a keyless store.
 
 PHI/secret-safe: identifiers, dates and test-generated keys only.
 """
@@ -453,5 +457,101 @@ def test_the_warn_mode_line_names_when_a_class_can_alert(
     with caplog.at_level("WARNING", logger="messagefoundry.pipeline.secret_rotation"):
         _enforce([_AD], {_AD: _stamp(_AD, _OLD)}, enforcement=SecurityEnforcement.WARN)
     assert "does not refuse" in caplog.text
-    assert "not keyless or vault_transit" in caplog.text
+    assert "not keyless, not vault_transit, and keeping rotation stamps" in caplog.text
     assert "warn_days is above 0" in caplog.text
+
+
+# --- ARM 7: a store without the rotation-meta slice (BACKLOG #6690) -----------------------------------
+
+
+class _NoStoreHasThis:
+    """Stands in for ``SecretRotationMetaStore`` in the engine, so a real store reads as one that
+    does not implement the slice, as a backend without it would."""
+
+
+def _without_the_rotation_slice(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("messagefoundry.pipeline.engine.SecretRotationMetaStore", _NoStoreHasThis)
+
+
+async def test_a_store_without_the_rotation_slice_refuses_the_dek(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The narrowing returned before the DEK's calendar refusal, so a store without the slice started
+    on a key of unknown age. Its age is undetermined, and an undetermined age refuses."""
+    _without_the_rotation_slice(monkeypatch)
+    with (
+        caplog.at_level("WARNING", logger="messagefoundry.pipeline.engine"),
+        pytest.raises(StoreKeyRotationOverdueError) as exc,
+    ):
+        await _start_with_old_ad_stamp(tmp_path, monkeypatch, SecretRotationSettings())
+    assert exc.value.last_rotated == "unknown"
+    # The cause is this store's, not the failed reconcile the shipped backends' path names.
+    assert "keeps no rotation stamps" in str(exc.value)
+    assert "reconcile failed" not in str(exc.value)
+    _assert_names_the_no_slice_remedies(str(exc.value))
+    assert "does not keep [secret_rotation] stamps" in caplog.text
+    assert "enforce_store_key_expiry = false" in caplog.text, "the warning names the escape"
+
+
+def _assert_names_the_no_slice_remedies(message: str) -> None:
+    """A rotation cannot date the key on a store without the slice, so the refusal must not offer
+    one alone as a remedy: a rotation clears it there only with that day recorded in the setting.
+    It also names the escape (BACKLOG #6690)."""
+    assert "Rotate the key (`messagefoundry rotate-key`), or" not in message
+    assert "rotate-key`) and then record that day in [secret_rotation].store_key_last_rotated" in (
+        message
+    )
+    assert "`rotate-key` records no date on this store" in message
+    assert "[secret_rotation].enforce_store_key_expiry = false" in message
+
+
+def test_a_store_without_the_rotation_slice_names_working_remedies_for_a_known_date() -> None:
+    """The known-date refusal on such a store offered `rotate-key`, which records no date there,
+    so the next start would refuse again on the same configured date. The engine passes
+    ``stamps_kept=False`` for such a store; the test above covers that wiring."""
+    with pytest.raises(StoreKeyRotationOverdueError) as exc:
+        sr.enforce_store_key_expiry(
+            SecretRotationSettings(store_key_last_rotated="2020-01-01"),
+            {},
+            enforcement=SecurityEnforcement.ENFORCE,
+            dek_key_id="dekid-test",
+            now=_REF_TS,
+            stamps_kept=False,
+        )
+    assert exc.value.last_rotated == "2020-01-01"
+    _assert_names_the_no_slice_remedies(str(exc.value))
+
+
+async def test_a_store_without_the_rotation_slice_says_an_opted_in_class_cannot_fire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The opt-in narrowing returned no held class in silence. Such a store fingerprints nothing, so
+    the class cannot carry an age, as on a keyless store, and the start says so rather than let an
+    operator believe the class refuses. The DEK is dated so the start reaches this line."""
+    _without_the_rotation_slice(monkeypatch)
+    today = datetime.datetime.now(_UTC).date().isoformat()
+    with caplog.at_level("WARNING", logger="messagefoundry.pipeline.engine"):
+        engine = await _start_with_old_ad_stamp(
+            tmp_path,
+            monkeypatch,
+            SecretRotationSettings(
+                enforce_secret_expiry_classes=[_AD], store_key_last_rotated=today
+            ),
+        )
+    try:
+        _assert_the_line_says_nothing_alerts(engine, caplog.text)
+    finally:
+        await engine.stop()
+
+
+async def test_a_store_without_the_rotation_slice_starts_when_the_dek_date_is_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control: the refusal above is the undetermined age, not the missing slice. With the DEK's
+    date set and no class opted in, the same store starts."""
+    _without_the_rotation_slice(monkeypatch)
+    today = datetime.datetime.now(_UTC).date().isoformat()
+    engine = await _start_with_old_ad_stamp(
+        tmp_path, monkeypatch, SecretRotationSettings(store_key_last_rotated=today)
+    )
+    await engine.stop()

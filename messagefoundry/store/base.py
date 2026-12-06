@@ -876,13 +876,25 @@ class QueueStore(StoreLifecycle, Protocol):
 
     async def require_rcsi_for_pooled(self) -> None:
         """Fail closed if this backend cannot guarantee the pooled claim's snapshot-read semantics
-        (ADR 0066 §3.3). **Default: a no-op** — SQLite's process-wide lock totally orders producers
-        and claimers (§3.5) and Postgres uses plain MVCC snapshots (§3.4), so neither has anything to
-        verify. Only the SQL Server backend overrides it to hard-verify ``READ_COMMITTED_SNAPSHOT`` is
-        ON and raise a :class:`RuntimeError` (with the DBA remediation statement) when it is OFF. The
-        runner ``await``s this unconditionally at pooled ``start()`` so no ``isinstance`` reach is
-        needed, and a raise always fails that start closed."""
-        return None
+        (ADR 0066 §3.3). The SQLite and Postgres backends implement it as an explicit no-op:
+        SQLite's process-wide lock totally orders producers and claimers (§3.5) and Postgres uses
+        plain MVCC snapshots (§3.4), so neither has anything to verify. The SQL Server backend
+        hard-verifies ``READ_COMMITTED_SNAPSHOT`` is ON and raises a :class:`RuntimeError` (with the
+        DBA remediation statement) when it is OFF. The runner ``await``s this unconditionally at
+        pooled ``start()`` so no ``isinstance`` reach is needed, and a raise always fails that start
+        closed.
+
+        **The body refuses (BACKLOG #6005).** A backend that subclassed this
+        protocol nominally and left the method out would inherit it, and it raises
+        :class:`NotImplementedError`, a :class:`RuntimeError`, so that backend's pooled start fails
+        closed rather than skipping the check. mypy does not stop that backend: it reports a direct
+        ``Backend(...)`` of such a subclass as abstract, but not the ``cls(...)`` inside an ``open()``
+        classmethod, which is how each shipped backend constructs itself. The shipped backends do not
+        subclass this protocol, and each defines its own method."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement require_rcsi_for_pooled, so the pooled "
+            "claim's snapshot-read guarantee is unverified; refusing the pooled start"
+        )
 
     async def mark_done(
         self, outbox_id: str, now: float | None = None, *, reply_dropped: str | None = None
@@ -2172,6 +2184,7 @@ class AuditStore(Protocol):
         detail: str | None = None,
         client: str | None = None,
         now: float | None = None,
+        expect_prev: str | None = None,
     ) -> None:
         """Append a general audit row (the PHI-access + admin-action trail).
 
@@ -2184,7 +2197,13 @@ class AuditStore(Protocol):
 
         The address is inside the tamper-evident hash chain, as one of the fixed, typed fields each
         row's digest covers, so NULL and an empty address are different rows -- see
-        :func:`~messagefoundry.store.store.audit_row_hash`."""
+        :func:`~messagefoundry.store.store.audit_row_hash`.
+
+        ``expect_prev``, when given, makes the append conditional on the chain head: the row is
+        written only while the newest row's hash is ``expect_prev``, and ``""`` means only to an
+        empty log. Otherwise it raises :class:`~messagefoundry.store.store.AuditHeadMovedError`
+        before anything is written. The genesis row and ``rotate-key``'s range row use it; ``None``,
+        the default, appends wherever the head is. Every shipped backend takes it (BACKLOG #6688)."""
         ...
 
     async def recent_audit_of(self, actions: Sequence[str], *, limit: int) -> list[dict[str, Any]]:
@@ -2578,14 +2597,22 @@ class AuthStore(Protocol):
         Written at account creation (``create_user``), never updated afterwards — the directory's id
         for an account does not change, and a *row* that needs a different one is a different account.
 
-        **IT DIVERGES FROM ITS FEDERATED SIBLING ON EXACTLY ONE POINT, and the difference is the
-        source of the claim, not a disagreement about strictness.** ``set_user_federated_subject``
-        binds ``(issuer, sub)`` on FIRST PRESENTATION (ADR 0142), because the engine never holds that
-        pair until an IdP presents it — there is no other moment at which a binding could be created.
-        The directory id is different in kind: the engine READS it itself, from its own service-account
-        search, at the instant the row is created. Because it is available at creation, an account
-        that lacks it was created without a directory read, and accepting one later would be accepting
-        it on the strength of a name — which is the thing being replaced.
+        **IT DIVERGES FROM ITS FEDERATED SIBLING ON WHERE THE VALUE COMES FROM AND WHEN IT IS
+        WRITTEN, and the difference is the source of the claim, not a disagreement about
+        strictness.** The engine reads the ``sub`` of every token presented at federated sign-in,
+        and does at least three things with it: it looks the account up by its ``(issuer, sub)``
+        pair, records the ``sub`` in the sign-in audit details (``auth.login_failed`` and
+        ``auth.login_success``), and checks the pair again when it mints the session. It never
+        binds a ``sub`` the first time a token presents it, and a federated login never writes the
+        pair. No pair is
+        written at account creation either: ``create_user`` takes none. Only an administrator's bind
+        writes one: the administrator supplies the ``sub``, under the configured issuer, for an
+        account that already exists, and ``set_user_federated_subject`` writes the pair then, as an
+        administrative bind (``AuthService.bind_federated_subject``, BACKLOG #1143, ADR 0184). The
+        directory id is different in kind: the engine READS it itself, from its own service-account
+        search, at the instant the row is created. Because it is available at creation, an account that lacks it was created without a
+        directory read, and accepting one later would be accepting it on the strength of a name —
+        which is the thing being replaced.
         """
         ...
 
@@ -4647,11 +4674,12 @@ class StoreNotFoundError(RuntimeError):
             if backend is StoreBackend.POSTGRES
             else "the login's default schema"
         )
+        principal = "role" if backend is StoreBackend.POSTGRES else "login"
         return cls(
             database or "",
             message=(
                 f"no MessageFoundry store in the {backend.value} database {database!r}: it has no "
-                "schema_meta table this login can see, and this command does not build one (check "
+                f"schema_meta table this {principal} can see, and this command does not build one (check "
                 f"[store].database and {where}. Under [store].schema_management = 'external', the "
                 f"default, a DBA builds the store with `{PROVISION_SCHEMA_COMMAND}`; under 'auto', "
                 "`python -P -X disable-remote-debug -m messagefoundry serve` builds it on its first run)"
@@ -4685,9 +4713,11 @@ class SchemaNotProvisionedError(RuntimeError):
 
     External mode never runs schema DDL at open, so a fresh database, or the first start of a build
     whose schema moved, refuses here until a DDL-capable principal runs
-    :data:`PROVISION_SCHEMA_COMMAND`. ``schema`` is this login's default schema, and ``hint`` names a
-    cause re-running that command would not fix, so a refusal does not send an operator round a loop
-    of "already current" for the causes the backend can see."""
+    :data:`PROVISION_SCHEMA_COMMAND`. ``schema`` is where the runtime principal looked: on SQL Server
+    the login's default schema, on PostgreSQL ``[store].db_schema`` when ``schema_configured`` and
+    else the role's current schema (BACKLOG #6693). ``hint`` names a cause re-running that command
+    would not fix, so a refusal does not send an operator round a loop of "already current" for the
+    causes the backend can see."""
 
     def __init__(
         self,
@@ -4696,6 +4726,7 @@ class SchemaNotProvisionedError(RuntimeError):
         expected: str,
         *,
         schema: str | None = None,
+        schema_configured: bool = False,
         hint: str | None = None,
     ) -> None:
         self.backend = backend
@@ -4703,10 +4734,19 @@ class SchemaNotProvisionedError(RuntimeError):
         self.expected = expected
         self.schema = schema
         self.hint = hint
-        where = f" (this login's default schema is {schema!r})" if schema else ""
+        postgres = backend is StoreBackend.POSTGRES
+        principal = "role" if postgres else "login"
+        if not schema:
+            where = ""
+        elif postgres and schema_configured:
+            where = f" ([store].db_schema is {schema!r})"
+        elif postgres:
+            where = f" (this role's current schema is {schema!r})"
+        else:
+            where = f" (this login's default schema is {schema!r})"
         super().__init__(
             f"the {backend.value} store schema in database {database!r} is not provisioned for this "
-            f"build{where}: schema_meta is absent, not visible to this login, or records a different "
+            f"build{where}: schema_meta is absent, not visible to this {principal}, or records a different "
             f"DDL batch (this build expects {expected[:12]}...). [store].schema_management is "
             "'external', so the engine runs no schema DDL at open and is refusing to start. Have a "
             f"DBA run `{PROVISION_SCHEMA_COMMAND}` against this database as a principal that may "

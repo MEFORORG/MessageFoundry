@@ -57,6 +57,7 @@ from messagefoundry.store.base import (
     PROVISION_SCHEMA_COMMAND,
     SchemaNotProvisionedError,
     SchemaProvisionResult,
+    StoreNotFoundError,
     provision_store_schema,
 )
 from messagefoundry.store.crypto import generate_key, make_cipher
@@ -583,6 +584,42 @@ async def test_postgres_refusal_with_usage_does_not_blame_the_grant() -> None:
     with pytest.raises(SchemaNotProvisionedError) as info:
         await store._ensure_schema()
     assert "USAGE" not in str(info.value)
+
+
+async def test_postgres_refusal_names_the_configured_schema_not_a_login() -> None:
+    """BACKLOG #6693: the refusal called ``[store].db_schema`` "this login's default schema", SQL
+    Server's words. On Postgres the schema is the configured one, and the principal is a role."""
+    conn = _FakePgConn(present=False, schema_hash=None, usage=True)
+    store = _postgres_store_over(conn, None, db_schema="mefor")
+    with pytest.raises(SchemaNotProvisionedError) as info:
+        await store._ensure_schema()
+    text = str(info.value)
+    assert "([store].db_schema is 'mefor')" in text
+    assert "login" not in text
+    assert "not visible to this role" in text
+
+
+async def test_postgres_refusal_names_the_role_s_current_schema_when_none_is_configured() -> None:
+    """BACKLOG #6693, the unset case: the schema is the one this role's ``search_path`` resolves."""
+    conn = _FakePgConn(present=False, schema_hash=None)
+    store = _postgres_store_over(conn, None)
+    with pytest.raises(SchemaNotProvisionedError) as info:
+        await store._ensure_schema()
+    text = str(info.value)
+    assert "(this role's current schema is 'public')" in text
+    assert "login" not in text
+
+
+@pytest.mark.parametrize(
+    ("backend", "principal"),
+    [(StoreBackend.POSTGRES, "this role"), (StoreBackend.SQLSERVER, "this login")],
+)
+def test_the_absent_store_refusal_names_each_backend_s_principal(
+    backend: StoreBackend, principal: str
+) -> None:
+    """BACKLOG #6693's sibling: the no-store refusal said "this login" on Postgres too."""
+    text = str(StoreNotFoundError.server_schema(backend, "mefor"))
+    assert f"schema_meta table {principal} can see" in text
 
 
 async def test_postgres_external_opens_a_provisioned_schema() -> None:
