@@ -274,15 +274,20 @@ def test_the_expiry_relaxed_refusal_with_no_crl_names_the_same_remedy(cell: str)
     assert EXPIRY_RELAXED_WAYS_ACROSS not in default
 
 
-def test_rest_with_an_ech_sidecar_and_expiry_relaxed_keeps_the_ech_remedy(
+def test_rest_with_an_ech_sidecar_and_expiry_relaxed_is_refused_before_the_guard(
     pki: dict[str, str],
 ) -> None:
-    """On an ECH hop the sidecar dials the partner, so the engine's relaxed opener is never used and
-    the ECH remedy stands rather than the expiry-relaxed one."""
-    text = _refused("REST", crl=pki["crl"], extra={**_ECH, **_EXPIRED})
+    """On an ECH hop the sidecar dials the partner, so the engine's relaxed opener would never be
+    used. The pair is refused at construction (vault BACKLOG #2707), before the revocation guard
+    could offer either remedy; the ECH hop without it still gets the ECH remedy."""
+    with active_hop_posture(PROD_PHI), pytest.raises(ValueError) as exc:
+        _build("REST", crl=pki["crl"], extra={**_ECH, **_EXPIRED})
+    assert not isinstance(exc.value, InsecureHopRefused)
+    assert "ech_egress and tls_allow_expired are mutually exclusive" in str(exc.value)
+    # CONTROL: the same ECH hop without tls_allow_expired reaches the guard and its ECH remedy.
+    text = _refused("REST", crl=pki["crl"], extra=_ECH)
     assert ECH_HOP_WAYS_ACROSS in text
     assert EXPIRY_RELAXED_WAYS_ACROSS not in text
-    assert "[tls].crl_file" not in text
 
 
 def test_a_lapsed_crl_passes_a_context_that_skips_validity_checks(tmp_path: Path) -> None:

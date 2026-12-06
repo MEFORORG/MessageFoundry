@@ -58,6 +58,13 @@ A conforming sidecar is a **loopback TLS-terminating re-originator**, not a tunn
    [DEPLOYMENT.md](../../docs/DEPLOYMENT.md#a-proxy-in-front-of-the-api-must-refuse-the-request-shapes-the-engine-refuses),
    and the outbound form of the rule is in
    [CONFIGURATION.md](../../docs/CONFIGURATION.md#a-forward-proxy-must-not-re-frame-what-it-carries).
+5. **Verify the destination's certificate** on every connection it opens: the chain to a root it
+   trusts, the host the engine names in `Host`, and the validity period. Refuse the request when a
+   check fails. The engine makes no TLS connection to the destination on this path, so it checks
+   nothing there: a REST connection refuses `verify_tls = false` and `tls_allow_expired` beside
+   `ech_egress` for that reason, and its `tls_ca_file` and the `[tls]` CRL settings are not applied
+   to the destination. This check is the only one the destination's certificate gets (vault
+   BACKLOG #2707).
 
 Candidate implementations (operator-supplied, downloaded beside the engine like OpenBao for the store
 sidecar): **sing-box** (Go `crypto/tls` client ECH since 1.23) configured as a TLS-terminating proxy, or a
@@ -69,8 +76,8 @@ repository (BACKLOG #1011): nothing built, tested, linted or version-pinned it, 
 sdist or wheel. Recover it with `git show 62fd628d:tools/ech-sidecar/main.go` (its own README, at
 `62fd628d:tools/ech-sidecar/README.md`, carries the recorded manual proof against
 `crypto.cloudflare.com` — a one-off observation, never re-run by any automated check). Treat it as a
-worked example of the contract, not as supported software. It predates point 4, and nobody has
-checked it against that point.
+worked example of the contract, not as supported software. It predates points 4 and 5, and nobody
+has checked it against either.
 
 ## Wire it in MessageFoundry
 

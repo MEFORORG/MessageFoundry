@@ -2789,8 +2789,11 @@ def ech_sidecar_url_from_settings(s: Mapping[str, Any]) -> str | None:
     port 0; the comments below say why each.
 
     Inert until a destination actually publishes an ECHConfig (as of 2026-07 a DoH probe found no EHR
-    endpoint does — demand-gated, ADR 0139)."""
-    if not s.get("ech_egress"):
+    endpoint does — demand-gated, ADR 0139).
+
+    ``ech_egress`` is read strictly (:func:`flag_from_settings`, BACKLOG #6092, #2707): a string
+    such as ``"false"``, which an uncast ``env()`` resolves to, is refused rather than read as on."""
+    if not flag_from_settings(s, "ech_egress"):
         return None
     raw = s.get("ech_sidecar")
     sidecar = str(raw).strip() if raw else ""
@@ -2925,8 +2928,9 @@ def egress_route_from_settings(
     and so never reach that seam — ``FhirLookupExecutor`` (ADR 0043, ``fhir.py``) is the live case. Both
     raise the **same** message, so a doubly-covered connector never shows an operator two different
     explanations for one key. ``builds_token_hop`` is
-    :func:`proxy_auth_handler_from_settings`'s."""
-    if s.get("ech_egress"):
+    :func:`proxy_auth_handler_from_settings`'s. ``ech_egress`` is read strictly, as the resolver
+    reads it (BACKLOG #6092)."""
+    if flag_from_settings(s, "ech_egress"):
         raise ValueError(ECH_UNSUPPORTED_DESTINATION_MSG)
     return proxy_config_from_settings(
         s,
@@ -3065,6 +3069,14 @@ class RestDestination(DestinationConnector):
                 "ech_egress and verify_tls=false are mutually exclusive — the ECH sidecar, not the "
                 "engine, makes this connection's TLS connection to the destination (ADR 0139)"
             )
+        # BACKLOG #2707 (added item 2): for the same reason the engine has no expiry check of its
+        # own to relax on this hop, so tls_allow_expired would build and be ignored.
+        if self._ech_sidecar is not None and allow_expired:
+            raise ValueError(
+                "ech_egress and tls_allow_expired are mutually exclusive — the ECH sidecar, not "
+                "the engine, makes this connection's TLS connection to the destination, so the "
+                "engine has no certificate expiry check to relax; unset tls_allow_expired (ADR 0139)"
+            )
         # BACKLOG #5529 limb 3 (#2707 closing step 1): the ECH branch below replaces the opener the
         # Digest handler is folded into, so the connection used to build and deliver with no Digest
         # auth. Keeping the handler on the ECH opener would not work: its password manager is keyed
@@ -3159,8 +3171,9 @@ class RestDestination(DestinationConnector):
         from messagefoundry.transports.http_auth import bearer_provider_from_settings
 
         # ADR 0126: the token-endpoint call must ALSO traverse the connection's egress route — thread it
-        # in. The two routes are mutually exclusive (refused above), so exactly one of these is set:
-        # a forward proxy carried as opener handlers, or the ECH sidecar the request is re-addressed to.
+        # in. The two routes are mutually exclusive (refused above), so at most one of these is set,
+        # and neither where the connection names no route: a forward proxy carried as opener
+        # handlers, or the ECH sidecar the request is re-addressed to.
         # #1176: before this, the ECH case passed `proxy=None` and nothing else, so the token hop went
         # DIRECT and leaked the authorization server's SNI while the payload hop was routed.
         # #1794 (#1660's third configuration): the client trust anchor travels the same way, so the
@@ -3285,9 +3298,8 @@ class RestDestination(DestinationConnector):
                 revocation_attested_reason=config.tls_revocation_attested_reason,
                 opener=None if no_crl_evidence else self._opener,
                 ways_across=ECH_HOP_WAYS_ACROSS if self._ech_sidecar is not None else None,
-                # The sidecar, not the engine, dials the partner on an ECH hop, so the relaxation
-                # never reaches it there and the ECH remedy above stands.
-                expiry_relaxed=self._ech_sidecar is None and allow_expired,
+                # An ECH hop with tls_allow_expired was refused above.
+                expiry_relaxed=allow_expired,
                 connection=config.name,
             )
         if self._ech_sidecar is not None and ech_sidecar_is_cleartext(self._ech_sidecar):

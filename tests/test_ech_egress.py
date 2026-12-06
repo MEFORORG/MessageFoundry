@@ -183,6 +183,45 @@ def test_ech_request_readdresses_to_sidecar_with_host() -> None:
     assert req.get_method() == "POST"
 
 
+@pytest.mark.parametrize("value", ["false", "False", "0", "true", 1, 0, ""])
+def test_a_non_boolean_ech_egress_is_refused_not_read_by_truthiness(value: object) -> None:
+    """Vault BACKLOG #6092 and #2707: ``bool("false")`` is True, so a string an uncast ``env()``
+    resolves to turned ECH on. Each non-bool is refused, naming the key and never the value, at the
+    resolver, the non-REST route and a REST build."""
+    sidecar = "http://127.0.0.1:8123"
+    with pytest.raises(ValueError, match=r"ech_egress must be true or false") as caught:
+        ech_sidecar_url_from_settings({"ech_egress": value, "ech_sidecar": sidecar})
+    assert repr(value) not in str(caught.value)
+    with pytest.raises(ValueError, match=r"ech_egress must be true or false"):
+        egress_route_from_settings(
+            {"ech_egress": value, "ech_sidecar": sidecar}, dest_scheme="https", connection=None
+        )
+    with pytest.raises(ValueError, match=r"ech_egress must be true or false"):
+        _rest(ech_egress=value, ech_sidecar=sidecar)
+
+
+def test_a_boolean_ech_egress_reads_as_written() -> None:
+    """CONTROL for the strict read above: True and False, and an absent or None key, read as before."""
+    sidecar = "http://127.0.0.1:8123"
+    assert _rest(ech_egress=True, ech_sidecar=sidecar)._ech_sidecar == sidecar
+    assert _rest(ech_egress=False, ech_sidecar=sidecar)._ech_sidecar is None
+    assert _rest(ech_egress=None)._ech_sidecar is None
+    assert (
+        egress_route_from_settings({"ech_egress": False}, dest_scheme="https", connection=None)
+        is None
+    )
+
+
+def test_ech_with_tls_allow_expired_is_refused_at_construction() -> None:
+    """Vault BACKLOG #2707 (added item 2): the sidecar makes the partner TLS connection, so the
+    engine has no expiry check to relax and tls_allow_expired would build and be ignored."""
+    with pytest.raises(ValueError, match="ech_egress and tls_allow_expired are mutually exclusive"):
+        _rest(ech_egress=True, ech_sidecar="http://127.0.0.1:8123", tls_allow_expired=True)
+    # CONTROL: each alone builds.
+    assert _rest(ech_egress=True, ech_sidecar="http://127.0.0.1:8123")._ech_sidecar is not None
+    assert _rest(tls_allow_expired=True)._ech_sidecar is None
+
+
 def test_ech_and_proxy_mutually_exclusive_at_construction() -> None:
     with pytest.raises(ValueError, match="mutually exclusive"):
         _rest(
