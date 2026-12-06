@@ -890,9 +890,9 @@ class BackupRunner:
         # gets, as `_process_owner` reads it: a verify this account ran there made its directory
         # with that owner, whatever owner a share's server gives this run's staging directory. On
         # Windows that read is a probe in the OS temp dir. When that probe fails, the owner is read
-        # without a write where the OS temp dir is on a volume proven local on which no probe in
-        # this run was refused for its access list; when neither answers, this sweep is off for
-        # this run.
+        # without a write where the OS temp dir is on a volume proven local on which no earlier
+        # probe in this run was refused for its access list; when neither answers, this sweep is
+        # off for this run.
         await asyncio.to_thread(_sweep_os_temp, process_owner)
         # After those sweeps, which free what dead runs left when they ran, and before this run's
         # directory is opened or any of its bytes is staged. It is not before every write: the
@@ -4322,7 +4322,7 @@ def _process_owner(refusals: _ListRefusedVolumes) -> object | None:
     staging root by :func:`_probe_owner` of that root, or, when that probe fails, as
     :func:`_fallback_root_owner` says (BACKLOG #4988, #6633). When the OS temp dir's probe cannot be
     made, as on a full volume, the answer is read without a write where the OS temp dir is on a
-    volume proven local that no probe in this run was refused for its access list on
+    volume proven local that no earlier probe in this run was refused for its access list on
     (:func:`_local_owner_without_a_write`); otherwise, and when the probe was refused for its access
     list (:class:`_ProbeListRefused`), which is not a full volume, it is ``None`` and the backup
     skips its OS-temp sweep."""
@@ -4361,6 +4361,10 @@ class _ListRefusedVolumes:
         """Record a list refusal on ``volume``; ``None``, a volume that could not be read, covers
         every volume."""
         if volume is None:
+            log.warning(
+                "DR staging: the volume of an owner probe refused for its access list could not be "
+                "read, so no volume gets the local-volume fallback for the rest of this run"
+            )
             self._every_volume = True
         else:
             self._volumes.add(volume)
@@ -4694,7 +4698,12 @@ def _win_create_owner_probe(directory: Path) -> tuple[int, Path]:
             )
         return fd, probe
     except BaseException:
-        os.close(fd)  # the descriptor owns the handle, and closing it deletes the probe
+        # The descriptor owns the handle, and closing it deletes the probe. A failed close must not
+        # replace the refusal in flight, which would read as a probe that could not be created.
+        try:
+            os.close(fd)
+        except OSError as exc:
+            log.warning("DR staging: could not close an owner probe: %s", safe_exc(exc))
         raise
 
 
@@ -4803,7 +4812,7 @@ def _fallback_root_owner(
     there gets, read without making one (:func:`_local_entry_owner`), whoever owns the root. That
     branch never runs when ``list_refused`` says the probe was created there but refused for its
     access list (:class:`_ProbeListRefused`), nor when ``refusals`` covers the root's volume, as
-    after a probe elsewhere on it was refused so this run: the ruling covers a volume proven local, and a volume
+    when a probe elsewhere on it was refused in this run: the ruling covers a volume proven local, and a volume
     that does not apply the list a create asks for has not behaved as one, so the root is then
     gated as on a share. On any
     other volume, a network share and one whose kind cannot be read included, ``process``, the

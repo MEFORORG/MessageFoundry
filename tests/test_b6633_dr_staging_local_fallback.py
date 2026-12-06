@@ -360,7 +360,11 @@ def test_the_probe_reports_a_list_refusal_apart_from_a_creation_failure(
     _probe_list_refused_in(data, monkeypatch)
     refusals = dr_backup._ListRefusedVolumes()
     assert dr_backup._probe_owner(data, refusals) == (None, True)
-    assert refusals._every_volume is True  # this stand-in's refusal names no volume
+    fd = dr_backup._open_for_owner(tmp_path)
+    try:
+        assert refusals.covers(fd) is True  # this stand-in's refusal names no volume: every one
+    finally:
+        os.close(fd)
     other = (tmp_path / "other").absolute()
     other.mkdir()
     refused = _probe_creation_fails_in(other, monkeypatch)
@@ -389,8 +393,57 @@ def test_the_real_windows_probe_reports_a_list_that_does_not_read_back_as_refuse
     assert dr_backup._probe_owner(root, refusals) == (None, True)
     # The refusal is recorded on the volume read from the probe's own handle, which is the volume
     # the directory's descriptor reads, and on no other.
-    assert refusals._volumes == {_volume_of(root)}
-    assert refusals._every_volume is False
+    fd, elsewhere = dr_backup._open_for_owner(root), dr_backup._open_for_owner(tmp_path)
+    try:
+        assert refusals.covers(fd) is True
+        real_fstat = os.fstat
+        volume = _volume_of(root)
+
+        def fstat(of: int) -> os.stat_result | SimpleNamespace:
+            return SimpleNamespace(st_dev=volume + 1) if of == elsewhere else real_fstat(of)
+
+        monkeypatch.setattr(os, "fstat", fstat)
+        assert refusals.covers(elsewhere) is False  # another volume is not covered
+    finally:
+        monkeypatch.undo()
+        os.close(fd)
+        os.close(elsewhere)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the probe's access list is the Windows half")
+def test_a_failed_close_does_not_hide_a_list_refusal(tmp_path, monkeypatch) -> None:
+    """Closing the refused probe can fail. That failure is logged, and the refusal still reaches
+    the run's record, rather than reading as a probe that could not be created."""
+    root = tmp_path / "root"
+    root.mkdir()
+    real_sddl = dr_backup._win_handle_sddl
+    real_close = os.close
+    failed: list[int] = []
+
+    def inherited(handle: int, info: int) -> str | None:
+        got = real_sddl(handle, info)
+        return None if got is None else got.replace("D:P", "D:AI") + "(A;ID;FA;;;WD)"
+
+    def close(fd: int) -> None:
+        real_close(fd)
+        if not failed:
+            failed.append(fd)
+            raise OSError(errno.EIO, "close failed")
+
+    monkeypatch.setattr(dr_backup, "_win_handle_sddl", inherited)
+    monkeypatch.setattr(os, "close", close)
+    refusals = dr_backup._ListRefusedVolumes()
+    try:
+        got = dr_backup._probe_owner(root, refusals)
+    finally:
+        monkeypatch.undo()
+    assert failed  # the control: the close did fail
+    assert got == (None, True)
+    fd = dr_backup._open_for_owner(root)
+    try:
+        assert refusals.covers(fd) is True
+    finally:
+        os.close(fd)
 
 
 async def test_a_full_local_data_dir_whose_probe_is_refused_for_its_list_still_refuses_space(
@@ -547,12 +600,22 @@ def test_a_volume_that_reads_as_zero_is_not_an_identity(tmp_path, monkeypatch) -
     fd = dr_backup._open_for_owner(root)
     try:
         assert refusals.covers(fd) is False  # the control
-        monkeypatch.setattr(os, "fstat", lambda _fd: SimpleNamespace(st_dev=0))
+        _fd_reads_volume_zero(fd, monkeypatch)
         assert dr_backup._fd_volume(fd) is None
         assert refusals.covers(fd) is True
     finally:
         monkeypatch.undo()
         os.close(fd)
+
+
+def _fd_reads_volume_zero(fd: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``os.fstat`` of ``fd`` alone reports ``st_dev`` 0; every other descriptor reads as before."""
+    real_fstat = os.fstat
+
+    def fstat(of: int) -> os.stat_result | SimpleNamespace:
+        return SimpleNamespace(st_dev=0) if of == fd else real_fstat(of)
+
+    monkeypatch.setattr(os, "fstat", fstat)
 
 
 def test_a_list_refusal_whose_volume_cannot_be_read_covers_every_volume(tmp_path) -> None:
