@@ -2614,8 +2614,10 @@ function Get-ConfigLinkCountProblem {
       junction, a symbolic link, a folder reparse point (a mounted folder), and a file reparse point
       whose link type reads empty or cannot be read; none is read or entered. A file gone since the
       listing is skipped, and a file with a second name is left to that walk. A folder this walk
-      cannot list is refused too, since the files in it cannot be read: the lock takes a folder's
-      owner before it lists it, so it would reach them unread.
+      cannot list is refused too, since the files in it cannot be read here: the lock takes a
+      folder's owner before it lists it, so a file in it whose own access list leaves
+      Administrators out would be reached unread and skipped. A folder gone since its parent was
+      listed is skipped.
     #>
     param([Parameter(Mandatory)][string]$Path)
     $fsutil = Join-Path ([Environment]::SystemDirectory) "fsutil.exe"
@@ -2624,27 +2626,32 @@ function Get-ConfigLinkCountProblem {
     $renameRemedy = ("A part of its path ends in a dot or a space, which Windows tools read as a " +
         "different name, so it cannot be read by name and no command is given: rename or remove it " +
         "with a tool that takes the exact name, and re-run")
-    # Granting Administrators read changes the item under every name it has, as any change to a hard
-    # link does. The installer's lock then resets that access list to what the config dir grants.
+    # The grant changes the item under every name it has, as any change to a hard link does. The
+    # lock resets a file it then reads as one name to what the config dir grants; a file it reads as
+    # hard-linked keeps that owner and grant, and is named. takeown forces the owner, which icacls
+    # /setowner does not. The grant is quoted, or PowerShell runs (R), the Invoke-History alias.
     $readRemedy = {
-        param([string]$Item)
+        param([string]$Item, [string]$Rights)
         $literal = ConvertTo-PowerShellLiteral $Item
         ("Keep the config directory on a local NTFS volume, which is the only kind fsutil reads. An " +
             "item whose access list leaves Administrators out reads the same: make Administrators its " +
             "owner and let them read it, elevated, with these commands, which change it under every " +
             "name it has:`n" +
-            "    icacls $literal /L /setowner *S-1-5-32-544`n" +
-            "    icacls $literal /L /grant *S-1-5-32-544:(R)`n")
+            "    takeown /F $literal /A`n" +
+            "    icacls $literal /L /grant '*S-1-5-32-544:$Rights'`n")
     }
     $pending = New-Object System.Collections.Generic.Queue[string]
     $pending.Enqueue($Path)
     while ($pending.Count -gt 0) {
         $dir = $pending.Dequeue()
         $children = $null
-        try { $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) } catch {
+        try { $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) }
+        catch [System.Management.Automation.ItemNotFoundException] { continue }
+        catch {
             $why = $_.Exception.Message
+            # Inherited, so the files in the folder that inherit become readable too.
             $remedy = if (Test-PathSegmentDotOrSpace $dir) { $renameRemedy } else {
-                (& $readRemedy $dir) + "Then re-run"
+                (& $readRemedy $dir "(OI)(CI)(R)") + "Then re-run"
             }
             return ("the contents of '$dir' could not be listed ($why), so the name count of each file " +
                 "in it could not be read. $remedy")
@@ -2678,7 +2685,7 @@ function Get-ConfigLinkCountProblem {
                 }
             } catch { "fsutil hardlink list could not be run ($($_.Exception.Message))" }
             $remedy = if (Test-PathSegmentDotOrSpace $child.FullName) { $renameRemedy } else {
-                (& $readRemedy $child.FullName) + "Check that this command then reads it:`n" +
+                (& $readRemedy $child.FullName "(R)") + "Check that this command then reads it:`n" +
                     "    fsutil hardlink list $(ConvertTo-PowerShellLiteral $child.FullName)`n" +
                     "Then re-run"
             }
@@ -4238,9 +4245,8 @@ $StartFolders = @($StartFolders | Where-Object { $_.Path.TrimEnd('\') -ne $Confi
 # Reset-ConfigTreeAcl resets only a file whose name count it reads, so a file whose count cannot be
 # read would keep its own entries under an install that went on. Each folder the lock would walk is
 # read here: -Config, and each start folder Get-LockPathProblem clears now. The lock below judges
-# the start folders again, after this install has made its own folders. A folder that judgment
-# clears and this one did not is walked by the lock without this read, and Reset-ConfigTreeAcl
-# then names a file there whose count it cannot read; nothing here closes that.
+# the start folders again, after this install has made its own folders, and leaves unlocked, and
+# named, a folder that judgment clears and this one did not, so it walks no folder unread here.
 if ($LockConfigDir) {
     $LinkReadPaths = @($Config) + @($StartFolders | Where-Object {
             -not (Get-LockPathProblem -Path $_.Path -Holds $LockKeepOut `
@@ -4942,6 +4948,11 @@ if ($LockConfigDir) {
         $problem = Get-LockPathProblem -Path $folder.Path -Holds $LockKeepOut `
             -NotWithin (@($folder.NotWithin) + $LockNotWithin) -OnlyFolders $folder.OnlyFolders
         if ($problem) { $UnlockedFolders += "'$($folder.Path)' ($problem)" }
+        elseif ($LinkReadPaths -notcontains $folder.Path) {
+            # Cleared only now, so its file name counts were not read before the install acted.
+            $UnlockedFolders += ("'$($folder.Path)' (it could not be locked when the install began, so " +
+                "the name counts of its files were not read before anything acted; re-run to lock it)")
+        }
         else { $LockPaths += $folder.Path }
     }
     # Outermost first. The settings file's folder may hold -Config and the value folder, and its lock

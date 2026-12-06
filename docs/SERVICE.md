@@ -1156,14 +1156,15 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
   A config file whose name count the installer cannot read is **refused** before anything is
   installed or changed, rather than skipped: the refusal names the file and the cause, with
   `fsutil hardlink list`'s exit code, and the remedy. A folder it cannot list is refused the same
-  way. The read covers at least the config dir and each start folder the lockdown clears at that
-  point; a start folder cleared only later, at the lock, is walked without it. The count is read
+  way. The read covers the config dir and each start folder the lockdown clears at that point; a
+  start folder cleared only later, at the lock, is left unlocked and named in a warning. The count is read
   with `fsutil hardlink list`, which reads only a local NTFS volume (the `-DataDir` refusal under
   *Install* says so), and a file whose access list leaves Administrators out reads the same. So
   the remedy is at least to keep the config dir on a local NTFS volume and, for such a file or
   folder, to make Administrators its owner and let them read it, elevated:
-  `icacls "<item>" /L /setowner *S-1-5-32-544`, then `icacls "<item>" /L /grant *S-1-5-32-544:(R)`.
-  Both change a hard-linked file under every name it has. A name with a part ending in a dot or a
+  `takeown /F "<item>" /A`, then `icacls "<item>" /L /grant "*S-1-5-32-544:(R)"` for a file, or
+  `"*S-1-5-32-544:(OI)(CI)(R)"` for a folder, quoted so PowerShell does not run `(R)`. Both change
+  a hard-linked file under every name it has. A name with a part ending in a dot or a
   space cannot be read by name at all, so its remedy is to rename or remove it. Then re-run the
   install. A file whose count stops reading after the read is still skipped and named in a
   warning by the lockdown.

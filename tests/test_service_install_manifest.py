@@ -1946,8 +1946,14 @@ def _cut_to_system(tmp_path: Path, item: str, host: str) -> dict:
     $after = Read-State $target
     $remedied = $null
     if ({_psq(item)} -eq 'mod') {{
-      & icacls $mod /grant "${{me}}:(R)" | Out-Null
-      $remedied = Read-Fsutil $mod
+      # The grant line as printed, run as pasted, with this account's SID in place of
+      # Administrators', which an unelevated token cannot use.
+      $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+      $line = @("$problem" -split "`n" | Where-Object {{ $_ -match '^\s+icacls .* /grant ' }})[0]
+      if ($line) {{
+        Invoke-Expression ($line.Replace('*S-1-5-32-544', "*$mySid") + ' | Out-Null')
+        $remedied = Read-Fsutil $mod
+      }}
     }}
     [pscustomobject]@{{ control = $control; problem = $problem; before = $before; after = $after
                        remedied = $remedied }} | ConvertTo-Json -Depth 4 -Compress
@@ -1982,13 +1988,15 @@ def test_lock_config_dir_refuses_a_file_whose_name_count_cannot_be_read(
     problem = str(got["problem"])
     assert "mod.py" in problem, problem
     assert f"fsutil hardlink list exited {got['control']}" in problem, problem
-    assert "/L /setowner *S-1-5-32-544" in problem, problem
-    assert "/L /grant *S-1-5-32-544:(R)" in problem and "local NTFS volume" in problem, problem
+    assert "takeown /F" in problem and " /A\n" in problem, problem
+    assert "/L /grant '*S-1-5-32-544:(R)'" in problem and "local NTFS volume" in problem, problem
     assert "inner.py" not in problem, problem
     assert got["after"] == got["before"], (
         f"the preflight read changed mod.py's access list or owner: {got['before']} -> {got['after']}"
     )
-    assert got["remedied"] == 0, f"a read grant did not let fsutil read mod.py: {got['remedied']}"
+    assert got["remedied"] == 0, (
+        f"the printed grant line, run as pasted, did not let fsutil read mod.py: {got['remedied']}"
+    )
 
 
 @_windows_only
@@ -1999,7 +2007,7 @@ def test_lock_config_dir_refuses_a_folder_it_cannot_list(tmp_path: Path) -> None
     got = _cut_to_system(tmp_path, "sub", "pwsh")
     problem = str(got["problem"])
     assert "sub" in problem and "could not be listed" in problem, problem
-    assert "/L /grant *S-1-5-32-544:(R)" in problem, problem
+    assert "/L /grant '*S-1-5-32-544:(OI)(CI)(R)'" in problem, problem
     assert got["after"] == got["before"], (
         f"the preflight read changed sub's access list or owner: {got['before']} -> {got['after']}"
     )
@@ -2095,6 +2103,10 @@ def test_lock_config_dir_refuses_an_unread_link_count_before_any_act(tmp_path: P
     at = text.index(_LINK_READ_CALL)
     guard = text[text.rindex("if ($LockConfigDir) {", 0, at) : at + 400]
     assert "throw (" in guard and "Nothing was" in guard, guard
+    # A start folder the lock clears but the read did not walk is left unlocked, not locked unread.
+    skip = text.index("elseif ($LinkReadPaths -notcontains $folder.Path) {")
+    assert skip < text.index("else { $LockPaths += $folder.Path }"), "the unread-folder skip moved"
+    assert "$UnlockedFolders +=" in text[skip : skip + 300], text[skip : skip + 300]
 
 
 @_windows_only
