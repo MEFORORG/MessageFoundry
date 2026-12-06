@@ -1725,14 +1725,15 @@ poll/write shape against a remote server, selected by an internal `protocol` set
 
 | Setting | Dir | Default | Meaning |
 |---------|-----|---------|---------|
-| `host` | both | — (required) | the remote server — the `[egress].allowed_remote` key. Use `env()` for a DEV/PROD-specific host. |
+| `host` | both | — (required) | the remote server — the `[egress].allowed_remote` key. Use `env()` for a DEV/PROD-specific host. Refused at construction if it holds whitespace or a control character, or is text the network layer's IDNA encoding refuses, such as an empty label (BACKLOG #7017). |
 | `port` | both | `22` (`Sftp`) / `21` (`Ftp`) | server port |
-| `remote_dir` | both | — (required) | remote directory to poll / upload into |
-| `username` | both | — (unset) | login user (unset = anonymous, FTP only). Refused over plain `ftp`, alone or with a password. |
+| `remote_dir` | both | — (required) | remote directory to poll / upload into. Refused at construction if it is whitespace only, or holds a CR, LF, NUL or undecodable byte (BACKLOG #7017). |
+| `username` | both | — (unset) | login user (unset = anonymous, FTP only). Refused over plain `ftp`, alone or with a password. Refused at construction if it holds a CR, LF, NUL or undecodable byte, as is `password` (BACKLOG #7017); a trailing newline from a secret file is the usual cause. |
 | `password` | both | — (unset) | login password — a **secret**, via `env()`. Refused over plain `ftp`. |
-| `private_key` | both | — | **`Sftp` only** — the **text** of an **RSA** private key, not a path; a **secret**, via `env()`. See *RSA key text only* below the table. |
+| `connect_timeout` | both | `30.0` | seconds to connect, and for SFTP to exchange banners and authenticate. Must be above zero and at most the platform socket bound, or the connection is refused at construction (BACKLOG #7018). |
+| `private_key` | both | — | **`Sftp` only** — the **text** of an Ed25519, ECDSA or RSA private key, not a path; a **secret**, via `env()`. See *An Ed25519, ECDSA or RSA key* below the table. |
 | `key_password` | both | — | **`Sftp` only** — **refused** (BACKLOG #1352): an encrypted SFTP key cannot meet the [wrap floor](#encrypted-private-keys-must-meet-the-wrap-floor), so supply `private_key` unencrypted through `env()`. Setting this fails at `check` |
-| `known_hosts` | both | — | **`Sftp` only** — an *additional* `known_hosts` file (the system host keys are always loaded) |
+| `known_hosts` | both | — | **`Sftp` only** — an *additional* `known_hosts` file (the system host keys are always loaded). Read on each connect: a file that is missing, a directory, not text, or holds a line whose key is not base64 is a permanent configuration fault that stops the lane before login (BACKLOG #7020); another read error is retried. |
 | `tls` | both | `false` | **`Ftp` only** — `true` selects **FTPS** (explicit TLS); `false` is plain FTP. An FTPS **upload** to an off-box host is **refused on a stock instance** unless `[tls].crl_file` reaches the hop or the connection declares `tls_revocation_attested` with a reason (BACKLOG #2193). The inbound FTPS **poll** carries the same gate, with the inbound's own `tls_revocation_attested` pair as its attestation. With `tls_allow_expired` set, a CRL cannot admit either direction; off-box on an enforcing instance only the attestation crosses |
 | `tls_allow_expired` | both | `false` | **`Ftp` only** — honour an FTPS server cert whose validity period has lapsed while still verifying the chain's signatures (not the other chain certificates' validity periods, as the MLLP row says), and the hostname too unless a hand-built spec sets `tls_check_hostname = false` on an anonymous login (#129, ADR 0094). Same contract as the [MLLP `tls_allow_expired` row](#mllp--mllp): **no posture gate and no escape variable covers the setting itself**, but it takes the CRL lever away from the revocation gate, as below (ADR 0173 §13). It is reported, in both directions, by the per-build WARNING, `messagefoundry check` and `security_loosenings()`; CORRECTED 2026-10-01, this row said no loosening register covered it, and the inbound poller was in fact listed nowhere until then. Both FTPS directions have a revocation gate since BACKLOG #2193 (CORRECTED 2026-10-28: this said the poll had none). With this setting on, a CRL does not admit either direction, because the relaxation skips the CRL's validity window too: off-box on an enforcing instance the hop is refused unless the connection attests revocation, and a hop that crosses still accepts an expired *and* revoked partner certificate that no CRL lists: with no `[tls].crl_file` nothing is listed, and a CA may drop an expired certificate from its CRL. A CRL that does reach the hop still refuses a leaf certificate it lists, even past its `nextUpdate`; do not attest on its strength. Put the connection name and a removal date in your own risk register |
 | `tls_ca_file` | both | — | **`Ftp` only, FTPS** (#1180) — pins this hop to one private CA. See [Pinning a private CA per connection](#pinning-a-private-ca-per-connection-tls_ca_file) |
@@ -1755,17 +1756,13 @@ poll/write shape against a remote server, selected by an internal `protocol` set
   the key unencrypted in the secret store that `env()` reads (`ssh-keygen -p -N '' -f <key>`
   removes a passphrase). An RSA key under 2048 bits is refused at construction too, so `check`
   reports it; the connector checks the size again when it loads the key.
-- **RSA key text only.** The connector loads `private_key` with paramiko's `RSAKey` and nothing else.
-  Two encodings of an RSA key load: PKCS#1, whose PEM header names `RSA PRIVATE KEY`, and the
-  OpenSSH format, whose header names `OPENSSH PRIVATE KEY`. At least these are refused:
-  - an Ed25519 or ECDSA key, in either encoding;
-  - an RSA key in PKCS#8 form, whose header names only `PRIVATE KEY`;
-  - a file path, which is read as key text.
-
-  Building the connection does not parse the key. The error comes on the first connect,
-  before any network traffic, as a permanent `SFTP connection rejected: ...` error. Its wording can
-  mislead: an Ed25519 key in OpenSSH form reports `unpack requires a buffer of 4 bytes`. Measured
-  against paramiko 5.0.0, the locked version.
+- **An Ed25519, ECDSA or RSA key, as key text (BACKLOG #7020).** `private_key` may be an Ed25519
+  key, an ECDSA key on NIST P-256, P-384 or P-521, or an RSA key, in the OpenSSH, PKCS#1/SEC 1 or
+  PKCS#8 PEM encoding. A key of any other type that the build can read, such as DSA or an ECDSA
+  key on another curve, is refused at construction, so `check` reports it. A value the build
+  cannot read, such as a file path, which is read as key text, builds; on the first connect,
+  before any network traffic, it is refused as a permanent configuration fault that stops the lane
+  and keeps the queue, naming the connection and never quoting the key.
 - **A slow SFTP server is retried; a refusing one is not (BACKLOG #1999).** A server that stalls in
   the SSH banner, the key exchange or authentication is a **transient** error, and so is one that
   drops the connection before the key exchange completes, so the delivery retries. A host-key

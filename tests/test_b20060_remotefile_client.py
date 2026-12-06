@@ -11,6 +11,7 @@ before its fix. All key material is generated in the test; all host names are re
 from __future__ import annotations
 
 import asyncio
+import ftplib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -52,11 +53,12 @@ def _source(**over: Any) -> RemoteFileSource:
 _UNUSABLE_TEXT = [
     pytest.param("host", "   ", "holds whitespace", id="host-whitespace-only"),
     pytest.param("host", " sftp.example.test", "holds whitespace", id="host-leading-space"),
-    pytest.param("host", "sftp.example.test\x00", "control character", id="host-nul"),
+    pytest.param("host", "sftp.example.test\x00", "a NUL", id="host-nul"),
+    pytest.param("host", "sftp.example\x01test", "control character", id="host-c0-control"),
     pytest.param("remote_dir", "   ", "is whitespace only", id="remote_dir-whitespace-only"),
-    pytest.param("remote_dir", "/in\n", "control character", id="remote_dir-newline"),
-    pytest.param("username", "svc\r\nDELE /in/x", "control character", id="username-crlf"),
-    pytest.param("password", "synthetic\n", "control character", id="password-trailing-newline"),
+    pytest.param("remote_dir", "/in\n", "line break", id="remote_dir-newline"),
+    pytest.param("username", "svc\r\nDELE /in/x", "line break", id="username-crlf"),
+    pytest.param("password", "synthetic\n", "line break", id="password-trailing-newline"),
     pytest.param("username", "svc\udcff", "undecodable byte", id="username-lone-surrogate"),
 ]
 
@@ -76,15 +78,17 @@ def test_unusable_text_is_refused_at_build_naming_the_setting(
     with pytest.raises(ValueError, match=why) as refused:
         build(**{key: value})
     text = str(refused.value)
-    assert f"REMOTEFILE {key} " in text and "value withheld" in text
+    assert f"REMOTEFILE {key} " in text
     assert "OB_RF" in text or "IB_RF" in text
     assert value.strip() not in text or not value.strip()
 
 
 def test_usable_text_still_builds() -> None:
-    """The control: ordinary values, an empty credential, and a space inside a directory name."""
+    """The control: ordinary values, an empty credential, a space inside a directory name, and a
+    TAB in an SFTP password, which SSH carries as it is."""
     _destination(remote_dir="/in box", username="svc", password="p w")
     _destination(username="", password="")
+    _destination(username="svc", password="p\tw")
 
 
 def test_the_port_is_already_read_by_the_shared_port_rule() -> None:
@@ -160,6 +164,44 @@ def test_a_missing_size_fact_still_lists_unsized(monkeypatch: pytest.MonkeyPatch
     assert [(e.size, e.size_known) for e in listed] == [(0, False), (0, True)]
 
 
+class _NlstOnly(_Mlsd):
+    """A server with no ``MLSD``, whose ``SIZE`` answers ``replies`` by name. ``ftplib``'s own
+    ``size`` reads the reply, so its frame is the one :func:`_unreadable_reply` matches."""
+
+    size = ftplib.FTP.size
+
+    def __init__(self, replies: dict[str, str]) -> None:
+        super().__init__([])
+        self.replies = replies
+
+    def mlsd(self, path: str = "", facts: Any = ()) -> Iterator[tuple[str, dict[str, str]]]:
+        raise ftplib.error_perm("500 MLSD not understood")
+
+    def nlst(self, path: str = "") -> list[str]:
+        return list(self.replies)
+
+    def voidcmd(self, cmd: str) -> str:
+        return "200 ok"
+
+    def sendcmd(self, cmd: str) -> str:
+        return self.replies[cmd.removeprefix("SIZE /in/")]
+
+
+@pytest.mark.parametrize("reply", ["213 abc", "213 -5"], ids=["no-number", "negative"])
+def test_an_nlst_size_reply_that_is_no_size_lists_the_file_unsized(
+    monkeypatch: pytest.MonkeyPatch, reply: str
+) -> None:
+    """The NLST fallback's ``SIZE`` read keeps the #7019 rule too: one entry's bad reply does not
+    fail the listing."""
+    ftp = _NlstOnly({"bad.hl7": reply, "good.hl7": "213 42"})
+    monkeypatch.setattr(_FtpClient, "_connect", lambda self: ftp)
+    listed = _FtpClient({**_BASE}, tls=False).list_entries("/in")
+    assert [(e.name, e.size, e.size_known) for e in listed] == [
+        ("bad.hl7", 0, False),
+        ("good.hl7", 42, True),
+    ]
+
+
 # --- BACKLOG #7020: every key type the build accepts loads, and the rest are refused at build -------
 
 
@@ -191,8 +233,6 @@ def test_every_key_type_the_build_accepts_loads_for_the_login(which: str) -> Non
     expected = {"ed25519": "ssh-ed25519", "ecdsa": "ecdsa-sha2-nistp", "rsa": "ssh-rsa"}
     assert key.get_name().startswith(expected[which.split("-")[0]])
     assert key.can_sign()
-    # Loaded once: a later connect reuses the key rather than parsing it again.
-    assert client._load_key(paramiko) is key
 
 
 _REFUSED_AT_BUILD = {
@@ -221,20 +261,29 @@ def test_a_key_nothing_can_read_is_a_lane_stopping_configuration_fault() -> None
     assert "not a key" not in str(refused.value)
 
 
+@pytest.mark.parametrize(
+    "content", [None, "sftp.example.test ssh-ed25519 A\n"], ids=["missing", "bad-line"]
+)
 def test_a_known_hosts_file_that_cannot_be_read_stops_the_lane(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None
 ) -> None:
     """The ``known_hosts`` half of #7020: a missing file read as a dropped connection, retried on
-    every row. It is now a configuration fault, raised before login."""
+    every row, and a line whose key is not base64 escaped unclassified. Each is now a configuration
+    fault, raised before login, naming neither the path nor the line."""
     paramiko = pytest.importorskip("paramiko")
     connected: list[bool] = []
     monkeypatch.setattr(paramiko.SSHClient, "connect", lambda self, *a, **k: connected.append(True))
-    missing = tmp_path / "absent_known_hosts"
-    client = _SftpClient({**_BASE, "username": "svc", "known_hosts": str(missing)}, name="OB_RF")
+    # The machine's own known_hosts is not under test.
+    monkeypatch.setattr(paramiko.SSHClient, "load_system_host_keys", lambda self, *a: None)
+    path = tmp_path / "known_hosts"
+    if content is not None:
+        path.write_text(content, encoding="ascii")
+    client = _SftpClient({**_BASE, "username": "svc", "known_hosts": str(path)}, name="OB_RF")
     with pytest.raises(_RemoteError, match="cannot read the known_hosts") as refused:
         client._connect()
     assert refused.value.permanent and refused.value.config_fault
-    assert "OB_RF" in str(refused.value) and str(missing) not in str(refused.value)
+    text = str(refused.value)
+    assert "OB_RF" in text and str(path) not in text and "ssh-ed25519 A" not in text
     assert connected == []
 
 
