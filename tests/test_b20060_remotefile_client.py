@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed25519, rsa
 
 from messagefoundry.config.models import ConnectorType, Destination, Source
 from messagefoundry.config.tls_policy import InsecureHopRefused
+from messagefoundry.transports import remotefile
 from messagefoundry.transports.base import INSECURE_HOP_REFUSED_CODE, NegativeAckError
 from messagefoundry.transports.remotefile import (
     RemoteFileDestination,
@@ -200,6 +201,8 @@ def test_an_nlst_size_reply_that_is_no_size_lists_the_file_unsized(
         ("bad.hl7", 0, False),
         ("good.hl7", 42, True),
     ]
+    # The retrieve and dispose checks read the same reply, and it is unknown there too.
+    assert remotefile._ftp_size(ftp, "/in/bad.hl7") is None  # type: ignore[arg-type]
 
 
 # --- BACKLOG #7020: every key type the build accepts loads, and the rest are refused at build -------
@@ -261,30 +264,60 @@ def test_a_key_nothing_can_read_is_a_lane_stopping_configuration_fault() -> None
     assert "not a key" not in str(refused.value)
 
 
-@pytest.mark.parametrize(
-    "content", [None, "sftp.example.test ssh-ed25519 A\n"], ids=["missing", "bad-line"]
-)
-def test_a_known_hosts_file_that_cannot_be_read_stops_the_lane(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None
-) -> None:
-    """The ``known_hosts`` half of #7020: a missing file read as a dropped connection, retried on
-    every row, and a line whose key is not base64 escaped unclassified. Each is now a configuration
-    fault, raised before login, naming neither the path nor the line."""
+def _paramiko_that_never_dials(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list[bool]]:
     paramiko = pytest.importorskip("paramiko")
     connected: list[bool] = []
     monkeypatch.setattr(paramiko.SSHClient, "connect", lambda self, *a, **k: connected.append(True))
     # The machine's own known_hosts is not under test.
     monkeypatch.setattr(paramiko.SSHClient, "load_system_host_keys", lambda self, *a: None)
+    return paramiko, connected
+
+
+@pytest.mark.parametrize("which", ["named", "system"])
+def test_a_known_hosts_line_paramiko_refuses_stops_the_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    """The ``known_hosts`` half of #7020: a line whose key is not base64 raised paramiko's
+    ``InvalidHostKey``, which escaped ``_connect`` unclassified, from either file. It is now a
+    configuration fault, raised before login, naming neither the path nor the line."""
+    paramiko, connected = _paramiko_that_never_dials(monkeypatch)
     path = tmp_path / "known_hosts"
-    if content is not None:
-        path.write_text(content, encoding="ascii")
-    client = _SftpClient({**_BASE, "username": "svc", "known_hosts": str(path)}, name="OB_RF")
-    with pytest.raises(_RemoteError, match="cannot read the known_hosts") as refused:
+    path.write_text("sftp.example.test ssh-ed25519 A\n", encoding="ascii")
+    settings: dict[str, Any] = {**_BASE, "username": "svc"}
+    if which == "system":
+        monkeypatch.setattr(
+            paramiko.SSHClient,
+            "load_system_host_keys",
+            lambda self, *a: self.get_host_keys().load(str(path)),
+        )
+    else:
+        settings["known_hosts"] = str(path)
+    client = _SftpClient(settings, name="OB_RF")
+    with pytest.raises(_RemoteError, match="cannot read the") as refused:
         client._connect()
     assert refused.value.permanent and refused.value.config_fault
     text = str(refused.value)
     assert "OB_RF" in text and str(path) not in text and "ssh-ed25519 A" not in text
     assert connected == []
+
+
+def test_a_known_hosts_file_that_cannot_be_opened_stays_transient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control: a file that cannot be opened is retried, as before, since a share that is down
+    for a moment reads the same way."""
+    _paramiko, connected = _paramiko_that_never_dials(monkeypatch)
+    missing = tmp_path / "absent_known_hosts"
+    client = _SftpClient({**_BASE, "username": "svc", "known_hosts": str(missing)})
+    with pytest.raises(_RemoteError) as refused:
+        client._connect()
+    assert refused.value.permanent is False and not refused.value.config_fault
+    assert connected == []
+
+
+def test_a_known_hosts_path_with_a_line_break_is_refused_at_build() -> None:
+    with pytest.raises(ValueError, match="REMOTEFILE known_hosts holds a line break"):
+        _destination(known_hosts="C:/ssh/known_hosts\n")
 
 
 # --- BACKLOG #7021: the send-time hop refusal is in the delivery contract ---------------------------
