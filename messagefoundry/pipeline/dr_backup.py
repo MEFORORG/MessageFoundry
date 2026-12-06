@@ -867,7 +867,7 @@ class BackupRunner:
         staging_root, secure = self._staging_root(dest_dir)
         # A probe refused for its access list keeps the root-owner gate: the local-volume fallback
         # is for a volume proven local, and that one did not act as one (BACKLOG #6633). The refusal
-        # holds for the whole volume for this run, so the staging root's probe and the OS temp
+        # holds for this run, so the staging root's probe and the OS temp
         # dir's are both made before either fallback reads without a write.
         refusals = _ListRefusedVolumes()
         probed, list_refused = await asyncio.to_thread(_probe_owner, staging_root, refusals)
@@ -890,7 +890,7 @@ class BackupRunner:
         # gets, as `_process_owner` reads it: a verify this account ran there made its directory
         # with that owner, whatever owner a share's server gives this run's staging directory. On
         # Windows that read is a probe in the OS temp dir. When that probe fails, the owner is read
-        # without a write where the OS temp dir is on a volume proven local on which no earlier
+        # without a write where the OS temp dir is on a volume proven local and no earlier
         # probe in this run was refused for its access list; when neither answers, this sweep is
         # off for this run.
         await asyncio.to_thread(_sweep_os_temp, process_owner)
@@ -4299,7 +4299,7 @@ def _sweep_os_temp(owner: object | None) -> int:
     if owner is None:
         # Not only "the process's owner is unreadable": on Windows this is also, at least, a probe
         # there that failed or was refused for its access list, a temp dir that is a link or
-        # junction, one not on a volume proven local, or one on a volume where another probe this
+        # junction, one not on a volume proven local, or one where another probe this
         # run, such as the staging root's, was refused for its access list. Those log their cause
         # first, though not every path to a None does, such as a temp dir that no longer exists.
         log.warning(
@@ -4313,7 +4313,7 @@ def _process_owner(refusals: _ListRefusedVolumes) -> object | None:
     """The owner a directory this process creates gets, as :func:`_owner_of` reports it, read
     without creating one in the staging root. ``None`` when it cannot be read. ``refusals`` is the
     run's record of probes refused for their access list: on Windows the OS temp dir's probe
-    records into it (:func:`_probe_owner`), and a volume it covers gets no read without a write.
+    records into it (:func:`_probe_owner`), and once it covers, no read without a write is made.
 
     POSIX: the effective uid, which is a new directory's ``st_uid``. Windows: the owner of a probe
     file made in the OS temp dir by :func:`_probe_owner`, since a local NTFS entry takes the token's
@@ -4322,7 +4322,7 @@ def _process_owner(refusals: _ListRefusedVolumes) -> object | None:
     staging root by :func:`_probe_owner` of that root, or, when that probe fails, as
     :func:`_fallback_root_owner` says (BACKLOG #4988, #6633). When the OS temp dir's probe cannot be
     made, as on a full volume, the answer is read without a write where the OS temp dir is on a
-    volume proven local that no earlier probe in this run was refused for its access list on
+    volume proven local and no earlier probe in this run was refused for its access list
     (:func:`_local_owner_without_a_write`); otherwise, and when the probe was refused for its access
     list (:class:`_ProbeListRefused`), which is not a full volume, it is ``None`` and the backup
     skips its OS-temp sweep."""
@@ -4342,60 +4342,28 @@ def _process_owner(refusals: _ListRefusedVolumes) -> object | None:
 
 
 class _ListRefusedVolumes:
-    """The volumes on which an owner probe in one backup run was refused for its access list
-    (:class:`_ProbeListRefused`). Such a volume did not act as a local NTFS or ReFS volume does, so
+    """Whether an owner probe in one backup run was refused for its access list
+    (:class:`_ProbeListRefused`). Its volume did not act as a local NTFS or ReFS volume does, so
     the local-volume fallback, which the owner ruling of 2026-11-04 allows only on a volume proven
-    local, is off for every directory on it for the rest of the run, whatever another probe there
-    failed for (BACKLOG #6633). A refusal whose volume could not be read covers every volume.
-
-    Both sides are read from a descriptor by :func:`_fd_volume`: the refused volume from the probe's
-    own, before it closed (:attr:`_ProbeListRefused.volume`), and the volume asked about from the
-    directory's, so no rename in between can move either answer. :func:`_probe_owner` records each
-    refusal of a run's probes here."""
+    local, is off for every directory for the rest of the run, whatever another probe failed for
+    (BACKLOG #6633). :func:`_probe_owner` records each refusal of a run's probes here."""
 
     def __init__(self) -> None:
-        self._volumes: set[int] = set()
-        self._every_volume = False
+        self._refused = False
 
-    def record(self, volume: int | None) -> None:
-        """Record a list refusal on ``volume``; ``None``, a volume that could not be read, covers
-        every volume."""
-        if volume is None:
-            log.warning(
-                "DR staging: the volume of an owner probe refused for its access list could not be "
-                "read, so no volume gets the local-volume fallback for the rest of this run"
-            )
-            self._every_volume = True
-        else:
-            self._volumes.add(volume)
+    def record(self) -> None:
+        """Record a list refusal."""
+        self._refused = True
 
-    def covers(self, fd: int) -> bool:
-        """Whether the directory open as ``fd`` is on a volume a recorded refusal covers. ``True``
-        when a refusal was recorded and the directory's volume cannot be read."""
-        if self._every_volume:
-            return True
-        if not self._volumes:
-            return False
-        volume = _fd_volume(fd)
-        return volume is None or volume in self._volumes
-
-
-def _fd_volume(fd: int) -> int | None:
-    """The volume the object open as ``fd`` is on, as ``fstat`` reports it in ``st_dev``. ``None``
-    when it cannot be read, and for a 0, which Windows can report for an object with no volume
-    identity, so a 0 never matches another 0 as one volume."""
-    try:
-        volume = os.fstat(fd).st_dev
-    except OSError as exc:
-        log.warning("DR staging: could not read the volume of an open object: %s", safe_exc(exc))
-        return None
-    return (volume & 0xFFFFFFFF) or None
+    def covers(self) -> bool:
+        """Whether a refusal was recorded."""
+        return self._refused
 
 
 def _local_owner_without_a_write(root: Path, refusals: _ListRefusedVolumes) -> object | None:
     """The owner a new entry under the directory ``root`` gets, read without making one
     (:func:`_local_entry_owner`), where ``root`` is not a link or junction, is on a volume
-    :func:`_volume_is_local` proves local, and is not on a volume ``refusals`` covers. ``None``
+    :func:`_volume_is_local` proves local, and ``refusals`` covers nothing. ``None``
     otherwise, or when it cannot be read; every ``None`` is logged with its cause. Read through a
     descriptor opened on ``root`` (:func:`_open_for_owner`)."""
     try:
@@ -4411,11 +4379,10 @@ def _local_owner_without_a_write(root: Path, refusals: _ListRefusedVolumes) -> o
                 root,
             )
             return None
-        if refusals.covers(fd):
+        if refusals.covers():
             log.warning(
-                "DR staging: an owner probe this run was refused for its access list, on the volume "
-                "of %s or on one whose volume could not be read, so the owner a new entry there "
-                "gets is not read without a write",
+                "DR staging: an owner probe this run was refused for its access list, so the owner "
+                "a new entry in %s gets is not read without a write",
                 root,
             )
             return None
@@ -4598,14 +4565,7 @@ class _ProbeListRefused(OSError):
     asked, or could not be read back at all (:func:`_win_create_owner_probe`). Unlike a probe that
     could not be created, as on a full volume, this does not show the volume doing what a local
     NTFS or ReFS volume does with a create, so no fallback that rests on the volume being local runs
-    after it (BACKLOG #6633). An unreadable list is counted here on purpose: it fails closed.
-
-    ``volume`` is the volume the probe was made on, read from the probe's own descriptor before it
-    closed (:func:`_fd_volume`), or ``None`` when that could not be read."""
-
-    def __init__(self, message: str, *, volume: int | None) -> None:
-        super().__init__(message)
-        self.volume = volume
+    after it (BACKLOG #6633). An unreadable list is counted here on purpose: it fails closed."""
 
 
 def _win_create_owner_probe(directory: Path) -> tuple[int, Path]:
@@ -4693,8 +4653,7 @@ def _win_create_owner_probe(directory: Path) -> tuple[int, Path]:
         if got is None or not got.protected or set(got.aces) != set(asked.aces):
             raise _ProbeListRefused(
                 f"owner probe in {directory} does not carry the protected access list it was "
-                "created with, so its owner is not read",
-                volume=_fd_volume(fd),
+                "created with, so its owner is not read"
             )
         return fd, probe
     except BaseException:
@@ -4717,7 +4676,7 @@ def _probe_owner(root: Path | None, refusals: _ListRefusedVolumes) -> tuple[obje
     The flag is ``True`` only for a probe refused for its access list (:class:`_ProbeListRefused`,
     which covers a list that could not be read back), not for one that could not be created, or
     whose owner could not be read. Such a refusal is recorded in ``refusals``, the run's record, and
-    no fallback that rests on the volume being local runs on that volume for the rest of the run
+    no fallback that rests on the volume being local runs for the rest of the run
     (:class:`_ListRefusedVolumes`, BACKLOG #6633).
 
     The owner is read from the descriptor that created the probe (:func:`_owner_of_fd`): ``fstat`` on
@@ -4740,7 +4699,7 @@ def _probe_owner(root: Path | None, refusals: _ListRefusedVolumes) -> tuple[obje
     except OSError as exc:
         if isinstance(exc, _ProbeListRefused):
             list_refused = True
-            refusals.record(exc.volume)
+            refusals.record()
         # The probe's creation, or its close once the owner was read, which keeps that owner.
         # `_owner_of_fd` itself never raises.
         log.warning(
@@ -4811,8 +4770,8 @@ def _fallback_root_owner(
     PR 2764, BACKLOG #6633). On a volume :func:`_volume_is_local` proves local, the owner a new entry
     there gets, read without making one (:func:`_local_entry_owner`), whoever owns the root. That
     branch never runs when ``list_refused`` says the probe was created there but refused for its
-    access list (:class:`_ProbeListRefused`), nor when ``refusals`` covers the root's volume, as
-    when a probe elsewhere on it was refused in this run: the ruling covers a volume proven local, and a volume
+    access list (:class:`_ProbeListRefused`), nor when ``refusals`` covers, as
+    when a probe elsewhere was refused in this run: the ruling covers a volume proven local, and a volume
     that does not apply the list a create asks for has not behaved as one, so the root is then
     gated as on a share. On any
     other volume, a network share and one whose kind cannot be read included, ``process``, the
@@ -4861,11 +4820,10 @@ def _fallback_root_owner(
                 "local-volume fallback does not apply and the root-owner gate does",
                 root,
             )
-        elif refusals.covers(fd):
+        elif refusals.covers():
             log.info(
-                "DR staging: an owner probe elsewhere this run was refused for its access list, on "
-                "the volume of %s or on one whose volume could not be read, so the local-volume "
-                "fallback does not apply there and the root-owner gate does",
+                "DR staging: an owner probe elsewhere this run was refused for its access list, so "
+                "the local-volume fallback does not apply to %s and the root-owner gate does",
                 root,
             )
         elif _volume_is_local(fd, root):
