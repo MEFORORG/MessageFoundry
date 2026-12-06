@@ -685,6 +685,10 @@ async def test_a_stale_router_raise_under_a_closed_log_gate_goes_back_unrouted(
         assert row[1] == 0, "the hand-back spent an attempt"
         assert await _status(store, mid) == MessageStatus.RECEIVED.value
         assert policy == []
+        # The lane parked rather than stopping: once the gate lifts, the row is routed.
+        halted.clear()
+        runner._wake_log_gated()
+        assert await _settled(store, mid, timeout=30.0) == MessageStatus.PROCESSED.value
     finally:
         gate.release()
         await runner.stop()
@@ -709,6 +713,32 @@ async def test_a_stale_router_raise_at_the_reload_cap_routes_once_more(
         assert await _settled(store, mid) == MessageStatus.PROCESSED.value
         assert gate.calls == passes + 1
         assert policy == []
+    finally:
+        for _ in range(passes):
+            gate.release()
+        await runner.stop()
+
+
+async def test_a_stale_router_raise_on_the_final_pass_takes_the_policy(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """The bound on a run of reloads: the final pass past the cap has no recheck, so its raise takes
+    the policy even though another reload landed during it. Without that bound the row would start
+    again and its next, unheld, Router call would succeed."""
+    passes = RegistryRunner._INGRESS_RELOAD_REPASSES + 2
+    gate = _Gate(holds=passes)
+    route = _raising_router(gate, raises=passes)
+    runner = await _start(_graph(tmp_path, route), store)
+    policy = _no_policy(runner)
+    try:
+        mid = await _enqueue(runner, store, "RFINAL1")
+        for _ in range(passes):
+            await gate.reached()
+            await runner.reload(_graph(tmp_path, route))
+            gate.release()
+        assert await _settled(store, mid) == MessageStatus.ERROR.value
+        assert gate.calls == passes
+        assert len(policy) == 1
     finally:
         for _ in range(passes):
             gate.release()

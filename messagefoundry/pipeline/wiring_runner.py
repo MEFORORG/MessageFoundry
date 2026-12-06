@@ -14333,12 +14333,18 @@ class RegistryRunner:
 
         * The reload removed this inbound: the row goes back with retry-forever and the worker
           stops, as a row claimed after that reload does at the top of :meth:`_process_ingress_item`.
-        * The engine is stopping or this inbound's log gate has closed: the row goes back unrouted
-          with no attempt spent, and the worker stops. A Router may not run again past either.
+          If a reload restored the inbound during that write, the worker does not stop, since that
+          reload found it alive and re-armed nothing; the row's backoff parks the lane instead.
+        * The engine is stopping or this inbound's log gate has closed: the row goes back unrouted,
+          rescheduled one backoff ahead with no attempt spent, as the pooled claim gate hands a row
+          back (:meth:`_refuse_log_halted`), and the lane parks behind it rather than stopping. A
+          Router may not run again past either. On a node that has lost leadership the row is
+          released for the successor and the lane stops, as there.
         * Otherwise it is routed again, within :data:`_INGRESS_RELOAD_REPASSES`. A row that has used
           them is routed one final time with no recheck, so a raise on that pass takes the policy
           even when another reload landed during it: that is what bounds a run of reloads.
 
+        A store write that raises here propagates to the caller's fault arm, which re-pends the row.
         Each branch but that final one logs one line naming what it did; the policy logs its own."""
         cause = type(exc).__name__
         if name not in self.registry.inbound:
@@ -14351,9 +14357,11 @@ class RegistryRunner:
                 cause,
             )
             # max_attempts=None is explicit, as at the top of _process_ingress_item (#1051).
-            await self.store.mark_failed(
+            failed = await self.store.mark_failed(
                 item.id, "inbound not in registry", RetryPolicy(max_attempts=None)
             )
+            if name in self.registry.inbound:
+                return _ItemOutcome.PROCESSED, failed.retry_at
             return _ItemOutcome.STOPPED, None
         if self._stop.is_set() or self._inbound_log_halted(name):
             log.info(
@@ -14364,8 +14372,10 @@ class RegistryRunner:
                 item.id,
                 cause,
             )
-            await self._release_tail_on_stop("router", name, [item.id])
-            return _ItemOutcome.STOPPED, None
+            if not self._coordinator.is_leader():
+                await self.store.release_claimed([item.id])
+                return _ItemOutcome.STOPPED, None
+            return _ItemOutcome.PROCESSED, await self._park_claimed([item.id])
         if repass > self._INGRESS_RELOAD_REPASSES:
             return await self._apply_router_internal_error(name, item, exc)
         if repass == self._INGRESS_RELOAD_REPASSES:
@@ -14393,10 +14403,10 @@ class RegistryRunner:
     ) -> tuple[_ItemOutcome, float | None]:
         """Route one claimed ingress row — the per-item body of :meth:`_router_worker`, extracted
         verbatim (ADR 0066, pure code motion) so the loop and the pooled dispatcher share it. Returns
-        ``(outcome, retry_until)``: the ingress path never re-pends-with-backoff, so ``retry_until`` is
-        always ``None`` (``(PROCESSED, None)`` where the loop advanced, ``(STOPPED, None)`` on a missing
-        inbound, the STOP internal-error policy, or a stale Router raise that may not run again
-        (:meth:`_settle_stale_router_raise`) — the body already ``mark_failed``'d, released or
+        ``(outcome, retry_until)``: ``retry_until`` is ``None`` except where a stale Router raise put
+        the head back with a backoff (:meth:`_settle_stale_router_raise`), so the pooled lane parks
+        until then (``(PROCESSED, None)`` where the loop advanced, ``(STOPPED, None)`` on a missing
+        inbound or the STOP internal-error policy — the body already ``mark_failed``'d, released or
         dead-lettered the head). The per_lane loop reads only ``outcome[0]``. Store errors propagate to the
         caller's backoff. ``repass`` counts restarts after a reload (:meth:`_ingress_row_restarts`)."""
         registry = self.registry  # the graph `inline` below describes (BACKLOG #5707)
@@ -14609,15 +14619,16 @@ class RegistryRunner:
                     return settled
                 restart = True
             else:
+                # A restart logs its own line (_ingress_row_restarts), so only the split is logged.
                 restart = self._ingress_row_restarts(name, item, served, repass)
-                log.info(
-                    "router worker %r: the inline transform of %s raised %s on a graph a reload "
-                    "replaced; nothing committed, %s",
-                    name,
-                    item.id,
-                    type(exc).__name__,
-                    "starting it again" if restart else "it takes the split path",
-                )
+                if not restart:
+                    log.info(
+                        "router worker %r: the inline transform of %s raised %s on a graph a "
+                        "reload replaced; nothing committed, it takes the split path",
+                        name,
+                        item.id,
+                        type(exc).__name__,
+                    )
         if restart:
             # Outside the try, so a store fault in the next pass reaches the caller's fault arm and
             # is not read as a Router error. The undecorated body, so a worker death counts once.
