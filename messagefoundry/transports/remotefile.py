@@ -566,6 +566,32 @@ def _publish_first(
     return None
 
 
+def _archive_names(dest: str) -> list[str]:
+    """The names a poll's move into ``processed_subdir`` or ``error_subdir`` tries, in order
+    (BACKLOG #7023): ``dest`` itself, then up to :data:`PUBLISH_NAME_ATTEMPTS` in all, each with a
+    random 12-hex suffix before the first dot (``ADT-3f9c0a1b2c4d.hl7``), the place
+    :meth:`RemoteFileDestination._unique` puts its counter. A move tries them through
+    :func:`_publish_first`, so it never replaces an entry. A random suffix, not a counter, because a
+    counter would have to list a directory that nothing prunes to find its next free number, and a
+    recurring name such as a daily ``ADT.hl7`` would walk further on every move."""
+    directory, name = posixpath.split(dest)
+    stem, dot, ext = name.partition(".")
+    return [dest] + [
+        posixpath.join(directory, f"{stem}-{uuid.uuid4().hex[:12]}{dot}{ext}")
+        for _ in range(PUBLISH_NAME_ATTEMPTS - 1)
+    ]
+
+
+def _every_archive_name_taken(protocol: str) -> _RemoteError:
+    """The transient fault a move raises when :func:`_archive_names` found every name taken, so the
+    file stays where it is and the caller logs it. No name is quoted."""
+    return _RemoteError(
+        f"{protocol} found all {PUBLISH_NAME_ATTEMPTS} archive names it tried taken, so the file "
+        "was not moved",
+        permanent=False,
+    )
+
+
 def _ftp_size(ftp: ftplib.FTP, path: str) -> int | None:
     """The file's size from ``SIZE`` (RFC 3659), or ``None`` when the server will not say.
 
@@ -774,8 +800,9 @@ class _RemoteClient(abc.ABC):
 
     @abc.abstractmethod
     def rename(self, src: str, dst: str) -> None:
-        """Rename ``src`` to ``dst``, replacing anything there: the ``overwrite = true`` publish and
-        the source's moves."""
+        """Rename ``src`` to ``dst``, replacing anything there: the ``overwrite = true`` publish. The
+        source's moves never replace (BACKLOG #7023); they go through :meth:`publish` and
+        :meth:`dispose_unless_changed`."""
 
     @abc.abstractmethod
     def publish(self, src: str, candidates: Sequence[str]) -> str | None:
@@ -798,7 +825,12 @@ class _RemoteClient(abc.ABC):
 
         Returns ``None`` once the file is disposed of. Returns the size it has now when that differs,
         and leaves the file in place. A size the server cannot report does not block the disposal. The
-        check and the rename or delete share one connection, so the gap between them stays small."""
+        check and the rename or delete share one connection, so the gap between them stays small.
+
+        **The rename never replaces an entry (BACKLOG #7023).** It takes the first of
+        :func:`_archive_names` that nothing holds, through :func:`_publish_first`, and raises
+        :func:`_every_archive_name_taken` when none is free, leaving the file in place. Each client
+        says how far its check is atomic."""
 
     @abc.abstractmethod
     def ensure_dir(self, remote_dir: str) -> bool:
@@ -1459,6 +1491,13 @@ class _FtpClient(_RemoteClient):
         self._op(lambda ftp: ftp.delete(path))
 
     def dispose_unless_changed(self, path: str, expected_size: int, dest: str | None) -> int | None:
+        """See :meth:`_RemoteClient.dispose_unless_changed`. **Not atomic on FTP**, for the reason
+        :meth:`publish` gives. A name counts as taken when ``SIZE`` answers for it, which costs one
+        round trip rather than a listing of an archive nothing prunes. So on a server that refuses
+        ``SIZE`` and replaces on ``RNTO``, a move onto a name already archived still replaces it;
+        a server that refuses ``RNTO`` onto an existing name has the refusal confirmed by a listing,
+        as :meth:`publish` confirms one, and the move goes on to the next name."""
+
         def run(ftp: ftplib.FTP) -> int | None:
             ftp.voidcmd("TYPE I")  # before SIZE: see _ftp_size
             current = _ftp_size(ftp, path)
@@ -1466,8 +1505,29 @@ class _FtpClient(_RemoteClient):
                 return current
             if dest is None:
                 ftp.delete(path)
-            else:
-                ftp.rename(path, dest)
+                return None
+
+            def taken(dst: str, fresh: bool) -> bool:
+                if not fresh:
+                    return _ftp_size(ftp, dst) is not None
+                directory, name = posixpath.split(dst)
+                try:
+                    listing = self._names(ftp, directory)
+                except ftplib.error_perm:
+                    return False  # confirms nothing, so the refusal stands
+                return name.casefold() in {n.casefold() for n in listing}
+
+            if (
+                _publish_first(
+                    _archive_names(dest),
+                    taken=taken,
+                    rename=lambda dst: ftp.rename(path, dst),
+                    refusals=(ftplib.error_perm,),
+                    refused=lambda exc: True,
+                )
+                is None
+            ):
+                raise _every_archive_name_taken("FTP")
             return None
 
         return self._op(run)
@@ -2555,14 +2615,27 @@ class _SftpClient(_RemoteClient):
         self._op(lambda sftp: sftp.remove(path))
 
     def dispose_unless_changed(self, path: str, expected_size: int, dest: str | None) -> int | None:
+        """See :meth:`_RemoteClient.dispose_unless_changed`. The move is the plain ``RENAME`` with an
+        ``lstat`` first, as :meth:`publish` does and for its reasons, never ``posix_rename``, which
+        replaces (BACKLOG #7023)."""
+
         def run(sftp: Any) -> int | None:
             current = _sftp_size(sftp.stat(path))
             if _differs(current, expected_size):
                 return current
             if dest is None:
                 sftp.remove(path)
-            else:
-                sftp.posix_rename(path, dest)
+            elif (
+                _publish_first(
+                    _archive_names(dest),
+                    taken=lambda dst, fresh: _sftp_exists(sftp, dst),
+                    rename=lambda dst: sftp.rename(path, dst),
+                    refusals=(OSError,),
+                    refused=lambda exc: _sftp_refused(sftp, exc, path),
+                )
+                is None
+            ):
+                raise _every_archive_name_taken("SFTP")
             return None
 
         return self._op(run)
@@ -4344,7 +4417,11 @@ class RemoteFileSource(SourceConnector):
 
     async def _move(self, path: str, dest_dir: str, name: str) -> bool:
         """Rename ``path`` into ``dest_dir``; return whether it moved. A failure is logged here, so a
-        caller records a quarantine only for a file that left the poll directory (#1621)."""
+        caller records a quarantine only for a file that left the poll directory (#1621).
+
+        It never replaces an entry (BACKLOG #7023): it publishes under ``name``, or under the first
+        of :func:`_archive_names` still free, so a second reject of one name keeps the first. When
+        every name is taken the file stays, and :meth:`_quarantine` remembers it."""
         dst = posixpath.join(dest_dir, name)
         if posixpath.normpath(dst) == posixpath.normpath(path):
             # An error_subdir of "" or "." names the poll directory itself: the rename would be a
@@ -4357,17 +4434,17 @@ class RemoteFileSource(SourceConnector):
             )
             return False
         try:
-            await asyncio.to_thread(self._client.rename, path, dst)
+            moved = await asyncio.to_thread(self._client.publish, path, _archive_names(dst))
         except _RemoteError as exc:
-            # A stuck file (locked / dest unwritable) stays, and _quarantine remembers it; log it.
-            logger.warning(
-                "REMOTEFILE could not move %s to %s: %s",
-                safe_name(name),
-                dest_dir,
-                safe_exc(exc, file_name=name),
-            )
-            return False
-        return True
+            failure = safe_exc(exc, file_name=name)
+        else:
+            if moved is not None:
+                return True
+            failure = f"all {PUBLISH_NAME_ATTEMPTS} names it tried were taken"
+        # A stuck file (locked / dest unwritable / every name taken) stays, and _quarantine
+        # remembers it; log it.
+        logger.warning("REMOTEFILE could not move %s to %s: %s", safe_name(name), dest_dir, failure)
+        return False
 
     async def _emit_event(self, kind: str, *, reason: str | None = None) -> None:
         """Record a quarantine in the connection-event log (BACKLOG #1621), **fail-soft**.

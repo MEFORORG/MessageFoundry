@@ -173,7 +173,8 @@ async def test_a_quarantine_whose_move_failed_records_nothing(
     await _settle(src)
     await src._poll_once()
 
-    assert ("rename", f"{_PATH}->/in/.error/{_NAME}") in client.ops, "the move was really tried"
+    # The move is a refusing publish since BACKLOG #7023, never the replacing rename.
+    assert ("publish", f"{_PATH}->/in/.error/{_NAME}") in client.ops, "the move was really tried"
     assert sink.events == []
     assert _PATH in client.files
 

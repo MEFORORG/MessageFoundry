@@ -535,7 +535,10 @@ class _Sftp:
     def stat(self, path: str) -> SimpleNamespace:
         return SimpleNamespace(st_size=self._size)
 
-    def posix_rename(self, src: str, dst: str) -> None:
+    def lstat(self, path: str) -> SimpleNamespace:
+        raise FileNotFoundError(2, "synthetic")  # the archive name is free (BACKLOG #7023)
+
+    def rename(self, src: str, dst: str) -> None:
         self.calls.append("rename")
 
     def remove(self, path: str) -> None:

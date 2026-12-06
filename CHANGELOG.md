@@ -79,6 +79,13 @@ All notable changes to MessageFoundry are documented here. The format follows
   once its listing has shown no change for that many seconds on the engine's own clock, so after a
   start every file already on the share waits one window. A negative or non-numeric value is now
   refused at build. (`BACKLOG #7022`)
+- **An SFTP or FTP inbound never replaces a file in `processed_subdir` or `error_subdir`.** A
+  recurring name, such as a daily `ADT.hl7`, was moved onto the copy archived the day before. An FTP
+  server that refuses `RNTO` onto an existing name left the new file in place, so it was handed off
+  again every second poll. A server that replaces, and SFTP's `posix_rename`, dropped the earlier
+  copy. A move now keeps the name while it is free, and otherwise adds a random suffix before the
+  first dot. FTP checks a name with `SIZE`, so a server that refuses `SIZE` and replaces on `RNTO`
+  can still replace one. (`BACKLOG #7023`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
