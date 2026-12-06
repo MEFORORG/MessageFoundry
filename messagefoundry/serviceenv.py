@@ -68,10 +68,13 @@ the ``messagefoundry`` launcher, and a variable an operator names as a ``[secret
 that reaches the engine from the machine-wide environment. An ``env()`` value's
 ``MEFOR_VALUE_*`` name in the service's own lists is covered.
 
-**Not a refusal when the read fails, with one exception.** An engine that cannot walk its
-ancestors up to the first process that is neither a Python interpreter nor
-``messagefoundry.exe``, or cannot read its service's lists, reports
-``service_environment_unobservable`` and starts, and a secret in those lists goes unrefused. A
+**Not a refusal when the read fails, with one exception.** An engine whose walk of its
+ancestors raises an error before it reaches the first process that is neither a Python
+interpreter nor ``messagefoundry.exe``, or that cannot name the service at an ``nssm.exe`` it
+reached or read that service's lists, reports ``service_environment_unobservable`` and starts,
+and a secret in those lists goes unrefused; a walk that ends early without an error, at least
+because an ancestor's parent is gone or cannot be seen, reports ``not_a_service``
+and names nothing. A
 walk that fails above such a process, such as a ``cmd.exe`` wrapper, reports ``not_a_service``
 instead, the reading a shell start gives, so an ``nssm.exe`` further up goes unnoticed and no
 ``service_environment_unobservable`` is named. The exception: a known service whose lists
