@@ -44,7 +44,6 @@ from messagefoundry.content_type import ContentType
 from messagefoundry.parsing.peek import Peek
 from messagefoundry.parsing.summary import summarize
 from messagefoundry.pipeline import Engine, wiring_runner
-from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.store import MessageStatus
 from messagefoundry.store.crypto import AesGcmCipher, IdentityCipher, generate_key, make_cipher
 from messagefoundry.store.store import AuditAppend
@@ -1081,7 +1080,7 @@ async def test_inject_at_the_largest_summarized_source_stays_within_the_bound(
 ) -> None:
     # The dearest read the gate admits: one escaped leaf filling the limit. Above Latin-1, unescape
     # holds a separate string per character. The summary is over the cap and is dropped.
-    limit = RegistryRunner._INJECT_SUMMARY_MAX_SOURCE_CHARS
+    limit = wiring_runner._SUMMARY_MAX_SOURCE_CHARS
     pid3 = "\\H\\" + filler * (limit - len("ADT^A01") - len("\\H\\") - len("^^^H^MR")) + "^^^H^MR"
     assert len("ADT^A01") + len(pid3) == limit
     body = f"MSH|^~\\&|S|F|R|RF|20260101||ADT^A01|MSG1|P|2.5.1\rPID|1||{pid3}\r"
@@ -1096,9 +1095,30 @@ async def test_inject_summary_source_limit_is_exact(
     engine: Engine, tmp_path: Path, over: int, kept: bool
 ) -> None:
     # The padding is a component the summary does not read, so only the limit can drop it.
-    limit = RegistryRunner._INJECT_SUMMARY_MAX_SOURCE_CHARS
+    limit = wiring_runner._SUMMARY_MAX_SOURCE_CHARS
     pid3 = "MRN1^" + "Z" * (limit + over - len("ADT^A01") - len("MRN1^"))
     body = f"MSH|^~\\&|S|F|R|RF|20260101||ADT^A01|MSG1|P|2.5.1\rPID|1||{pid3}\r"
+    engine.add_registry(_running_registry(tmp_path))
+    await engine.start()
+    expected = "MRN MRN1" if kept else None
+    assert await _inject_fields(engine, body) == ("MSG1", "ADT^A01", expected)
+
+
+@pytest.mark.parametrize(("over", "kept"), [(0, True), (1, False)])
+async def test_inject_summary_source_total_limit_is_exact_with_every_line_under_it(
+    engine: Engine, tmp_path: Path, over: int, kept: bool
+) -> None:
+    # BACKLOG #8411: the total limb alone. Each of the PID and OBR lines is about half the limit, so
+    # the per-line limb admits both; only their fields' sum, MSH-9 included, can drop the summary.
+    # The padding is a component the summary does not read, so its value cannot drop it either.
+    limit = wiring_runner._SUMMARY_MAX_SOURCE_CHARS
+    pad = (limit - len("ADT^A01") - len("MRN1^") - len("ACC12^")) // 2
+    pid3 = "MRN1^" + "Z" * pad
+    obr3 = "ACC12^" + "Z" * (limit - len("ADT^A01") - len(pid3) - len("ACC12^") + over)
+    assert len("ADT^A01") + len(pid3) + len(obr3) == limit + over
+    pid, obr = f"PID|1||{pid3}", f"OBR|1||{obr3}"
+    assert max(len(pid), len(obr)) < limit
+    body = f"MSH|^~\\&|S|F|R|RF|20260101||ADT^A01|MSG1|P|2.5.1\r{pid}\r{obr}\r"
     engine.add_registry(_running_registry(tmp_path))
     await engine.start()
     expected = "MRN MRN1" if kept else None

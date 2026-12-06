@@ -237,10 +237,13 @@ class LaneItemResult:
     ``retry_until`` only as a park deadline and cannot tell them apart, so a body may return either —
     but a caller reasoning about the poison ceiling must ask which one ran.
 
-    ``hand_back`` marks a RETRY that hands back a head the lane never ran, because a claim gate shut
-    after the claim (the #122 log-write halt, BACKLOG #5704). It is neither a fault nor a sign the
-    lane is healthy, so at a zero-progress head it leaves the infra-fault streak and the
-    ``lane_stuck`` latch as they were rather than resetting them."""
+    ``hand_back`` marks a RETRY that hands back a head with nothing committed: at least one the lane
+    never ran, because a claim gate shut after the claim (the #122 log-write halt, BACKLOG #5704),
+    and an ingress head whose Router raised on a graph a reload replaced while the engine began
+    stopping or the log gate closed (BACKLOG #8411). It is neither a fault nor a sign the lane is
+    healthy, so at a zero-progress head it leaves the infra-fault streak and the ``lane_stuck``
+    latch as they were rather than resetting them. The attempts the claim counted are the
+    producer's to settle, not this flag's."""
 
     kind: LaneResultKind
     retry_until: float | None = None

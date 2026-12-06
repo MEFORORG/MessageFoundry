@@ -163,6 +163,7 @@ from messagefoundry.parsing import (
     summarize,
     validate,
 )
+from messagefoundry.parsing._builtin_hl7 import escape_expansion_estimate
 from messagefoundry.parsing.binary import (
     Base64DelimiterError,
     CollidingDelimitersError,
@@ -1769,15 +1770,119 @@ class _IngressFields(NamedTuple):
     summary: str | None
 
 
+#: The widest control id and message type stored, in UTF-16 units: SQL Server's ``NVARCHAR(256)``
+#: and ``NVARCHAR(64)`` columns, the narrowest backend's, counted as it counts them (BACKLOG #5707,
+#: #8411). A wider value would fail the whole insert there, so it is stored as ``None`` instead.
+_CONTROL_ID_MAX_UNITS = 256
+_MESSAGE_TYPE_MAX_UNITS = 64
+
+#: The longest summary stored, in characters (BACKLOG #5707, #8411). ``\.inN\`` escapes can expand
+#: a summary far past its body, and a longer one is stored as ``None``, never cut. Also the most
+#: escape growth a summary is built with.
+_SUMMARY_MAX_CHARS = 4096
+
+#: The most raw characters, across the fields a summary is built from, that are unescaped to build
+#: one (BACKLOG #5707, #8411). Unescaping costs many times a leaf's length in memory before any cap
+#: can see the result, so a message over this is stored with no summary.
+_SUMMARY_MAX_SOURCE_CHARS = 16 * 1024
+
+#: The fields :func:`summarize` can read on any message type, measured whole.
+_SUMMARY_SOURCE_FIELDS = ("MSH-9", "PID-3", "PID-5", "ORC-2", "ORC-3", "OBR-2", "OBR-3")
+
+
+def _storable_label(value: str | None, limit: int, *, utf16: bool = False) -> str | None:
+    """``value``, or ``None`` when it is longer than ``limit`` or holds a NUL, which Postgres
+    refuses. ``utf16`` counts UTF-16 units, as SQL Server does. The plain length is read first, so
+    an oversized value is dropped with no scan or encode. The encode is strict on purpose: a lone
+    surrogate raises here rather than being stored."""
+    if value is None or len(value) > limit or "\x00" in value:
+        return None
+    # An ASCII value is one unit a character and holds no surrogate, so it needs no encode.
+    if utf16 and not value.isascii() and len(value.encode("utf-16-le")) // 2 > limit:
+        return None
+    return value
+
+
+def _summary_affordable(peek: Peek) -> bool:
+    """Whether a summary of ``peek`` can be built within :data:`_SUMMARY_MAX_CHARS` of escape
+    growth, measured on raw text before anything is unescaped (BACKLOG #5707, #8411).
+
+    Not when any PID, ORC or OBR line is over :data:`_SUMMARY_MAX_SOURCE_CHARS` characters (a field
+    read splits its whole segment, at a cost set by the segment's field count, so a long segment is
+    refused from its unsplit line before that read), when the whole fields a summary can read total
+    more, or when their counted escapes could add more than :data:`_SUMMARY_MAX_CHARS`. Every such
+    line is measured, not only the first of each id, because the segment a field read splits is not
+    always the first one with that id: a read skips a bare one with no field separator. A
+    whole-field read returns raw text and unescapes nothing, so this measure costs no expansion. It
+    takes whole fields and counts the order fields on every type, so a value the summary would not
+    read can still cost a row its summary."""
+    limit = _SUMMARY_MAX_SOURCE_CHARS
+    unsplit = peek.message["_lazy"]
+    if any(
+        len(unsplit.get(index, "")) > limit
+        for index, segment in enumerate(peek.message["segments"])
+        if segment["id"] in ("PID", "ORC", "OBR")
+    ):
+        return False
+    sources = [value for path in _SUMMARY_SOURCE_FIELDS if (value := peek.field(path))]
+    if sum(map(len, sources)) > limit:
+        return False
+    # The estimate takes the escape character from its text's first line, so the probe opens with
+    # the message's own MSH encoding characters.
+    start = peek.raw.find("MSH")
+    probe = "\r".join([peek.raw[start : start + 8], *sources])
+    return escape_expansion_estimate(probe, limit=_SUMMARY_MAX_CHARS) <= _SUMMARY_MAX_CHARS
+
+
 def _read_ingress_fields(peek: Peek) -> _IngressFields:
-    """Read every peek value the ingress commit needs, once, inside the caller's parse guard.
+    """Read every peek value the ingress commit needs, once, inside the caller's parse guard, each
+    behind the bound a store write and the memory before the ACK need (BACKLOG #5707, #8411).
 
     A field read on an accepted peek is not expected to raise. When one did (the blank-segment
     ``IndexError`` of BACKLOG #1594), the read sat between the parse guard and ``enqueue_ingress`` with
     no catch, so the message got no row and no NAK. Taking the reads here, where the caller already
     catches, turns any such fault into a recorded ``ERROR``.
+
+    A control id or type too wide for the narrowest store column (:data:`_CONTROL_ID_MAX_UNITS`,
+    :data:`_MESSAGE_TYPE_MAX_UNITS`) is ``None``, because on SQL Server it would fail the insert and
+    leave the message no row. The widths apply on every backend. The summary is not built when
+    :func:`_summary_affordable` says its unescape could cost more than its bounds, and one built over
+    :data:`_SUMMARY_MAX_CHARS` before its control escape is ``None``; that escape is passed the cap,
+    so a control past it is written as a placeholder rather than dropping the summary. None of these
+    bounds refuses a body: a label it drops is stored as ``None`` and the message is accepted.
     """
-    return _IngressFields(peek.control_id, peek.message_type, summarize(peek) or None)
+    cap = _SUMMARY_MAX_CHARS
+    summary = (
+        _storable_label(summarize(peek, limit=cap) or None, cap)
+        if _summary_affordable(peek)
+        else None
+    )
+    return _IngressFields(
+        _storable_label(peek.control_id, _CONTROL_ID_MAX_UNITS, utf16=True),
+        _storable_label(peek.message_type, _MESSAGE_TYPE_MAX_UNITS, utf16=True),
+        summary,
+    )
+
+
+def _refused_row_fields(
+    ic: InboundConnection, peek: Peek | None, message_type: str | None
+) -> _IngressFields:
+    """:func:`_read_ingress_fields` for a refused body's ``ERROR`` row (BACKLOG #8411): the same
+    bounds, so a too-wide label cannot fail the insert that counts the refusal. With no ``peek`` the
+    row carries the caller's ``message_type`` only, as it does when the read faults: the row is what
+    counts the refusal, so a fault costs the labels and never the row. Only the fault's type is
+    logged, as :func:`_peek_read_fault` does."""
+    if peek is not None:
+        try:
+            return _read_ingress_fields(peek)
+        except PEEK_READ_FAULTS as exc:
+            log.warning(
+                "inbound %r: reading the labels of a refused body raised %s; its ERROR row is "
+                "stored without them",
+                ic.name,
+                type(exc).__name__,
+            )
+    return _IngressFields(None, message_type, None)
 
 
 def _peek_read_fault(ic: InboundConnection, exc: Exception) -> str:
@@ -1943,6 +2048,12 @@ class _ItemOutcome(Enum):
       retried-with-backoff / dead-lettered): the loop advances to the next claimed item.
     * ``STOPPED`` — the lane must halt (a STOP internal-error policy, or a missing-inbound exit):
       the worker returns and stays down until a reload/restart re-arms it.
+    * ``HANDED_BACK`` — the row went back to the queue with nothing committed, parked to the
+      deadline that comes with it, because the engine began stopping or the inbound's log gate
+      closed while its Router ran on a graph a reload replaced (BACKLOG #8411, the router body
+      only). Neither claim mode counts it as progress: the per_lane router loop hands the rest of
+      its batch back behind it and leaves its stuck streak, and the pooled mapping sets
+      ``hand_back`` on its RETRY (:func:`_to_lane_result`).
 
     Scope (PR1, this commit): these two members carry today's per_lane loops exactly — every branch
     that re-pends with backoff (``mark_failed``) and every clean/dead-letter branch both map to the
@@ -1960,6 +2071,7 @@ class _ItemOutcome(Enum):
 
     PROCESSED = "processed"
     STOPPED = "stopped"
+    HANDED_BACK = "handed_back"
 
 
 #: The count at which a row whose processing keeps killing its stage worker is dead-lettered (vault
@@ -2171,14 +2283,18 @@ def _to_lane_result(outcome: tuple[_ItemOutcome, float | None]) -> LaneItemResul
     """Map a ``_process_*_item`` result (the per_lane control-flow carrier) onto the pooled
     dispatcher's :class:`LaneItemResult` (ADR 0066 §4.5): ``(PROCESSED, None)`` → ``RESOLVED``,
     ``(PROCESSED, next_attempt_at)`` → ``RETRY`` (park the lane until that deadline), ``(STOPPED, _)``
-    → ``STOP``. The delivery body surfaces a non-``None`` ``retry_until``; the bodies otherwise
-    resolve or stop. Not the #122 claim gate's hand-back on ingress / routed / response
-    (:meth:`RegistryRunner._refuse_log_halted`, BACKLOG #5704), which builds its own result to set
-    ``hand_back``, which this mapping cannot carry. The per_lane worker loops
-    ignore this mapping — they read ``outcome[0]`` directly; it exists only for the pooled adapters."""
+    → ``STOP``, ``(HANDED_BACK, deadline)`` → a ``RETRY`` with ``hand_back`` set, so the lane's
+    infra-fault streak and ``lane_stuck`` latch stand as they were. The delivery body surfaces a
+    non-``None`` ``retry_until``, and so does the ingress body for a stale Router raise it put back
+    (BACKLOG #8411). Not the #122 claim gate's hand-back on ingress / routed / response
+    (:meth:`RegistryRunner._refuse_log_halted`, BACKLOG #5704), which builds its own result. The
+    per_lane worker loops ignore this mapping and read the outcome directly; it exists only for the
+    pooled adapters."""
     item_outcome, retry_until = outcome
     if item_outcome is _ItemOutcome.STOPPED:
         return LaneItemResult(LaneResultKind.STOP)
+    if item_outcome is _ItemOutcome.HANDED_BACK:
+        return LaneItemResult(LaneResultKind.RETRY, retry_until, hand_back=True)
     if retry_until is not None:
         return LaneItemResult(LaneResultKind.RETRY, retry_until)
     return LaneItemResult(LaneResultKind.RESOLVED)
@@ -3374,24 +3490,13 @@ class RegistryRunner:
         """Wake every stage worker now (e.g. after a replay re-queues rows at an unknown stage)."""
         self._wake_all(Stage.INGRESS, Stage.ROUTED, Stage.RESPONSE, Stage.OUTBOUND)
 
-    #: The longest injected summary stored, in characters (BACKLOG #5707). ``\.inN\`` escapes can
-    #: expand a summary far past its body, and a longer one is stored as ``None``, never cut. Also
-    #: the most escape growth an inject will unescape while building a summary.
-    _INJECT_SUMMARY_MAX_CHARS = 4096
-
-    #: The most raw characters, across the fields a summary is built from, that an inject will
-    #: unescape (BACKLOG #5707). Unescaping costs many times a leaf's length in memory before any
-    #: cap can see the result, so a message over this is stored with no summary.
-    _INJECT_SUMMARY_MAX_SOURCE_CHARS = 16 * 1024
-
     async def ingress_fields_for(
         self, channel_id: str, raw: str
     ) -> tuple[str | None, str | None, str | None]:
         """``(control_id, message_type, summary)`` for an operator-injected ``raw`` on ``channel_id``
-        (BACKLOG #5707): an HL7 inbound through its own :func:`peek_max_bytes` ceiling, reading the
-        three values :func:`_read_ingress_fields` reads but each behind its own bound, which that
-        helper's eager read could not honour; any other inbound as its content type with no control
-        id or summary.
+        (BACKLOG #5707): an HL7 inbound through its own :func:`peek_max_bytes` ceiling, read by
+        :func:`_read_ingress_fields` under the same bounds a listener's ingress commit reads under
+        (BACKLOG #8411); any other inbound as its content type with no control id or summary.
 
         This only labels a row and never refuses one, because the API's resubmission guard has
         already admitted the body. An unknown channel or an ``Exception`` raised here is three
@@ -3399,35 +3504,10 @@ class RegistryRunner:
         runs off the event loop, as that guard's does, because the body can be upload-sized.
 
         What this bounds is the label values, and nothing about the store write that follows, which
-        can still fail for its own reasons. A value is dropped to ``None`` when it is wider than
-        SQL Server's ``NVARCHAR(256)`` control id or ``NVARCHAR(64)`` type, counted in UTF-16 units
-        as it counts them; when it holds a NUL, which Postgres refuses (a summary no longer can,
-        since ``summarize`` escapes each control character a hex escape decodes, vault BACKLOG
-        #2823, so the check stays only as a backstop there); or when a summary is over
-        :attr:`_INJECT_SUMMARY_MAX_CHARS` before its control escape, which is passed that cap and
-        writes a placeholder per control where escaping would pass it. The widths apply on every backend, so an inject can store
-        ``None`` where a listener on SQLite or Postgres would keep a longer value.
-
-        Those checks see a summary only after it is built, so its memory bound is taken first, from
-        the raw text of the fields it can be built from for any message type. It is not built when
-        a PID, ORC or OBR line is over :attr:`_INJECT_SUMMARY_MAX_SOURCE_CHARS` characters, when
-        those fields total more, or when their counted escapes could add more than
-        :attr:`_INJECT_SUMMARY_MAX_CHARS`. The measure takes whole fields and counts the order
-        fields on every type, so a value the summary would not read can still cost a row its
-        summary."""
-        from messagefoundry.parsing._builtin_hl7 import escape_expansion_estimate
-
-        cap = self._INJECT_SUMMARY_MAX_CHARS
-
-        def storable(value: str | None, limit: int, *, utf16: bool = False) -> str | None:
-            # The plain length first: an oversized value is dropped with no scan or encode.
-            if value is None or len(value) > limit or "\x00" in value:
-                return None
-            # Strict on purpose: a lone surrogate raises here and stores no labels.
-            if utf16 and len(value.encode("utf-16-le")) // 2 > limit:
-                return None
-            return value
-
+        can still fail for its own reasons. :func:`_read_ingress_fields` says which value is dropped
+        to ``None`` and when a summary is not built. A NUL is checked there only as a backstop on a
+        summary, since ``summarize`` escapes each control character a hex escape decodes (vault
+        BACKLOG #2823)."""
         try:
             ic = self.registry.inbound.get(channel_id)
             if ic is None:
@@ -3436,43 +3516,8 @@ class RegistryRunner:
                 return None, ic.content_type.value, None
             ceiling = peek_max_bytes(ic)
 
-            def read() -> tuple[str | None, str | None, str | None]:
-                peek = Peek.parse(raw, max_bytes=ceiling)
-                # A whole-field read returns the raw text and unescapes nothing, so measuring the
-                # fields summarize() reads costs no expansion. The control id and type are such
-                # reads too, which is why only the summary needs this bound.
-                # Any field read splits its whole segment, at a cost set by the segment's field
-                # count, so a long segment is refused from its unsplit line before that read.
-                limit = self._INJECT_SUMMARY_MAX_SOURCE_CHARS
-                unsplit = peek.message["_lazy"]
-                read_summary = all(
-                    len(unsplit.get(index, "")) <= limit
-                    for index, segment in enumerate(peek.message["segments"])
-                    if segment["id"] in ("PID", "ORC", "OBR")
-                )
-                sources = (
-                    [
-                        value
-                        for path in ("MSH-9", "PID-3", "PID-5", "ORC-2", "ORC-3", "OBR-2", "OBR-3")
-                        if (value := peek.field(path))
-                    ]
-                    if read_summary
-                    else []
-                )
-                read_summary = read_summary and sum(map(len, sources)) <= limit
-                if read_summary:
-                    # The estimate takes the escape character from its text's first line, so the
-                    # probe opens with the message's own MSH encoding characters.
-                    start = peek.raw.find("MSH")
-                    probe = "\r".join([peek.raw[start : start + 8], *sources])
-                    read_summary = escape_expansion_estimate(probe, limit=cap) <= cap
-                return (
-                    storable(peek.control_id, 256, utf16=True),
-                    storable(peek.message_type, 64, utf16=True),
-                    # limit=cap holds the cap on the unescaped length: a summary whose control
-                    # escapes would lift it past the cap gets placeholders instead, and is kept.
-                    storable(summarize(peek, limit=cap) or None, cap) if read_summary else None,
-                )
+            def read() -> _IngressFields:
+                return _read_ingress_fields(Peek.parse(raw, max_bytes=ceiling))
 
             return await asyncio.to_thread(read)
         except Exception as exc:  # CancelledError is a BaseException, so a cancel still propagates
@@ -12296,8 +12341,8 @@ class RegistryRunner:
         """Record a body refused before ingress as ``ERROR``. Every refusal phase lands here, so every
         one is counted and logged (CLAUDE.md section 2). ``wire`` is the body as received and
         ``text`` its decoded form once the refusal came after the decode, else ``None``; a refusal
-        after the parse passes ``peek`` so the row carries the header fields an operator searches by.
-        The per-inbound refused-body allowance decides whether the whole body or its head is stored;
+        after the parse passes ``peek`` so the row carries the header fields an operator searches by,
+        under the ingress commit's own bounds (:func:`_refused_row_fields`). The per-inbound refused-body allowance decides whether the whole body or its head is stored;
         its length always is, and a digest keyed from the store's audit key whenever the store holds
         one in heap (vault BACKLOG #2608). The caller's ACK or NAK does not depend on it.
 
@@ -12316,6 +12361,7 @@ class RegistryRunner:
             cipher=self.store.cipher(),
             keep_whole=ic.name in self._refusals_kept_whole,
         )
+        labels = _refused_row_fields(ic, peek, message_type)
         return await self.store.record_received(
             channel_id=ic.name,
             raw=bounded.raw,
@@ -12325,10 +12371,10 @@ class RegistryRunner:
                 if kind is None
                 else with_refusal_note(f"[refusal kind: {kind.value}] ", bounded.error)
             ),
-            control_id=peek.control_id if peek is not None else None,
-            message_type=peek.message_type if peek is not None else message_type,
+            control_id=labels.control_id,
+            message_type=labels.message_type,
             source_type=ic.spec.type.value,
-            summary=(summarize(peek) or None) if peek is not None else None,
+            summary=labels.summary,
             metadata=bounded.metadata,
         )
 
@@ -12599,18 +12645,32 @@ class RegistryRunner:
         (:meth:`_refuse_log_halted`)."""
         if not self._inbound_log_halted(name):
             return None
-        if await self._release_tail_on_stop(worker, name, claimed):
-            claimed.clear()
-            return True
-        if not fence.may_write():
-            return False
-        held = await self._repend_claimed_on_fault(
-            worker, name, claimed, faults=faults, fence=fence
-        )
-        if held is HoldResult.LANDED:
+        if await self._hand_back_unrun(worker, name, claimed, faults, fence):
             claimed.clear()
             return True
         return False
+
+    async def _hand_back_unrun(
+        self,
+        worker: str,
+        name: str,
+        ids: Sequence[str],
+        faults: _WorkerFaultLog,
+        fence: RependFence,
+    ) -> bool:
+        """Hand back claimed rows a per-lane worker will not run this pass, and say whether they
+        are pending again, so the worker may claim on. Released through
+        :meth:`_release_tail_on_stop`, which spends no attempt; if that release fails on a node
+        that may still write under ``fence``, re-pended through
+        :meth:`_repend_claimed_on_fault`, retried while this worker holds the lane. False means
+        the worker must return, with the rows left to the successor's recovery or the next start:
+        the node lost leadership, or the held re-pend ended without landing."""
+        if await self._release_tail_on_stop(worker, name, ids):
+            return True
+        if not fence.may_write():
+            return False
+        held = await self._repend_claimed_on_fault(worker, name, ids, faults=faults, fence=fence)
+        return held is HoldResult.LANDED
 
     def _inbound_log_halted(self, name: str) -> bool:
         """Whether the #122 halt (ADR 0162) holds inbound ``name``'s internal stages: THE CLAIM GATE
@@ -14131,7 +14191,19 @@ class RegistryRunner:
                     if outcome[0] is _ItemOutcome.STOPPED:
                         await self._release_tail_on_stop("router", name, claimed[i + 1 :])
                         return
-                    progressed = True
+                    # A hand-back resolved nothing, so it leaves a stuck streak as it was, as the
+                    # pooled hand_back does (BACKLOG #8411).
+                    if outcome[0] is not _ItemOutcome.HANDED_BACK:
+                        progressed = True
+                    if outcome[1] is not None:
+                        # BACKLOG #8411: the head went back to the queue with a backoff, so the rest
+                        # of the batch goes back too, behind it, rather than being routed past it. A
+                        # failed release is re-pended while the lane is held, as the claim gate's
+                        # hand-back does; the worker returns only where that one does.
+                        tail = claimed[i + 1 :]
+                        if not await self._hand_back_unrun("router", name, tail, faults, fence):
+                            return
+                        break
                 # #1844: resolved. Cleared BEFORE the buildup check, whose store reads can raise, so
                 # its fault does not re-pend rows this pass already handed off.
                 claimed.clear()
@@ -14143,7 +14215,8 @@ class RegistryRunner:
                     await self._maybe_alert_buildup(
                         name, stage=Stage.INGRESS.value, threshold=self._buildup_default
                     )
-                faults.healthy(progressed=True)
+                if progressed:  # a handed-back head skips this, as the claim gate's hand-back does
+                    faults.healthy(progressed=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -14245,39 +14318,139 @@ class RegistryRunner:
         return _ItemOutcome.PROCESSED, None
 
     #: How many times one ingress row may start again because a reload replaced the graph during its
-    #: Router (BACKLOG #5707). Past this the row finishes on the served graph without a recheck, so
-    #: a run of reloads cannot hold it, or the lane behind it, indefinitely.
+    #: Router (BACKLOG #5707) or its inline transform (BACKLOG #8411). Past this the row starts no
+    #: more: one whose Router or transform met the reload takes the split path, and one whose Router
+    #: raised on the replaced graph is routed one final time on the served graph with no recheck,
+    #: so a run of reloads cannot hold it, or the lane behind it, indefinitely.
     _INGRESS_RELOAD_REPASSES = 3
 
     def _ingress_row_restarts(
         self, name: str, item: OutboxItem, read: Registry, repass: int
     ) -> bool:
-        """Whether an inline row whose Router selected one handler must start again, because a reload
-        replaced ``read``, the graph its inline gates describe (BACKLOG #5707). The restart follows
-        with no await, so the next pass finds the inbound this saw.
+        """Whether an inline row must start again, because a reload replaced ``read``, the graph its
+        inline gates describe (BACKLOG #5707), or the graph its inline transform ran on (BACKLOG
+        #8411). That holds whatever number of handlers its Router chose. The restart follows with no
+        await, so the next pass finds the inbound this saw.
 
         Not when the reload removed this inbound: a restart would reach the missing-inbound STOP, and
-        nothing re-arms a worker that stops while a later reload restores the inbound. That row
-        continues on the served graph, whose ``transform_one`` refuses a handler or an outbound that
-        graph no longer has. A reload landing during that transform is not covered.
+        nothing re-arms a worker that stops while a later reload restores the inbound. A row whose
+        Router or transform met that reload, or met a reload this refuses for another reason below,
+        commits none of the inline path's output and takes the split path instead, because the
+        inline gates describe the replaced graph (BACKLOG #8411). A Router that RAISED on the
+        replaced graph has no decision to take there; :meth:`_settle_stale_router_raise` settles it.
 
         Nor when the engine is stopping or this inbound's log gate has closed: both are checked before
-        a claim, and a restart would otherwise run the Router again past them."""
+        a claim, and a restart would otherwise run the Router again past them.
+
+        The cap is logged once, on the pass that reaches it; the final pass past it says nothing."""
         if self.registry is read or name not in self.registry.inbound:
             return False
         if self._stop.is_set() or self._inbound_log_halted(name):
             return False
         if repass >= self._INGRESS_RELOAD_REPASSES:
-            log.warning(
-                "router worker %r: %s met a reload on %d Router passes; finishing on the served "
-                "graph",
-                name,
-                item.id,
-                repass + 1,
-            )
+            if repass == self._INGRESS_RELOAD_REPASSES:
+                log.warning(
+                    "router worker %r: %s met a reload on %d passes; it starts no more, so the "
+                    "routing decision its Router made on a replaced graph is committed through the "
+                    "split path",
+                    name,
+                    item.id,
+                    repass + 1,
+                )
             return False
         log.info("router worker %r: a reload replaced the graph; re-running %s", name, item.id)
         return True
+
+    def _wake_ingress_at(self, name: str, at: float | None) -> float | None:
+        """Arm a one-shot wake of ``name``'s ingress lane just past ``at``, the backoff a stale
+        Router raise put its head behind, and hand ``at`` back (BACKLOG #8411). Only for a per-lane
+        worker on per-lane wake, which would otherwise wait out its idle backstop; the pooled
+        dispatcher parks on the returned deadline itself, as :meth:`_arm_retry` says for outbound."""
+        if at is not None and self._claim_mode != "pooled" and self._per_lane_wake:
+            delay = max(0.0, at - time.time()) + _RETRY_WAKE_SLACK_SECONDS
+            asyncio.get_running_loop().call_later(delay, self._wake_lane, Stage.INGRESS, name)
+        return at
+
+    async def _settle_stale_router_raise(
+        self, name: str, item: OutboxItem, exc: Exception, repass: int
+    ) -> tuple[_ItemOutcome, float | None] | None:
+        """Settle an inline row whose Router raised on a graph a reload replaced during it (BACKLOG
+        #8411). The raise is the replaced graph's, so within :data:`_INGRESS_RELOAD_REPASSES` it
+        does not take the internal-error policy, whose STOP would hold for an operator a lane the
+        reload changed; past them it does, as the last bullet says, unless one of the first two
+        bullets settles the row first. Returns ``None`` when the
+        row must be routed again on the served graph, which the caller does outside its ``try``;
+        otherwise the outcome, with the row already back in the queue and nothing committed.
+
+        * The reload removed this inbound: the row goes back with retry-forever and the worker
+          stops, as a row claimed after that reload does at the top of :meth:`_process_ingress_item`.
+          If a reload restored the inbound during that write, the worker does not stop, since that
+          reload found it alive and re-armed nothing; the row's backoff parks the lane instead.
+        * The engine is stopping or this inbound's log gate has closed: the row goes back unrouted,
+          rescheduled one backoff ahead with no attempt spent, as the pooled claim gate hands a row
+          back (:meth:`_refuse_log_halted`), and the lane parks behind it rather than stopping. A
+          Router may not run again past either. On a node that has lost leadership the row is
+          released for the successor and the lane stops, as there.
+        * Otherwise it is routed again, within :data:`_INGRESS_RELOAD_REPASSES`. A row that has used
+          them is routed one final time with no recheck, so a raise on that pass takes the policy
+          even when another reload landed during it: that is what bounds a run of reloads.
+
+        A store write that raises here propagates to the caller's fault arm, which re-pends the row.
+        Each branch but that final one logs one line naming what it did; the policy logs its own."""
+        cause = type(exc).__name__
+        if name not in self.registry.inbound:
+            log.info(
+                "router worker %r: %s raised %s on a graph a reload replaced, and the reload removed "
+                "the inbound; nothing committed, the row goes back to the queue until a reload "
+                "restores it",
+                name,
+                item.id,
+                cause,
+            )
+            # max_attempts=None is explicit, as at the top of _process_ingress_item (#1051).
+            failed = await self.store.mark_failed(
+                item.id, "inbound not in registry", RetryPolicy(max_attempts=None)
+            )
+            if name in self.registry.inbound:
+                return _ItemOutcome.PROCESSED, self._wake_ingress_at(name, failed.retry_at)
+            return _ItemOutcome.STOPPED, None
+        if self._stop.is_set() or self._inbound_log_halted(name):
+            log.info(
+                "router worker %r: %s raised %s on a graph a reload replaced while the engine stops "
+                "or its log gate is closed; nothing committed, the row goes back to the queue "
+                "unrouted",
+                name,
+                item.id,
+                cause,
+            )
+            if not self._coordinator.is_leader():
+                await self.store.release_claimed([item.id])
+                return _ItemOutcome.STOPPED, None
+            # A hand-back, as the pooled claim gate's is, so the pooled lane's infra-fault streak
+            # and lane_stuck latch stand as they were.
+            return _ItemOutcome.HANDED_BACK, self._wake_ingress_at(
+                name, await self._park_claimed([item.id])
+            )
+        if repass > self._INGRESS_RELOAD_REPASSES:
+            return await self._apply_router_internal_error(name, item, exc)
+        if repass == self._INGRESS_RELOAD_REPASSES:
+            log.warning(
+                "router worker %r: %s raised %s on a graph a reload replaced, on its pass %d; "
+                "nothing committed, routing it one final time on the served graph with no recheck",
+                name,
+                item.id,
+                cause,
+                repass + 1,
+            )
+        else:
+            log.info(
+                "router worker %r: %s raised %s on a graph a reload replaced; nothing committed, "
+                "routing it again on the served graph",
+                name,
+                item.id,
+                cause,
+            )
+        return None
 
     @_records_worker_death("router")
     async def _process_ingress_item(
@@ -14285,11 +14458,14 @@ class RegistryRunner:
     ) -> tuple[_ItemOutcome, float | None]:
         """Route one claimed ingress row — the per-item body of :meth:`_router_worker`, extracted
         verbatim (ADR 0066, pure code motion) so the loop and the pooled dispatcher share it. Returns
-        ``(outcome, retry_until)``: the ingress path never re-pends-with-backoff, so ``retry_until`` is
-        always ``None`` (``(PROCESSED, None)`` where the loop advanced, ``(STOPPED, None)`` on a missing
-        inbound or the STOP internal-error policy — the body already ``mark_failed``'d / dead-lettered
-        the head per policy). The per_lane loop reads only ``outcome[0]``. Store errors propagate to the
-        caller's backoff. ``repass`` counts restarts after a reload (:meth:`_ingress_row_restarts`)."""
+        ``(outcome, retry_until)``: ``retry_until`` is ``None`` except where a stale Router raise put
+        the head back with a backoff (:meth:`_settle_stale_router_raise`), so the pooled lane parks
+        until then (``(PROCESSED, None)`` where the loop advanced, ``(STOPPED, None)`` on a missing
+        inbound or the STOP internal-error policy — the body already ``mark_failed``'d, released or
+        dead-lettered the head). ``(HANDED_BACK, deadline)`` is the park of that raise under a stop
+        or a closed log gate. The per_lane loop reads both elements: a deadline sends the rest of
+        its batch back behind the head. Store errors propagate to the caller's backoff. ``repass``
+        counts restarts after a reload (:meth:`_ingress_row_restarts`)."""
         registry = self.registry  # the graph `inline` below describes (BACKLOG #5707)
         ic = registry.inbound.get(name)
         if ic is None:
@@ -14351,6 +14527,7 @@ class RegistryRunner:
         # handoff that commits them runs AFTER the try (ADR 0057 G1 as amended 2026-10-07).
         fused: list[tuple[str, str]] | None = None
         restart = False
+        served: Registry | None = None  # the graph the inline transform ran on, once it starts
         try:
             # Publish the live graph's run-scoped views (code sets / reference snapshots /
             # active environment) so a call-time code_set(...)/reference(...)/
@@ -14393,9 +14570,13 @@ class RegistryRunner:
             # AND the graph has no live lookup AND ack_after=ingest AND not LOOPBACK
             # (graph-level gates, cached in self._inline_ok) — plus the per-message gates here.
             # BACKLOG #5707: those gates describe `registry`, and a reload may have replaced it
-            # during the Router, so such a row commits nothing here and starts again below.
-            single_inline = inline and len(names) == 1
-            restart = single_inline and self._ingress_row_restarts(name, item, registry, repass)
+            # during the Router, so such a row commits nothing here and starts again below. So does
+            # an inline row whose Router chose no handler or several (BACKLOG #8411): its decision
+            # is the replaced graph's too. One that may not start again takes the split path, as a
+            # row whose transform met a reload does (BACKLOG #8411): the inline gates describe the
+            # replaced graph, so they do not admit a transform on the served one.
+            restart = inline and self._ingress_row_restarts(name, item, registry, repass)
+            single_inline = inline and len(names) == 1 and self.registry is registry
             if single_inline and not restart:
                 # M-single held. Run the single handler's transform OFF the loop (G4: keep the
                 # to_thread hop — SEC-013), mirroring _transform_worker. No lookup ExitStack:
@@ -14403,8 +14584,9 @@ class RegistryRunner:
                 # db_lookup()/fhir_lookup() inside the handler raises (fail-closed) — no hang.
                 hname = names[0]
                 content_type = ic.content_type.value
+                served = self.registry  # the graph this transform runs on (BACKLOG #8411)
                 inline_rc = RunContext(
-                    code_sets=self.registry.code_sets,
+                    code_sets=served.code_sets,
                     reference_view=self.store.reference_view(),
                     state_view=self.store.state_view(),
                     response_view=None,
@@ -14424,12 +14606,19 @@ class RegistryRunner:
                     ) = await self._off_loop_sandboxed(
                         name,
                         transform_one,
-                        self.registry,
+                        served,
                         hname,
                         item.payload,
                         content_type,
                         run_context=inline_rc,
                     )
+                # BACKLOG #8411: a reload during the transform replaced the graph its output came
+                # from, so nothing of it is committed. The row starts again where #5707 lets it;
+                # otherwise (a dropped inbound, the pass cap, a stop or a closed log gate) it takes
+                # the split path, whose transform worker runs the handler on the graph then served.
+                stale = self.registry is not served
+                if stale:
+                    restart = self._ingress_row_restarts(name, item, served, repass)
                 # Split deliveries / pass-through / state exactly as the transform worker does.
                 deliveries = [(d.to, d.payload) for d in deliveries_preview if not d.is_passthrough]
                 pt_deliveries = [d for d in deliveries_preview if d.is_passthrough]
@@ -14455,7 +14644,8 @@ class RegistryRunner:
                 # case, and must be preserved regardless: store.handoff never runs the finalizer, so a
                 # zero-delivery message committed through it would strand non-terminal (G2).
                 if (
-                    deliveries
+                    not stale
+                    and deliveries
                     and not state_ops
                     and not pt_deliveries
                     and not meta_preview
@@ -14472,8 +14662,31 @@ class RegistryRunner:
             # Router code error (incl. an unknown handler name) OR — on the inline fast-path —
             # a transform_one failure (G1). Post-ACK, so no NAK — the global internal_error
             # policy decides (factored into _apply_router_internal_error, the single source of
-            # truth shared with the fused route branch; byte-identical).
-            return await self._apply_router_internal_error(name, item, exc)
+            # truth shared with the fused route branch; byte-identical). BACKLOG #8411: an inline
+            # row whose transform raised on a graph a reload has since replaced does not take the
+            # policy for that raise: it starts again where #5707 lets it, and otherwise takes the
+            # split path, as its output would have. A Router raise is settled by
+            # _settle_stale_router_raise, which takes the policy only on the final pass past
+            # _INGRESS_RELOAD_REPASSES.
+            ran_on = registry if served is None else served
+            if not inline or self.registry is ran_on:
+                return await self._apply_router_internal_error(name, item, exc)
+            if served is None:
+                settled = await self._settle_stale_router_raise(name, item, exc, repass)
+                if settled is not None:
+                    return settled
+                restart = True
+            else:
+                # Logged either way, so the Handler's raise leaves its type in the log (R8).
+                restart = self._ingress_row_restarts(name, item, served, repass)
+                log.info(
+                    "router worker %r: the inline transform of %s raised %s on a graph a reload "
+                    "replaced; nothing committed, %s",
+                    name,
+                    item.id,
+                    type(exc).__name__,
+                    "starting it again" if restart else "it takes the split path",
+                )
         if restart:
             # Outside the try, so a store fault in the next pass reaches the caller's fault arm and
             # is not read as a Router error. The undecorated body, so a worker death counts once.

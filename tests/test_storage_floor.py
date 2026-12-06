@@ -12,6 +12,7 @@ does not depend on how much space the machine running the suite has.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -93,6 +94,37 @@ def test_read_disk_floor_walks_up_to_an_existing_directory(
     assert reading is not None and reading.free_bytes == 5000 * MIB
     assert calls == [str(tmp_path.resolve())]
     assert reading.probed == str(tmp_path.resolve())
+
+
+@pytest.mark.parametrize("error", [PermissionError, OSError], ids=["denied", "io"])
+def test_read_disk_floor_does_not_walk_past_a_directory_whose_stat_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: type[OSError]
+) -> None:
+    """BACKLOG #8411: only a directory that is missing is walked past. One that exists but cannot be
+    stat'd may be a mount point, so its parent can be another volume: the read is unmeasured."""
+    blocked = tmp_path / "mount"
+    blocked.mkdir()
+    target = os.fspath(blocked.resolve())
+    real_stat, real_exists = os.stat, os.path.exists
+
+    def stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if os.fspath(path) == target:  # type: ignore[call-overload]
+            raise error("synthetic stat failure")
+        return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    def exists(path: object) -> bool:
+        # What os.path.exists answers for a path whose stat raises: False, on every platform.
+        if os.fspath(path) == target:  # type: ignore[call-overload]
+            return False
+        return real_exists(path)  # type: ignore[arg-type]
+
+    calls: list[str] = []
+    monkeypatch.setattr(shutil, "disk_usage", _fake_disk(5000, calls))
+    monkeypatch.setattr(os, "stat", stat)
+    monkeypatch.setattr(os.path, "exists", exists)
+    reading = read_disk_floor(str(blocked / "s.db"), 1024)
+    assert reading is not None and reading.free_bytes is None
+    assert calls == [], "a volume above the directory whose stat failed was measured"
 
 
 def test_a_failed_probe_is_not_a_low_disk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
