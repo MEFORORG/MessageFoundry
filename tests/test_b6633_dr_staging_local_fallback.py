@@ -544,8 +544,9 @@ def test_a_list_refusal_on_one_volume_switches_the_fallback_off_on_another(
     tmp_path, monkeypatch
 ) -> None:
     """Not stubbed at the probe: the real create, with its list read back altered, is refused in
-    one directory. A staging root and an OS temp dir whose descriptors read as another volume then
-    get no local-volume fallback for the rest of the run."""
+    one directory. A root whose descriptors read as another volume then gets neither the staging
+    root's local-volume fallback nor the OS temp dir's read without a write. The volume stub is read
+    only by code that tells volumes apart, so it is what makes this fail on such code."""
     refused_in = (tmp_path / "refused").absolute()
     refused_in.mkdir()
     root = (tmp_path / "root").absolute()
@@ -562,21 +563,14 @@ def test_a_list_refusal_on_one_volume_switches_the_fallback_off_on_another(
     monkeypatch.setattr(dr_backup, "_win_handle_sddl", inherited)
     refusals = dr_backup._ListRefusedVolumes()
     assert dr_backup._probe_owner(refused_in, refusals) == (None, True)
-    # Every descriptor opened on ``root`` from here on reads as another volume than the refused one.
-    refused_volume = os.stat(refused_in).st_dev
-    real_open, real_fstat = dr_backup._open_for_owner, os.fstat
-    on_root: set[int] = set()
-
-    def open_for_owner(path: Path) -> int:
-        fd = real_open(path)
-        if Path(path).absolute() == root:
-            on_root.add(fd)
-        return fd
+    # Every descriptor open on ``root``, told by its file id, reads as another volume.
+    refused_volume, root_id = os.stat(refused_in).st_dev, os.stat(root).st_ino
+    real_fstat = os.fstat
 
     def fstat(of: int) -> os.stat_result | SimpleNamespace:
-        return SimpleNamespace(st_dev=refused_volume ^ 1) if of in on_root else real_fstat(of)
+        got = real_fstat(of)
+        return SimpleNamespace(st_dev=refused_volume ^ 1) if got.st_ino == root_id else got
 
-    monkeypatch.setattr(dr_backup, "_open_for_owner", open_for_owner)
     monkeypatch.setattr(os, "fstat", fstat)
     fd = dr_backup._open_for_owner(root)
     try:
