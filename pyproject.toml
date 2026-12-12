@@ -590,7 +590,7 @@ release-tools = [
 #                  disagree.
 ci-quality = [
     "diff-cover==11.0.5",
-    "mutmut==3.9.0",
+    "mutmut==3.10.0",
     "pytest-cov>=7.0",
     "pytest-timeout>=2.3.1",
 ]
