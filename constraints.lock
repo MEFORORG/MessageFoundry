@@ -47,7 +47,7 @@ click==8.5.0 ; (python_full_version < '3.15' and platform_python_implementation 
     # via uvicorn
 colorama==0.4.6 ; python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32'
     # via pytest
-cryptography==50.0.2 ; (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32')
+cryptography==51.0.1 ; (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32')
     # via
     #   messagefoundry
     #   paramiko
@@ -69,7 +69,7 @@ fhir-core==1.1.12 ; (python_full_version < '3.15' and platform_python_implementa
     #   messagefoundry
 fhir-resources==8.3.0 ; (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32')
     # via messagefoundry
-fhirpathpy==2.2.4 ; (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32')
+fhirpathpy==3.0.2 ; (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32')
     # via messagefoundry
 googleapis-common-protos==1.75.0 ; (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32')
     # via
@@ -201,7 +201,7 @@ pynetdicom==3.0.4 ; (python_full_version < '3.15' and platform_python_implementa
     # via messagefoundry
 pyodbc==5.3.0 ; (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32')
     # via aioodbc
-pyopenssl==26.4.0 ; (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32')
+pyopenssl==26.5.1 ; (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32')
     # via webauthn
 pyside6==6.11.3 ; (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32')
     # via messagefoundry
