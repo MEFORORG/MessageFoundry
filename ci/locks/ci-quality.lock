@@ -44,9 +44,9 @@ coverage==7.15.2 ; (python_full_version < '3.15' and platform_python_implementat
     # via
     #   mutmut
     #   pytest-cov
-diff-cover==11.0.5 ; (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32') \
-    --hash=sha256:8249318eac961dffd034c6ec055b0cd975c4f2f4157430790816a696f19c4cd0 \
-    --hash=sha256:96713fb087a714c33c9a94ae8821cab3954b45b630e64fb39cca916c73b6da99
+diff-cover==12.0.0 ; (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32') \
+    --hash=sha256:2781d647f53f05745fda6e429de4de8d4c21acac423daa9914c94b564f5d4b83 \
+    --hash=sha256:c42473c76db8d8e78477e8562988aab1dcfa4da9637dda7e09df746e2383ad55
 iniconfig==2.3.0 ; (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'win32') \
     --hash=sha256:c76315c77db068650d49c5b56314774a7804df16fee4402c1f19d6d15d8c4730 \
     --hash=sha256:f631c04d2c48c52b84d0d0549c99ff3859c98df65b3101406327ecc7d53fbf12
