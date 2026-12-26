@@ -502,7 +502,7 @@ jobs:
         with:
           python-version-file: ci/python-version
       - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Qt headless system deps
         # BOUNDED AND RETRIED. Unguarded, this step turns an external apt-mirror hiccup into a
         # blocked merge queue: measured 2026-08-18, three hangs across two attempts on three
@@ -855,7 +855,7 @@ jobs:
         with:
           python-version-file: ci/python-version
       - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Qt headless system deps
         # BOUNDED AND RETRIED. Unguarded, this step turns an external apt-mirror hiccup into a
         # blocked merge queue: measured 2026-08-18, three hangs across two attempts on three

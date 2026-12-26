@@ -169,7 +169,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # PINNED to the uv security.yml's DEP-1 step installs (`uv==` there), because this job must
           # produce the bytes that step diffs, and setup-uv otherwise installs whatever is latest.
@@ -341,7 +341,7 @@ jobs:
       # the token at job end. The token is handed to the push step alone and written to no .git/config.
       - name: Mint a scoped GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.LOCK_RESYNC_APP_ID }}
           private-key: ${{ secrets.LOCK_RESYNC_APP_PRIVATE_KEY }}
